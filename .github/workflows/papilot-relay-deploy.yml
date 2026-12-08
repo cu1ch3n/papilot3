@@ -14,17 +14,15 @@ on:
         options:
           - staging
           - prod
-      force:
-        description: Redeploy every resource, including ones with no detected changes.
-        type: boolean
-        default: false
 
 permissions:
   contents: read
   id-token: none
 
+# Single concurrency group shared by prod and staging so both stages never mutate
+# shared PlanetScale database ACLs or migrations concurrently.
 concurrency:
-  group: papilot-relay-${{ inputs.stage }}
+  group: papilot-relay
   cancel-in-progress: false
 
 jobs:
@@ -111,7 +109,7 @@ jobs:
           PAPILOT_RELAY_PLAN_ALLOWLIST: ${{ vars.PAPILOT_RELAY_PLAN_ALLOWLIST }}
 
       - name: Deploy Papilot relay (${{ inputs.stage }})
-        run: vp run --filter t3code-relay deploy --stage "${{ inputs.stage }}" --yes --no-input ${{ inputs.force && '--force' || '' }}
+        run: (cd infra/relay && ./node_modules/.bin/alchemy deploy --stage "${{ inputs.stage }}" --yes --no-input)
         env:
           # Redirect PublishClientConfig away from repo-root .env on the runner.
           T3CODE_RELAY_CLIENT_CONFIG_ENV: ${{ runner.temp }}/relay-client-config.env

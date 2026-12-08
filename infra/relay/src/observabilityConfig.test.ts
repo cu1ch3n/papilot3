@@ -93,11 +93,13 @@ describe("Axiom stage-aware APL queries", () => {
     );
   });
 
-  it("filters prod owner queries to prod or untagged records (excluding staging) and staging strictly to staging", () => {
+  it("filters prod owner queries to prod/production or untagged records (excluding staging) and staging strictly to staging", () => {
     const query = `['t3-code-relay-traces-prod']\n| where kind == "server"`;
     const prodScoped = scopeAplQueryToStage(query, "t3-code-relay-traces-prod", "prod");
+    expect(prodScoped).toContain("resource.deployment.environment.name");
+    expect(prodScoped).toContain("_resCustom['deployment.environment.name']");
     expect(prodScoped).toContain(
-      "| where deploymentEnvironment == 'prod' or isempty(deploymentEnvironment)",
+      "| where deploymentEnvironment in ('prod', 'production') or isempty(deploymentEnvironment)",
     );
     expect(prodScoped).toContain(`| where kind == "server"`);
 
@@ -108,7 +110,7 @@ describe("Axiom stage-aware APL queries", () => {
     const prodView = relayRecentSpansQuery("t3-code-relay-traces-prod", "prod");
     expect(prodView).toContain("| project _time, deploymentEnvironment, name,");
     expect(prodView).toContain(
-      "| where deploymentEnvironment == 'prod' or isempty(deploymentEnvironment)",
+      "| where deploymentEnvironment in ('prod', 'production') or isempty(deploymentEnvironment)",
     );
 
     const stagingView = relayRecentSpansQuery("t3-code-relay-traces-prod", "staging");
@@ -118,7 +120,7 @@ describe("Axiom stage-aware APL queries", () => {
 });
 
 describe("withDeploymentEnvironmentSpanAttribute", () => {
-  it("stamps deployment.environment onto spans when set and skips when unset", async () => {
+  it("stamps deployment.environment and deployment.environment.name onto spans when set and skips when unset", async () => {
     const recorded: Array<{ name: string; attributes: Map<string, unknown> }> = [];
     const makeCaptureTracer = () =>
       Tracer.make({
@@ -164,7 +166,9 @@ describe("withDeploymentEnvironmentSpanAttribute", () => {
 
     expect(recorded[0]?.name).toBe("staging.span");
     expect(recorded[0]?.attributes.get("deployment.environment")).toBe("staging");
+    expect(recorded[0]?.attributes.get("deployment.environment.name")).toBe("staging");
     expect(recorded[1]?.name).toBe("prod.span");
     expect(recorded[1]?.attributes.has("deployment.environment")).toBe(false);
+    expect(recorded[1]?.attributes.has("deployment.environment.name")).toBe(false);
   });
 });

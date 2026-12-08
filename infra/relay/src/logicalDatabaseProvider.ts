@@ -4,6 +4,7 @@ import { createRequire } from "node:module";
 import * as Provider from "alchemy/Provider";
 import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
 import * as NodePath from "@effect/platform-node/NodePath";
+import * as Cause from "effect/Cause";
 import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
 import type * as FileSystem from "effect/FileSystem";
@@ -17,6 +18,7 @@ import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 
 import {
+  type LocalMigrationRecord,
   POSTGRES_ADMIN_ROLE,
   PostgresLogicalDatabase,
   type PostgresLogicalDatabaseProps,
@@ -45,11 +47,7 @@ const PlanetscaleRoleResponse = Schema.Struct({
 interface SqlMigrationsRuntime {
   readonly readMigrationRecords: (
     dir: string,
-  ) => Effect.Effect<
-    ReadonlyArray<{ readonly id: string; readonly hash: string }>,
-    Error,
-    FileSystem.FileSystem | Path.Path
-  >;
+  ) => Effect.Effect<ReadonlyArray<LocalMigrationRecord>, Error, FileSystem.FileSystem | Path.Path>;
   readonly runMigrations: (options: {
     input: { dir: string; table?: string };
     stamped: Record<string, never>;
@@ -87,6 +85,70 @@ const loadSqlRuntime = async () => {
   )) as SqlMigrationsRuntime;
   return { Client: pgModule.Client, migrationsModule };
 };
+
+export const readRealLocalMigrationRecords = async (
+  migrationsDir: string,
+): Promise<ReadonlyArray<LocalMigrationRecord>> => {
+  const { migrationsModule } = await loadSqlRuntime();
+  return await Effect.runPromise(
+    migrationsModule
+      .readMigrationRecords(migrationsDir)
+      .pipe(Effect.provide(Layer.mergeAll(NodeFileSystem.layer, NodePath.layer))),
+  );
+};
+
+export const deleteTemporaryPlanetscaleRole = Effect.fn(
+  "PostgresLogicalDatabase.deleteTemporaryRole",
+)(function* (input: {
+  readonly organization: string;
+  readonly database: string;
+  readonly branch: string;
+  readonly roleId: string;
+  readonly tokenId: string;
+  readonly token: Redacted.Redacted<string>;
+}) {
+  const client = yield* HttpClient.HttpClient;
+  const authHeader = `${input.tokenId}:${Redacted.value(input.token)}`;
+  yield* HttpClientRequest.make("DELETE")(
+    `${PLANETSCALE_API}/organizations/${encodeURIComponent(input.organization)}/databases/${encodeURIComponent(input.database)}/branches/${encodeURIComponent(input.branch)}/roles/${encodeURIComponent(input.roleId)}?successor=${POSTGRES_ADMIN_ROLE}`,
+  ).pipe(
+    HttpClientRequest.setHeader("authorization", authHeader),
+    client.execute,
+    Effect.flatMap((response) => {
+      if ((response.status >= 200 && response.status < 300) || response.status === 404) {
+        return Effect.void;
+      }
+      return Effect.logWarning(
+        "Failed to delete temporary PlanetScale role; it will expire via TTL",
+        {
+          database: input.database,
+          branch: input.branch,
+          roleId: input.roleId,
+          status: response.status,
+        },
+      );
+    }),
+    Effect.catchCause((cause) => {
+      const failure = Cause.findErrorOption(cause);
+      const errorTag =
+        failure._tag === "Some" &&
+        typeof failure.value === "object" &&
+        failure.value !== null &&
+        "_tag" in failure.value
+          ? String((failure.value as { readonly _tag: unknown })._tag)
+          : "UnknownError";
+      return Effect.logWarning(
+        "Error deleting temporary PlanetScale role; it will expire via TTL",
+        {
+          database: input.database,
+          branch: input.branch,
+          roleId: input.roleId,
+          errorTag,
+        },
+      );
+    }),
+  );
+});
 
 const runLiveReconcile = Effect.fn("PostgresLogicalDatabase.reconcile")(function* (
   news: PostgresLogicalDatabaseProps,
@@ -156,10 +218,8 @@ const runLiveReconcile = Effect.fn("PostgresLogicalDatabase.reconcile")(function
                   await targetClient.end();
                 }
               },
-              readLocalMigrationHashes: async (dir) => {
-                const records = await runWithNodeFs(migrationsModule.readMigrationRecords(dir));
-                return Object.fromEntries(records.map((record) => [record.id, record.hash]));
-              },
+              readLocalMigrationRecords: (dir) =>
+                runWithNodeFs(migrationsModule.readMigrationRecords(dir)),
               applyMigrations: async (databaseName, dir, table) => {
                 const connectionString = `postgresql://${encodeURIComponent(tempRole.username)}:${encodeURIComponent(tempRole.password)}@${tempRole.access_host_url}:5432/${encodeURIComponent(databaseName)}`;
                 await runWithNodeFs(
@@ -183,14 +243,14 @@ const runLiveReconcile = Effect.fn("PostgresLogicalDatabase.reconcile")(function
           new LogicalDatabaseReconcileError({ database: news.logicalDatabase, cause }),
       }),
     (tempRole) =>
-      HttpClientRequest.make("DELETE")(
-        `${PLANETSCALE_API}/organizations/${encodeURIComponent(organization)}/databases/${encodeURIComponent(news.database)}/branches/${encodeURIComponent(news.branch)}/roles/${encodeURIComponent(tempRole.id)}?successor=${POSTGRES_ADMIN_ROLE}`,
-      ).pipe(
-        HttpClientRequest.setHeader("authorization", authHeader),
-        client.execute,
-        Effect.asVoid,
-        Effect.ignoreCause,
-      ),
+      deleteTemporaryPlanetscaleRole({
+        organization,
+        database: news.database,
+        branch: news.branch,
+        roleId: tempRole.id,
+        tokenId,
+        token,
+      }),
   );
 });
 

@@ -47,18 +47,30 @@ export default Alchemy.Stack(
         workerName: api.workerName,
       });
     }
+    const directClientTracingEnabled =
+      observability.mobileIngestToken !== undefined &&
+      observability.clientIngestToken !== undefined;
     yield* PublishClientConfig({
       url: api.url,
-      mobileTracingUrl: observability.traces.otelTracesEndpoint,
-      mobileTracingDataset: observability.traces.name,
-      mobileTracingToken: observability.mobileIngestToken.token,
-      clientTracingUrl: observability.traces.otelTracesEndpoint,
-      clientTracingDataset: observability.traces.name,
-      clientTracingToken: observability.clientIngestToken.token,
-      tokenDigest: Output.map(
-        Output.all(observability.mobileIngestToken.token, observability.clientIngestToken.token),
-        tokenDigest,
-      ),
+      mobileTracingUrl: directClientTracingEnabled
+        ? observability.traces.otelTracesEndpoint
+        : undefined,
+      mobileTracingDataset: directClientTracingEnabled ? observability.traces.name : undefined,
+      mobileTracingToken: observability.mobileIngestToken?.token,
+      clientTracingUrl: directClientTracingEnabled
+        ? observability.traces.otelTracesEndpoint
+        : undefined,
+      clientTracingDataset: directClientTracingEnabled ? observability.traces.name : undefined,
+      clientTracingToken: observability.clientIngestToken?.token,
+      tokenDigest: directClientTracingEnabled
+        ? Output.map(
+            Output.all(
+              observability.mobileIngestToken.token,
+              observability.clientIngestToken.token,
+            ),
+            tokenDigest,
+          )
+        : "",
     });
 
     return {
@@ -69,12 +81,16 @@ export default Alchemy.Stack(
       url: api.url,
       relayApiZoneId: relayApiZone.zoneId,
       managedEndpointZoneId: managedEndpointZone.zoneId,
-      mobileTracingUrl: observability.traces.otelTracesEndpoint,
-      mobileTracingDataset: observability.traces.name,
-      mobileTracingToken: observability.mobileIngestToken.token,
-      clientTracingUrl: observability.traces.otelTracesEndpoint,
-      clientTracingDataset: observability.traces.name,
-      clientTracingToken: observability.clientIngestToken.token,
+      mobileTracingUrl: directClientTracingEnabled
+        ? observability.traces.otelTracesEndpoint
+        : undefined,
+      mobileTracingDataset: directClientTracingEnabled ? observability.traces.name : undefined,
+      mobileTracingToken: observability.mobileIngestToken?.token,
+      clientTracingUrl: directClientTracingEnabled
+        ? observability.traces.otelTracesEndpoint
+        : undefined,
+      clientTracingDataset: directClientTracingEnabled ? observability.traces.name : undefined,
+      clientTracingToken: observability.clientIngestToken?.token,
       mobileLogsDataset: observability.mobileLogs.name,
       mobileMetricsDataset: observability.mobileMetrics.name,
       mobileSourceMapsBucket: observability.mobileSourceMaps.bucketName,

@@ -256,11 +256,20 @@ describe("MobileTelemetry", () => {
         expect(forwardedTraces.resourceSpans[0]!.resource.attributes).toContainEqual(
           str("deployment.environment", "staging"),
         );
+        expect(forwardedTraces.resourceSpans[0]!.resource.attributes).toContainEqual(
+          str("deployment.environment.name", "staging"),
+        );
         expect(forwardedLogs.resourceLogs[0]!.resource.attributes).toContainEqual(
           str("deployment.environment", "staging"),
         );
+        expect(forwardedLogs.resourceLogs[0]!.resource.attributes).toContainEqual(
+          str("deployment.environment.name", "staging"),
+        );
         expect(forwardedMetrics.resourceMetrics[0]!.resource.attributes).toContainEqual(
           str("deployment.environment", "staging"),
+        );
+        expect(forwardedMetrics.resourceMetrics[0]!.resource.attributes).toContainEqual(
+          str("deployment.environment.name", "staging"),
         );
       }),
   );

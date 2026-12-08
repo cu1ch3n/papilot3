@@ -21,19 +21,21 @@ export interface RelayAxiomDatasetSharingConfig {
   /** Whether this stage references prod's 3 Axiom datasets instead of creating its own. */
   readonly useProdDatasetRefs: boolean;
   /**
-   * Stage identifier used to tag telemetry (`deployment.environment`) and filter Axiom views,
-   * monitors, and dashboards when prod's datasets are shared across stages. `undefined` when
-   * `RELAY_AXIOM_SHARE_PROD_DATASETS` is unset/false so upstream behavior is completely unchanged.
+   * Stage identifier used to tag telemetry (`deployment.environment` / `deployment.environment.name`)
+   * and filter Axiom views, monitors, and dashboards when prod's datasets are shared across stages.
+   * `undefined` when `RELAY_AXIOM_SHARE_PROD_DATASETS` is unset/false so upstream behavior is unchanged.
    */
   readonly sharedDatasetStage: string | undefined;
 }
 
 /**
  * When `RELAY_AXIOM_SHARE_PROD_DATASETS=true`:
- * - `prod` still owns the 3 datasets, tags all emitted/forwarded telemetry `deployment.environment=prod`,
- *   and filters prod's view, monitors, and dashboards to prod (excluding staging/non-prod traffic).
- * - Non-prod stages reference prod's 3 datasets via `Axiom.Dataset.ref`, tag all telemetry with
- *   their stage, and filter their own view, monitors, and dashboards strictly to their stage.
+ * - `prod` still owns the 3 datasets, tags all emitted/forwarded telemetry `prod`, and filters prod's
+ *   view, monitors, and dashboards to prod/production (plus legacy untagged prod-only producers,
+ *   excluding staging/development traffic).
+ * - Non-prod stages reference prod's 3 datasets via `Axiom.Dataset.ref`, disable published direct
+ *   client-tracing tokens, tag all Worker and forwarded mobile telemetry with their stage, and
+ *   filter their own view, monitors, and dashboards strictly to their stage.
  * Defaults to `false` so upstream behavior is completely unchanged.
  */
 export const relayAxiomDatasetSharingConfig = (
@@ -59,9 +61,13 @@ const escapeAplString = (value: string): string =>
 export const AXIOM_DEPLOYMENT_ENVIRONMENT_EXTEND = [
   `| extend _resCustom = column_ifexists('resource.custom', dynamic({})), _attrCustom = column_ifexists('attributes.custom', dynamic({}))`,
   `| extend deploymentEnvironment = case(`,
+  `    isnotempty(tostring(column_ifexists('resource.deployment.environment.name', ''))), tostring(column_ifexists('resource.deployment.environment.name', '')),`,
+  `    isnotempty(tostring(_resCustom['deployment.environment.name'])), tostring(_resCustom['deployment.environment.name']),`,
   `    isnotempty(tostring(column_ifexists('resource.deployment.environment', ''))), tostring(column_ifexists('resource.deployment.environment', '')),`,
   `    isnotempty(tostring(_resCustom['deployment.environment'])), tostring(_resCustom['deployment.environment']),`,
   `    isnotempty(tostring(_resCustom['alchemy.stage'])), tostring(_resCustom['alchemy.stage']),`,
+  `    isnotempty(tostring(column_ifexists('attributes.deployment.environment.name', ''))), tostring(column_ifexists('attributes.deployment.environment.name', '')),`,
+  `    isnotempty(tostring(_attrCustom['deployment.environment.name'])), tostring(_attrCustom['deployment.environment.name']),`,
   `    isnotempty(tostring(column_ifexists('attributes.deployment.environment', ''))), tostring(column_ifexists('attributes.deployment.environment', '')),`,
   `    isnotempty(tostring(_attrCustom['deployment.environment'])), tostring(_attrCustom['deployment.environment']),`,
   `    ''`,
@@ -72,11 +78,12 @@ export const axiomStageDatasetSource = (dataset: string, stageFilter?: string): 
   const source = `['${escapeAplString(dataset)}']`;
   if (stageFilter === undefined) return source;
   const escapedStage = escapeAplString(stageFilter);
-  // Owner stage (`prod`) accepts explicitly tagged prod records plus untagged prod-only producers
-  // while strictly excluding any record tagged with another stage (such as `staging`).
+  // Owner stage (`prod`) accepts `prod`/`production` (including `releaseResource.ts`'s
+  // `deployment.environment.name = "production"`) plus untagged prod-only producers, while
+  // strictly excluding any record tagged with another stage (`staging`, `development`, etc.).
   const predicate =
     stageFilter === "prod"
-      ? `deploymentEnvironment == 'prod' or isempty(deploymentEnvironment)`
+      ? `deploymentEnvironment in ('prod', 'production') or isempty(deploymentEnvironment)`
       : `deploymentEnvironment == '${escapedStage}'`;
   return [source, AXIOM_DEPLOYMENT_ENVIRONMENT_EXTEND, `| where ${predicate}`].join("\n");
 };
@@ -128,6 +135,7 @@ export const withDeploymentEnvironmentSpanAttribute =
                 span: (options) => {
                   const span = tracer.span(options);
                   span.attribute("deployment.environment", deploymentEnvironment);
+                  span.attribute("deployment.environment.name", deploymentEnvironment);
                   return span;
                 },
                 ...(tracer.context ? { context: tracer.context } : {}),

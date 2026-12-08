@@ -205,6 +205,7 @@ export function stampDeploymentEnvironment(
         ? resource.attributes
         : (resource.attributes = []);
       setAttribute(attributes, "deployment.environment", deploymentEnvironment);
+      setAttribute(attributes, "deployment.environment.name", deploymentEnvironment);
       stampedCount += 1;
     }
   }
