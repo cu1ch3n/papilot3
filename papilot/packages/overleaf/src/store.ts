@@ -9,6 +9,7 @@ import {
   type Base,
   type BaseEntry,
   type CookieDelta,
+  type ExcludedEntities,
   type Link,
   type OverleafClock,
   type OverleafFileSystem,
@@ -200,12 +201,14 @@ export class OverleafStore implements OverleafPersistence {
     this.writeJson(NodePath.join(this.dir(id), "conflicts.json"), conflicts);
   }
 
-  excluded(id: string): string[] {
-    return this.readJson<string[]>(NodePath.join(this.dir(id), "excluded.json")) || [];
+  excluded(id: string): ExcludedEntities {
+    const raw = this.readJson<unknown>(NodePath.join(this.dir(id), "excluded.json"));
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+    return raw as ExcludedEntities;
   }
 
-  saveExcluded(id: string, paths: string[]) {
-    this.writeJson(NodePath.join(this.dir(id), "excluded.json"), paths);
+  saveExcluded(id: string, excluded: ExcludedEntities) {
+    this.writeJson(NodePath.join(this.dir(id), "excluded.json"), excluded);
   }
 
   /** Stores a copy of a local file replaced by Overleaf's version. */

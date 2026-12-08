@@ -32,7 +32,11 @@ export async function until(check: () => boolean, what: string, timeout = 8000) 
 
 export async function setup(
   prepare?: (server: FakeOverleaf) => void,
-  options: { busy?: () => boolean; ignored?: string[]; deps?: PaperSyncDeps } = {},
+  options: {
+    busy?: () => boolean;
+    ignored?: string[] | Set<string>;
+    deps?: PaperSyncDeps;
+  } = {},
 ) {
   const server = await new FakeOverleaf().start();
   prepare?.(server);
@@ -65,7 +69,14 @@ export async function setup(
           changed++;
         },
         busy: options.busy ?? (() => false),
-        ignored: async (files) => new Set(files.filter((file) => options.ignored?.includes(file))),
+        ignored: async (files) =>
+          new Set(
+            files.filter((file) =>
+              options.ignored instanceof Set
+                ? options.ignored.has(file)
+                : Boolean(options.ignored?.includes(file)),
+            ),
+          ),
         status: () => {},
       },
       options.deps,

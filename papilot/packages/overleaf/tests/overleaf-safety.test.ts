@@ -374,18 +374,14 @@ test("live folder creation rejects ignored and unsafe names so a rename cannot p
       t.server.root.id,
       { _id: ignoredFolderId, name: ".git", docs: [], fileRefs: [], folders: [] },
     ]);
+    await until(() => sync.status("paper").skipped.includes(".git"), "ignored folder skipped");
     t.server.broadcast("reciveEntityRename", [ignoredFolderId, "exfil"]);
     const unsafeFolderId = "b".repeat(24);
     t.server.broadcast("reciveNewFolder", [
       t.server.root.id,
       { _id: unsafeFolderId, name: "../escape", docs: [], fileRefs: [], folders: [] },
     ]);
-    await until(
-      () =>
-        sync.status("paper").skipped.includes(".git") &&
-        sync.status("paper").skipped.includes("../escape"),
-      "ignored and unsafe folders skipped",
-    );
+    await until(() => sync.status("paper").skipped.includes("../escape"), "unsafe folder skipped");
     await pause(2000);
     NodeAssert.equal(t.read(".git/config"), "SECRET_GIT_CONFIG\n");
     NodeAssert.equal(NodeFS.existsSync(NodePath.join(t.root, "exfil")), false);
@@ -580,14 +576,14 @@ test("remote directory rename checks git-ignore at destination, leaves unsafe un
     NodeAssert.equal(NodeFS.existsSync(NodePath.join(t.root, "published/ext")), false);
     NodeAssert.ok(warnings.length > 0, "logs a warning when untracked/symlink entries stay behind");
 
-    // A folder whose untracked child stays excluded at the destination moves as a whole directory.
+    // Untracked local files (including build outputs) are never moved by a remote folder rename.
     t.server.rename("notes", "archive");
     await until(
       () => t.read("archive/keep.tex") === "Safe whole-dir move\n",
-      "whole-dir rename completed",
+      "tracked child relocated without moving untracked build output",
     );
-    NodeAssert.equal(t.read("archive/build.aux"), "SAFE AUX\n");
-    NodeAssert.equal(NodeFS.existsSync(NodePath.join(t.root, "notes")), false);
+    NodeAssert.equal(t.read("notes/build.aux"), "SAFE AUX\n");
+    NodeAssert.equal(t.read("archive/build.aux"), undefined);
     NodeAssert.ok(!t.server.paths().includes("archive/build.aux"));
 
     // Renaming a tracked file to a localOnly secret name stops syncing it rather than writing/syncing it.
@@ -750,6 +746,196 @@ test("fresh project downloads pre-existing remote PDF alongside its TeX source",
     NodeAssert.equal(t.read("main.tex"), "Main\n");
     NodeAssert.equal(t.read("main.pdf"), "%PDF-remote");
     NodeAssert.deepEqual(sync.status("paper").skipped, []);
+  } finally {
+    await t.close(sync);
+  }
+});
+
+test("moving a tracked doc into a skipped folder unbinds local path so edits or deletes never touch Overleaf", async () => {
+  const t = await setup((server) => {
+    server.addDoc("main.tex", "Main\n");
+    server.addDoc("draft.tex", "Original remote draft\n");
+  });
+  const sync = t.sync().start();
+  try {
+    await until(() => sync.state === "synced", "the first sync");
+    t.server.move("draft.tex", ".private");
+    await until(
+      () =>
+        t.read("draft.tex") === undefined &&
+        sync.status("paper").skipped.includes(".private/draft.tex"),
+      "move into skipped folder unbinds local draft.tex",
+    );
+    // Recreating, editing, and deleting local draft.tex must never mutate or delete .private/draft.tex.
+    t.write("draft.tex", "Unrelated local rewrite\n");
+    await pause(1500);
+    NodeAssert.equal(t.server.text(".private/draft.tex"), "Original remote draft\n");
+    NodeFS.rmSync(NodePath.join(t.root, "draft.tex"));
+    await pause(2600);
+    NodeAssert.ok(t.server.paths().includes(".private/draft.tex"));
+    NodeAssert.equal(t.server.text(".private/draft.tex"), "Original remote draft\n");
+  } finally {
+    await t.close(sync);
+  }
+});
+
+test("rebuilding a pre-existing downloaded PDF never overwrites or deletes the remote PDF online or across restart", async () => {
+  const t = await setup((server) => {
+    server.addDoc("main.tex", "Main\n");
+    server.addFile("main.pdf", Buffer.from("%PDF-remote"));
+  });
+  let sync = t.sync().start();
+  try {
+    await until(() => sync.state === "synced", "initial fresh sync");
+    NodeAssert.equal(t.read("main.pdf"), "%PDF-remote");
+    // Rebuilding main.pdf locally must never upload to Overleaf during live polling.
+    t.write("main.pdf", Buffer.from("%PDF-rebuilt"));
+    await pause(2500);
+    NodeAssert.equal(t.server.text("main.pdf"), "%PDF-remote");
+    NodeAssert.equal(t.read("main.pdf"), "%PDF-rebuilt");
+    // Restarting must also keep the remote PDF untouched and never upload local build bytes.
+    await sync.stop();
+    sync = t.sync().start();
+    await until(() => sync.state === "synced", "reconcile after local PDF rebuild");
+    await pause(1500);
+    NodeAssert.equal(t.server.text("main.pdf"), "%PDF-remote");
+    NodeAssert.equal(t.read("main.pdf"), "%PDF-rebuilt");
+  } finally {
+    await t.close(sync);
+  }
+});
+
+test("cold restart after offline remote rename onto a git-ignored local file preserves the local file", async () => {
+  const t = await setup(
+    (server) => {
+      server.addDoc("main.tex", "Main\n");
+      server.addDoc("draft.tex", "Remote draft\n");
+    },
+    { ignored: ["private.tex"] },
+  );
+  let sync = t.sync().start();
+  try {
+    await until(() => sync.state === "synced", "the first sync");
+    await sync.stop();
+    t.write("private.tex", "LOCAL PRIVATE SECRET\n");
+    t.server.rename("draft.tex", "private.tex");
+    sync = t.sync().start();
+    await until(() => sync.state === "synced", "cold restart reconcile");
+    await pause(1500);
+    NodeAssert.equal(t.read("private.tex"), "LOCAL PRIVATE SECRET\n");
+    NodeAssert.equal(t.server.text("private.tex"), "Remote draft\n");
+    NodeAssert.ok(sync.status("paper").skipped.includes("private.tex"));
+  } finally {
+    await t.close(sync);
+  }
+});
+
+test("remote directory rename never moves an untracked ignored local file even when ignored under both prefixes", async () => {
+  const t = await setup(
+    (server) => {
+      server.addDoc("main.tex", "Main\n");
+      server.addDoc("draft/a.tex", "Tracked A\n");
+    },
+    { ignored: ["draft/private.txt", "pub/private.txt"] },
+  );
+  const sync = t.sync().start();
+  try {
+    await until(() => sync.state === "synced", "the first sync");
+    t.write("draft/private.txt", "KEEP IN DRAFT\n");
+    await pause(1200);
+    t.server.rename("draft", "pub");
+    await until(() => t.read("pub/a.tex") === "Tracked A\n", "tracked child relocated");
+    await pause(1200);
+    NodeAssert.equal(t.read("draft/private.txt"), "KEEP IN DRAFT\n");
+    NodeAssert.equal(t.read("pub/private.txt"), undefined);
+  } finally {
+    await t.close(sync);
+  }
+});
+
+test("deleting an excluded remote doc, removing the ignore rule, and creating a new doc at that path resumes sync", async () => {
+  const ignoredSet = new Set(["private.tex"]);
+  const t = await setup(
+    (server) => {
+      server.addDoc("main.tex", "Main\n");
+      server.addDoc("draft.tex", "Old remote draft\n");
+    },
+    { ignored: ignoredSet },
+  );
+  let sync = t.sync().start();
+  try {
+    await until(() => sync.state === "synced", "the first sync");
+    t.server.rename("draft.tex", "private.tex");
+    await until(
+      () => sync.status("paper").skipped.includes("private.tex"),
+      "initial rename excluded",
+    );
+    await sync.stop();
+    t.server.remove("private.tex");
+    ignoredSet.delete("private.tex");
+    t.server.addDoc("private.tex", "Fresh unignored doc\n");
+    sync = t.sync().start();
+    await until(
+      () => sync.state === "synced" && t.read("private.tex") === "Fresh unignored doc\n",
+      "new doc at former excluded path syncs",
+    );
+    NodeAssert.ok(!sync.status("paper").skipped.includes("private.tex"));
+  } finally {
+    await t.close(sync);
+  }
+});
+
+test("renaming a tracked doc into an ignored path and then to an allowed path resumes sync in-session", async () => {
+  const t = await setup(
+    (server) => {
+      server.addDoc("main.tex", "Main\n");
+      server.addDoc("draft.tex", "Round-trip body\n");
+    },
+    { ignored: ["private.tex"] },
+  );
+  const sync = t.sync().start();
+  try {
+    await until(() => sync.state === "synced", "the first sync");
+    t.server.rename("draft.tex", "private.tex");
+    await until(
+      () =>
+        t.read("draft.tex") === undefined && sync.status("paper").skipped.includes("private.tex"),
+      "excluded on move to ignored path",
+    );
+    t.server.rename("private.tex", "public.tex");
+    await until(
+      () => t.read("public.tex") === "Round-trip body\n",
+      "resumed syncing in-session on move to allowed path",
+    );
+    NodeAssert.ok(!sync.status("paper").skipped.includes("public.tex"));
+    t.write("public.tex", "Edited after resume\n");
+    await until(() => t.server.text("public.tex") === "Edited after resume\n", "local edit synced");
+  } finally {
+    await t.close(sync);
+  }
+});
+
+test("OverleafPersistence requires entity-ID-keyed excluded and saveExcluded", async () => {
+  const t = await setup(
+    (server) => {
+      server.addDoc("main.tex", "Main\n");
+      server.addDoc("draft.tex", "Draft\n");
+    },
+    { ignored: ["private.tex"] },
+  );
+  const draftId = t.server.byPath("draft.tex")!.entity.id;
+  const sync = t.sync().start();
+  try {
+    await until(() => sync.state === "synced", "the first sync");
+    t.server.rename("draft.tex", "private.tex");
+    await until(() => sync.status("paper").skipped.includes("private.tex"), "exclusion persisted");
+    // Verify exclusion is persisted as an object keyed by entity ID (not a path array).
+    const persisted = t.store.excluded(t.link.id);
+    NodeAssert.equal(Array.isArray(persisted), false);
+    NodeAssert.deepEqual(persisted[draftId], {
+      path: "private.tex",
+      mode: "skip-remote-only",
+    });
   } finally {
     await t.close(sync);
   }

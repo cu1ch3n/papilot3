@@ -136,6 +136,15 @@ export interface BaseEntry {
 
 export type Base = Record<string, BaseEntry>;
 
+export type EntitySyncMode = "sync" | "skip-local-owned" | "skip-remote-only";
+
+export interface ExcludedEntity {
+  path: string;
+  mode: Exclude<EntitySyncMode, "sync">;
+}
+
+export type ExcludedEntities = Record<string, ExcludedEntity>;
+
 export interface StoredAuthors {
   people: Record<string, string>;
   docs: Record<string, { hash: string; spans: [number, number, string, number][] }>;
@@ -172,8 +181,8 @@ export interface OverleafPersistence {
   authors(id: string): StoredAuthors | undefined;
   conflicts(id: string): StoredConflict[];
   saveConflicts(id: string, conflicts: StoredConflict[]): void;
-  excluded?(id: string): string[];
-  saveExcluded?(id: string, paths: string[]): void;
+  excluded(id: string): ExcludedEntities;
+  saveExcluded(id: string, excluded: ExcludedEntities): void;
   backup(id: string, data: Buffer): string;
   readBackup(id: string, name: string): Buffer | null;
   removeBackup(id: string, name: string): void;
