@@ -30,25 +30,54 @@ export const extractPostgresRoleName = (username: string): string => {
 export interface ConnectGrantPlan {
   readonly targetDatabase: string;
   readonly runtimeRoleName: string;
+  readonly extraRolesToRevoke?: ReadonlyArray<string> | undefined;
+  readonly enableConnections?: boolean | undefined;
 }
 
 /**
  * Builds idempotent CONNECT privilege statements scoped strictly to the stage's own managed
  * database so neither stage ever issues DDL against the other stage's database or any unrelated DB.
+ * Any explicit non-owner, non-stage-role CONNECT grantees observed on the target database are
+ * revoked inside the same transaction.
  */
 export const buildConnectGrantStatements = ({
   targetDatabase,
   runtimeRoleName,
+  extraRolesToRevoke = [],
+  enableConnections = false,
 }: ConnectGrantPlan): ReadonlyArray<string> => {
   const roleIdent = quotePgIdent(runtimeRoleName);
   const targetIdent = quotePgIdent(targetDatabase);
   const adminIdent = quotePgIdent(POSTGRES_ADMIN_ROLE);
-  return [
-    `REVOKE CONNECT ON DATABASE ${targetIdent} FROM PUBLIC`,
+  const allowedRoles = new Set([POSTGRES_ADMIN_ROLE, runtimeRoleName]);
+
+  const statements: Array<string> = [`REVOKE CONNECT ON DATABASE ${targetIdent} FROM PUBLIC`];
+  const revokedExtra = new Set<string>();
+  for (const extraRole of extraRolesToRevoke) {
+    if (allowedRoles.has(extraRole) || revokedExtra.has(extraRole)) continue;
+    revokedExtra.add(extraRole);
+    statements.push(`REVOKE CONNECT ON DATABASE ${targetIdent} FROM ${quotePgIdent(extraRole)}`);
+  }
+  statements.push(
     `GRANT CONNECT ON DATABASE ${targetIdent} TO ${adminIdent}`,
     `GRANT CONNECT ON DATABASE ${targetIdent} TO ${roleIdent}`,
-  ];
+  );
+  if (enableConnections) {
+    statements.push(`ALTER DATABASE ${targetIdent} ALLOW_CONNECTIONS true`);
+  }
+  return statements;
 };
+
+export const TARGET_CONNECT_GRANTEES_SQL = `
+SELECT DISTINCT r.rolname
+FROM pg_database d,
+     LATERAL aclexplode(COALESCE(d.datacl, acldefault('d', d.datdba))) a
+JOIN pg_roles r ON r.oid = a.grantee
+WHERE d.datname = $1
+  AND a.privilege_type = 'CONNECT'
+  AND a.grantee <> 0
+ORDER BY r.rolname
+`.trim();
 
 export interface LocalMigrationRecord {
   readonly name: string;
@@ -106,14 +135,9 @@ const normalizeAppliedHash = (
 };
 
 /**
- * Pure, testable reconciliation logic for branchless logical databases and per-database CONNECT
- * isolation:
- * 1. Acquires a Postgres session advisory lock across the entire ACL + migration sequence.
- * 2. Creates the target logical DB if missing (non-prod only) and immediately revokes PUBLIC
- *    CONNECT + grants scoped stage CONNECT inside a single transaction BEFORE any migration runs.
- * 3. Strictly scopes all DDL to `targetDatabase` (never touches prod or unrelated DBs from staging).
- * 4. Verifies `current_database() === targetDatabase` and gates Drizzle migrations against
- *    `relay_migrations` using Alchemy's `MigrationRecord` (`name`, `hash`) shape.
+ * Reconciles a stage's logical database under a Postgres session advisory lock: creates missing
+ * non-prod DBs with `ALLOW_CONNECTIONS false`, atomically enforces per-DB `CONNECT` grants and
+ * re-enables connections before migrations, and bidirectionally gates Drizzle migrations.
  */
 export const reconcileLogicalDatabase = async (
   input: ReconcileLogicalDatabaseInput,
@@ -123,26 +147,45 @@ export const reconcileLogicalDatabase = async (
 
   await input.adminClient.query(`SELECT pg_advisory_lock(${LOGICAL_DB_ADVISORY_LOCK_KEY})`);
   try {
-    const existingDbResult = await input.adminClient.query<{ readonly datname: string }>(
-      "SELECT datname FROM pg_database WHERE NOT datistemplate AND datname = $1",
-      [input.targetDatabase],
-    );
+    const existingDbResult = await input.adminClient.query<{
+      readonly datname: string;
+      readonly datallowconn?: boolean;
+    }>("SELECT datname, datallowconn FROM pg_database WHERE NOT datistemplate AND datname = $1", [
+      input.targetDatabase,
+    ]);
+    let needsAllowConnections = false;
     if (existingDbResult.rows.length === 0) {
       if (input.stage === "prod") {
         throw new Error(
           `Expected production database ${JSON.stringify(input.targetDatabase)} to exist before grant enforcement.`,
         );
       }
-      await input.adminClient.query(`CREATE DATABASE ${quotePgIdent(input.targetDatabase)}`);
+      await input.adminClient.query(
+        `CREATE DATABASE ${quotePgIdent(input.targetDatabase)} ALLOW_CONNECTIONS false`,
+      );
+      needsAllowConnections = true;
+    } else if (existingDbResult.rows[0]?.datallowconn === false) {
+      needsAllowConnections = true;
     }
 
-    // Apply REVOKE PUBLIC and scoped GRANTs in a single transaction right after CREATE and BEFORE migrating.
-    const grantStatements = buildConnectGrantStatements({
-      targetDatabase: input.targetDatabase,
-      runtimeRoleName,
-    });
+    // Apply PUBLIC revoke, explicit unauthorized role revokes, scoped GRANTs, and ALLOW_CONNECTIONS
+    // enablement atomically in ONE transaction BEFORE any migration runs.
     await input.adminClient.query("BEGIN");
     try {
+      const granteesResult = await input.adminClient.query<{ readonly rolname: string }>(
+        TARGET_CONNECT_GRANTEES_SQL,
+        [input.targetDatabase],
+      );
+      const extraRolesToRevoke = granteesResult.rows
+        .map((row) => row.rolname)
+        .filter((role): role is string => typeof role === "string" && role.length > 0);
+
+      const grantStatements = buildConnectGrantStatements({
+        targetDatabase: input.targetDatabase,
+        runtimeRoleName,
+        extraRolesToRevoke,
+        enableConnections: needsAllowConnections,
+      });
       for (const sql of grantStatements) {
         await input.adminClient.query(sql);
       }
@@ -162,6 +205,7 @@ export const reconcileLogicalDatabase = async (
         : [];
 
       const seenNames = new Set<string>();
+      const localKeys = new Set<string>();
       for (const record of localRecords) {
         if (!record.name || record.name === "undefined") {
           throw new Error(
@@ -172,6 +216,8 @@ export const reconcileLogicalDatabase = async (
           throw new Error(`Duplicate local migration name: ${JSON.stringify(record.name)}`);
         }
         seenNames.add(record.name);
+        localKeys.add(record.name);
+        localKeys.add(`${record.name}/migration.sql`);
       }
 
       const needsMigration = await input.withTargetClient(input.targetDatabase, async (client) => {
@@ -203,6 +249,15 @@ export const reconcileLogicalDatabase = async (
           appliedByName.set(row.name, typeof row.hash === "string" ? row.hash : undefined);
         }
         appliedMigrationCount = appliedByName.size;
+
+        // Bidirectional check: refuse to deploy an older migration history over a newer schema.
+        for (const appliedName of appliedByName.keys()) {
+          if (!localKeys.has(appliedName)) {
+            throw new Error(
+              `Removed migration in ${input.targetDatabase}: applied migration ${JSON.stringify(appliedName)} is missing from local migrations directory ${JSON.stringify(input.migrationsDir)}.`,
+            );
+          }
+        }
 
         if (localRecords.length === 0) {
           return false;

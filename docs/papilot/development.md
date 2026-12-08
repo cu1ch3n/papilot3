@@ -174,34 +174,37 @@ Papilot-only UI strings live in `papilot/web/src/i18n/translations/*.json` (with
 
 Deploy `prod` once before creating `staging`: Alchemy's `prod` stage owns the retained Cloudflare DNS zones and PlanetScale database, and `staging` references them (`infra/relay/README.md`).
 
-| GitHub Actions Variable (`vars.*`)                 | Mapped to `infra/relay` env                | Required                                                                   |
-| -------------------------------------------------- | ------------------------------------------ | -------------------------------------------------------------------------- |
-| `PAPILOT_RELAY_CLOUDFLARE_ACCOUNT_ID`              | `CLOUDFLARE_ACCOUNT_ID`                    | Yes                                                                        |
-| `PAPILOT_RELAY_PLANETSCALE_ORGANIZATION`           | `PLANETSCALE_ORGANIZATION`                 | Yes                                                                        |
-| `PAPILOT_RELAY_PLANETSCALE_CLUSTER_SIZE`           | `RELAY_PLANETSCALE_CLUSTER_SIZE`           | Optional (`PS_320`; Papilot sets `PS_5`)                                   |
-| `PAPILOT_RELAY_PLANETSCALE_REPLICAS`               | `RELAY_PLANETSCALE_REPLICAS`               | Optional (`2`; Papilot sets `0`)                                           |
-| `PAPILOT_RELAY_PLANETSCALE_REGION`                 | `RELAY_PLANETSCALE_REGION`                 | Optional (`us-west`; Papilot sets `ap-northeast`)                          |
-| `PAPILOT_RELAY_PLANETSCALE_DEDICATED_PGBOUNCER`    | `RELAY_PLANETSCALE_DEDICATED_PGBOUNCER`    | Optional (unset = default local PgBouncer on port 6432)                    |
-| `PAPILOT_RELAY_PLANETSCALE_STAGE_BRANCH`           | `RELAY_PLANETSCALE_STAGE_BRANCH`           | Optional (`true`; set `false` on staging to avoid a second billed cluster) |
-| `PAPILOT_RELAY_PLANETSCALE_LOGICAL_DATABASE`       | `RELAY_PLANETSCALE_LOGICAL_DATABASE`       | Required when `STAGE_BRANCH=false` (`relay_staging`)                       |
-| `PAPILOT_RELAY_HYPERDRIVE_ORIGIN_CONNECTION_LIMIT` | `RELAY_HYPERDRIVE_ORIGIN_CONNECTION_LIMIT` | Optional (`200` / `10` on small tiers; Papilot sets `10`)                  |
-| `PAPILOT_RELAY_WORKER_PLACEMENT_REGION`            | `RELAY_WORKER_PLACEMENT_REGION`            | Optional (`aws:us-west-2`; Papilot sets `aws:ap-northeast-1`)              |
-| `PAPILOT_RELAY_AXIOM_ORG_ID`                       | `AXIOM_ORG_ID`                             | Yes                                                                        |
-| `PAPILOT_RELAY_API_ZONE_NAME`                      | `RELAY_API_ZONE_NAME`                      | Yes                                                                        |
-| `PAPILOT_RELAY_TUNNEL_ZONE_NAME`                   | `RELAY_TUNNEL_ZONE_NAME`                   | Yes                                                                        |
-| `PAPILOT_RELAY_DOMAIN`                             | `RELAY_DOMAIN`                             | Optional override                                                          |
-| `PAPILOT_RELAY_TUNNEL_CLEANUP_MODE`                | `RELAY_TUNNEL_CLEANUP_MODE`                | Optional (`off`)                                                           |
-| `PAPILOT_RELAY_TUNNEL_CLEANUP_CONCURRENCY`         | `RELAY_TUNNEL_CLEANUP_CONCURRENCY`         | Optional (`8`; Papilot sets `2`)                                           |
-| `PAPILOT_RELAY_LEGACY_TUNNEL_CLEANUP_MODE`         | `RELAY_LEGACY_TUNNEL_CLEANUP_MODE`         | Optional (`off`)                                                           |
-| `PAPILOT_RELAY_ALERT_NOTIFIER_ID`                  | `RELAY_ALERT_NOTIFIER_ID`                  | Optional                                                                   |
-| `PAPILOT_RELAY_WARNING_NOTIFIER_ID`                | `RELAY_WARNING_NOTIFIER_ID`                | Optional                                                                   |
-| `PAPILOT_RELAY_CLERK_PUBLISHABLE_KEY`              | `CLERK_PUBLISHABLE_KEY`                    | Yes                                                                        |
-| `PAPILOT_RELAY_CLERK_JWT_AUDIENCE`                 | `CLERK_JWT_AUDIENCE`                       | Yes                                                                        |
-| `PAPILOT_RELAY_APNS_ENABLED`                       | `APNS_ENABLED`                             | Optional (`true`; set `false` until Apple creds exist)                     |
-| `PAPILOT_RELAY_APNS_ENVIRONMENT`                   | `APNS_ENVIRONMENT`                         | When APNs enabled                                                          |
-| `PAPILOT_RELAY_APNS_TEAM_ID`                       | `APNS_TEAM_ID`                             | When APNs enabled                                                          |
-| `PAPILOT_RELAY_APNS_KEY_ID`                        | `APNS_KEY_ID`                              | When APNs enabled                                                          |
-| `PAPILOT_RELAY_APNS_BUNDLE_ID`                     | `APNS_BUNDLE_ID`                           | When APNs enabled (`ai.papilot.app`)                                       |
+| GitHub Actions Variable (`vars.*`)                    | Mapped to `infra/relay` env                   | Required                                                                                           |
+| ----------------------------------------------------- | --------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| `PAPILOT_RELAY_CLOUDFLARE_ACCOUNT_ID`                 | `CLOUDFLARE_ACCOUNT_ID`                       | Yes                                                                                                |
+| `PAPILOT_RELAY_PLANETSCALE_ORGANIZATION`              | `PLANETSCALE_ORGANIZATION`                    | Yes                                                                                                |
+| `PAPILOT_RELAY_PLANETSCALE_CLUSTER_SIZE`              | `RELAY_PLANETSCALE_CLUSTER_SIZE`              | Yes (`PS_5`; enforced by deploy guard)                                                             |
+| `PAPILOT_RELAY_PLANETSCALE_REPLICAS`                  | `RELAY_PLANETSCALE_REPLICAS`                  | Yes (`0`; enforced by deploy guard)                                                                |
+| `PAPILOT_RELAY_PLANETSCALE_REGION`                    | `RELAY_PLANETSCALE_REGION`                    | Yes (`ap-northeast`; enforced by deploy guard)                                                     |
+| `PAPILOT_RELAY_PLANETSCALE_DEDICATED_PGBOUNCER`       | `RELAY_PLANETSCALE_DEDICATED_PGBOUNCER`       | Yes (`none` = built-in local PgBouncer on port 6432; enforced by deploy guard)                     |
+| `PAPILOT_RELAY_PLANETSCALE_STAGE_BRANCH`              | `RELAY_PLANETSCALE_STAGE_BRANCH`              | Yes on `staging` (`false`; unset on `prod`)                                                        |
+| `PAPILOT_RELAY_PLANETSCALE_LOGICAL_DATABASE`          | `RELAY_PLANETSCALE_LOGICAL_DATABASE`          | Yes on `staging` (`relay_staging`; unset on `prod`)                                                |
+| `PAPILOT_RELAY_PLANETSCALE_ISOLATE_LOGICAL_DATABASES` | `RELAY_PLANETSCALE_ISOLATE_LOGICAL_DATABASES` | Yes on `prod` (`true`; optional `true` or unset on `staging`)                                      |
+| `PAPILOT_RELAY_HYPERDRIVE_ORIGIN_CONNECTION_LIMIT`    | `RELAY_HYPERDRIVE_ORIGIN_CONNECTION_LIMIT`    | Yes (`10` on `prod`, `5` on `staging`; enforced by deploy guard)                                   |
+| `PAPILOT_RELAY_WORKER_PLACEMENT_REGION`               | `RELAY_WORKER_PLACEMENT_REGION`               | Yes (`aws:ap-northeast-1`; enforced by deploy guard)                                               |
+| `PAPILOT_RELAY_AXIOM_ORG_ID`                          | `AXIOM_ORG_ID`                                | Yes                                                                                                |
+| `PAPILOT_RELAY_AXIOM_SHARE_PROD_DATASETS`             | `RELAY_AXIOM_SHARE_PROD_DATASETS`             | Yes (`true`; enforced by deploy guard)                                                             |
+| `PAPILOT_RELAY_API_ZONE_NAME`                         | `RELAY_API_ZONE_NAME`                         | Yes (`papilot.ai`)                                                                                 |
+| `PAPILOT_RELAY_TUNNEL_ZONE_NAME`                      | `RELAY_TUNNEL_ZONE_NAME`                      | Yes (`papilot.app`)                                                                                |
+| `PAPILOT_RELAY_DOMAIN`                                | `RELAY_DOMAIN`                                | Optional (`relay.papilot.ai` on `prod`, `relay-staging.papilot.ai` on `staging` if set)            |
+| `PAPILOT_RELAY_TUNNEL_CLEANUP_MODE`                   | `RELAY_TUNNEL_CLEANUP_MODE`                   | Optional (`off` \| `dry-run` \| `enabled`)                                                         |
+| `PAPILOT_RELAY_TUNNEL_CLEANUP_CONCURRENCY`            | `RELAY_TUNNEL_CLEANUP_CONCURRENCY`            | Yes (`2`; enforced by deploy guard)                                                                |
+| `PAPILOT_RELAY_LEGACY_TUNNEL_CLEANUP_MODE`            | `RELAY_LEGACY_TUNNEL_CLEANUP_MODE`            | Optional (`off` \| `dry-run` \| `enabled`)                                                         |
+| `PAPILOT_RELAY_LEGACY_TUNNEL_GRACE_MINUTES`           | `RELAY_LEGACY_TUNNEL_GRACE_MINUTES`           | Optional (positive integer; defaults to 7 days in Worker when unset)                               |
+| `PAPILOT_RELAY_ALERT_NOTIFIER_ID`                     | `RELAY_ALERT_NOTIFIER_ID`                     | Optional                                                                                           |
+| `PAPILOT_RELAY_WARNING_NOTIFIER_ID`                   | `RELAY_WARNING_NOTIFIER_ID`                   | Optional                                                                                           |
+| `PAPILOT_RELAY_CLERK_PUBLISHABLE_KEY`                 | `CLERK_PUBLISHABLE_KEY`                       | Yes                                                                                                |
+| `PAPILOT_RELAY_CLERK_JWT_AUDIENCE`                    | `CLERK_JWT_AUDIENCE`                          | Yes (`papilot-relay`)                                                                              |
+| `PAPILOT_RELAY_APNS_ENABLED`                          | `APNS_ENABLED`                                | Yes (`true` or `false`; workflow defaults to `true`, Papilot sets `false` until Apple creds exist) |
+| `PAPILOT_RELAY_APNS_ENVIRONMENT`                      | `APNS_ENVIRONMENT`                            | When APNs enabled (`sandbox` \| `production`)                                                      |
+| `PAPILOT_RELAY_APNS_TEAM_ID`                          | `APNS_TEAM_ID`                                | When APNs enabled                                                                                  |
+| `PAPILOT_RELAY_APNS_KEY_ID`                           | `APNS_KEY_ID`                                 | When APNs enabled                                                                                  |
+| `PAPILOT_RELAY_APNS_BUNDLE_ID`                        | `APNS_BUNDLE_ID`                              | When APNs enabled (`ai.papilot.app`)                                                               |
 
 | GitHub Actions Secret (`secrets.*`)          | Mapped to `infra/relay` env    | Required           |
 | -------------------------------------------- | ------------------------------ | ------------------ |

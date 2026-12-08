@@ -32,17 +32,26 @@ export class RelayUrlUnavailableError extends Schema.TaggedError<RelayUrlUnavail
   }
 }
 
+export const DIRECT_TRACING_DISABLED_SENTINEL = "disabled";
+
 const relayClientConfigEnv = (config: RelayClientConfig & { readonly url: string }) =>
   ({
     T3CODE_RELAY_URL: config.url,
-    T3CODE_MOBILE_OTLP_TRACES_URL: config.mobileTracingUrl ?? "",
-    T3CODE_MOBILE_OTLP_TRACES_DATASET: config.mobileTracingDataset ?? "",
+    T3CODE_MOBILE_OTLP_TRACES_URL: config.mobileTracingUrl ?? DIRECT_TRACING_DISABLED_SENTINEL,
+    T3CODE_MOBILE_OTLP_TRACES_DATASET:
+      config.mobileTracingDataset ?? DIRECT_TRACING_DISABLED_SENTINEL,
     T3CODE_MOBILE_OTLP_TRACES_TOKEN:
-      config.mobileTracingToken === undefined ? "" : Redacted.value(config.mobileTracingToken),
-    T3CODE_RELAY_CLIENT_OTLP_TRACES_URL: config.clientTracingUrl ?? "",
-    T3CODE_RELAY_CLIENT_OTLP_TRACES_DATASET: config.clientTracingDataset ?? "",
+      config.mobileTracingToken === undefined
+        ? DIRECT_TRACING_DISABLED_SENTINEL
+        : Redacted.value(config.mobileTracingToken),
+    T3CODE_RELAY_CLIENT_OTLP_TRACES_URL:
+      config.clientTracingUrl ?? DIRECT_TRACING_DISABLED_SENTINEL,
+    T3CODE_RELAY_CLIENT_OTLP_TRACES_DATASET:
+      config.clientTracingDataset ?? DIRECT_TRACING_DISABLED_SENTINEL,
     T3CODE_RELAY_CLIENT_OTLP_TRACES_TOKEN:
-      config.clientTracingToken === undefined ? "" : Redacted.value(config.clientTracingToken),
+      config.clientTracingToken === undefined
+        ? DIRECT_TRACING_DISABLED_SENTINEL
+        : Redacted.value(config.clientTracingToken),
   }) as const;
 
 export class EnvValueNotSingleLineError extends Schema.TaggedError<EnvValueNotSingleLineError>()(

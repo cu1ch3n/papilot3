@@ -1,6 +1,6 @@
-// @effect-diagnostics nodeBuiltinImport:off globalConsole:off - standalone Node CLI executed directly in GitHub Actions.
-import { readFileSync } from "node:fs";
-import { pathToFileURL } from "node:url";
+// @effect-diagnostics nodeBuiltinImport:off globalConsole:off - standalone Node CLI executed directly in GitHub Actions and local deploys.
+import * as NodeFS from "node:fs";
+import * as NodeURL from "node:url";
 
 export type PapilotRelayStage = "prod" | "staging";
 
@@ -180,6 +180,254 @@ export function validateRelayDeployConfig(
   return { ok: errors.length === 0, errors };
 }
 
+const ALLOWLIST_PAIR_PATTERN =
+  /^([A-Za-z0-9_./-]+):(create|update|adopted|replace|delete|orphaned)$/;
+
+export type ParsedAllowlistResult =
+  | { readonly ok: true; readonly allowlist: ReadonlySet<string> }
+  | { readonly ok: false; readonly errors: ReadonlyArray<string> };
+
+export function parsePlanAllowlist(raw: string | undefined): ParsedAllowlistResult {
+  if (!raw || raw.trim().length === 0) {
+    return { ok: true, allowlist: new Set() };
+  }
+  const entries = raw
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+  const allowlist = new Set<string>();
+  const errors: Array<string> = [];
+  for (const entry of entries) {
+    if (!ALLOWLIST_PAIR_PATTERN.test(entry)) {
+      errors.push(
+        `Invalid plan exception ${JSON.stringify(entry)}: expected exact "LogicalId:action" pair (e.g. "RelayHyperdrive:replace"; bare resource IDs and wildcards are rejected).`,
+      );
+      continue;
+    }
+    allowlist.add(entry);
+  }
+  return errors.length === 0 ? { ok: true, allowlist } : { ok: false, errors };
+}
+
+export type ResourceTypeClass = "billed-protected" | "destructive-guarded" | "routine-mutable";
+
+export const RESOURCE_TYPE_CLASSIFICATION: Readonly<Record<string, ResourceTypeClass>> = {
+  // Billed PlanetScale clusters/branches and Axiom datasets: every mutation is blocked
+  // (except verified migration-only Planetscale.PostgresDatabase updates).
+  "Planetscale.PostgresDatabase": "billed-protected",
+  "Planetscale.PostgresBranch": "billed-protected",
+  "Planetscale.MySQLDatabase": "billed-protected",
+  "Planetscale.MySQLBranch": "billed-protected",
+  "Axiom.Dataset": "billed-protected",
+
+  // Stateful/data-path resources: create/update allowed, delete/replace/orphaned blocked.
+  "Cloudflare.Hyperdrive": "destructive-guarded",
+  "T3CodeRelay.PostgresLogicalDatabase": "destructive-guarded",
+  "Planetscale.PostgresRole": "destructive-guarded",
+  "Planetscale.PostgresDefaultRole": "destructive-guarded",
+  "Cloudflare.R2.Bucket": "destructive-guarded",
+  "Cloudflare.Zone.Zone": "destructive-guarded",
+  "Cloudflare.Queues.Queue": "destructive-guarded",
+
+  // Explicitly allowlisted routine-mutable app/observability/config resource types.
+  "Cloudflare.Worker": "routine-mutable",
+  "Cloudflare.Queues.Consumer": "routine-mutable",
+  "Cloudflare.ApiToken.AccountApiToken": "routine-mutable",
+  "Cloudflare.Email.SendingSubdomain": "routine-mutable",
+  "Axiom.ApiToken": "routine-mutable",
+  "Axiom.View": "routine-mutable",
+  "Axiom.Monitor": "routine-mutable",
+  "Axiom.Dashboard": "routine-mutable",
+  "Drizzle.Schema": "routine-mutable",
+  "Alchemy.KeyPair": "routine-mutable",
+  "Alchemy.Random": "routine-mutable",
+  "T3CodeRelay.PreviewTunnelSweep": "routine-mutable",
+};
+
+const ALL_MUTATION_ACTIONS = new Set([
+  "create",
+  "update",
+  "adopted",
+  "replace",
+  "delete",
+  "orphaned",
+]);
+const DESTRUCTIVE_ACTIONS = new Set(["delete", "replace", "orphaned"]);
+
+export interface StructuredPlanResourceNode {
+  readonly resource: {
+    readonly LogicalId: string;
+    readonly Type: string;
+    readonly FQN?: string;
+  };
+  readonly action: "create" | "update" | "adopted" | "replace" | "delete" | "orphaned" | "noop";
+  readonly props?: Record<string, unknown> | undefined;
+  readonly state?: { readonly props?: Record<string, unknown> | undefined } | undefined;
+}
+
+export interface StructuredPlanLike {
+  readonly resources: Readonly<Record<string, StructuredPlanResourceNode>>;
+  readonly deletions?: Readonly<Record<string, StructuredPlanResourceNode | undefined>> | undefined;
+  readonly actions?: Readonly<Record<string, { readonly action: string } | undefined>> | undefined;
+}
+
+export interface StructuredPlanGuardResult {
+  readonly ok: boolean;
+  readonly evaluatedCount: number;
+  readonly migrationOnlyDatabaseUpdates: ReadonlyArray<string>;
+  readonly consumedExceptions: ReadonlyArray<string>;
+  readonly violations: ReadonlyArray<string>;
+}
+
+const stableStringify = (value: unknown): string => {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map(stableStringify).join(",")}]`;
+  }
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, entryValue]) => entryValue !== undefined)
+    .sort(([a], [b]) => a.localeCompare(b));
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${stableStringify(v)}`).join(",")}}`;
+};
+
+const stripMigrationProps = (props: Record<string, unknown>): Record<string, unknown> => {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(props)) {
+    if (key === "migrations") continue;
+    if (value !== undefined) {
+      out[key] = value;
+    }
+  }
+  return out;
+};
+
+/**
+ * Returns true ONLY when a `Planetscale.PostgresDatabase` update leaves every non-migration prop
+ * (clusterSize, replicas, region, arch, majorVersion, name, settings, importFiles, etc.) strictly
+ * identical to prior state AND matches Papilot's approved PS_5 / 0-replica / ap-northeast bounds.
+ */
+export function isMigrationOnlyPostgresDatabaseUpdate(node: StructuredPlanResourceNode): boolean {
+  if (node.resource.Type !== "Planetscale.PostgresDatabase" || node.action !== "update") {
+    return false;
+  }
+  const oldProps = node.state?.props;
+  const newProps = node.props;
+  if (!oldProps || !newProps) {
+    return false;
+  }
+  if (newProps.migrations === undefined) {
+    return false;
+  }
+  const region = newProps.region as { readonly slug?: unknown } | undefined;
+  if (
+    newProps.clusterSize !== EXPECTED_COMMON_VARS.RELAY_PLANETSCALE_CLUSTER_SIZE ||
+    (newProps.replicas ?? 0) !== Number(EXPECTED_COMMON_VARS.RELAY_PLANETSCALE_REPLICAS) ||
+    region?.slug !== EXPECTED_COMMON_VARS.RELAY_PLANETSCALE_REGION
+  ) {
+    return false;
+  }
+  return (
+    stableStringify(stripMigrationProps(oldProps)) ===
+    stableStringify(stripMigrationProps(newProps))
+  );
+}
+
+/**
+ * Evaluates Alchemy's actual in-memory `Plan` object (`snapshot.native`) right before
+ * `Alchemist.apply(snapshot)`. Classifies every resource strictly by provider `resource.Type`,
+ * fails closed on unknown/unclassified types, allows provably migration-only prod DB updates,
+ * and requires exact `LogicalId:action` pairs for any explicit per-run override.
+ */
+export function checkStructuredAlchemyPlan(
+  plan: StructuredPlanLike,
+  options: { readonly allowlist?: ReadonlySet<string> } = {},
+): StructuredPlanGuardResult {
+  const allowlist = options.allowlist ?? new Set<string>();
+  const violations: Array<string> = [];
+  const migrationOnlyDatabaseUpdates: Array<string> = [];
+  const consumedExceptions = new Set<string>();
+
+  for (const entry of allowlist) {
+    if (!ALLOWLIST_PAIR_PATTERN.test(entry)) {
+      violations.push(
+        `Invalid plan exception ${JSON.stringify(entry)}: expected exact "LogicalId:action" pair.`,
+      );
+    }
+  }
+
+  const nodes: Array<StructuredPlanResourceNode> = [
+    ...Object.values(plan.resources),
+    ...Object.values(plan.deletions ?? {}).filter(
+      (node): node is StructuredPlanResourceNode => node !== undefined,
+    ),
+  ];
+
+  if (nodes.length === 0) {
+    violations.push("Alchemy plan contained 0 resource nodes; refusing to deploy.");
+  }
+
+  for (const node of nodes) {
+    const { LogicalId: logicalId, Type: resourceType } = node.resource;
+    const action = node.action;
+    if (action === "noop") continue;
+
+    const classification = RESOURCE_TYPE_CLASSIFICATION[resourceType];
+    const key = `${logicalId}:${action}`;
+
+    if (classification === undefined) {
+      if (allowlist.has(key)) {
+        consumedExceptions.add(key);
+        continue;
+      }
+      violations.push(
+        `Unclassified resource type ${JSON.stringify(resourceType)} on [${logicalId}] (${action}); classify it in RESOURCE_TYPE_CLASSIFICATION or pass exact per-run exception ${JSON.stringify(key)}.`,
+      );
+      continue;
+    }
+
+    if (classification === "routine-mutable") {
+      continue;
+    }
+
+    if (classification === "billed-protected") {
+      if (isMigrationOnlyPostgresDatabaseUpdate(node)) {
+        migrationOnlyDatabaseUpdates.push(logicalId);
+        continue;
+      }
+      if (ALL_MUTATION_ACTIONS.has(action)) {
+        if (allowlist.has(key)) {
+          consumedExceptions.add(key);
+        } else {
+          violations.push(
+            `Disallowed ${action} on billed/protected ${resourceType} [${logicalId}] (pass exact per-run exception ${JSON.stringify(key)} only after maintainer approval).`,
+          );
+        }
+      }
+      continue;
+    }
+
+    if (classification === "destructive-guarded" && DESTRUCTIVE_ACTIONS.has(action)) {
+      if (allowlist.has(key)) {
+        consumedExceptions.add(key);
+      } else {
+        violations.push(
+          `Disallowed destructive ${action} on guarded ${resourceType} [${logicalId}] (pass exact per-run exception ${JSON.stringify(key)} only after maintainer approval).`,
+        );
+      }
+    }
+  }
+
+  return {
+    ok: violations.length === 0,
+    evaluatedCount: nodes.length,
+    migrationOnlyDatabaseUpdates,
+    consumedExceptions: [...consumedExceptions].sort(),
+    violations,
+  };
+}
+
 export interface ParsedPlanEntry {
   readonly kind: "resource" | "binding" | "task";
   readonly resourceId: string;
@@ -219,20 +467,11 @@ const AXIOM_DATASET_RESOURCE_PATTERN =
   /(?:^|\/)(?:RelayTracesDataset|MobileLogsDataset|MobileMetricsDataset)$|Dataset$/i;
 const DESTRUCTIVE_GUARDED_RESOURCE_PATTERN = /(?:Hyperdrive|LogicalDatabase)$/i;
 
-const ALL_MUTATION_ACTIONS = new Set([
-  "create",
-  "update",
-  "adopted",
-  "replace",
-  "delete",
-  "orphaned",
-]);
-const DESTRUCTIVE_ACTIONS = new Set(["delete", "replace", "orphaned"]);
-
 export interface PlanGuardResult {
   readonly ok: boolean;
   readonly summary?: ParsedPlanSummary | undefined;
   readonly entries: ReadonlyArray<ParsedPlanEntry>;
+  readonly consumedExceptions: ReadonlyArray<string>;
   readonly violations: ReadonlyArray<string>;
 }
 
@@ -296,37 +535,83 @@ export function checkRelayAlchemyPlan(
 ): PlanGuardResult {
   const allowlist = options.allowlist ?? new Set<string>();
   const lines = planOutput.replace(ANSI_ESCAPE_PATTERN, "").split(/\r?\n/u);
-  const summaryIndex = lines.findIndex((line) => PLAN_SUMMARY_LINE_PATTERN.test(line));
-  if (summaryIndex === -1) {
+  const summaryIndices: Array<number> = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    if (PLAN_SUMMARY_LINE_PATTERN.test(lines[i]!)) {
+      summaryIndices.push(i);
+    }
+  }
+  if (summaryIndices.length === 0) {
     return {
       ok: false,
       entries: [],
+      consumedExceptions: [],
       violations: [
         "Alchemy plan output did not include a recognized 'INFO: Plan: ...' summary line; refusing to deploy.",
       ],
     };
   }
+  if (summaryIndices.length > 1) {
+    return {
+      ok: false,
+      entries: [],
+      consumedExceptions: [],
+      violations: [
+        `Alchemy plan output contained ${summaryIndices.length} 'INFO: Plan:' summary blocks; exactly 1 is allowed.`,
+      ],
+    };
+  }
 
+  const summaryIndex = summaryIndices[0]!;
   const summaryMatch = PLAN_SUMMARY_LINE_PATTERN.exec(lines[summaryIndex]!)!;
   const parsedSummary = parseSummaryClauses(summaryMatch[1]!);
   if (!parsedSummary.ok) {
-    return { ok: false, entries: [], violations: [parsedSummary.error] };
+    return {
+      ok: false,
+      entries: [],
+      consumedExceptions: [],
+      violations: [parsedSummary.error],
+    };
   }
   const summary = parsedSummary.summary;
 
   const entries: Array<ParsedPlanEntry> = [];
   const violations: Array<string> = [];
-  let currentResourceId: string | undefined;
+  const consumedExceptions = new Set<string>();
 
+  for (const entry of allowlist) {
+    if (!ALLOWLIST_PAIR_PATTERN.test(entry)) {
+      violations.push(
+        `Invalid plan exception ${JSON.stringify(entry)}: expected exact "LogicalId:action" pair.`,
+      );
+    }
+  }
+
+  let currentResourceId: string | undefined;
+  let sawBlankAfterPlan = false;
+
+  // Scan the ENTIRE remaining output; trailing blank lines are allowed, any content after a blank line fails closed.
   for (let i = summaryIndex + 1; i < lines.length; i += 1) {
     const line = lines[i]!;
-    if (line.trim().length === 0) break;
+    if (line.trim().length === 0) {
+      sawBlankAfterPlan = true;
+      continue;
+    }
     const infoMatch = INFO_LINE_PATTERN.exec(line);
+    if (infoMatch && infoMatch[1]!.trim().length === 0) {
+      sawBlankAfterPlan = true;
+      continue;
+    }
+    if (sawBlankAfterPlan) {
+      violations.push(
+        `Unexpected content after blank line following Alchemy plan block: ${JSON.stringify(line)}`,
+      );
+      continue;
+    }
     if (!infoMatch) {
       violations.push(`Unrecognized non-INFO line in Alchemy plan body: ${JSON.stringify(line)}`);
       continue;
     }
-    if (infoMatch[1]!.trim().length === 0) break;
 
     const taskMatch = PLAN_TASK_LINE_PATTERN.exec(line);
     if (taskMatch) {
@@ -421,25 +706,23 @@ export function checkRelayAlchemyPlan(
 
     if (disallowed) {
       const key = `${resourceId}:${action}`;
-      if (!allowlist.has(resourceId) && !allowlist.has(key)) {
+      if (allowlist.has(key)) {
+        consumedExceptions.add(key);
+      } else {
         violations.push(
-          `Disallowed ${action} on protected resource [${resourceId}] (add ${JSON.stringify(key)} to the explicit allowlist only after maintainer approval).`,
+          `Disallowed ${action} on protected resource [${resourceId}] (pass exact per-run exception ${JSON.stringify(key)} only after maintainer approval).`,
         );
       }
     }
   }
 
-  return { ok: violations.length === 0, summary, entries, violations };
-}
-
-function parseAllowlist(raw: string | undefined): ReadonlySet<string> {
-  if (!raw) return new Set();
-  return new Set(
-    raw
-      .split(",")
-      .map((entry) => entry.trim())
-      .filter((entry) => entry.length > 0),
-  );
+  return {
+    ok: violations.length === 0,
+    summary,
+    entries,
+    consumedExceptions: [...consumedExceptions].sort(),
+    violations,
+  };
 }
 
 function main(): void {
@@ -458,9 +741,20 @@ function main(): void {
 
   if (command === "check-plan") {
     const planPath = maybeFile ?? stageOrFile;
-    const planText = planPath ? readFileSync(planPath, "utf8") : readFileSync(0, "utf8");
-    const allowlist = parseAllowlist(process.env.PAPILOT_RELAY_PLAN_ALLOWLIST);
-    const result = checkRelayAlchemyPlan(planText, { allowlist });
+    const planText = planPath
+      ? NodeFS.readFileSync(planPath, "utf8")
+      : NodeFS.readFileSync(0, "utf8");
+    const parsedAllowlist = parsePlanAllowlist(process.env.PAPILOT_RELAY_ALLOW_PLAN_MUTATIONS);
+    if (!parsedAllowlist.ok) {
+      for (const error of parsedAllowlist.errors) {
+        console.error(`::error::${error}`);
+      }
+      process.exit(1);
+    }
+    const result = checkRelayAlchemyPlan(planText, { allowlist: parsedAllowlist.allowlist });
+    for (const exception of result.consumedExceptions) {
+      console.log(`Consumed per-run plan exception: ${exception}`);
+    }
     if (!result.ok) {
       for (const violation of result.violations) {
         console.error(`::error::${violation}`);
@@ -468,7 +762,7 @@ function main(): void {
       process.exit(1);
     }
     console.log(
-      `Alchemy plan guard passed (${result.entries.length} planned entries, 0 disallowed billed PlanetScale, Axiom dataset, or destructive DB/Hyperdrive mutations).`,
+      `Alchemy plan guard passed (${result.entries.length} planned entries, 0 disallowed mutations).`,
     );
     return;
   }
@@ -479,6 +773,6 @@ function main(): void {
   process.exit(2);
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (process.argv[1] && import.meta.url === NodeURL.pathToFileURL(process.argv[1]).href) {
   main();
 }

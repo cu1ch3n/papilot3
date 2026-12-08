@@ -1,5 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off - deploy-time Postgres maintenance provider runs in Node, not the Worker bundle.
-import { createRequire } from "node:module";
+import * as NodeModule from "node:module";
 
 import * as Provider from "alchemy/Provider";
 import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
@@ -61,29 +61,48 @@ interface SqlMigrationsRuntime {
   ) => Effect.Effect<void, Error, FileSystem.FileSystem | Path.Path>;
 }
 
-const loadSqlRuntime = async () => {
-  const requireFromHere = createRequire(import.meta.url);
-  const planetscaleEntry = requireFromHere.resolve("@alchemy.run/planetscale");
-  const requireFromPlanetscale = createRequire(planetscaleEntry);
-  const sqlPkgJson = requireFromPlanetscale.resolve("@alchemy.run/sql/package.json");
-  const sqlPkgDir = sqlPkgJson.slice(0, -"/package.json".length);
-  const pgModule = createRequire(sqlPkgJson)("pg") as {
-    Client: new (config: {
-      host: string;
-      port: number;
-      database: string;
-      user: string;
-      password: string;
-      ssl: { rejectUnauthorized: boolean };
-    }) => SqlQueryExecutor & {
-      connect: () => Promise<void>;
-      end: () => Promise<void>;
-    };
+let cachedSqlRuntime: Promise<{
+  readonly Client: new (config: {
+    host: string;
+    port: number;
+    database: string;
+    user: string;
+    password: string;
+    ssl: { rejectUnauthorized: boolean };
+  }) => SqlQueryExecutor & {
+    connect: () => Promise<void>;
+    end: () => Promise<void>;
   };
-  const migrationsModule = (await import(
-    `${sqlPkgDir}/lib/Migrations/index.js`
-  )) as SqlMigrationsRuntime;
-  return { Client: pgModule.Client, migrationsModule };
+  readonly migrationsModule: SqlMigrationsRuntime;
+}> | null = null;
+
+export const loadSqlRuntime = () => {
+  if (cachedSqlRuntime !== null) return cachedSqlRuntime;
+  cachedSqlRuntime = (async () => {
+    const requireFromHere = NodeModule.createRequire(import.meta.url);
+    const planetscaleEntry = requireFromHere.resolve("@alchemy.run/planetscale");
+    const requireFromPlanetscale = NodeModule.createRequire(planetscaleEntry);
+    const sqlPkgJson = requireFromPlanetscale.resolve("@alchemy.run/sql/package.json");
+    const sqlPkgDir = sqlPkgJson.slice(0, -"/package.json".length);
+    const pgModule = NodeModule.createRequire(sqlPkgJson)("pg") as {
+      Client: new (config: {
+        host: string;
+        port: number;
+        database: string;
+        user: string;
+        password: string;
+        ssl: { rejectUnauthorized: boolean };
+      }) => SqlQueryExecutor & {
+        connect: () => Promise<void>;
+        end: () => Promise<void>;
+      };
+    };
+    const migrationsModule = (await import(
+      `${sqlPkgDir}/lib/Migrations/index.js`
+    )) as SqlMigrationsRuntime;
+    return { Client: pgModule.Client, migrationsModule };
+  })();
+  return cachedSqlRuntime;
 };
 
 export const readRealLocalMigrationRecords = async (
@@ -218,8 +237,7 @@ const runLiveReconcile = Effect.fn("PostgresLogicalDatabase.reconcile")(function
                   await targetClient.end();
                 }
               },
-              readLocalMigrationRecords: (dir) =>
-                runWithNodeFs(migrationsModule.readMigrationRecords(dir)),
+              readLocalMigrationRecords: readRealLocalMigrationRecords,
               applyMigrations: async (databaseName, dir, table) => {
                 const connectionString = `postgresql://${encodeURIComponent(tempRole.username)}:${encodeURIComponent(tempRole.password)}@${tempRole.access_host_url}:5432/${encodeURIComponent(databaseName)}`;
                 await runWithNodeFs(

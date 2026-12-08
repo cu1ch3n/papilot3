@@ -101,12 +101,18 @@ visible to us in Axiom, so they stay unchanged.
   (`pg_advisory_lock(73420192837465)`):
   - Each stage strictly scopes DDL to its own managed database (`postgres` on `prod`, `relay_staging`
     on `staging`) and never enumerates or alters another database.
-  - Right after creating a new database (if missing) and **before** running any migration, it runs a
-    single transaction (`BEGIN` ... `COMMIT`) that revokes `CONNECT` from `PUBLIC` and grants
-    `CONNECT` only to the `postgres` owner/migration role and that stage's own runtime role.
-  - On `staging`, it then verifies `current_database() == 'relay_staging'` and gates Drizzle
-    migrations by comparing `@alchemy.run/sql` `MigrationRecord` (`name`, `hash`) entries against
-    `relay_migrations`.
+  - When creating a new logical database, it runs `CREATE DATABASE ... ALLOW_CONNECTIONS false` so no
+    non-superuser session can connect before ACLs commit.
+  - Before any migration runs, it executes **one atomic transaction (`BEGIN` ... `COMMIT`)** that
+    queries effective explicit `CONNECT` grantees on that target database via `aclexplode`, revokes
+    `CONNECT` from `PUBLIC` and from any role other than `postgres` and the stage's own runtime role,
+    grants `CONNECT` to `postgres` and that stage's runtime role, and (when newly created or left
+    disabled after a failed run) runs `ALTER DATABASE ... ALLOW_CONNECTIONS true`. A failure inside
+    the transaction rolls back cleanly and leaves a newly created DB unconnectable.
+  - On `staging`, it then verifies `current_database() == 'relay_staging'` and **bidirectionally**
+    gates Drizzle migrations by comparing `@alchemy.run/sql` `MigrationRecord` (`name`, `hash`)
+    entries against `relay_migrations` — refusing to deploy if any applied migration is missing
+    locally (older branch against newer schema) or has a mismatched hash.
 - **Shared Axiom datasets & direct client tracing:** Axiom's free `personal` tier caps org
   `papilot-zskz` at `maxDatasets: 3`. Setting `RELAY_AXIOM_SHARE_PROD_DATASETS=true` on both `prod`
   and `staging` keeps `prod` as owner of the 3 datasets while `staging` references them via
@@ -120,10 +126,14 @@ visible to us in Axiom, so they stay unchanged.
     (admitting prod/production and legacy untagged prod-only records while excluding `staging` and
     `development`). `staging` views filter strictly to `deploymentEnvironment == 'staging'`.
   - Direct client/mobile ingest tokens (`RelayMobileAxiomIngestToken`, `RelayClientAxiomIngestToken`)
-    are omitted on shared-dataset non-prod stages (`staging`), and `PublishClientConfig` clears
-    `T3CODE_MOBILE_OTLP_TRACES_*` and `T3CODE_RELAY_CLIENT_OTLP_TRACES_*` to empty, so staging
-    builds cannot write untagged direct client traces into `t3-code-relay-traces-prod`. Move staging
-    to a separate Axiom org if direct client tracing from staging is ever needed.
+    are omitted on shared-dataset non-prod stages (`staging`), and `PublishClientConfig` writes an
+    explicit `"disabled"` sentinel for `T3CODE_MOBILE_OTLP_TRACES_*` and
+    `T3CODE_RELAY_CLIENT_OTLP_TRACES_*`. Both the build env resolver (`scripts/lib/public-config.ts`,
+    clearing any earlier `EXPO_PUBLIC_OTLP_TRACES_*` / `VITE_RELAY_OTLP_TRACES_*` values) and the
+    server tracing resolver (`apps/server/src/cloud/publicConfig.ts`, overriding compiled-in prod
+    fallback credentials) honor `"disabled"` so staging builds cannot export direct client traces
+    into `t3-code-relay-traces-prod`. Move staging to a separate Axiom org if direct client tracing
+    from staging is ever needed.
 - **Cloudflare Workers Paid & R2:**
   - **R2** is enabled for `MobileSourceMapsBucket` (first 10 GB/month free once a payment method is
     on file).
@@ -179,17 +189,27 @@ unaffected).
 
 ## Deployment
 
-- Deploy from this repository with Alchemy into our Cloudflare account, from
-  `.github/workflows/papilot-relay-deploy.yml` (manual dispatch per stage, single shared
-  `concurrency.group: papilot-relay`) or from a maintainer's machine. Upstream's `deploy-relay.yml`,
-  `relay-preview.yml` and `relay-preview-cleanup.yml` stay disabled. Before running
-  `alchemy deploy --stage <stage> --yes --no-input`, the workflow runs
-  `papilot/scripts/relay-deploy-guards.ts` to validate all required per-stage sizing, domain,
-  isolation, cleanup-mode, APNs, and sharing variables, runs `alchemy plan` with the exact same
-  non-confirmation flags (no `--force` option), and fails closed if the plan summary is missing,
-  counts do not match parsed entries, any unrecognized line appears, any billed PlanetScale
-  cluster/branch or Axiom dataset would be mutated, or any Hyperdrive / logical database resource
-  would be deleted or replaced (unless explicitly allowlisted).
+- **All deploys (CI and local) MUST use the guarded entry point (`pnpm relay:deploy --stage <staging|prod>` / `pnpm relay:plan --stage <staging|prod>`, backed by `papilot/scripts/relay-deploy.ts`). Raw `alchemy deploy` is forbidden.**
+  - `.github/workflows/papilot-relay-deploy.yml` (manual dispatch per stage, single shared
+    `concurrency.group: papilot-relay`) calls `node papilot/scripts/relay-deploy.ts deploy --stage <stage>`.
+    Upstream's `deploy-relay.yml`, `relay-preview.yml` and `relay-preview-cleanup.yml` stay disabled.
+  - `relay-deploy.ts` uses Alchemy's programmatic `alchemy/Alchemist` API inside **one** `Effect.scoped`
+    session (holding the remote state-store lease continuously across `Alchemist.plan` → guard →
+    `Alchemist.apply(snapshot)`). It validates all required per-stage sizing, domain, isolation,
+    cleanup-mode, APNs, and sharing variables, refuses `--force`, inspects the **exact**
+    `snapshot.native` Plan object that `Alchemist.apply` executes (zero plan-vs-deploy TOCTOU drift),
+    and classifies every resource strictly by provider `resource.Type`:
+    - Unclassified/unknown resource types **fail closed** on any non-`noop` mutation.
+    - Billed PlanetScale DB/branch types and `Axiom.Dataset` block all mutations except provably
+      migration-only `Planetscale.PostgresDatabase` updates (every non-migration prop unchanged and
+      still `PS_5` / `replicas: 0` / `ap-northeast`), so routine prod schema migrations need no
+      manual override.
+    - Stateful/data-path types (`Cloudflare.Hyperdrive`, `T3CodeRelay.PostgresLogicalDatabase`,
+      `Planetscale.PostgresRole`, `Cloudflare.R2.Bucket`, `Cloudflare.Zone.Zone`,
+      `Cloudflare.Queues.Queue`) block `delete`, `replace`, and `orphaned`.
+    - Explicit one-off overrides require the per-dispatch `allow_plan_mutations` input (or `--allow`
+      flag locally) with exact `LogicalId:action` pairs (no persistent GitHub variable, no bare
+      resource IDs, no wildcards), and every consumed exception is logged.
 - **Why `prod` must deploy once before `staging`:** Alchemy's `staging` stage calls
   `Planetscale.PostgresDatabase.ref("RelayPostgresDatabase", { stage: "prod" })` and
   `Cloudflare.Zone.Zone.ref(..., { stage: "prod" })` (`infra/relay/src/db.ts`,
