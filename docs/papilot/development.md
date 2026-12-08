@@ -100,13 +100,30 @@ git merge --no-ff upstream/main
 ```
 
 1. **Resolve conflicts:** Conflicts should stay confined to seam files tracked in `papilot/UPSTREAM_PATCHES.md`. Keep seams generic and Papilot logic under `papilot/`.
-2. **Verify:**
+
+### Resolving catalog conflicts during upstream sync
+
+Papilot-only UI strings live in `papilot/web/src/i18n/translations/*.json` (with its own `papilot/web/gt.config.json`, merged at runtime via `registerExtensionTranslationLoader`), so upstream syncs never conflict on Papilot copy. Only the generic seam strings added inside `apps/web/src/` (such as the Settings `Features` section header and reset label) live in `apps/web/src/i18n/translations/*.json`.
+
+`gt generate` rewrites catalog keys in its own file-scan order (reordering ~213 existing upstream keys when run), whereas `gt generate --check` validates only key sets and values, not key order. If `apps/web/src/i18n/translations/*.json` conflicts during an upstream sync:
+
+1. Take upstream's catalogs:
+   ```sh
+   git checkout --theirs -- 'apps/web/src/i18n/translations/*.json'
+   ```
+2. Regenerate in `apps/web` (`pnpm --filter @t3tools/web run i18n:generate`), then keep upstream's key order with only the new seam keys appended (or accept regenerated output) and format with `pnpm exec vp fmt apps/web/src/i18n/translations/*.json`.
+3. Verify both catalogs:
+   ```sh
+   pnpm i18n:check
+   pnpm --filter @papilot/web run i18n:check
+   ```
+4. **Verify:**
    ```sh
    node papilot/scripts/check-upstream-diff.ts
    pnpm check:changed
    pnpm i18n:check
    ```
-3. **Check for new upstream workflows:**
+5. **Check for new upstream workflows:**
    ```sh
    git diff --name-only --diff-filter=A origin/main..upstream/main -- .github/workflows/
    ```
@@ -114,8 +131,8 @@ git merge --no-ff upstream/main
    ```sh
    gh workflow disable "<new-workflow.yml>" -R cu1ch3n/papilot3
    ```
-4. **Relay changes:** If `infra/relay/` changed in the sync, deploy the `staging` relay stage first via **Papilot Relay Deploy** before deploying `prod` (see `docs/papilot/relay.md`).
-5. **Merge via PR:** Push `sync/upstream-YYYYMMDD` to `origin`, wait for `Papilot CI` to pass, then merge to `main`.
+6. **Relay changes:** If `infra/relay/` changed in the sync, deploy the `staging` relay stage first via **Papilot Relay Deploy** before deploying `prod` (see `docs/papilot/relay.md`).
+7. **Merge via PR:** Push `sync/upstream-YYYYMMDD` to `origin`, wait for `Papilot CI` to pass, then merge to `main`.
 
 ## CI policy
 

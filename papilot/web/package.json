@@ -10,7 +10,9 @@
   },
   "scripts": {
     "typecheck": "effect-tsgo tsrs --noEmit",
-    "test": "vp test run --config ../../vite.config.ts --dir ."
+    "test": "vp test run --config ../../vite.config.ts --dir .",
+    "i18n:generate": "node ../../apps/web/node_modules/gt/bin/main.js generate",
+    "i18n:check": "node ../../apps/web/node_modules/gt/bin/main.js generate --check"
   },
   "dependencies": {
     "@t3tools/client-runtime": "workspace:*",
