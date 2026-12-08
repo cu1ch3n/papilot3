@@ -476,28 +476,116 @@ describe("ManuscriptService documents & project lifecycle hook", () => {
           expect(lateEnsured).toBeNull();
           expect(yield* manuscripts.getPaper(project.projectId)).toBeNull();
 
-          // 5. Generation guard also stops a paused ensure even when the project remains in host inventory.
-          const project2 = workspace.addProject("proj-ensure-gen", paperDir, "Ensure Gen Paper");
+          // 5. Mailbox ordering guarantees a queued delete_project clears anything inserted by a concurrent ensure.
+          const project2 = workspace.addProject("proj-ensure-seq", paperDir, "Ensure Seq Paper");
           compilerPaused = yield* Deferred.make<void>();
           releaseCompiler = yield* Deferred.make<void>();
           pauseNextCompiler = true;
-          const genEnsure = yield* manuscripts
+          const seqEnsure = yield* manuscripts
             .ensurePaperForProject(project2)
             .pipe(Effect.forkChild);
           yield* Deferred.await(compilerPaused);
-          const genDelete = yield* manuscripts
+          const seqDelete = yield* manuscripts
             .deletePaperForProject(project2.projectId)
             .pipe(Effect.forkChild);
           for (let i = 0; i < 10; i++) {
             yield* Effect.yieldNow;
           }
           yield* Deferred.succeed(releaseCompiler, undefined);
-          const genResult = yield* Fiber.join(genEnsure);
-          yield* Fiber.join(genDelete);
-          expect(genResult).toBeNull();
+          yield* Fiber.join(seqEnsure);
+          yield* Fiber.join(seqDelete);
           expect(yield* manuscripts.getPaper(project2.projectId)).toBeNull();
         }).pipe(Effect.provide(raceLayer));
       }).pipe(Effect.ensuring(Effect.sync(() => workspace.cleanup())));
+    },
+  );
+
+  it.live(
+    "atomically renames build dirs to trash inside the actor so a paused old deletion cannot remove a recreated project's PDF",
+    () => {
+      const workspace = createTestWorkspace("papilot-delete-recreate-");
+      const paperDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "paper"), {
+        "main.tex": "\\documentclass{article}\n\\begin{document}\nRecreated.\n\\end{document}\n",
+      });
+      const project = workspace.addProject("proj-recreate", paperDir, "Recreate Paper");
+
+      let releaseDelete: (() => void) | null = null;
+      let signalDeletePaused: (() => void) | null = null;
+      const deletePaused = new Promise<void>((resolve) => {
+        signalDeletePaused = resolve;
+      });
+      let pausedFirstDelete = false;
+      const deletedTargets: string[] = [];
+
+      const layer = makePapilotTestLayer(workspace, {
+        compileRunner: async (opts) => {
+          await NodeFS.promises.mkdir(opts.outDir, { recursive: true });
+          const pdfPath = NodePath.join(opts.outDir, "main.pdf");
+          const logPath = NodePath.join(opts.outDir, "main.log");
+          await NodeFS.promises.writeFile(pdfPath, "%PDF-1.4\n%%EOF\n");
+          await NodeFS.promises.writeFile(logPath, "(./main.tex)\n");
+          return {
+            pdfPath,
+            synctexPath: null,
+            logPath,
+            outDir: opts.outDir,
+            jobName: "main",
+            warnings: [],
+            errors: [],
+            transcript: "",
+            dependencies: ["main.tex"],
+            seconds: 0.01,
+          };
+        },
+        removeDir: async (targetDir) => {
+          deletedTargets.push(targetDir);
+          if (!pausedFirstDelete) {
+            pausedFirstDelete = true;
+            signalDeletePaused?.();
+            await new Promise<void>((resolve) => {
+              releaseDelete = resolve;
+            });
+          }
+          await NodeFS.promises.rm(targetDir, { recursive: true, force: true });
+        },
+        progressCoalesceMs: 0,
+      });
+
+      return Effect.gen(function* () {
+        const manuscripts = yield* ManuscriptService;
+
+        // 1. Compile original project -> produces PDF #1.
+        const firstBuild = yield* manuscripts.compile({ projectId: project.projectId });
+        expect(firstBuild.status).toBe("ready");
+        expect(firstBuild.key).toBeTruthy();
+
+        // 2. Start deleting the project and pause inside asynchronous directory removal.
+        workspace.projects.delete(project.projectId);
+        const deleteFiber = yield* manuscripts
+          .deletePaperForProject(project.projectId)
+          .pipe(Effect.forkChild);
+        yield* Effect.promise(() => deletePaused);
+
+        // 3. Recreate a project with the exact same projectId and compile -> produces PDF #2.
+        workspace.addProject(project.projectId, paperDir, "Recreated Paper");
+        const secondBuild = yield* manuscripts.compile({ projectId: project.projectId });
+        expect(secondBuild.status).toBe("ready");
+        expect(secondBuild.key).toBeTruthy();
+
+        // 4. Release the paused old deletion and wait for it to finish.
+        releaseDelete?.();
+        yield* Fiber.join(deleteFiber);
+
+        // 5. The recreated project's PDF MUST still exist and resolve cleanly.
+        const artifact = yield* manuscripts.resolveBuildArtifact(
+          project.projectId,
+          secondBuild.key!,
+        );
+        expect(artifact).not.toBeNull();
+        expect(NodeFS.existsSync(artifact!.pdfPath)).toBe(true);
+        expect(deletedTargets[0]).toContain(".trash-");
+        expect(NodeFS.existsSync(deletedTargets[0]!)).toBe(false);
+      }).pipe(Effect.provide(layer), Effect.ensuring(Effect.sync(() => workspace.cleanup())));
     },
   );
 

@@ -385,18 +385,27 @@ describe("Papilot production RPC authorization & ProjectService lifecycle integr
           commandId: CommandId.make("cmd:papilot-hook-delete-fail:delete"),
           projectId,
         };
+        const buildsParent = NodePath.dirname(buildDir);
+        const trashPrefix = `.trash-${NodePath.basename(buildDir)}-`;
+        const listStagedTrash = () =>
+          NodeFS.existsSync(buildsParent)
+            ? NodeFS.readdirSync(buildsParent).filter((name) => name.startsWith(trashPrefix))
+            : [];
+
         const firstDelete = yield* projects.delete(deleteInput).pipe(Effect.result);
         expect(Result.isFailure(firstDelete)).toBe(true);
         if (Result.isFailure(firstDelete)) {
           expect(firstDelete.failure._tag).toBe("ProjectOperationError");
         }
         expect(removeAttempts).toBe(3);
-        expect(NodeFS.existsSync(buildDir)).toBe(true);
+        expect(NodeFS.existsSync(buildDir)).toBe(false);
+        expect(listStagedTrash()).toHaveLength(1);
 
-        // Once the transient lock clears, retrying ProjectService.delete with the same commandId succeeds and removes the dir.
+        // Once the transient lock clears, retrying ProjectService.delete with the same commandId succeeds and removes the staged trash dir.
         failRemove = false;
         yield* projects.delete(deleteInput);
         expect(NodeFS.existsSync(buildDir)).toBe(false);
+        expect(listStagedTrash()).toEqual([]);
         expect(yield* manuscripts.getPaper(projectId)).toBeNull();
       }).pipe(
         Effect.scoped,

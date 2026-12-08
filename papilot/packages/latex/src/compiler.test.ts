@@ -1,8 +1,10 @@
 import * as NodeChildProcess from "node:child_process";
+import * as NodeEvents from "node:events";
 import * as NodeFS from "node:fs";
 import * as NodeModule from "node:module";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import * as NodeStream from "node:stream";
 
 import { describe, expect, it, vi } from "vite-plus/test";
 
@@ -192,6 +194,7 @@ describe("@papilot/latex compiler", () => {
         cwd: workspace,
         workspaceRoot: workspace,
         outDir,
+        exemptRoots: [outside],
       });
       expect(collected.dependencies).toEqual(["main.tex"]);
       expect(collected.cacheable).toBe(false);
@@ -710,20 +713,30 @@ describe("@papilot/latex compiler", () => {
     },
   );
 
-  it("never sends any POSIX signal after the child leader is reaped", async () => {
+  it("never sends any POSIX signal after reap outside cancellation or once the group exits cleanly", async () => {
     vi.useFakeTimers();
     try {
+      let groupAlive = true;
       const signalsAfterStart: Array<{ readonly pid: number; readonly sig: unknown }> = [];
       const term = startProcessTreeTermination(4242, 100, {
         platform: "linux",
         kill: (pid, sig) => {
+          if (sig === 0) {
+            if (!groupAlive) {
+              const err = new Error("ESRCH") as NodeJS.ErrnoException;
+              err.code = "ESRCH";
+              throw err;
+            }
+            return true;
+          }
           signalsAfterStart.push({ pid, sig });
           return true;
         },
       });
       expect(signalsAfterStart).toEqual([{ pid: -4242, sig: "SIGTERM" }]);
 
-      // Leader exits and is reaped before graceMs elapses: zero further signals may be sent.
+      // Leader and group exit cleanly on SIGTERM before graceMs: zero SIGKILL may be sent.
+      groupAlive = false;
       term.markReaped();
       const result = await term.settled;
       expect(result).toEqual({ status: "terminated" });
@@ -731,7 +744,7 @@ describe("@papilot/latex compiler", () => {
       await vi.advanceTimersByTimeAsync(500);
       expect(signalsAfterStart).toEqual([{ pid: -4242, sig: "SIGTERM" }]);
 
-      // Starting termination for an already-reaped leader sends ZERO signals (not even SIGTERM).
+      // Starting termination for an already-reaped leader (outside cancellation) sends ZERO signals.
       const alreadyReapedSignals: Array<{ readonly pid: number; readonly sig: unknown }> = [];
       const alreadyReapedTerm = startProcessTreeTermination(4243, 100, {
         platform: "darwin",
@@ -746,6 +759,277 @@ describe("@papilot/latex compiler", () => {
       expect(alreadyReapedSignals).toEqual([]);
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  // oxlint-disable-next-line t3code/no-global-process-runtime -- POSIX descendant-survival cancellation test.
+  it.skipIf(process.platform === "win32")(
+    "kills a SIGTERM-ignoring POSIX descendant during active cancellation even after the leader exits on SIGTERM",
+    async () => {
+      const temp = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-kill-desc-"));
+      const prevPath = process.env.PATH;
+      let descendantPid: number | null = null;
+      try {
+        const binDir = NodePath.join(temp, "bin");
+        const paperDir = NodePath.join(temp, "paper");
+        const outDir = NodePath.join(temp, "out");
+        NodeFS.mkdirSync(binDir, { recursive: true });
+        NodeFS.mkdirSync(paperDir, { recursive: true });
+        NodeFS.mkdirSync(outDir, { recursive: true });
+        NodeFS.writeFileSync(NodePath.join(paperDir, "main.tex"), "\\documentclass{article}\n");
+
+        const pidFile = NodePath.join(temp, "descendant.pid");
+        const shimPath = NodePath.join(binDir, "latexmk");
+        NodeFS.writeFileSync(
+          shimPath,
+          [
+            `#!${process.execPath}`,
+            'const cp = require("node:child_process");',
+            'const fs = require("node:fs");',
+            `const pidFile = ${JSON.stringify(pidFile)};`,
+            'const descScript = "process.on(\\"SIGTERM\\", () => {}); require(\\"node:fs\\").writeFileSync(" + JSON.stringify(pidFile) + ", String(process.pid)); setInterval(() => {}, 10000);";',
+            'const child = cp.spawn(process.execPath, ["-e", descScript], { stdio: "ignore" });',
+            "child.unref();",
+            'process.on("SIGTERM", () => { process.exit(0); });',
+            "const timer = setInterval(() => {",
+            "  if (fs.existsSync(pidFile)) {",
+            "    clearInterval(timer);",
+            "    process.stdout.write(\"Run number 1 of rule 'pdflatex'\\n[1]\\n\");",
+            "  }",
+            "}, 10);",
+            "setInterval(() => {}, 10000);",
+            "",
+          ].join("\n"),
+          { mode: 0o755 },
+        );
+
+        process.env.PATH = `${binDir}${NodePath.delimiter}${prevPath ?? ""}`;
+        const controller = new AbortController();
+
+        await expect(
+          compileLatex({
+            cwd: paperDir,
+            workspaceRoot: paperDir,
+            mainFile: "main.tex",
+            outDir,
+            engine: "pdflatex",
+            compiler: "latexmk",
+            signal: controller.signal,
+            killGraceMs: 120,
+            onProgress: (progress) => {
+              if (progress.pages >= 1 && !controller.signal.aborted) {
+                controller.abort();
+              }
+            },
+          }),
+        ).rejects.toBeInstanceOf(BuildCancelledError);
+
+        descendantPid = Number(NodeFS.readFileSync(pidFile, "utf8").trim());
+        expect(Number.isInteger(descendantPid) && descendantPid > 0).toBe(true);
+
+        let stillAlive = false;
+        try {
+          process.kill(descendantPid, 0);
+          stillAlive = true;
+        } catch (error) {
+          expect((error as NodeJS.ErrnoException).code).toBe("ESRCH");
+        }
+        expect(stillAlive).toBe(false);
+      } finally {
+        process.env.PATH = prevPath;
+        if (descendantPid !== null && descendantPid > 0) {
+          try {
+            process.kill(descendantPid, "SIGKILL");
+          } catch {
+            // Already dead.
+          }
+        }
+        NodeFS.rmSync(temp, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it("tracks non-distribution absolute external inputs while exempting TEXMFDIST roots", async () => {
+    const temp = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-ext-abs-"));
+    const workspace = NodePath.join(temp, "workspace");
+    const outDir = NodePath.join(temp, "out");
+    const sharedDir = NodePath.join(temp, "shared");
+    const distDir = NodePath.join(temp, "texmf-dist");
+    NodeFS.mkdirSync(workspace, { recursive: true });
+    NodeFS.mkdirSync(outDir, { recursive: true });
+    NodeFS.mkdirSync(sharedDir, { recursive: true });
+    NodeFS.mkdirSync(distDir, { recursive: true });
+    try {
+      NodeFS.writeFileSync(NodePath.join(workspace, "main.tex"), "\\documentclass{article}\n");
+      const sharedTex = NodePath.join(sharedDir, "shared.tex");
+      const distCls = NodePath.join(distDir, "article.cls");
+      NodeFS.writeFileSync(sharedTex, "Shared v1.\n");
+      NodeFS.writeFileSync(distCls, "\\ProvidesClass{article}\n");
+
+      const flsPath = NodePath.join(outDir, "main.fls");
+      NodeFS.writeFileSync(
+        flsPath,
+        [`PWD ${workspace}`, "INPUT ./main.tex", `INPUT ${sharedTex}`, `INPUT ${distCls}`, ""].join(
+          "\n",
+        ),
+      );
+
+      const collected = await collectBuildDependencies({
+        flsPath,
+        fdbPath: NodePath.join(outDir, "main.fdb_latexmk"),
+        cwd: workspace,
+        workspaceRoot: workspace,
+        outDir,
+        exemptRoots: [distDir],
+      });
+
+      const realSharedTex = NodeFS.realpathSync(sharedTex);
+      expect(collected.cacheable).toBe(true);
+      expect(collected.dependencies).toContain(realSharedTex);
+      expect(collected.dependencies).not.toContain(NodeFS.realpathSync(distCls));
+      expect(collected.recordedInputs.some((entry) => entry.realPath === realSharedTex)).toBe(true);
+    } finally {
+      NodeFS.rmSync(temp, { recursive: true, force: true });
+    }
+  });
+
+  it("marks missing recorder files as not cacheable and treats Windows drive-relative paths as unresolvable", async () => {
+    const temp = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-rec-drive-"));
+    const workspace = NodePath.join(temp, "workspace");
+    const outDir = NodePath.join(temp, "out");
+    const outside = NodePath.join(temp, "outside");
+    NodeFS.mkdirSync(workspace, { recursive: true });
+    NodeFS.mkdirSync(outDir, { recursive: true });
+    NodeFS.mkdirSync(outside, { recursive: true });
+    try {
+      NodeFS.writeFileSync(NodePath.join(workspace, "main.tex"), "\\documentclass{article}\n");
+      const outsideLocal = NodePath.join(outside, "local.sty");
+      NodeFS.writeFileSync(outsideLocal, "% sty\n");
+
+      // 1. Missing both .fls and .fdb_latexmk MUST yield cacheable: false.
+      const missingRec = await collectBuildDependencies({
+        flsPath: NodePath.join(outDir, "missing.fls"),
+        fdbPath: NodePath.join(outDir, "missing.fdb_latexmk"),
+        cwd: workspace,
+        workspaceRoot: workspace,
+        outDir,
+        exemptRoots: [],
+      });
+      expect(missingRec.cacheable).toBe(false);
+
+      // 2. Drive-relative path `C:local.sty` MUST be classified as unresolvable (not cacheable)
+      // even if realpath resolves it to an existing file outside workspace.
+      const flsPath = NodePath.join(outDir, "main.fls");
+      NodeFS.writeFileSync(
+        flsPath,
+        [`PWD ${workspace}`, "INPUT ./main.tex", "INPUT C:local.sty", ""].join("\n"),
+      );
+      const cjsFs = NodeModule.createRequire(import.meta.url)("node:fs") as typeof NodeFS;
+      const origRealpath = cjsFs.promises.realpath.bind(cjsFs.promises);
+      const realpathSpy = vi.spyOn(cjsFs.promises, "realpath").mockImplementation((async (
+        p: NodeFS.PathLike,
+        ...rest: unknown[]
+      ) => {
+        if (String(p).includes("C:local.sty")) {
+          return origRealpath(outsideLocal);
+        }
+        return (origRealpath as (...args: unknown[]) => Promise<string>)(p, ...rest);
+      }) as typeof cjsFs.promises.realpath);
+      NodeModule.syncBuiltinESMExports();
+      let driveRel: Awaited<ReturnType<typeof collectBuildDependencies>>;
+      try {
+        driveRel = await collectBuildDependencies({
+          flsPath,
+          fdbPath: NodePath.join(outDir, "main.fdb_latexmk"),
+          cwd: workspace,
+          workspaceRoot: workspace,
+          outDir,
+          exemptRoots: [],
+        });
+      } finally {
+        realpathSpy.mockRestore();
+        NodeModule.syncBuiltinESMExports();
+      }
+      expect(driveRel.cacheable).toBe(false);
+      expect(driveRel.unresolvable).toContain("C:local.sty");
+    } finally {
+      NodeFS.rmSync(temp, { recursive: true, force: true });
+    }
+  });
+
+  it("races failed Windows termination against child close so compileLatex settles instead of hanging", async () => {
+    const temp = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-win-race-"));
+    const paperDir = NodePath.join(temp, "paper");
+    const outDir = NodePath.join(temp, "out");
+    NodeFS.mkdirSync(paperDir, { recursive: true });
+    NodeFS.mkdirSync(outDir, { recursive: true });
+    NodeFS.writeFileSync(NodePath.join(paperDir, "main.tex"), "\\documentclass{article}\n");
+
+    const cjsCp = NodeModule.createRequire(import.meta.url)(
+      "node:child_process",
+    ) as typeof NodeChildProcess;
+    const fakeChild = Object.assign(new NodeEvents.EventEmitter(), {
+      pid: 55555,
+      stdout: new NodeStream.PassThrough(),
+      stderr: new NodeStream.PassThrough(),
+      kill: () => true,
+      unref: () => {},
+    });
+    const fakeHungKiller = Object.assign(new NodeEvents.EventEmitter(), {
+      kill: () => true,
+      unref: () => {},
+    });
+
+    vi.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"],
+    });
+    const platformSpy = vi.spyOn(process, "platform", "get").mockReturnValue("win32");
+    const killSpy = vi.spyOn(process, "kill").mockImplementation(() => true);
+    const spawnSpy = vi.spyOn(cjsCp, "spawn").mockImplementation(((cmd: string) => {
+      if (cmd === "taskkill") return fakeHungKiller;
+      return fakeChild;
+    }) as typeof cjsCp.spawn);
+    NodeModule.syncBuiltinESMExports();
+
+    try {
+      const controller = new AbortController();
+      const compilePromise = compileLatex({
+        cwd: paperDir,
+        workspaceRoot: paperDir,
+        mainFile: "main.tex",
+        outDir,
+        engine: "pdflatex",
+        compiler: "latexmk",
+        signal: controller.signal,
+        killGraceMs: 60,
+      });
+
+      // Let async mkdir + stat finish so spawn is invoked before aborting.
+      await vi.waitFor(() => {
+        expect(spawnSpy).toHaveBeenCalledTimes(1);
+      });
+
+      let settledError: unknown = null;
+      const tracked = compilePromise.catch((err) => {
+        settledError = err;
+      });
+
+      controller.abort();
+      // Advance past the single 60ms deadline; fakeChild NEVER emits "close".
+      await vi.advanceTimersByTimeAsync(100);
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(settledError).toBeInstanceOf(Error);
+      expect((settledError as Error).message).toMatch(/may still be running/i);
+      await tracked;
+    } finally {
+      spawnSpy.mockRestore();
+      killSpy.mockRestore();
+      platformSpy.mockRestore();
+      NodeModule.syncBuiltinESMExports();
+      vi.useRealTimers();
+      NodeFS.rmSync(temp, { recursive: true, force: true });
     }
   });
 

@@ -886,6 +886,7 @@ describe("ManuscriptService build pipeline", () => {
             recordedInputs: collected.recordedInputs,
             unresolvableDependencies: collected.unresolvable,
             dependencyCwd: collected.cwd,
+            dependenciesCacheable: collected.cacheable,
             seconds: 0.01,
           };
         },
@@ -1042,6 +1043,7 @@ describe("ManuscriptService build pipeline", () => {
             recordedInputs: collected.recordedInputs,
             unresolvableDependencies: collected.unresolvable,
             dependencyCwd: collected.cwd,
+            dependenciesCacheable: collected.cacheable,
             seconds: 0.01,
           };
         },
@@ -1278,6 +1280,7 @@ describe("ManuscriptService build pipeline", () => {
                   recordedInputs: collected.recordedInputs,
                   unresolvableDependencies: collected.unresolvable,
                   dependencyCwd: collected.cwd,
+                  dependenciesCacheable: collected.cacheable,
                 }),
             seconds: 0.01,
           };
@@ -1755,6 +1758,7 @@ describe("ManuscriptService build pipeline", () => {
                   recordedInputs: collected.recordedInputs,
                   unresolvableDependencies: collected.unresolvable,
                   dependencyCwd: collected.cwd,
+                  dependenciesCacheable: collected.cacheable,
                 }),
             seconds: 0.01,
           };
@@ -1905,6 +1909,8 @@ describe("ManuscriptService build pipeline", () => {
           let actorPublishFiber: Fiber.Fiber<unknown, unknown> | null = null;
           let nextCallThrowsSync = false;
           let pauseNextPostRead = false;
+          let expectedBuildTransition: "building" | "terminal" = "terminal";
+          let sawBuildingInOperation = false;
 
           interface ActiveRunner {
             readonly opts: CompileOptions;
@@ -1992,9 +1998,12 @@ describe("ManuscriptService build pipeline", () => {
                         const dbRow = buildRows[0];
                         const nowMs = yield* Clock.currentTimeMillis;
 
-                        // Derive the ENTIRE expected build_updated event independently from SQLite + model state
-                        // and compare by full deep equality (catching any fabricated/missing/wrong field).
-                        const isBuildingEvent = payload.build.status === "building";
+                        // Derive expected transition strictly from the model operation, NEVER from observed payload.
+                        const isBuildingEvent = expectedBuildTransition === "building";
+                        if (isBuildingEvent) {
+                          sawBuildingInOperation = true;
+                          expectedBuildTransition = "terminal";
+                        }
                         const expectedProgress = isBuildingEvent
                           ? {
                               step: "tex" as const,
@@ -2256,6 +2265,8 @@ describe("ManuscriptService build pipeline", () => {
             // (first 6 rounds guarantee coverage of all 6 modes; remaining 12 follow the PRNG).
             for (let round = 0; round < 18; round++) {
               const mode = round < 6 ? round : Math.floor(nextRand() * 6);
+              expectedBuildTransition = "building";
+              sawBuildingInOperation = false;
               if (mode === 0) {
                 // Compile -> emit progress on actor fiber -> succeed.
                 runnerStartedWaiter = yield* Deferred.make<void>();
@@ -2338,11 +2349,16 @@ describe("ManuscriptService build pipeline", () => {
                 expect(failed.status).toBe("failed");
               }
 
+              if (!sawBuildingInOperation) {
+                violations.push(`round ${round}: missing build_updated(building) start transition`);
+              }
               yield* waitFenceAndCheck();
             }
 
             // 2. Bounded subscriber queue check inside the model (maxBufferSize: 8) driven
             // through real actor progress + terminal build_updated publication.
+            expectedBuildTransition = "building";
+            sawBuildingInOperation = false;
             const boundedReceived = yield* Effect.scoped(
               Effect.gen(function* () {
                 const rawStream = yield* events.openSubscription(project.projectId);
@@ -2366,6 +2382,9 @@ describe("ManuscriptService build pipeline", () => {
                 return [...(yield* rawStream.pipe(Stream.take(8), Stream.runCollect))];
               }),
             );
+            if (!sawBuildingInOperation) {
+              violations.push("bounded-queue check: missing build_updated(building) transition");
+            }
             expect(boundedReceived).toHaveLength(8);
             expect(
               boundedReceived.some(
@@ -2460,6 +2479,7 @@ describe("ManuscriptService build pipeline", () => {
                   recordedInputs: collected.recordedInputs,
                   unresolvableDependencies: collected.unresolvable,
                   dependencyCwd: collected.cwd,
+                  dependenciesCacheable: collected.cacheable,
                 }),
             seconds: 0.01,
           };
@@ -2556,6 +2576,7 @@ describe("ManuscriptService build pipeline", () => {
                   recordedInputs: collected.recordedInputs,
                   unresolvableDependencies: collected.unresolvable,
                   dependencyCwd: collected.cwd,
+                  dependenciesCacheable: collected.cacheable,
                 }),
             seconds: 0.01,
           };
@@ -2601,8 +2622,39 @@ describe("ManuscriptService build pipeline", () => {
         const rows = yield* sql<{ readonly deps_json: string | null }>`
           SELECT deps_json FROM manuscript_builds WHERE project_id = ${project.projectId}
         `;
-        const parsed = JSON.parse(rows[0]!.deps_json!) as { version: number };
-        expect(parsed.version).toBe(2);
+        const parsed = JSON.parse(rows[0]!.deps_json!) as {
+          version: number;
+          cwd: string;
+          entries: Array<Record<string, unknown>>;
+        };
+        expect(parsed.version).toBe(3);
+        expect(parsed.entries.every((e) => !("sha256" in e) && typeof e.ctimeNs === "string")).toBe(
+          true,
+        );
+
+        // Strict schema validation also rejects a v1 object carrying v2/v3-shaped entries or extra fields.
+        const v1ObjManifest = JSON.stringify({ ...parsed, version: 1 });
+        yield* sql`
+          UPDATE manuscript_builds
+          SET deps_json = ${v1ObjManifest}
+          WHERE project_id = ${project.projectId}
+        `;
+        const rebuiltFromV1Obj = yield* manuscripts.compile({ projectId: project.projectId });
+        expect(rebuiltFromV1Obj.key).not.toBe(rebuilt.key);
+        expect(runnerCalls).toBe(3);
+
+        const extraFieldManifest = JSON.stringify({
+          ...parsed,
+          entries: parsed.entries.map((entry) => ({ ...entry, sha256: "extra" })),
+        });
+        yield* sql`
+          UPDATE manuscript_builds
+          SET deps_json = ${extraFieldManifest}
+          WHERE project_id = ${project.projectId}
+        `;
+        const rebuiltFromExtra = yield* manuscripts.compile({ projectId: project.projectId });
+        expect(rebuiltFromExtra.key).not.toBe(rebuiltFromV1Obj.key);
+        expect(runnerCalls).toBe(4);
       }).pipe(Effect.provide(testLayer), Effect.ensuring(Effect.sync(() => workspace.cleanup())));
     },
   );
@@ -2750,6 +2802,352 @@ describe("ManuscriptService build pipeline", () => {
           }),
         ),
       );
+    },
+  );
+
+  it.live("invalidates cache when an edited absolute external input changes", () => {
+    const workspace = createTestWorkspace("papilot-ext-abs-edit-");
+    const paperDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "paper"), {
+      "main.tex": "\\documentclass{article}\n\\begin{document}\nHi.\n\\end{document}\n",
+    });
+    const sharedTex = NodePath.join(workspace.stateDir, "shared.tex");
+    NodeFS.writeFileSync(sharedTex, "Shared content v1.\n");
+    const project = workspace.addProject("proj-ext-edit", paperDir, "External Edit Paper");
+
+    let runnerCalls = 0;
+    const testLayer = makePapilotTestLayer(workspace, {
+      compileRunner: async (opts) => {
+        runnerCalls += 1;
+        await NodeFS.promises.mkdir(opts.outDir, { recursive: true });
+        const pdfPath = NodePath.join(opts.outDir, "main.pdf");
+        const logPath = NodePath.join(opts.outDir, "main.log");
+        const flsPath = NodePath.join(opts.outDir, "main.fls");
+        await NodeFS.promises.writeFile(pdfPath, "%PDF-1.4\n%%EOF\n");
+        await NodeFS.promises.writeFile(logPath, "(./main.tex)\n");
+        await NodeFS.promises.writeFile(
+          flsPath,
+          [`PWD ${opts.cwd}`, "INPUT ./main.tex", `INPUT ${sharedTex}`, ""].join("\n"),
+        );
+        const collected = await collectBuildDependencies({
+          flsPath,
+          fdbPath: NodePath.join(opts.outDir, "main.fdb_latexmk"),
+          cwd: opts.cwd,
+          workspaceRoot: opts.workspaceRoot ?? opts.cwd,
+          outDir: opts.outDir,
+        });
+        return {
+          pdfPath,
+          synctexPath: null,
+          logPath,
+          outDir: opts.outDir,
+          jobName: "main",
+          warnings: [],
+          errors: [],
+          transcript: "",
+          dependencies: collected.dependencies,
+          recordedInputs: collected.recordedInputs,
+          unresolvableDependencies: collected.unresolvable,
+          dependencyCwd: collected.cwd,
+          dependenciesCacheable: collected.cacheable,
+          seconds: 0.01,
+        };
+      },
+      progressCoalesceMs: 0,
+    });
+
+    return Effect.gen(function* () {
+      const manuscripts = yield* ManuscriptService;
+
+      const first = yield* manuscripts.compile({ projectId: project.projectId });
+      expect(first.status).toBe("ready");
+      expect(first.current).toBe(true);
+      expect(runnerCalls).toBe(1);
+
+      const hit = yield* manuscripts.compile({ projectId: project.projectId });
+      expect(hit.key).toBe(first.key);
+      expect(runnerCalls).toBe(1);
+
+      // Editing the absolute external input MUST invalidate the cache and trigger a rebuild.
+      NodeFS.writeFileSync(sharedTex, "Shared content v2 (edited).\n");
+      const rebuilt = yield* manuscripts.compile({ projectId: project.projectId });
+      expect(rebuilt.status).toBe("ready");
+      expect(rebuilt.current).toBe(true);
+      expect(rebuilt.key).not.toBe(first.key);
+      expect(runnerCalls).toBe(2);
+    }).pipe(Effect.provide(testLayer), Effect.ensuring(Effect.sync(() => workspace.cleanup())));
+  });
+
+  it.live(
+    "hits cache cleanly when workspaceRoot is accessed through a symlinked parent directory",
+    () => {
+      const workspace = createTestWorkspace("papilot-sym-root-");
+      const realPaperDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "real-paper"), {
+        "main.tex": "\\documentclass{article}\n\\begin{document}\nSymlink root.\n\\end{document}\n",
+        "sub/ch1.tex": "\\section{One}\n",
+      });
+      const symlinkPaperDir = NodePath.join(workspace.stateDir, "link-paper");
+      NodeFS.symlinkSync(realPaperDir, symlinkPaperDir);
+      // Host passes the symlink path while TeX records the canonical realpath PWD (like macOS /var -> /private/var).
+      const project = workspace.addProject("proj-sym-root", symlinkPaperDir, "Symlink Root Paper");
+
+      let runnerCalls = 0;
+      const testLayer = makePapilotTestLayer(workspace, {
+        compileRunner: async (opts) => {
+          runnerCalls += 1;
+          await NodeFS.promises.mkdir(opts.outDir, { recursive: true });
+          const pdfPath = NodePath.join(opts.outDir, "main.pdf");
+          const logPath = NodePath.join(opts.outDir, "main.log");
+          const flsPath = NodePath.join(opts.outDir, "main.fls");
+          const canonicalPwd = await NodeFS.promises.realpath(realPaperDir);
+          await NodeFS.promises.writeFile(pdfPath, "%PDF-1.4\n%%EOF\n");
+          await NodeFS.promises.writeFile(logPath, "(./main.tex)\n");
+          await NodeFS.promises.writeFile(
+            flsPath,
+            [`PWD ${canonicalPwd}`, "INPUT ./main.tex", "INPUT ./sub/ch1.tex", ""].join("\n"),
+          );
+          const collected = await collectBuildDependencies({
+            flsPath,
+            fdbPath: NodePath.join(opts.outDir, "main.fdb_latexmk"),
+            cwd: opts.cwd,
+            workspaceRoot: opts.workspaceRoot ?? opts.cwd,
+            outDir: opts.outDir,
+          });
+          return {
+            pdfPath,
+            synctexPath: null,
+            logPath,
+            outDir: opts.outDir,
+            jobName: "main",
+            warnings: [],
+            errors: [],
+            transcript: "",
+            dependencies: collected.dependencies,
+            recordedInputs: collected.recordedInputs,
+            unresolvableDependencies: collected.unresolvable,
+            dependencyCwd: collected.cwd,
+            dependenciesCacheable: collected.cacheable,
+            seconds: 0.01,
+          };
+        },
+        progressCoalesceMs: 0,
+      });
+
+      return Effect.gen(function* () {
+        const manuscripts = yield* ManuscriptService;
+
+        const first = yield* manuscripts.compile({ projectId: project.projectId });
+        expect(first.status).toBe("ready");
+        expect(first.current).toBe(true);
+        expect(runnerCalls).toBe(1);
+
+        const second = yield* manuscripts.compile({ projectId: project.projectId });
+        expect(second.status).toBe("ready");
+        expect(second.current).toBe(true);
+        expect(second.key).toBe(first.key);
+        expect(runnerCalls).toBe(1);
+      }).pipe(Effect.provide(testLayer), Effect.ensuring(Effect.sync(() => workspace.cleanup())));
+    },
+  );
+
+  it.live("never caches a build when recorder files (.fls and .fdb_latexmk) are missing", () => {
+    const workspace = createTestWorkspace("papilot-missing-fls-");
+    const paperDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "paper"), {
+      "main.tex": "\\documentclass{article}\n\\begin{document}\nNo recorder.\n\\end{document}\n",
+    });
+    const project = workspace.addProject("proj-no-fls", paperDir, "No Recorder Paper");
+
+    let runnerCalls = 0;
+    const testLayer = makePapilotTestLayer(workspace, {
+      compileRunner: async (opts) => {
+        runnerCalls += 1;
+        await NodeFS.promises.mkdir(opts.outDir, { recursive: true });
+        const pdfPath = NodePath.join(opts.outDir, "main.pdf");
+        const logPath = NodePath.join(opts.outDir, "main.log");
+        const flsPath = NodePath.join(opts.outDir, "main.fls");
+        const fdbPath = NodePath.join(opts.outDir, "main.fdb_latexmk");
+        await NodeFS.promises.writeFile(pdfPath, "%PDF-1.4\n%%EOF\n");
+        await NodeFS.promises.writeFile(logPath, "(./main.tex)\n");
+        // Both recorder files deleted/absent before collecting dependencies.
+        await NodeFS.promises.rm(flsPath, { force: true });
+        await NodeFS.promises.rm(fdbPath, { force: true });
+        const collected = await collectBuildDependencies({
+          flsPath,
+          fdbPath,
+          cwd: opts.cwd,
+          workspaceRoot: opts.workspaceRoot ?? opts.cwd,
+          outDir: opts.outDir,
+        });
+        return {
+          pdfPath,
+          synctexPath: null,
+          logPath,
+          outDir: opts.outDir,
+          jobName: "main",
+          warnings: [],
+          errors: [],
+          transcript: "",
+          dependencies: collected.dependencies,
+          recordedInputs: collected.recordedInputs,
+          unresolvableDependencies: collected.unresolvable,
+          dependencyCwd: collected.cwd,
+          dependenciesCacheable: collected.cacheable,
+          seconds: 0.01,
+        };
+      },
+      progressCoalesceMs: 0,
+    });
+
+    return Effect.gen(function* () {
+      const manuscripts = yield* ManuscriptService;
+
+      const first = yield* manuscripts.compile({ projectId: project.projectId });
+      expect(first.status).toBe("ready");
+      expect(first.current).toBe(false);
+      expect(runnerCalls).toBe(1);
+
+      const second = yield* manuscripts.compile({ projectId: project.projectId });
+      expect(second.status).toBe("ready");
+      expect(second.current).toBe(false);
+      expect(runnerCalls).toBe(2);
+    }).pipe(Effect.provide(testLayer), Effect.ensuring(Effect.sync(() => workspace.cleanup())));
+  });
+
+  it.live(
+    "checks cache freshness with zero sync FS and zero asset content reads, and detects same-size overwrites with restored mtime via ctimeNs",
+    () => {
+      const workspace = createTestWorkspace("papilot-stat-freshness-");
+      const paperDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "paper"), {
+        "main.tex": "\\documentclass{article}\n\\begin{document}\nStat cache.\n\\end{document}\n",
+        "asset.bin": "AAAA-1111",
+      });
+      const project = workspace.addProject("proj-stat-fresh", paperDir, "Stat Freshness Paper");
+
+      let runnerCalls = 0;
+      const testLayer = makePapilotTestLayer(workspace, {
+        compileRunner: async (opts) => {
+          runnerCalls += 1;
+          await NodeFS.promises.mkdir(opts.outDir, { recursive: true });
+          const pdfPath = NodePath.join(opts.outDir, "main.pdf");
+          const logPath = NodePath.join(opts.outDir, "main.log");
+          const flsPath = NodePath.join(opts.outDir, "main.fls");
+          await NodeFS.promises.writeFile(pdfPath, "%PDF-1.4\n%%EOF\n");
+          await NodeFS.promises.writeFile(logPath, "(./main.tex)\n");
+          await NodeFS.promises.writeFile(
+            flsPath,
+            [`PWD ${opts.cwd}`, "INPUT ./main.tex", "INPUT ./asset.bin", ""].join("\n"),
+          );
+          const collected = await collectBuildDependencies({
+            flsPath,
+            fdbPath: NodePath.join(opts.outDir, "main.fdb_latexmk"),
+            cwd: opts.cwd,
+            workspaceRoot: opts.workspaceRoot ?? opts.cwd,
+            outDir: opts.outDir,
+          });
+          return {
+            pdfPath,
+            synctexPath: null,
+            logPath,
+            outDir: opts.outDir,
+            jobName: "main",
+            warnings: [],
+            errors: [],
+            transcript: "",
+            dependencies: collected.dependencies,
+            recordedInputs: collected.recordedInputs,
+            unresolvableDependencies: collected.unresolvable,
+            dependencyCwd: collected.cwd,
+            dependenciesCacheable: collected.cacheable,
+            seconds: 0.01,
+          };
+        },
+        progressCoalesceMs: 0,
+      });
+
+      return Effect.gen(function* () {
+        const manuscripts = yield* ManuscriptService;
+        // Pin asset.bin mtime to an exact whole second so restoring mtime after a same-size
+        // overwrite leaves (dev, ino, size, mtimeNs) bit-for-bit identical and only ctimeNs changes.
+        const assetPath = NodePath.join(paperDir, "asset.bin");
+        const fixedTimeSec = 1_700_000_000;
+        NodeFS.utimesSync(assetPath, fixedTimeSec, fixedTimeSec);
+
+        const first = yield* manuscripts.compile({ projectId: project.projectId });
+        expect(first.status).toBe("ready");
+        expect(first.current).toBe(true);
+        expect(runnerCalls).toBe(1);
+
+        // Cache hit MUST perform zero sync FS calls and zero content readFile calls on asset.bin.
+        const cjsFs = NodeModule.createRequire(import.meta.url)("node:fs") as typeof NodeFS;
+        const syncCalls: string[] = [];
+        const assetReads: string[] = [];
+        const origReadFile = cjsFs.promises.readFile.bind(cjsFs.promises);
+        const spies = [
+          vi.spyOn(cjsFs, "statSync").mockImplementation(() => {
+            syncCalls.push("statSync");
+            throw new Error("statSync forbidden during freshness check");
+          }),
+          vi.spyOn(cjsFs, "lstatSync").mockImplementation(() => {
+            syncCalls.push("lstatSync");
+            throw new Error("lstatSync forbidden during freshness check");
+          }),
+          vi.spyOn(cjsFs, "realpathSync").mockImplementation(() => {
+            syncCalls.push("realpathSync");
+            throw new Error("realpathSync forbidden during freshness check");
+          }),
+          vi.spyOn(cjsFs, "readdirSync").mockImplementation(() => {
+            syncCalls.push("readdirSync");
+            throw new Error("readdirSync forbidden during freshness check");
+          }),
+          vi.spyOn(cjsFs, "readFileSync").mockImplementation(() => {
+            syncCalls.push("readFileSync");
+            throw new Error("readFileSync forbidden during freshness check");
+          }),
+          vi.spyOn(cjsFs, "existsSync").mockImplementation(() => {
+            syncCalls.push("existsSync");
+            throw new Error("existsSync forbidden during freshness check");
+          }),
+          vi.spyOn(cjsFs.promises, "readFile").mockImplementation((async (
+            p: NodeFS.PathLike,
+            ...rest: unknown[]
+          ) => {
+            if (String(p).endsWith("asset.bin")) {
+              assetReads.push(String(p));
+            }
+            return (origReadFile as (...args: unknown[]) => Promise<unknown>)(p, ...rest);
+          }) as typeof cjsFs.promises.readFile),
+        ];
+        NodeModule.syncBuiltinESMExports();
+
+        const cachedResult = yield* manuscripts
+          .compile({ projectId: project.projectId })
+          .pipe(Effect.result);
+        for (const spy of spies) spy.mockRestore();
+        NodeModule.syncBuiltinESMExports();
+
+        expect(syncCalls).toEqual([]);
+        expect(assetReads).toEqual([]);
+        expect(Result.isSuccess(cachedResult)).toBe(true);
+        if (Result.isSuccess(cachedResult)) {
+          expect(cachedResult.success.key).toBe(first.key);
+        }
+        expect(runnerCalls).toBe(1);
+
+        // Overwrite asset.bin with SAME byte length and restore exact mtimeNs: ONLY ctimeNs changes.
+        const beforeBig = NodeFS.statSync(assetPath, { bigint: true });
+        NodeFS.writeFileSync(assetPath, "BBBB-2222");
+        NodeFS.utimesSync(assetPath, fixedTimeSec, fixedTimeSec);
+        const afterBig = NodeFS.statSync(assetPath, { bigint: true });
+        expect(afterBig.mtimeNs).toBe(beforeBig.mtimeNs);
+        expect(afterBig.size).toBe(beforeBig.size);
+        expect(afterBig.ino).toBe(beforeBig.ino);
+        expect(afterBig.ctimeNs).not.toBe(beforeBig.ctimeNs);
+
+        const rebuilt = yield* manuscripts.compile({ projectId: project.projectId });
+        expect(rebuilt.status).toBe("ready");
+        expect(rebuilt.current).toBe(true);
+        expect(rebuilt.key).not.toBe(first.key);
+        expect(runnerCalls).toBe(2);
+      }).pipe(Effect.provide(testLayer), Effect.ensuring(Effect.sync(() => workspace.cleanup())));
     },
   );
 });

@@ -197,11 +197,15 @@ export function safeJobName(mainFile: string): string {
   return sanitized;
 }
 
+export function isDriveRelativeWindowsPath(raw: string): boolean {
+  return /^[A-Za-z]:(?![\\/])/u.test(raw);
+}
+
 function isAbsoluteAnyPlatform(raw: string): boolean {
   return (
     raw.startsWith("/") ||
     raw.startsWith("\\") ||
-    /^[A-Za-z]:/u.test(raw) ||
+    /^[A-Za-z]:[\\/]/u.test(raw) ||
     NodePath.isAbsolute(raw)
   );
 }
@@ -216,7 +220,12 @@ export function validateCompileMainFile(
   readonly jobName: string;
   readonly realPath: string;
 } {
-  if (!mainFile || mainFile.includes("\0") || isAbsoluteAnyPlatform(mainFile)) {
+  if (
+    !mainFile ||
+    mainFile.includes("\0") ||
+    isAbsoluteAnyPlatform(mainFile) ||
+    isDriveRelativeWindowsPath(mainFile)
+  ) {
     throw new BuildError(`Invalid root document path '${mainFile}'.`);
   }
   let clean: string;
@@ -256,7 +265,12 @@ export function validateLatexmkrcPath(
   workspaceRoot: string,
   latexmkrc: string,
 ): { readonly arg: string; readonly realPath: string; readonly workspaceRelative: string } {
-  if (!latexmkrc || latexmkrc.includes("\0") || isAbsoluteAnyPlatform(latexmkrc)) {
+  if (
+    !latexmkrc ||
+    latexmkrc.includes("\0") ||
+    isAbsoluteAnyPlatform(latexmkrc) ||
+    isDriveRelativeWindowsPath(latexmkrc)
+  ) {
     throw new BuildError("Absolute or invalid latexmkrc paths are not allowed.");
   }
   const normalized = latexmkrc.replaceAll("\\", "/");
@@ -379,6 +393,7 @@ export interface CompileResult {
   recordedInputs?: RecordedInputDependency[];
   unresolvableDependencies?: string[];
   dependencyCwd?: string;
+  dependenciesCacheable?: boolean;
   seconds: number;
 }
 
@@ -595,27 +610,33 @@ export function startProcessTreeTermination(
     };
   }
 
-  // POSIX: signal `-pgid` strictly while the spawned child leader has not been reaped.
-  // Once the leader exits and is reaped, stop signalling the group completely to prevent
-  // ever signalling a reused PID/PGID without blocking the event loop on external probes.
-  let reaped = Boolean(deps?.isAlreadyReaped?.());
+  // POSIX: outside an active cancellation (leader already reaped), send zero signals.
+  // During an active cancellation, SIGTERM `-pgid`, wait a bounded grace window (<= 2.5s),
+  // and send SIGKILL `-pgid` at most ONCE if any group member is still alive.
+  const MAX_POSIX_CANCEL_WINDOW_MS = 2_500;
+  const boundedGraceMs = Math.min(MAX_POSIX_CANCEL_WINDOW_MS, Math.max(0, graceMs));
+  const killFn = deps?.kill ?? ((targetPid, sig) => process.kill(targetPid, sig));
+
   let done = false;
+  let sigkillSent = false;
   let resolveSettled: ((result: ProcessTerminationResult) => void) | null = null;
   const settled = new Promise<ProcessTerminationResult>((resolve) => {
     resolveSettled = resolve;
   });
   let killTimer: ReturnType<typeof setTimeout> | undefined;
+  let pollTimer: ReturnType<typeof setInterval> | undefined;
   let postKillTimer: ReturnType<typeof setTimeout> | undefined;
 
   const finish = (result: ProcessTerminationResult) => {
     if (done) return;
     done = true;
     if (killTimer !== undefined) clearTimeout(killTimer);
+    if (pollTimer !== undefined) clearInterval(pollTimer);
     if (postKillTimer !== undefined) clearTimeout(postKillTimer);
     resolveSettled?.(result);
   };
 
-  if (reaped) {
+  if (deps?.isAlreadyReaped?.()) {
     finish({ status: "terminated" });
     return {
       markReaped: () => {},
@@ -623,9 +644,16 @@ export function startProcessTreeTermination(
     };
   }
 
+  const isGroupAlive = (): boolean => {
+    try {
+      killFn(-pid, 0);
+      return true;
+    } catch (error) {
+      return (error as NodeJS.ErrnoException)?.code === "EPERM";
+    }
+  };
+
   const signalGroup = (signal: NodeJS.Signals) => {
-    if (reaped || done) return;
-    const killFn = deps?.kill ?? ((targetPid, sig) => process.kill(targetPid, sig));
     try {
       killFn(-pid, signal);
     } catch {
@@ -639,37 +667,55 @@ export function startProcessTreeTermination(
 
   signalGroup("SIGTERM");
 
-  killTimer = setTimeout(
-    () => {
-      if (reaped || done) return;
-      signalGroup("SIGKILL");
-      if (!isProcessAlive(pid, deps)) {
+  const startGroupGonePoll = () => {
+    if (done || pollTimer !== undefined) return;
+    const intervalMs = Math.min(50, Math.max(10, Math.floor(boundedGraceMs / 4)));
+    pollTimer = setInterval(() => {
+      if (!isGroupAlive()) {
         finish({ status: "terminated" });
-        return;
       }
-      postKillTimer = setTimeout(
-        () => {
-          if (reaped || !isProcessAlive(pid, deps)) {
-            finish({ status: "terminated" });
-          } else {
-            finish({
-              status: "failed",
-              message: `Process ${pid} may still be running after SIGKILL.`,
-            });
-          }
-        },
-        Math.min(250, Math.max(25, Math.floor(graceMs / 2))),
-      );
-      postKillTimer.unref();
-    },
-    Math.max(0, graceMs),
-  );
+    }, intervalMs);
+    pollTimer.unref();
+  };
+
+  killTimer = setTimeout(() => {
+    if (done || sigkillSent) return;
+    if (!isGroupAlive()) {
+      finish({ status: "terminated" });
+      return;
+    }
+    sigkillSent = true;
+    signalGroup("SIGKILL");
+    if (!isGroupAlive()) {
+      finish({ status: "terminated" });
+      return;
+    }
+    startGroupGonePoll();
+    postKillTimer = setTimeout(
+      () => {
+        if (!isGroupAlive()) {
+          finish({ status: "terminated" });
+        } else {
+          finish({
+            status: "failed",
+            message: `Process ${pid} may still be running after SIGKILL.`,
+          });
+        }
+      },
+      Math.min(250, Math.max(25, Math.floor(boundedGraceMs / 2))),
+    );
+    postKillTimer.unref();
+  }, boundedGraceMs);
   killTimer.unref();
 
   return {
     markReaped: () => {
-      reaped = true;
-      finish({ status: "terminated" });
+      if (done) return;
+      if (!isGroupAlive()) {
+        finish({ status: "terminated" });
+        return;
+      }
+      startGroupGonePoll();
     },
     settled,
   };
@@ -780,6 +826,63 @@ export function joinRawPath(baseDir: string, rawPath: string): string {
 }
 
 const DEPENDENCY_BATCH_SIZE = 32;
+const texDistributionRootsCache = new Map<string, Promise<ReadonlyArray<string>>>();
+
+function queryKpsewhichVar(name: string, env: NodeJS.ProcessEnv): Promise<string> {
+  return new Promise((resolve) => {
+    NodeChildProcess.execFile(
+      "kpsewhich",
+      [`-var-value=${name}`],
+      { env, timeout: 5_000, windowsHide: true },
+      (error, stdout) => {
+        resolve(error ? "" : stdout.trim());
+      },
+    );
+  });
+}
+
+/**
+ * Resolves immutable TeX distribution roots (`TEXMFDIST` and `TEXMFSYSDIST`) once per
+ * TeX environment via `kpsewhich` and caches their canonical realpaths. Editable trees
+ * (`TEXMFHOME`, `TEXMFLOCAL`, shared absolute paths) are intentionally NOT exempt.
+ */
+export function getTexDistributionRoots(
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<ReadonlyArray<string>> {
+  const cacheKey = `${env.PATH ?? ""}\0${env.TEXMFDIST ?? ""}\0${env.TEXMFSYSDIST ?? ""}`;
+  const cached = texDistributionRootsCache.get(cacheKey);
+  if (cached) return cached;
+  const promise = (async () => {
+    const [dist, sysDist] = await Promise.all([
+      queryKpsewhichVar("TEXMFDIST", env),
+      queryKpsewhichVar("TEXMFSYSDIST", env),
+    ]);
+    const rawDirs = new Set<string>();
+    for (const raw of [dist, sysDist]) {
+      for (const part of raw.split(NodePath.delimiter)) {
+        const cleaned = part.trim().replace(/^!+/, "");
+        if (cleaned) rawDirs.add(cleaned);
+      }
+    }
+    const realDirs = await Promise.all(
+      [...rawDirs].map((dir) => NodeFS.promises.realpath(dir).catch(() => null)),
+    );
+    return [...new Set(realDirs.filter((dir): dir is string => dir !== null))];
+  })();
+  texDistributionRootsCache.set(cacheKey, promise);
+  return promise;
+}
+
+async function readRecorderFile(
+  filePath: string,
+): Promise<{ readonly text: string | null; readonly readError: boolean }> {
+  try {
+    return { text: await NodeFS.promises.readFile(filePath, "utf8"), readError: false };
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    return { text: null, readError: code !== "ENOENT" };
+  }
+}
 
 export async function collectBuildDependencies(options: {
   readonly flsPath: string;
@@ -787,17 +890,19 @@ export async function collectBuildDependencies(options: {
   readonly cwd: string;
   readonly workspaceRoot: string;
   readonly outDir: string;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly exemptRoots?: ReadonlyArray<string>;
 }): Promise<CollectedDependencies> {
-  const [flsText, fdbText] = await Promise.all([
-    NodeFS.promises.readFile(options.flsPath, "utf8").catch(() => null),
-    NodeFS.promises.readFile(options.fdbPath, "utf8").catch(() => null),
+  const [flsRead, fdbRead] = await Promise.all([
+    readRecorderFile(options.flsPath),
+    readRecorderFile(options.fdbPath),
   ]);
 
   let recorderPwd = options.cwd;
   const rawPaths = new Set<string>();
 
-  if (flsText !== null) {
-    for (const line of flsText.split(/\r?\n/)) {
+  if (flsRead.text !== null) {
+    for (const line of flsRead.text.split(/\r?\n/)) {
       if (line.startsWith("PWD ")) {
         const pwdValue = line.slice("PWD ".length).trim();
         if (pwdValue) {
@@ -812,9 +917,9 @@ export async function collectBuildDependencies(options: {
     }
   }
 
-  if (fdbText !== null) {
+  if (fdbRead.text !== null) {
     let inSourceBlock = false;
-    for (const line of fdbText.split(/\r?\n/)) {
+    for (const line of fdbRead.text.split(/\r?\n/)) {
       if (/^\s*\["/.test(line)) {
         inSourceBlock = true;
         continue;
@@ -832,19 +937,30 @@ export async function collectBuildDependencies(options: {
     }
   }
 
-  const uniqueRawPaths = [...rawPaths];
-  const [realRoot, realOutDir] = await Promise.all([
+  const [realRoot, realOutDir, realRecorderPwd, realExemptRoots] = await Promise.all([
     NodeFS.promises.realpath(options.workspaceRoot).catch(() => null),
     NodeFS.promises.realpath(options.outDir).catch(() => null),
+    NodeFS.promises.realpath(recorderPwd).catch(() => recorderPwd),
+    options.exemptRoots !== undefined
+      ? Promise.all(
+          options.exemptRoots.map((root) => NodeFS.promises.realpath(root).catch(() => null)),
+        ).then((dirs) => dirs.filter((dir): dir is string => dir !== null))
+      : getTexDistributionRoots(options.env),
   ]);
 
+  const uniqueRawPaths = [...rawPaths];
+  const missingOrUnreadableRecorder =
+    flsRead.readError ||
+    fdbRead.readError ||
+    (flsRead.text === null && fdbRead.text === null) ||
+    uniqueRawPaths.length === 0;
+
   if (realRoot === null) {
-    const unresolvable = uniqueRawPaths.sort();
     return {
-      cwd: recorderPwd,
+      cwd: realRecorderPwd,
       dependencies: [],
       recordedInputs: [],
-      unresolvable,
+      unresolvable: uniqueRawPaths.sort(),
       cacheable: false,
     };
   }
@@ -854,29 +970,31 @@ export async function collectBuildDependencies(options: {
   // oxlint-disable-next-line t3code/no-global-process-runtime -- Platform case-folding check.
   const caseInsensitivePlatform = process.platform === "darwin" || process.platform === "win32";
 
-  const isExternalSystemPath = (rawPath: string): boolean => {
+  const isUnderExemptDistRoot = (realPath: string): boolean =>
+    realExemptRoots.some(
+      (root) => realPath === root || isStrictlyUnderDir(root, realPath, caseInsensitivePlatform),
+    );
+
+  const isDirectAbsoluteExternalPath = (rawPath: string): boolean => {
     if (!isAbsoluteAnyPlatform(rawPath) || hasDotDotSegment(rawPath)) {
       return false;
     }
     const normalized = NodePath.resolve(rawPath);
     const sameRoot = (a: string, b: string) =>
       caseInsensitivePlatform ? a.toLowerCase() === b.toLowerCase() : a === b;
-    if (
-      sameRoot(normalized, resolvedWorkspaceRoot) ||
-      sameRoot(normalized, realRoot) ||
-      isStrictlyUnderDir(resolvedWorkspaceRoot, normalized, caseInsensitivePlatform) ||
-      isStrictlyUnderDir(realRoot, normalized, caseInsensitivePlatform)
-    ) {
-      return false;
-    }
-    return true;
+    return (
+      !sameRoot(normalized, resolvedWorkspaceRoot) &&
+      !sameRoot(normalized, realRoot) &&
+      !isStrictlyUnderDir(resolvedWorkspaceRoot, normalized, caseInsensitivePlatform) &&
+      !isStrictlyUnderDir(realRoot, normalized, caseInsensitivePlatform)
+    );
   };
 
   const isMissingOutDirArtifact = (rawPath: string): boolean => {
     if (hasDotDotSegment(rawPath)) return false;
     const candidate = isAbsoluteAnyPlatform(rawPath)
       ? NodePath.resolve(rawPath)
-      : NodePath.resolve(recorderPwd, rawPath);
+      : NodePath.resolve(realRecorderPwd, rawPath);
     return (
       isStrictlyUnderDir(resolvedOutDir, candidate, caseInsensitivePlatform) ||
       (realOutDir !== null && isStrictlyUnderDir(realOutDir, candidate, caseInsensitivePlatform))
@@ -890,7 +1008,10 @@ export async function collectBuildDependencies(options: {
     const batch = uniqueRawPaths.slice(i, i + DEPENDENCY_BATCH_SIZE);
     const results = await Promise.all(
       batch.map(async (rawPath) => {
-        const joined = joinRawPath(recorderPwd, rawPath);
+        if (isDriveRelativeWindowsPath(rawPath)) {
+          return { kind: "unresolvable" as const, rawPath };
+        }
+        const joined = joinRawPath(realRecorderPwd, rawPath);
         let realPath: string;
         try {
           realPath = await NodeFS.promises.realpath(joined);
@@ -904,16 +1025,19 @@ export async function collectBuildDependencies(options: {
         if (realOutDir !== null && isStrictlyUnderDir(realOutDir, realPath)) {
           return { kind: "skip" as const };
         }
+        if (isUnderExemptDistRoot(realPath)) {
+          return { kind: "skip" as const };
+        }
 
-        if (!isStrictlyUnderDir(realRoot, realPath)) {
+        const inWorkspace = isStrictlyUnderDir(realRoot, realPath);
+        if (!inWorkspace) {
           if (realPath === realRoot) {
             return { kind: "skip" as const };
           }
-          if (isExternalSystemPath(rawPath)) {
-            return { kind: "skip" as const };
+          // In-workspace symlinks or relative paths resolving outside workspaceRoot fail closed.
+          if (!isDirectAbsoluteExternalPath(rawPath)) {
+            return { kind: "unresolvable" as const, rawPath };
           }
-          // Any relative or in-workspace path resolving outside workspaceRoot fails closed.
-          return { kind: "unresolvable" as const, rawPath };
         }
 
         let stat: NodeFS.Stats;
@@ -926,7 +1050,9 @@ export async function collectBuildDependencies(options: {
           return { kind: "skip" as const };
         }
 
-        const relative = NodePath.relative(realRoot, realPath).split(NodePath.sep).join("/");
+        const relative = inWorkspace
+          ? NodePath.relative(realRoot, realPath).split(NodePath.sep).join("/")
+          : realPath;
         return {
           kind: "input" as const,
           entry: { rawPath, realPath, relative } satisfies RecordedInputDependency,
@@ -952,11 +1078,11 @@ export async function collectBuildDependencies(options: {
   const dependencies = [...new Set(recordedInputs.map((entry) => entry.relative))].sort();
 
   return {
-    cwd: recorderPwd,
+    cwd: realRecorderPwd,
     dependencies,
     recordedInputs,
     unresolvable,
-    cacheable: unresolvable.length === 0,
+    cacheable: !missingOrUnreadableRecorder && unresolvable.length === 0,
   };
 }
 
@@ -1035,8 +1161,21 @@ export async function compileLatex(options: CompileOptions): Promise<CompileResu
 
   const transcriptBuffer = createBoundedTailBuffer(maxTranscriptBytes);
   let timedOut = false;
+  let terminationFailure: string | null = null;
 
   const exitCode = await new Promise<number | null>((resolve, reject) => {
+    let settledPromise = false;
+    const resolveOnce = (code: number | null) => {
+      if (settledPromise) return;
+      settledPromise = true;
+      resolve(code);
+    };
+    const rejectOnce = (error: unknown) => {
+      if (settledPromise) return;
+      settledPromise = true;
+      reject(error);
+    };
+
     const child = NodeChildProcess.spawn(command, args, {
       cwd,
       env,
@@ -1048,10 +1187,26 @@ export async function compileLatex(options: CompileOptions): Promise<CompileResu
 
     let leaderReaped = false;
     let termination: ProcessTerminationHandle | null = null;
+
+    const cleanupMainTimer = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    };
+
     const onAbort = () => {
       if (leaderReaped || termination !== null || !child.pid) return;
       termination = startProcessTreeTermination(child.pid, killGraceMs, {
         isAlreadyReaped: () => leaderReaped,
+      });
+      // Race termination failure against `close` so a hung Windows kill never strands callers.
+      void termination.settled.then((result) => {
+        if (result.status === "failed") {
+          terminationFailure = result.message;
+          cleanupMainTimer();
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+          resolveOnce(null);
+        }
       });
     };
 
@@ -1073,11 +1228,6 @@ export async function compileLatex(options: CompileOptions): Promise<CompileResu
     child.stdout?.on("data", onData);
     child.stderr?.on("data", onData);
 
-    const cleanupMainTimer = () => {
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", onAbort);
-    };
-
     child.once("exit", () => {
       leaderReaped = true;
       termination?.markReaped();
@@ -1088,7 +1238,7 @@ export async function compileLatex(options: CompileOptions): Promise<CompileResu
       cleanupMainTimer();
       termination?.markReaped();
       if (error.code === "ENOENT") {
-        reject(
+        rejectOnce(
           new BuildError(
             compiler === "phitex"
               ? "PhiTeX was not found. Install it from phitex.org, or choose latexmk in Settings."
@@ -1096,7 +1246,7 @@ export async function compileLatex(options: CompileOptions): Promise<CompileResu
           ),
         );
       } else {
-        reject(new BuildError(error.message));
+        rejectOnce(new BuildError(error.message));
       }
     });
 
@@ -1105,13 +1255,21 @@ export async function compileLatex(options: CompileOptions): Promise<CompileResu
       cleanupMainTimer();
       if (termination !== null) {
         termination.markReaped();
-        void termination.settled.then(() => resolve(code));
+        void termination.settled.then((result) => {
+          if (result.status === "failed") {
+            terminationFailure = result.message;
+          }
+          resolveOnce(code);
+        });
         return;
       }
-      resolve(code);
+      resolveOnce(code);
     });
   });
 
+  if (terminationFailure !== null) {
+    throw new BuildError(terminationFailure);
+  }
   if (signal?.aborted) throw new BuildCancelledError();
   if (timedOut) {
     throw new BuildError(`LaTeX compilation timed out after ${Math.round(timeoutMs / 1000)}s.`);
@@ -1167,6 +1325,7 @@ export async function compileLatex(options: CompileOptions): Promise<CompileResu
     cwd,
     workspaceRoot,
     outDir,
+    env,
   });
 
   return {
@@ -1182,6 +1341,7 @@ export async function compileLatex(options: CompileOptions): Promise<CompileResu
     recordedInputs: collectedDeps.recordedInputs,
     unresolvableDependencies: collectedDeps.unresolvable,
     dependencyCwd: collectedDeps.cwd,
+    dependenciesCacheable: collectedDeps.cacheable,
     seconds: Number(((Date.now() - startedAt) / 1000).toFixed(2)),
   };
 }
