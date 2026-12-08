@@ -161,6 +161,18 @@ runs:
         }
         NODE
 
+    - name: Audit mobile third-party licenses
+      shell: bash
+      working-directory: apps/mobile
+      env:
+        PLATFORM: ${{ inputs.platform }}
+      run: |
+        audit_dir="$RUNNER_TEMP/mobile-license-audit-$PLATFORM"
+        rm -rf "$audit_dir"
+        ./node_modules/.bin/expo export --platform "$PLATFORM" --source-maps --output-dir "$audit_dir"
+        node scripts/audit-mobile-export.mts "$audit_dir" --platform "$PLATFORM"
+        rm -rf "$audit_dir"
+
     - name: Build
       shell: bash
       working-directory: apps/mobile

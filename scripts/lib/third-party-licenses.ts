@@ -1,12 +1,21 @@
 // @effect-diagnostics nodeBuiltinImport:off globalFetch:off - Vite's build plugin runs before an Effect runtime exists.
 
+import * as NodeChildProcess from "node:child_process";
+import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
+import * as NodeUtil from "node:util";
 import * as NodeModule from "node:module";
 
 import type { Plugin } from "vite-plus";
+
+const execFileAsync = NodeUtil.promisify(NodeChildProcess.execFile);
+
+const PINNED_LAMEJS_DIST_SHA256: Readonly<Record<string, string>> = {
+  "1.2.7": "1c5f944911ccf2f6e29ab36c2e568363210ab16f50c0d76077060f40ecf91d28",
+};
 
 const THIRD_PARTY_LICENSES_FILE_NAME = "third-party-licenses.json";
 const SPDX_LICENSE_LIST_VERSION = "v3.28.0";
@@ -1792,6 +1801,7 @@ export interface AuditShippedArtifactOptions {
   readonly configFile?: string | URL;
   readonly copyleftAllowlistFile?: string | URL;
   readonly mobileProjectDir?: string;
+  readonly platform?: "ios" | "android";
 }
 
 export function isPinnedLgplSourceUrl(
@@ -1952,7 +1962,10 @@ async function auditWebArtifactDir(
   webDir: string,
   config: ThirdPartyLicensesConfig,
   allowlist: CopyleftAllowlist,
-): Promise<ReadonlyArray<string>> {
+): Promise<{
+  readonly wasmFiles: ReadonlyArray<string>;
+  readonly manifest: ThirdPartyLicenseManifest;
+}> {
   const builtManifestPath = NodePath.join(webDir, THIRD_PARTY_LICENSES_FILE_NAME);
   if (!(await fileExists(builtManifestPath))) {
     throw new Error(`Built web output "${webDir}" is missing ${THIRD_PARTY_LICENSES_FILE_NAME}.`);
@@ -2063,7 +2076,7 @@ async function auditWebArtifactDir(
     }
   }
 
-  return wasmFiles;
+  return { wasmFiles, manifest: builtManifest };
 }
 
 async function auditSingleStagedPackage(
@@ -2072,10 +2085,15 @@ async function auditSingleStagedPackage(
   allowedBundles: ReadonlySet<string>,
   config: ThirdPartyLicensesConfig,
   allowlist: CopyleftAllowlist,
-): Promise<boolean> {
+): Promise<string | null> {
   const pkgJson = await readPackageJson(NodePath.join(realRoot, "package.json"));
   const name = typeof pkgJson.name === "string" ? pkgJson.name.trim() : null;
-  if (!name || name.startsWith("@t3tools/") || name.startsWith("@papilot/")) return false;
+  if (!name) {
+    throw new Error(
+      `Staged package at "${realRoot}" (${sourceLabel}) has no valid package name in package.json.`,
+    );
+  }
+  if (name.startsWith("@t3tools/") || name.startsWith("@papilot/")) return null;
   const version =
     typeof pkgJson.version === "string" && pkgJson.version.trim().length > 0
       ? pkgJson.version.trim()
@@ -2117,7 +2135,7 @@ async function auditSingleStagedPackage(
     }
   }
 
-  // Enforce LGPL readability for @breezystack/lamejs: runtime loads `pkgJson.module` (`dist/lamejs.js`).
+  // Enforce exact verified upstream readable module hash and package LGPL notice for @breezystack/lamejs.
   if (name === "@breezystack/lamejs") {
     const moduleRel = typeof pkgJson.module === "string" ? pkgJson.module.trim() : "";
     const modulePath = moduleRel ? NodePath.join(realRoot, moduleRel) : "";
@@ -2126,16 +2144,37 @@ async function auditSingleStagedPackage(
         `Staged LGPL package "@breezystack/lamejs" is missing readable ESM module "${moduleRel || "(unset)"}".`,
       );
     }
-    const moduleSource = await NodeFSP.readFile(modulePath, "utf8");
-    const lineCount = moduleSource.split("\n").length;
-    if (lineCount < 1000) {
+    const expectedHash = version ? PINNED_LAMEJS_DIST_SHA256[version] : undefined;
+    if (!expectedHash) {
       throw new Error(
-        `Staged LGPL package "@breezystack/lamejs" module "${moduleRel}" must be unminified/readable (found ${lineCount} lines).`,
+        `Staged LGPL package "@breezystack/lamejs@${version ?? "unknown"}" has no pinned readable module SHA-256.`,
+      );
+    }
+    const moduleBytes = await NodeFSP.readFile(modulePath);
+    const actualHash = NodeCrypto.createHash("sha256").update(moduleBytes).digest("hex");
+    if (actualHash !== expectedHash) {
+      throw new Error(
+        `Staged LGPL package "@breezystack/lamejs@${version}" module "${moduleRel}" failed integrity check (expected SHA-256 ${expectedHash}, got ${actualHash}); dist/lamejs.js must match the verified unminified/readable upstream build.`,
+      );
+    }
+    const pkgEntries = await NodeFSP.readdir(realRoot, { withFileTypes: true }).catch(() => []);
+    let hasLgplPackageNotice = false;
+    for (const entry of pkgEntries) {
+      if (!entry.isFile() || !LICENSE_FILE_NAME_PATTERN.test(entry.name)) continue;
+      const text = await NodeFSP.readFile(NodePath.join(realRoot, entry.name), "utf8");
+      if (/\bLGPL\b|GNU LESSER GENERAL PUBLIC LICENSE/i.test(text)) {
+        hasLgplPackageNotice = true;
+        break;
+      }
+    }
+    if (!hasLgplPackageNotice) {
+      throw new Error(
+        `Staged LGPL package "@breezystack/lamejs@${version}" is missing its LGPL LICENSE notice file.`,
       );
     }
   }
 
-  return true;
+  return name;
 }
 
 async function auditStagedNodeModules(
@@ -2143,30 +2182,65 @@ async function auditStagedNodeModules(
   allowedBundles: ReadonlySet<string>,
   config: ThirdPartyLicensesConfig,
   allowlist: CopyleftAllowlist,
-): Promise<number> {
-  if (!(await dirExists(nodeModulesDir))) return 0;
+): Promise<{ readonly auditedCount: number; readonly packageNames: ReadonlySet<string> }> {
+  if (!(await dirExists(nodeModulesDir))) {
+    return { auditedCount: 0, packageNames: new Set() };
+  }
   const visitedContainers = new Set<string>();
   const visitedRoots = new Set<string>();
+  const packageNames = new Set<string>();
   let auditedCount = 0;
+
+  const auditStrayFile = async (filePath: string): Promise<void> => {
+    const rel = NodePath.relative(nodeModulesDir, filePath).replaceAll("\\", "/");
+    if (filePath.endsWith(".wasm")) {
+      throw new Error(
+        `Unmanifested WASM asset "${rel}" found under staged node_modules without a package.json.`,
+      );
+    }
+    if (LICENSE_FILE_NAME_PATTERN.test(rel)) {
+      const text = await NodeFSP.readFile(filePath, "utf8");
+      if (isCopyleftNoticeText(text)) {
+        throw new Error(
+          `Disallowed copyleft license notice "${rel}" found under staged node_modules without a package.json.`,
+        );
+      }
+    }
+  };
+
+  const scanDotDir = async (dir: string): Promise<void> => {
+    const entries = await NodeFSP.readdir(dir, { withFileTypes: true }).catch(() => []);
+    for (const entry of entries) {
+      const full = NodePath.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        await scanDotDir(full);
+      } else if (entry.isFile()) {
+        await auditStrayFile(full);
+      }
+    }
+  };
 
   const visitPackage = async (pkgDir: string): Promise<void> => {
     let realRoot: string;
     try {
       realRoot = await NodeFSP.realpath(pkgDir);
     } catch {
-      return;
+      throw new Error(`Broken symlink or unreadable staged package directory "${pkgDir}".`);
     }
     if (visitedRoots.has(realRoot)) return;
     visitedRoots.add(realRoot);
 
-    const counted = await auditSingleStagedPackage(
+    const auditedName = await auditSingleStagedPackage(
       realRoot,
       nodeModulesDir,
       allowedBundles,
       config,
       allowlist,
     );
-    if (counted) auditedCount += 1;
+    if (auditedName) {
+      auditedCount += 1;
+      packageNames.add(auditedName);
+    }
 
     // Walk inside the package to catch both nested `node_modules` trees and WASM + sibling notices.
     const scanPackageTree = async (dir: string): Promise<void> => {
@@ -2214,37 +2288,76 @@ async function auditStagedNodeModules(
 
     const entries = await NodeFSP.readdir(realContainer, { withFileTypes: true }).catch(() => []);
     for (const entry of entries) {
-      if (entry.name === ".bin" || entry.name === ".cache") continue;
+      if (
+        entry.name === ".bin" ||
+        entry.name === ".cache" ||
+        entry.name === ".modules.yaml" ||
+        entry.name === ".pnpm-workspace-state-v1.json" ||
+        entry.name === ".vite" ||
+        entry.name === ".vite-temp"
+      ) {
+        continue;
+      }
       const full = NodePath.join(realContainer, entry.name);
       if (entry.name === ".pnpm") {
         const pnpmEntries = await NodeFSP.readdir(full, { withFileTypes: true }).catch(() => []);
         for (const pEntry of pnpmEntries) {
+          const pFull = NodePath.join(full, pEntry.name);
+          if (pEntry.isFile()) {
+            await auditStrayFile(pFull);
+            continue;
+          }
           if (!pEntry.isDirectory()) continue;
-          const nestedNm = NodePath.join(full, pEntry.name, "node_modules");
+          const nestedNm = NodePath.join(pFull, "node_modules");
           if (await dirExists(nestedNm)) {
             await scanContainer(nestedNm);
           }
         }
         continue;
       }
+      if (entry.name.startsWith(".")) {
+        if (await dirExists(full)) {
+          await scanDotDir(full);
+        } else if (entry.isFile()) {
+          await auditStrayFile(full);
+        }
+        continue;
+      }
       if (entry.name.startsWith("@")) {
         const scoped = await NodeFSP.readdir(full, { withFileTypes: true }).catch(() => []);
         for (const sEntry of scoped) {
+          if (sEntry.name === ".bin" || sEntry.name === ".cache") continue;
           const pkgDir = NodePath.join(full, sEntry.name);
-          if (await fileExists(NodePath.join(pkgDir, "package.json"))) {
-            await visitPackage(pkgDir);
+          if (await dirExists(pkgDir)) {
+            if (await fileExists(NodePath.join(pkgDir, "package.json"))) {
+              await visitPackage(pkgDir);
+            } else {
+              throw new Error(
+                `Staged package directory "${NodePath.relative(nodeModulesDir, pkgDir).replaceAll("\\", "/")}" under node_modules is missing package.json.`,
+              );
+            }
+          } else if (sEntry.isFile()) {
+            await auditStrayFile(pkgDir);
           }
         }
         continue;
       }
-      if (await fileExists(NodePath.join(full, "package.json"))) {
-        await visitPackage(full);
+      if (await dirExists(full)) {
+        if (await fileExists(NodePath.join(full, "package.json"))) {
+          await visitPackage(full);
+        } else {
+          throw new Error(
+            `Staged package directory "${NodePath.relative(nodeModulesDir, full).replaceAll("\\", "/")}" under node_modules is missing package.json.`,
+          );
+        }
+      } else if (entry.isFile()) {
+        await auditStrayFile(full);
       }
     }
   };
 
   await scanContainer(nodeModulesDir);
-  return auditedCount;
+  return { auditedCount, packageNames };
 }
 
 async function resolvePackageRootFromSourceMapPath(
@@ -2271,8 +2384,19 @@ async function resolvePackageRootFromSourceMapPath(
   if (pkgName === ".pnpm" || pkgName === ".bin" || pkgName === ".cache") return null;
 
   const candidates: string[] = [];
-  if (NodePath.isAbsolute(normalized) && lastIdx !== -1) {
+  // Metro in pnpm workspaces emits project/workspace-root-relative paths like `/node_modules/.pnpm/...`.
+  if (normalized.startsWith("/") && lastIdx !== -1) {
+    const relPrefix = normalized.slice(1, lastIdx + nmMarker.length);
+    candidates.push(NodePath.join(repoRoot, relPrefix, pkgName));
+    candidates.push(NodePath.join(mobileProjectDir, relPrefix, pkgName));
     candidates.push(NodePath.join(normalized.slice(0, lastIdx + nmMarker.length), pkgName));
+  } else if (NodePath.isAbsolute(normalized) && lastIdx !== -1) {
+    candidates.push(NodePath.join(normalized.slice(0, lastIdx + nmMarker.length), pkgName));
+  } else if (startsWithNm) {
+    const relPrefix =
+      lastIdx !== -1 ? normalized.slice(0, lastIdx + nmMarker.length) : "node_modules/";
+    candidates.push(NodePath.join(repoRoot, relPrefix, pkgName));
+    candidates.push(NodePath.join(mobileProjectDir, relPrefix, pkgName));
   }
   const relResolved = NodePath.resolve(mapDir, normalized);
   const relNorm = relResolved.replaceAll("\\", "/");
@@ -2304,78 +2428,254 @@ async function isNativeMobilePackage(pkgRoot: string): Promise<boolean> {
   return entries.some((entry) => entry.isFile() && entry.name.endsWith(".podspec"));
 }
 
-async function auditMobileExportDir(
-  exportDir: string,
-  repoRoot: string,
-  mobileProjectDir: string,
-  config: ThirdPartyLicensesConfig,
-  allowlist: CopyleftAllowlist,
-): Promise<ReadonlyArray<string>> {
-  const allFiles = await listFilesRecursive(exportDir);
-  if (allFiles.length === 0) {
-    throw new Error(`Mobile export artifact directory "${exportDir}" is empty.`);
-  }
-
-  const bundleFiles = allFiles.filter((f) => /\.(?:m?js|cjs|hbc)$/i.test(f));
-  const mapFiles = allFiles.filter((f) => f.endsWith(".map"));
-  if (bundleFiles.length === 0) {
-    throw new Error(`Mobile export directory "${exportDir}" contains no JS/Hermes bundle files.`);
-  }
-  if (mapFiles.length === 0) {
-    throw new Error(
-      `Mobile export directory "${exportDir}" is missing bundle source maps (*.map); run expo export with --source-maps so shipped modules can be audited.`,
-    );
-  }
-
-  const mobileBundles = new Set(["mobile"]);
-  const auditedPkgRoots = new Set<string>();
-
-  // 1. Audit every npm package actually bundled into shipped mobile JS/Hermes bundles.
-  for (const mapFile of mapFiles) {
-    const parsed = JSON.parse(await NodeFSP.readFile(mapFile, "utf8")) as {
-      sources?: unknown;
-    };
-    const sources = Array.isArray(parsed.sources) ? parsed.sources.map(String) : [];
-    const mapDir = NodePath.dirname(mapFile);
-    for (const sourcePath of sources) {
-      if (!sourcePath.includes("node_modules")) continue;
-      const pkgRoot = await resolvePackageRootFromSourceMapPath(
-        sourcePath,
-        mapDir,
-        repoRoot,
-        mobileProjectDir,
-      );
-      if (!pkgRoot) {
-        throw new Error(
-          `Mobile bundle source map "${NodePath.relative(exportDir, mapFile)}" references unresolvable node_modules source "${sourcePath}".`,
-        );
+async function findEnclosingNamedPackageRoot(startDir: string): Promise<string | null> {
+  let dir = NodePath.resolve(startDir);
+  while (true) {
+    const pkgPath = NodePath.join(dir, "package.json");
+    if (await fileExists(pkgPath)) {
+      try {
+        const parsed = await readPackageJson(pkgPath);
+        if (typeof parsed.name === "string" && parsed.name.trim().length > 0) {
+          return NodeFSP.realpath(dir).catch(() => dir);
+        }
+      } catch {
+        // Keep walking up when a subdirectory has a non-package manifest (e.g. {"type":"module"}).
       }
-      if (auditedPkgRoots.has(pkgRoot)) continue;
-      auditedPkgRoots.add(pkgRoot);
-      await auditSingleStagedPackage(pkgRoot, mapFile, mobileBundles, config, allowlist);
+    }
+    const parent = NodePath.dirname(dir);
+    if (parent === dir) return null;
+    dir = parent;
+  }
+}
+
+async function resolveDependencyPackageRoot(
+  depName: string,
+  fromDir: string,
+  stopDir: string,
+  extraSearchRoots: ReadonlyArray<string>,
+): Promise<string | null> {
+  const checkedDirs: string[] = [];
+  let dir = NodePath.resolve(fromDir);
+  const resolvedStop = NodePath.resolve(stopDir);
+  while (true) {
+    checkedDirs.push(NodePath.join(dir, "node_modules", depName));
+    if (dir === resolvedStop) break;
+    const parent = NodePath.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  for (const extra of extraSearchRoots) {
+    checkedDirs.push(NodePath.join(extra, "node_modules", depName));
+  }
+  for (const candidate of checkedDirs) {
+    if (await fileExists(NodePath.join(candidate, "package.json"))) {
+      return NodeFSP.realpath(candidate).catch(() => candidate);
     }
   }
+  return null;
+}
 
-  // 2. Audit native autolinked Expo/React Native modules declared by the mobile project.
+async function discoverMobileNativePackageRoots(
+  mobileProjectDir: string,
+  repoRoot: string,
+  platforms: ReadonlyArray<"ios" | "android">,
+): Promise<ReadonlySet<string>> {
+  const nativeRoots = new Set<string>();
+
+  // 1. Run Expo autolinking resolvers (Expo modules + React Native community modules) when available
+  //    so all transitive native modules (including pods/Gradle projects) are audited.
+  const autolinkingBin = NodePath.join(
+    mobileProjectDir,
+    "node_modules",
+    ".bin",
+    NodePath.sep === "\\" ? "expo-modules-autolinking.cmd" : "expo-modules-autolinking",
+  );
+  if (await fileExists(autolinkingBin)) {
+    const queries = platforms.flatMap((platform) => [
+      { kind: "expo" as const, platform, args: ["resolve", "--json", "--platform", platform] },
+      {
+        kind: "rn" as const,
+        platform,
+        args: ["react-native-config", "--json", "--platform", platform],
+      },
+    ]);
+    const results = await Promise.all(
+      queries.map(async (query) => {
+        const { stdout } = await execFileAsync(autolinkingBin, query.args, {
+          cwd: mobileProjectDir,
+          encoding: "utf8",
+          maxBuffer: 16 * 1024 * 1024,
+        });
+        const trimmed = stdout.trim();
+        const jsonStart = trimmed.indexOf("{");
+        if (jsonStart === -1) {
+          throw new Error(
+            `expo-modules-autolinking ${query.args.join(" ")} produced non-JSON output.`,
+          );
+        }
+        return { query, parsed: JSON.parse(trimmed.slice(jsonStart)) as Record<string, unknown> };
+      }),
+    );
+
+    for (const { query, parsed } of results) {
+      if (query.kind === "expo") {
+        const modules = Array.isArray(parsed.modules) ? parsed.modules : [];
+        for (const mod of modules) {
+          if (!mod || typeof mod !== "object") continue;
+          const record = mod as {
+            packageName?: unknown;
+            pods?: ReadonlyArray<{ podspecDir?: unknown }>;
+            projects?: ReadonlyArray<{ sourceDir?: unknown }>;
+          };
+          let foundForMod = false;
+          for (const pod of record.pods ?? []) {
+            if (typeof pod.podspecDir === "string" && pod.podspecDir.length > 0) {
+              const root = await findEnclosingNamedPackageRoot(pod.podspecDir);
+              if (root) {
+                nativeRoots.add(root);
+                foundForMod = true;
+              }
+            }
+          }
+          for (const proj of record.projects ?? []) {
+            if (typeof proj.sourceDir === "string" && proj.sourceDir.length > 0) {
+              const root = await findEnclosingNamedPackageRoot(proj.sourceDir);
+              if (root) {
+                nativeRoots.add(root);
+                foundForMod = true;
+              }
+            }
+          }
+          if (!foundForMod && typeof record.packageName === "string") {
+            const fallback = await resolveDependencyPackageRoot(
+              record.packageName,
+              mobileProjectDir,
+              repoRoot,
+              [mobileProjectDir, repoRoot],
+            );
+            if (fallback) nativeRoots.add(fallback);
+          }
+        }
+      } else {
+        const deps =
+          parsed.dependencies && typeof parsed.dependencies === "object"
+            ? (parsed.dependencies as Record<string, { root?: unknown }>)
+            : {};
+        for (const dep of Object.values(deps)) {
+          if (dep && typeof dep.root === "string" && dep.root.length > 0) {
+            const root = await findEnclosingNamedPackageRoot(dep.root);
+            if (root) nativeRoots.add(root);
+          }
+        }
+      }
+    }
+    return nativeRoots;
+  }
+
+  // 2. Fallback when expo-modules-autolinking is not installed (e.g. minimal fixtures):
+  //    walk the transitive dependency graph from mobileProjectDir/package.json.
   const mobilePkgPath = NodePath.join(mobileProjectDir, "package.json");
   if (await fileExists(mobilePkgPath)) {
-    const mobilePkg = await readPackageJson(mobilePkgPath);
-    const depNames = Object.keys(mobilePkg.dependencies ?? {});
-    const mobileNmDir = NodePath.join(mobileProjectDir, "node_modules");
-    for (const depName of depNames) {
-      if (depName.startsWith("@t3tools/") || depName.startsWith("@papilot/")) continue;
-      const candidate = NodePath.join(mobileNmDir, depName);
-      if (!(await fileExists(NodePath.join(candidate, "package.json")))) continue;
-      const realRoot = await NodeFSP.realpath(candidate).catch(() => candidate);
-      if (auditedPkgRoots.has(realRoot)) continue;
-      if (await isNativeMobilePackage(realRoot)) {
-        auditedPkgRoots.add(realRoot);
-        await auditSingleStagedPackage(realRoot, mobilePkgPath, mobileBundles, config, allowlist);
+    const visitedPkgDirs = new Set<string>();
+    const queue: string[] = [NodePath.resolve(mobileProjectDir)];
+    while (queue.length > 0) {
+      const currentDir = queue.shift()!;
+      const realCurrent = await NodeFSP.realpath(currentDir).catch(() => currentDir);
+      if (visitedPkgDirs.has(realCurrent)) continue;
+      visitedPkgDirs.add(realCurrent);
+
+      const pkgPath = NodePath.join(realCurrent, "package.json");
+      if (!(await fileExists(pkgPath))) continue;
+      const pkg = await readPackageJson(pkgPath);
+      if (
+        realCurrent !== (await NodeFSP.realpath(mobileProjectDir).catch(() => mobileProjectDir))
+      ) {
+        if (await isNativeMobilePackage(realCurrent)) {
+          nativeRoots.add(realCurrent);
+        }
+      }
+
+      const depNames = [
+        ...Object.keys(pkg.dependencies ?? {}),
+        ...Object.keys(pkg.optionalDependencies ?? {}),
+      ];
+      for (const depName of depNames) {
+        const resolved = await resolveDependencyPackageRoot(depName, realCurrent, repoRoot, [
+          mobileProjectDir,
+          repoRoot,
+        ]);
+        if (resolved && !visitedPkgDirs.has(resolved)) {
+          queue.push(resolved);
+        }
       }
     }
   }
 
-  // 3. Audit local native modules under apps/mobile/modules for copyleft notices/WASM.
+  return nativeRoots;
+}
+
+async function auditMobileSourceMapFile(
+  mapFile: string,
+  label: string,
+  repoRoot: string,
+  mobileProjectDir: string,
+  mobileBundles: ReadonlySet<string>,
+  auditedPkgRoots: Set<string>,
+  config: ThirdPartyLicensesConfig,
+  allowlist: CopyleftAllowlist,
+): Promise<void> {
+  const parsed = JSON.parse(await NodeFSP.readFile(mapFile, "utf8")) as {
+    sources?: unknown;
+  };
+  if (!Array.isArray(parsed.sources) || parsed.sources.length === 0) {
+    throw new Error(
+      `Mobile bundle source map "${label}" has no source entries; cannot verify bundled modules.`,
+    );
+  }
+  const sources = parsed.sources.map(String).filter((s) => s.trim().length > 0);
+  if (sources.length === 0) {
+    throw new Error(
+      `Mobile bundle source map "${label}" has no valid source entries; cannot verify bundled modules.`,
+    );
+  }
+  const mapDir = NodePath.dirname(mapFile);
+  for (const sourcePath of sources) {
+    if (!sourcePath.includes("node_modules")) continue;
+    const pkgRoot = await resolvePackageRootFromSourceMapPath(
+      sourcePath,
+      mapDir,
+      repoRoot,
+      mobileProjectDir,
+    );
+    if (!pkgRoot) {
+      throw new Error(
+        `Mobile bundle source map "${label}" references unresolvable node_modules source "${sourcePath}".`,
+      );
+    }
+    if (auditedPkgRoots.has(pkgRoot)) continue;
+    await auditSingleStagedPackage(pkgRoot, mapFile, mobileBundles, config, allowlist);
+    auditedPkgRoots.add(pkgRoot);
+  }
+}
+
+async function auditMobileNativeAndLocalModules(
+  mobileProjectDir: string,
+  repoRoot: string,
+  platforms: ReadonlyArray<"ios" | "android">,
+  mobileBundles: ReadonlySet<string>,
+  auditedPkgRoots: Set<string>,
+  config: ThirdPartyLicensesConfig,
+  allowlist: CopyleftAllowlist,
+): Promise<void> {
+  const mobilePkgPath = NodePath.join(mobileProjectDir, "package.json");
+  const nativeRoots = await discoverMobileNativePackageRoots(mobileProjectDir, repoRoot, platforms);
+  for (const realRoot of nativeRoots) {
+    if (auditedPkgRoots.has(realRoot)) continue;
+    await auditSingleStagedPackage(realRoot, mobilePkgPath, mobileBundles, config, allowlist);
+    auditedPkgRoots.add(realRoot);
+  }
+
+  // Audit local native modules under apps/mobile/modules for copyleft notices/WASM.
   const localModulesDir = NodePath.join(mobileProjectDir, "modules");
   if (await dirExists(localModulesDir)) {
     for (const file of await listFilesRecursive(localModulesDir)) {
@@ -2396,8 +2696,83 @@ async function auditMobileExportDir(
       }
     }
   }
+}
 
-  // 4. Audit every emitted file in exportDir (WASM, notices, disallowed chunks, native libs).
+async function auditMobileExportDir(
+  exportDir: string,
+  repoRoot: string,
+  mobileProjectDir: string,
+  config: ThirdPartyLicensesConfig,
+  allowlist: CopyleftAllowlist,
+  platform?: "ios" | "android",
+): Promise<ReadonlyArray<string>> {
+  const allFiles = await listFilesRecursive(exportDir);
+  if (allFiles.length === 0) {
+    throw new Error(`Mobile export artifact directory "${exportDir}" is empty.`);
+  }
+
+  const bundleFiles = allFiles.filter((f) => /\.(?:m?js|cjs|hbc)$/i.test(f));
+  const mapFiles = allFiles.filter((f) => f.endsWith(".map"));
+  if (bundleFiles.length === 0) {
+    throw new Error(`Mobile export directory "${exportDir}" contains no JS/Hermes bundle files.`);
+  }
+  if (mapFiles.length === 0) {
+    throw new Error(
+      `Mobile export directory "${exportDir}" is missing bundle source maps (*.map); run expo export with --source-maps so shipped modules can be audited.`,
+    );
+  }
+
+  const mobileBundles = new Set(["mobile"]);
+  const auditedPkgRoots = new Set<string>();
+  const auditedMaps = new Set<string>();
+
+  // 1. Require a 1:1 companion `.map` for every emitted bundle file, and audit all source maps.
+  for (const bundleFile of bundleFiles) {
+    const companionMap = `${bundleFile}.map`;
+    if (!(await fileExists(companionMap))) {
+      throw new Error(
+        `Mobile bundle "${NodePath.relative(exportDir, bundleFile)}" is missing its companion source map "${NodePath.basename(companionMap)}".`,
+      );
+    }
+    await auditMobileSourceMapFile(
+      companionMap,
+      NodePath.relative(exportDir, companionMap),
+      repoRoot,
+      mobileProjectDir,
+      mobileBundles,
+      auditedPkgRoots,
+      config,
+      allowlist,
+    );
+    auditedMaps.add(NodePath.resolve(companionMap));
+  }
+  for (const mapFile of mapFiles) {
+    if (auditedMaps.has(NodePath.resolve(mapFile))) continue;
+    await auditMobileSourceMapFile(
+      mapFile,
+      NodePath.relative(exportDir, mapFile),
+      repoRoot,
+      mobileProjectDir,
+      mobileBundles,
+      auditedPkgRoots,
+      config,
+      allowlist,
+    );
+  }
+
+  // 2. Audit all autolinked / transitive native modules and local mobile modules.
+  const platforms: ReadonlyArray<"ios" | "android"> = platform ? [platform] : ["ios", "android"];
+  await auditMobileNativeAndLocalModules(
+    mobileProjectDir,
+    repoRoot,
+    platforms,
+    mobileBundles,
+    auditedPkgRoots,
+    config,
+    allowlist,
+  );
+
+  // 3. Audit every emitted file in exportDir (WASM, notices, disallowed chunks, native libs).
   const wasmFiles: string[] = [];
   for (const file of allFiles) {
     const rel = NodePath.relative(exportDir, file).replaceAll("\\", "/");
@@ -2457,6 +2832,58 @@ async function auditMobileExportDir(
 }
 
 /**
+ * Audits a single EAS Build emitted source map plus all autolinked native modules and local
+ * mobile modules. Used by `eas-build-on-success` before sourcemap/artifact upload.
+ */
+export async function auditMobileBuildSourceMap(options: {
+  readonly mapPath: string;
+  readonly repoRoot: string;
+  readonly mobileProjectDir?: string;
+  readonly platform?: "ios" | "android";
+  readonly configFile?: string | URL;
+  readonly copyleftAllowlistFile?: string | URL;
+}): Promise<{ readonly auditedPackages: number }> {
+  const configFile =
+    options.configFile ?? NodePath.join(options.repoRoot, "third-party-licenses.config.json");
+  const allowlistFile =
+    options.copyleftAllowlistFile ??
+    NodePath.join(options.repoRoot, "third-party-copyleft-allowlist.json");
+  const { config } = await readConfig(configFile);
+  const allowlist = await readCopyleftAllowlist(allowlistFile);
+  const mobileProjectDir =
+    options.mobileProjectDir ?? NodePath.join(options.repoRoot, "apps/mobile");
+  if (!(await fileExists(options.mapPath))) {
+    throw new Error(`Mobile build source map does not exist: ${options.mapPath}`);
+  }
+
+  const mobileBundles = new Set(["mobile"]);
+  const auditedPkgRoots = new Set<string>();
+  await auditMobileSourceMapFile(
+    options.mapPath,
+    options.mapPath,
+    options.repoRoot,
+    mobileProjectDir,
+    mobileBundles,
+    auditedPkgRoots,
+    config,
+    allowlist,
+  );
+  const platforms: ReadonlyArray<"ios" | "android"> = options.platform
+    ? [options.platform]
+    : ["ios", "android"];
+  await auditMobileNativeAndLocalModules(
+    mobileProjectDir,
+    options.repoRoot,
+    platforms,
+    mobileBundles,
+    auditedPkgRoots,
+    config,
+    allowlist,
+  );
+  return { auditedPackages: auditedPkgRoots.size };
+}
+
+/**
  * Synchronous per-module license guard for Metro's `serializer.processModuleFilter`.
  * Enforces the copyleft policy on every npm package actually bundled into mobile JS/Hermes
  * output without falsely flagging host-only build plugins (such as `lightningcss`).
@@ -2512,18 +2939,19 @@ export async function createMobileBundleLicenseGuard(options: {
       // Keep original path if realpath fails.
     }
     if (auditedRoots.has(realRoot)) return;
-    auditedRoots.add(realRoot);
 
     const pkgJson = JSON.parse(
       NodeFS.readFileSync(NodePath.join(realRoot, "package.json"), "utf8"),
     ) as PackageJson;
     const name = typeof pkgJson.name === "string" ? pkgJson.name.trim() : null;
-    if (!name || name.startsWith("@t3tools/") || name.startsWith("@papilot/")) return;
+    if (!name || name.startsWith("@t3tools/") || name.startsWith("@papilot/")) {
+      auditedRoots.add(realRoot);
+      return;
+    }
     const version =
       typeof pkgJson.version === "string" && pkgJson.version.trim().length > 0
         ? pkgJson.version.trim()
         : null;
-    auditedPackages.add(version ? `${name}@${version}` : name);
 
     const override = findPackageOverride(
       config.packageOverrides,
@@ -2559,6 +2987,10 @@ export async function createMobileBundleLicenseGuard(options: {
         );
       }
     }
+
+    // Cache only AFTER validation succeeds so rejected packages always fail on repeat calls.
+    auditedRoots.add(realRoot);
+    auditedPackages.add(version ? `${name}@${version}` : name);
   };
 
   return { checkModulePath, auditedPackages };
@@ -2584,7 +3016,7 @@ export async function auditShippedArtifactDir(options: AuditShippedArtifactOptio
   }
 
   if (options.bundle === "web") {
-    const wasmFiles = await auditWebArtifactDir(options.artifactDir, config, allowlist);
+    const { wasmFiles } = await auditWebArtifactDir(options.artifactDir, config, allowlist);
     return { wasmFiles };
   }
 
@@ -2597,6 +3029,7 @@ export async function auditShippedArtifactDir(options: AuditShippedArtifactOptio
       mobileProjectDir,
       config,
       allowlist,
+      options.platform,
     );
     return { wasmFiles };
   }
@@ -2613,6 +3046,7 @@ export async function auditShippedArtifactDir(options: AuditShippedArtifactOptio
   );
   const wasmFiles: string[] = [];
   const skipPrefixes: string[] = [];
+  const auditedWebManifests: ThirdPartyLicenseManifest[] = [];
   let auditedWebDirs = 0;
 
   // 1. Audit EVERY embedded web client directory that exists — never silently skip when
@@ -2624,7 +3058,9 @@ export async function auditShippedArtifactDir(options: AuditShippedArtifactOptio
   ];
   for (const candidate of webSubdirCandidates) {
     if (await dirExists(candidate)) {
-      wasmFiles.push(...(await auditWebArtifactDir(candidate, config, allowlist)));
+      const webAudit = await auditWebArtifactDir(candidate, config, allowlist);
+      wasmFiles.push(...webAudit.wasmFiles);
+      auditedWebManifests.push(webAudit.manifest);
       skipPrefixes.push(`${NodePath.resolve(candidate)}${NodePath.sep}`);
       auditedWebDirs += 1;
     }
@@ -2632,18 +3068,39 @@ export async function auditShippedArtifactDir(options: AuditShippedArtifactOptio
 
   // 2. Audit staged production node_modules recursively (including nested node_modules).
   let auditedNodeModulePackages = 0;
+  const stagedPackageNames = new Set<string>();
   for (const nmCandidate of [
     NodePath.join(options.artifactDir, "node_modules"),
     NodePath.join(options.artifactDir, "apps/server/node_modules"),
   ]) {
     if (await dirExists(nmCandidate)) {
-      auditedNodeModulePackages += await auditStagedNodeModules(
-        nmCandidate,
-        allowedBundles,
-        config,
-        allowlist,
-      );
+      const nmAudit = await auditStagedNodeModules(nmCandidate, allowedBundles, config, allowlist);
+      auditedNodeModulePackages += nmAudit.auditedCount;
+      for (const pkgName of nmAudit.packageNames) stagedPackageNames.add(pkgName);
       skipPrefixes.push(`${NodePath.resolve(nmCandidate)}${NodePath.sep}`);
+    }
+  }
+
+  // Verify shipped LGPL notice accompanies staged @breezystack/lamejs in packaged outputs.
+  if (
+    stagedPackageNames.has("@breezystack/lamejs") &&
+    (options.bundle === "cli-archive" ||
+      options.bundle === "desktop" ||
+      auditedWebManifests.length > 0)
+  ) {
+    const hasLameNotice = auditedWebManifests.some((manifest) =>
+      manifest.entries.some(
+        (entry) =>
+          entry.kind === "package" &&
+          entry.name === "@breezystack/lamejs" &&
+          entry.license.toLowerCase() === "lgpl-3.0" &&
+          /GNU LESSER GENERAL PUBLIC LICENSE/i.test(entry.noticeText),
+      ),
+    );
+    if (!hasLameNotice) {
+      throw new Error(
+        `Shipped ${options.bundle} artifact stages "@breezystack/lamejs" without an LGPL-3.0 notice entry in third-party-licenses.json.`,
+      );
     }
   }
 

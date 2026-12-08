@@ -367,10 +367,24 @@ function isTwoColumnLayout(
   );
   const left = prose.filter((l) => l.rect[2] < middle);
   const right = prose.filter((l) => l.rect[0] > middle);
+  const overlapsY = (a: { readonly rect: Rect }, b: { readonly rect: Rect }): boolean =>
+    Math.min(a.rect[3], b.rect[3]) - Math.max(a.rect[1], b.rect[1]) > 3;
+
+  // Reject 3-column layouts where a middle column crosses `middle` on the same rows as left & right.
+  const centerColumnRows = lines.filter(
+    (c) =>
+      c.text.trim().length > 0 &&
+      c.rect[0] <= middle &&
+      c.rect[2] >= middle &&
+      c.rect[2] - c.rect[0] < pageWidth * 0.6 &&
+      left.some((a) => overlapsY(c, a)) &&
+      right.some((b) => overlapsY(c, b)),
+  ).length;
+  if (centerColumnRows >= 3) return false;
+
   return (
-    left.filter((a) =>
-      right.some((b) => Math.min(a.rect[3], b.rect[3]) - Math.max(a.rect[1], b.rect[1]) > 3),
-    ).length >= 3 && 2 * (left.length + right.length) > prose.length
+    left.filter((a) => right.some((b) => overlapsY(a, b))).length >= 3 &&
+    2 * (left.length + right.length) > prose.length
   );
 }
 
@@ -502,8 +516,9 @@ function splitLinesByAlignedGutters(
     const gx = (bandLeft + bandRight) / 2;
     const matchingLineIndices = new Set(matching.map((c) => c.lineIndex));
 
-    // Reject multi-column tables (e.g. 4-column rows with multi-word cells) whose left or right
-    // half itself contains vertically aligned internal column gutters wider than normal word spaces.
+    // Reject 4+-column tables (both halves have aligned internal gutters) and 3-column layouts
+    // (the wider ~2/3 side has an aligned internal gutter), while keeping genuine 2-column pages
+    // where only one column contains a local table alongside continuous prose in the other column.
     const internalMinRows = Math.max(3, Math.ceil(distinctRows.size * 0.5));
     const isTableGutterGap = (g: LineSpanGap): boolean => {
       const wordGap = lineMedianWordGap.get(g.lineIndex) ?? 0;
@@ -516,9 +531,20 @@ function splitLinesByAlignedGutters(
       (g) =>
         matchingLineIndices.has(g.lineIndex) && g.gapStart > bandRight + 4 && isTableGutterGap(g),
     );
+    const hasLeftInternal = hasAlignedInternalGutter(leftInternalGaps, internalMinRows);
+    const hasRightInternal = hasAlignedInternalGutter(rightInternalGaps, internalMinRows);
+    const leftSpans = matching
+      .map((c) => c.gapStart - rawLines[c.lineIndex]!.rect[0])
+      .sort((a, b) => a - b);
+    const rightSpans = matching
+      .map((c) => rawLines[c.lineIndex]!.rect[2] - c.gapEnd)
+      .sort((a, b) => a - b);
+    const medianLeftSpan = leftSpans[Math.floor(leftSpans.length / 2)]!;
+    const medianRightSpan = rightSpans[Math.floor(rightSpans.length / 2)]!;
     if (
-      hasAlignedInternalGutter(leftInternalGaps, internalMinRows) ||
-      hasAlignedInternalGutter(rightInternalGaps, internalMinRows)
+      (hasLeftInternal && hasRightInternal) ||
+      (hasLeftInternal && medianLeftSpan > medianRightSpan * 1.35) ||
+      (hasRightInternal && medianRightSpan > medianLeftSpan * 1.35)
     ) {
       continue;
     }

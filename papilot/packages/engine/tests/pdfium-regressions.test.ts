@@ -1005,6 +1005,16 @@ end`;
     const missingPagesMeta = new PdfInspector(missingPagesPdf).inspectPage(0);
     expect(missingPagesMeta.allUnicodesAmbiguous).toBe(true);
     expect(missingPagesMeta.hasBlendModes).toBe(true);
+
+    // An unresolved /Kids entry must fail closed (page 0 must NOT silently inherit kid 1's metadata).
+    const brokenKidPdf = buildRawPdf([
+      `1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj`,
+      `2 0 obj << /Type /Pages /Kids [99 0 R 3 0 R] /Count 2 >> endobj`,
+      `3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >> endobj`,
+    ]);
+    const brokenKidMeta = new PdfInspector(brokenKidPdf).inspectPage(0);
+    expect(brokenKidMeta.allUnicodesAmbiguous).toBe(true);
+    expect(brokenKidMeta.hasBlendModes).toBe(true);
   });
 
   it("charges all filter stages to budget, bounds CMap ranges, rejects truncated PNG predictors, enforces deadlines, and survives fuzzing (HIGH 3)", () => {
@@ -1063,7 +1073,7 @@ end`;
     expect(bigMeta.allUnicodesAmbiguous).toBe(true);
     expect(bigMeta.hasBlendModes).toBe(true);
 
-    // 5. Step deadline fails closed cleanly.
+    // 5. Step deadline AND wall-clock deadline both fail closed cleanly.
     const simplePdf = buildRawPdf([
       `1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj`,
       `2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj`,
@@ -1072,6 +1082,19 @@ end`;
     const timedOut = new PdfInspector(simplePdf, { maxSteps: 2 }).inspectPage(0);
     expect(timedOut.allUnicodesAmbiguous).toBe(true);
     expect(timedOut.hasBlendModes).toBe(true);
+
+    // Wall-clock deadline check with high maxSteps using an injectable deterministic clock.
+    let virtualClockMs = 0;
+    const clockTimedOut = new PdfInspector(simplePdf, {
+      maxSteps: 100_000,
+      maxInspectMs: 50,
+      now: () => {
+        virtualClockMs += 100;
+        return virtualClockMs;
+      },
+    }).inspectPage(0);
+    expect(clockTimedOut.allUnicodesAmbiguous).toBe(true);
+    expect(clockTimedOut.hasBlendModes).toBe(true);
 
     // 6. Deterministic fuzz/property check across adversarial payloads: always terminates within budget.
     let seed = 0x1337c0de;
@@ -1258,21 +1281,45 @@ end`;
     const innerForm1 = "0 0 1 rg 50 50 100 100 re f\n";
     const outerForm1 = "0 0.8 0 rg 20 20 100 100 re f\nq /GS1 gs /Inner Do Q\n";
     const page1 = "/Outer Do\n";
-    assertMatchesPdfiumAt(
-      buildRawPdf([
-        `1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj`,
-        `2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj`,
-        `3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /XObject << /Outer 4 0 R >> >> /Contents 6 0 R >> endobj`,
-        `4 0 obj << /Type /XObject /Subtype /Form /BBox [0 0 200 200] /Resources << /ExtGState << /GS1 << /Type /ExtGState /ca 0.5 /CA 0.5 >> >> /XObject << /Inner 5 0 R >> >> /Length ${outerForm1.length} >>\nstream\n${outerForm1}\nendstream\nendobj`,
-        `5 0 obj << /Type /XObject /Subtype /Form /BBox [0 0 200 200] /Group << /S /Transparency /CS /DeviceRGB >> /Length ${innerForm1.length} >>\nstream\n${innerForm1}\nendstream\nendobj`,
-        `6 0 obj << /Length ${page1.length} >>\nstream\n${page1}\nendstream\nendobj`,
-      ]),
-      [
-        ["variant1-sibling-only", 35, 165],
-        ["variant1-overlap", 85, 115],
-        ["variant1-inner-only", 135, 65],
-      ],
-    );
+    const variant1Pdf = buildRawPdf([
+      `1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj`,
+      `2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj`,
+      `3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /XObject << /Outer 4 0 R >> >> /Contents 6 0 R >> endobj`,
+      `4 0 obj << /Type /XObject /Subtype /Form /BBox [0 0 200 200] /Resources << /ExtGState << /GS1 << /Type /ExtGState /ca 0.5 /CA 0.5 >> >> /XObject << /Inner 5 0 R >> >> /Length ${outerForm1.length} >>\nstream\n${outerForm1}\nendstream\nendobj`,
+      `5 0 obj << /Type /XObject /Subtype /Form /BBox [0 0 200 200] /Group << /S /Transparency /CS /DeviceRGB >> /Length ${innerForm1.length} >>\nstream\n${innerForm1}\nendstream\nendobj`,
+      `6 0 obj << /Length ${page1.length} >>\nstream\n${page1}\nendstream\nendobj`,
+    ]);
+    assertMatchesPdfiumAt(variant1Pdf, [
+      ["variant1-sibling-only", 35, 165],
+      ["variant1-overlap", 85, 115],
+      ["variant1-inner-only", 135, 65],
+    ]);
+
+    // Directly inspect Variant 1's embedded <image> PNG at the overlap point (85, 115):
+    // alpha must be ~127 (half-transparent blue Form) with zero opaque green sibling baked in.
+    const variant1Svg = openPdf(variant1Pdf).page(0).svg(0, 200, 0, 200);
+    const imgMatch =
+      /<image href="data:image\/png;base64,([^"]+)" x="([^"]+)" y="([^"]+)" width="([^"]+)" height="([^"]+)"/.exec(
+        variant1Svg,
+      );
+    expect(imgMatch).not.toBeNull();
+    const imgPng = decodePngRgba(Buffer.from(imgMatch![1]!, "base64"));
+    const ix = Number.parseFloat(imgMatch![2]!);
+    const iy = Number.parseFloat(imgMatch![3]!);
+    const iw = Number.parseFloat(imgMatch![4]!);
+    const ih = Number.parseFloat(imgMatch![5]!);
+    const sx = Math.floor(((85.5 - ix) / iw) * imgPng.width);
+    const sy = Math.floor(((115.5 - iy) / ih) * imgPng.height);
+    const si = (sy * imgPng.width + sx) * 4;
+    const overlapR = imgPng.pixels[si]!;
+    const overlapG = imgPng.pixels[si + 1]!;
+    const overlapB = imgPng.pixels[si + 2]!;
+    const overlapA = imgPng.pixels[si + 3]!;
+    expect(overlapA).toBeGreaterThanOrEqual(120);
+    expect(overlapA).toBeLessThanOrEqual(136);
+    expect(overlapR).toBeLessThan(15);
+    expect(overlapG).toBeLessThan(15);
+    expect(overlapB).toBeGreaterThanOrEqual(240);
 
     // Variant 2: Plain outer Form containing opaque red sibling + soft-masked green path (/SMask).
     const smaskForm = "0.5 g 50 50 100 100 re f\n";
@@ -1341,5 +1388,83 @@ end`;
     expect(page.twoColumns).toBe(false);
     // 1 intro line + 8 table rows = 9 lines (must NOT split into 17 half-row lines).
     expect(page.lines.length).toBe(9);
+  });
+
+  it("keeps genuine two-column reading order when one column holds a table and rejects 3-column misclassification (MEDIUM 5)", () => {
+    // 1. Genuine 2-column page: 12 rows where 8 of 12 left-column rows contain a 2-col mini-table
+    //    with a 15pt internal gutter while the right column is pure continuous prose.
+    //    Central gutter is ~19pt across x=306 (below wideColumnJump=22pt so splitLinesByAlignedGutters handles it).
+    const twoColDoc = buildPdfFixture((builder) => {
+      const mono = builder.standardFont("Courier");
+      const ops: string[] = [];
+      for (let row = 0; row < 12; row++) {
+        const y = 700 - row * 16;
+        // Left column spans x=50..296 (< 306); right column spans x=313..559 (> 306).
+        if (row >= 2 && row < 10) {
+          // Cell 1: 18 chars (108pt) + 15pt internal gutter (advance 123); Cell 2: 20 chars (120pt) + 20pt central gutter (advance 140).
+          ops.push(
+            `BT /F1 10 Tf 50 ${y} Td (Metric name row 0${row}) Tj 123 0 Td (Score value 9${row}.1 pct) Tj 140 0 Td (Right column prose explains the model now) Tj ET`,
+          );
+        } else {
+          ops.push(
+            `BT /F1 10 Tf 50 ${y} Td (Left column prose discusses the setup row) Tj 263 0 Td (Right column prose explains the model now) Tj ET`,
+          );
+        }
+      }
+      builder.addPage({
+        bounds: [0, 0, 612, 792],
+        resources: { Font: { F1: mono } },
+        content: ops.join("\n"),
+      });
+    });
+    docs.push(twoColDoc);
+
+    const twoColPage = twoColDoc.page(0);
+    expect(twoColPage.twoColumns).toBe(true);
+    expect(twoColPage.lines.length).toBe(24);
+
+    // 2. 3-column page with 25pt gutters (separate column lines, each > 25% of 612pt with >= 5 words):
+    //    must NOT misreport twoColumns === true.
+    const threeColWideDoc = buildPdfFixture((builder) => {
+      const mono = builder.standardFont("Courier");
+      const ops: string[] = [];
+      for (let row = 0; row < 12; row++) {
+        const y = 700 - row * 16;
+        // 3 columns of 27 chars * 6pt = 162pt (> 25% of 612pt = 153pt), 26pt gutters between them.
+        ops.push(
+          `BT /F1 10 Tf 36 ${y} Td (First col one two three ${row + 10}) Tj 188 0 Td (Middle col one two four ${row + 10}) Tj 188 0 Td (Third col one two five  ${row + 10}) Tj ET`,
+        );
+      }
+      builder.addPage({
+        bounds: [0, 0, 612, 792],
+        resources: { Font: { F1: mono } },
+        content: ops.join("\n"),
+      });
+    });
+    docs.push(threeColWideDoc);
+    expect(threeColWideDoc.page(0).twoColumns).toBe(false);
+
+    // 3. 3-column page with 16pt gutters (merged into single lines before splitLinesByAlignedGutters):
+    //    must neither split asymmetrically into 2 halves nor report twoColumns === true.
+    const threeColTightDoc = buildPdfFixture((builder) => {
+      const mono = builder.standardFont("Courier");
+      const ops: string[] = [];
+      for (let row = 0; row < 12; row++) {
+        const y = 700 - row * 16;
+        // 3 columns of 27 chars * 6pt = 162pt, 16pt gutters (advance 178pt).
+        ops.push(
+          `BT /F1 10 Tf 46 ${y} Td (First col one two three ${row + 10}) Tj 178 0 Td (Middle col one two four ${row + 10}) Tj 178 0 Td (Third col one two five  ${row + 10}) Tj ET`,
+        );
+      }
+      builder.addPage({
+        bounds: [0, 0, 612, 792],
+        resources: { Font: { F1: mono } },
+        content: ops.join("\n"),
+      });
+    });
+    docs.push(threeColTightDoc);
+    const threeColTightPage = threeColTightDoc.page(0);
+    expect(threeColTightPage.twoColumns).toBe(false);
+    expect(threeColTightPage.lines.length).toBe(12);
   });
 });

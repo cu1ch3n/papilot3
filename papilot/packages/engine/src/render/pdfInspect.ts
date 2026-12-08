@@ -52,6 +52,7 @@ interface ExecutionGuard {
   steps: number;
   readonly maxSteps: number;
   readonly deadlineAt: number;
+  readonly now: () => number;
   exceeded: boolean;
 }
 
@@ -63,7 +64,7 @@ function tickGuard(guard: ExecutionGuard | undefined, weight = 1): boolean {
     guard.exceeded = true;
     return false;
   }
-  if ((guard.steps & 1023) === 0 && performance.now() > guard.deadlineAt) {
+  if ((guard.steps === 1 || (guard.steps & 15) === 0) && guard.now() > guard.deadlineAt) {
     guard.exceeded = true;
     return false;
   }
@@ -977,6 +978,7 @@ export class PdfInspector {
   private readonly maxPerStreamBytes: number;
   private readonly maxInspectMs: number;
   private readonly maxSteps: number;
+  private readonly now: () => number;
   private readonly budget: Budget;
   private activeGuard: ExecutionGuard | undefined;
   private xrefLoaded = false;
@@ -997,12 +999,14 @@ export class PdfInspector {
       readonly maxTotalDecodedBytes?: number;
       readonly maxInspectMs?: number;
       readonly maxSteps?: number;
+      readonly now?: () => number;
     },
   ) {
     this.bytes = bytes;
     this.maxPerStreamBytes = options?.maxPerStreamBytes ?? MAX_METADATA_STREAM_DECODED_BYTES;
     this.maxInspectMs = options?.maxInspectMs ?? DEFAULT_MAX_INSPECT_MS;
     this.maxSteps = options?.maxSteps ?? DEFAULT_MAX_INSPECT_STEPS;
+    this.now = options?.now ?? (() => performance.now());
     this.budget = { remaining: options?.maxTotalDecodedBytes ?? MAX_TOTAL_DECODED_BYTES };
   }
 
@@ -1349,11 +1353,20 @@ export class PdfInspector {
       for (const kidStr of kids) {
         if (!tickGuard(this.activeGuard, 1)) return null;
         const kidRef = parseRef(kidStr);
-        if (!kidRef) continue;
+        if (!kidRef) return null;
         const kidDict = this.readObjectDict(kidStr);
-        if (!kidDict) continue;
+        if (!kidDict) return null;
         const kidType = decodePdfName(kidDict.get("Type") ?? "");
-        const count = kidType === "Page" ? 1 : (parseIntValue(kidDict.get("Count")) ?? 0);
+        let count: number;
+        if (kidType === "Page") {
+          count = 1;
+        } else if (kidType === "Pages") {
+          const parsedCount = parseIntValue(kidDict.get("Count"));
+          if (parsedCount === null || parsedCount < 0) return null;
+          count = parsedCount;
+        } else {
+          return null;
+        }
         if (remaining < count) {
           if (kidType === "Page") {
             return {
@@ -1478,7 +1491,8 @@ export class PdfInspector {
     const guard: ExecutionGuard = {
       steps: 0,
       maxSteps: this.maxSteps,
-      deadlineAt: performance.now() + this.maxInspectMs,
+      deadlineAt: this.now() + this.maxInspectMs,
+      now: this.now,
       exceeded: false,
     };
     this.activeGuard = guard;
