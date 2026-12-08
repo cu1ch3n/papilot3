@@ -9,6 +9,7 @@ import * as Option from "effect/Option";
 import { msg, useMessages } from "gt-react";
 import type { ReactNode } from "react";
 
+import { APP_CONNECT_NAME } from "~/branding";
 import { cn } from "~/lib/utils";
 import type { EnvironmentPresentation } from "~/state/environments";
 import { usePreparedConnection } from "~/state/session";
@@ -16,7 +17,7 @@ import { isDesktopLocalConnectionTarget } from "~/connection/desktopLocal";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 import { m, type MessageResolver } from "../../i18n/messages";
 
-const T3_CONNECT_NAME = "T3 Connect";
+const T3_CONNECT_NAME = APP_CONNECT_NAME;
 
 export function formatDesktopSshTarget(target: DesktopSshEnvironmentTarget): string {
   const host =

@@ -9,6 +9,7 @@ import {
   type SourceControlDefinition,
 } from "@t3tools/client-runtime/source-control-clients";
 import { DEFAULT_KEYBINDINGS } from "@t3tools/shared/keybindings";
+import { getAppBranding } from "@t3tools/shared/branding";
 import * as Schema from "effect/Schema";
 import { mFallback, msg, useMessages, type Msg } from "gt-react";
 import { TYPOGRAPHY_ADVANCED_STORAGE_KEY } from "../../appearanceFonts";
@@ -137,6 +138,31 @@ export const SETTINGS_NAV_LABELS: Readonly<Record<SettingsPath, string | Msg>> =
   "/settings/source-control": msg({ context: "settings navigation item" })`Source control & issues`,
   "/settings/access": msg({ context: "settings navigation item" })`Sharing & access`,
 };
+
+const DIFFS_ONLY_LABEL = msg("Diffs");
+const SOURCE_CONTROL_ONLY_LABEL = msg("Source control");
+
+export function settingsSectionLabel(
+  path: SettingsPath,
+  pullRequestsAndIssuesEnabled = true,
+): string {
+  if (!pullRequestsAndIssuesEnabled) {
+    if (path === "/settings/diffs") return DIFFS_ONLY_LABEL;
+    if (path === "/settings/source-control") return SOURCE_CONTROL_ONLY_LABEL;
+  }
+  return SETTINGS_SECTION_LABELS[path];
+}
+
+export function settingsNavLabel(
+  path: SettingsPath,
+  pullRequestsAndIssuesEnabled = true,
+): string | Msg {
+  if (!pullRequestsAndIssuesEnabled) {
+    if (path === "/settings/diffs") return DIFFS_ONLY_LABEL;
+    if (path === "/settings/source-control") return SOURCE_CONTROL_ONLY_LABEL;
+  }
+  return SETTINGS_NAV_LABELS[path];
+}
 
 type SettingsNavGroup = {
   readonly heading: string;
@@ -1802,6 +1828,13 @@ function extensionFeatureFlagSearchItems(
   }));
 }
 
+function isBrandingAvailableSettingId(id: string): boolean {
+  const { urls } = getAppBranding();
+  if (id === "privacy-policy") return urls.privacyPolicy !== null;
+  if (id === "mobile-app") return urls.iosAppStore !== null || urls.androidPlayStore !== null;
+  return true;
+}
+
 export function filterAvailableSettingsSearchItems(
   availability: SettingsSearchAvailability,
 ): ReadonlyArray<SettingsSearchItem> {
@@ -1809,6 +1842,7 @@ export function filterAvailableSettingsSearchItems(
   const items: ReadonlyArray<SettingsSearchItem> = SETTINGS_SEARCH_ITEMS;
   const filtered = items.filter(
     (item) =>
+      isBrandingAvailableSettingId(item.id) &&
       (pullRequestsAndIssuesEnabled || !isPullRequestOrIssueSettingId(item.id)) &&
       (!item.cloudOnly || availability.hasCloudPublicConfig) &&
       (!item.environmentOnly || availability.hasEnvironment) &&
@@ -1838,6 +1872,7 @@ export function settingsForThisPlatform(
   const platform = typeof navigator === "undefined" ? "" : navigator.platform;
   return items.filter(
     (item) =>
+      isBrandingAvailableSettingId(item.id) &&
       (isElectron || item.desktopOnly !== true) &&
       (!item.releaseChannelOnly || isElectron || HOSTED_APP_CHANNEL !== null) &&
       (!item.macOnly || isMacPlatform(platform)) &&
@@ -1856,6 +1891,7 @@ export function searchSettings(
   query: string,
   items: ReadonlyArray<SettingsSearchItem> = SETTINGS_SEARCH_ITEMS,
   translate: (message: string | Msg) => string = mFallback,
+  pullRequestsAndIssuesEnabled = true,
 ): ReadonlyArray<SettingsSearchItem> {
   const normalizedQuery = normalizeSearchText(query);
   if (normalizedQuery.length === 0) return [];
@@ -1866,13 +1902,14 @@ export function searchSettings(
       const title = normalizeSearchText(mFallback(item.title));
       // The title as displayed, so search also works in the active language.
       const displayedTitle = normalizeSearchText(translate(item.title));
-      const navLabel = SETTINGS_NAV_LABELS[item.to];
+      const sectionLabel = settingsSectionLabel(item.to, pullRequestsAndIssuesEnabled);
+      const navLabel = settingsNavLabel(item.to, pullRequestsAndIssuesEnabled);
       const displayedNavLabel = translate(navLabel);
       const fields = [
         title,
-        normalizeSearchText(SETTINGS_SECTION_LABELS[item.to]),
+        normalizeSearchText(sectionLabel),
         displayedTitle,
-        normalizeSearchText(translate(SETTINGS_SECTION_LABELS[item.to])),
+        normalizeSearchText(translate(sectionLabel)),
         normalizeSearchText(displayedNavLabel),
         ...(item.searchTerms ?? []).map(normalizeSearchText),
         ...(item.searchTerms ?? []).map((term) => normalizeSearchText(translate(term))),

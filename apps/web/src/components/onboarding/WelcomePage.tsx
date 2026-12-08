@@ -165,12 +165,15 @@ export function WelcomePage({
   // The same access Settings → Sharing & access checks.
   const canReadRelay = useEnvironmentScope(environmentId, AuthRelayReadScope);
   const canWriteRelay = useEnvironmentScope(environmentId, AuthRelayWriteScope);
-  const showPhone = welcomeOffersPhone({
-    isPrimary,
-    cloud: hasCloudPublicConfig(),
-    canShare: canReadRelay && canWriteRelay,
-    policy: useManagedPolicy(environmentId),
-  });
+  const managedPolicy = useManagedPolicy(environmentId);
+  const showPhone =
+    MOBILE_APP_URL !== null &&
+    welcomeOffersPhone({
+      isPrimary,
+      cloud: hasCloudPublicConfig(),
+      canShare: canReadRelay && canWriteRelay,
+      policy: managedPolicy,
+    });
   const [storedSelection, storeSelection] = useLocalStorage(
     welcomeImportSelectionKey(environmentId),
     null,
@@ -422,6 +425,9 @@ function WelcomeHeadline({
 function TelemetryNotice({ environmentId }: { readonly environmentId: EnvironmentId }) {
   const messages = useMessages();
   const telemetryOff = managedTelemetryOffMessage(useManagedPolicy(environmentId), messages);
+  if (PRIVACY_POLICY_URL === null) {
+    return null;
+  }
   return (
     <p className="mt-auto pt-12 text-2xs leading-relaxed text-muted-foreground/70">
       {telemetryOff === undefined ? (
@@ -1190,6 +1196,9 @@ function ProjectsSection({
 function PhoneSection({ environmentId }: { readonly environmentId: EnvironmentId }) {
   const gt = useGT();
   const [open, setOpen] = useState(false);
+  if (MOBILE_APP_URL === null) {
+    return null;
+  }
   return (
     <WelcomeSection title={gt`Phone`}>
       <Collapsible open={open} onOpenChange={setOpen}>

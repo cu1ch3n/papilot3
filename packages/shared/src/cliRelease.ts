@@ -1,10 +1,18 @@
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
+import { getAppBranding } from "./branding.ts";
 import { compareSemverVersions } from "./semver.ts";
 
-const CLI_RELEASE_REPOSITORY = "pingdotgg/t3code";
-export const CLI_RELEASES_PAGE_URL = `https://github.com/${CLI_RELEASE_REPOSITORY}/releases`;
+function cliReleaseRepository(): string {
+  return getAppBranding().urls.desktopReleaseRepository;
+}
+
+export function cliReleasesPageUrl(): string {
+  return `https://github.com/${cliReleaseRepository()}/releases`;
+}
+
+export const CLI_RELEASES_PAGE_URL = "https://github.com/pingdotgg/t3code/releases";
 export const CLI_RELEASE_CHECKSUMS_FILE = "SHA256SUMS";
 export const CLI_RELEASE_BASE_URL_ENV = "T3CODE_RELEASE_BASE_URL";
 
@@ -42,13 +50,15 @@ export function cliArchiveFileName(version: string, platformKey: CliArchivePlatf
   return `t3-${version}-${platformKey}.${platformKey.startsWith("win32") ? "zip" : "tar.gz"}`;
 }
 
-const CLI_RELEASE_DEFAULT_BASE_URL = `https://github.com/${CLI_RELEASE_REPOSITORY}/releases/download`;
+function defaultCliReleaseDownloadBaseUrl(): string {
+  return `https://github.com/${cliReleaseRepository()}/releases/download`;
+}
 
 export function cliReleaseDownloadBaseUrl(
   version: string,
-  baseUrl: string | undefined = CLI_RELEASE_DEFAULT_BASE_URL,
+  baseUrl: string | undefined = defaultCliReleaseDownloadBaseUrl(),
 ): string {
-  return `${(baseUrl?.trim() || CLI_RELEASE_DEFAULT_BASE_URL).replace(/\/+$/, "")}/v${version}`;
+  return `${(baseUrl?.trim() || defaultCliReleaseDownloadBaseUrl()).replace(/\/+$/, "")}/v${version}`;
 }
 
 /** `segments` added to `baseUrl`'s path, keeping its query, such as a signed mirror URL's token. */
@@ -62,9 +72,13 @@ export function releaseAssetUrl(baseUrl: string, ...segments: ReadonlyArray<stri
 export function cliReleaseAssetUrl(
   version: string,
   fileName: string,
-  baseUrl: string | undefined = CLI_RELEASE_DEFAULT_BASE_URL,
+  baseUrl: string | undefined = defaultCliReleaseDownloadBaseUrl(),
 ): string {
-  return releaseAssetUrl(baseUrl?.trim() || CLI_RELEASE_DEFAULT_BASE_URL, `v${version}`, fileName);
+  return releaseAssetUrl(
+    baseUrl?.trim() || defaultCliReleaseDownloadBaseUrl(),
+    `v${version}`,
+    fileName,
+  );
 }
 
 export function parseChecksums(text: string): ReadonlyMap<string, string> {
@@ -133,7 +147,7 @@ export function acceptsTrackSwitchRelease(
 
 /** Page until the channel matches; nightlies can push preview/stable releases past the first page. */
 export function cliReleaseIndexPageUrl(page: number): string {
-  return `https://api.github.com/repos/${CLI_RELEASE_REPOSITORY}/releases?per_page=100&page=${page}`;
+  return `https://api.github.com/repos/${cliReleaseRepository()}/releases?per_page=100&page=${page}`;
 }
 
 /** Draft assets are not publicly downloadable; include them only when authenticated. */

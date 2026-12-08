@@ -1,4 +1,10 @@
+// @effect-diagnostics nodeBuiltinImport:off -- Vite build config reads brand assets synchronously from disk.
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
 import * as NodeZlib from "node:zlib";
+
+import "@papilot/branding/register";
+import { getAppBranding, isCustomBrandingRegistered } from "@t3tools/shared/branding";
 
 import { vite as gtCompiler } from "@generaltranslation/compiler";
 import react from "@vitejs/plugin-react";
@@ -364,24 +370,150 @@ function bundledDevStableNamesPlugin(): Plugin {
   };
 }
 
-// Stamps index.html's title with the name branding.ts resolves once the app
-// loads, so a tab opens on the right channel instead of flashing another's.
+// Stamps index.html's title and splash copy with the registered branding, and serves/emits
+// branded web icons and manifest.webmanifest when a branding extension is registered.
 // Desktop swaps in its injected branding from an inline script in index.html.
 function bootstrapTitlePlugin(): Plugin {
   let development = false;
+  let resolvedOutDir = "";
+  const repoRoot = NodePath.resolve(import.meta.dirname, "../..");
+
+  const buildManifestJson = () => {
+    const branding = getAppBranding();
+    const manifestPath = NodePath.join(import.meta.dirname, "public/manifest.webmanifest");
+    const manifest = JSON.parse(NodeFS.readFileSync(manifestPath, "utf8")) as Record<
+      string,
+      unknown
+    >;
+    manifest.name = branding.baseName;
+    manifest.short_name = branding.shortName;
+    return `${JSON.stringify(manifest, null, 2)}\n`;
+  };
+
+  const resolveBrandedWebIconMap = (): ReadonlyMap<
+    string,
+    { readonly filePath: string; readonly contentType: string }
+  > => {
+    const branding = getAppBranding();
+    const webAssets = branding.assets?.web;
+    if (!isCustomBrandingRegistered() || !webAssets) return new Map();
+    return new Map([
+      [
+        "/favicon.ico",
+        {
+          filePath: NodePath.join(repoRoot, webAssets.faviconIco),
+          contentType: "image/x-icon",
+        },
+      ],
+      [
+        "/favicon-16x16.png",
+        {
+          filePath: NodePath.join(repoRoot, webAssets.favicon16Png),
+          contentType: "image/png",
+        },
+      ],
+      [
+        "/favicon-32x32.png",
+        {
+          filePath: NodePath.join(repoRoot, webAssets.favicon32Png),
+          contentType: "image/png",
+        },
+      ],
+      [
+        "/apple-touch-icon.png",
+        {
+          filePath: NodePath.join(repoRoot, webAssets.appleTouchIconPng),
+          contentType: "image/png",
+        },
+      ],
+      [
+        "/icon-192x192.png",
+        {
+          filePath: NodePath.join(repoRoot, webAssets.icon192Png),
+          contentType: "image/png",
+        },
+      ],
+      [
+        "/icon-512x512.png",
+        {
+          filePath: NodePath.join(repoRoot, webAssets.icon512Png),
+          contentType: "image/png",
+        },
+      ],
+    ]);
+  };
+
   return {
     name: "t3code:bootstrap-title",
     configResolved(config) {
       // The same flag Vite exposes to the app as import.meta.env.DEV.
       development = !config.isProduction;
+      resolvedOutDir = NodePath.resolve(config.root, config.build.outDir);
+    },
+    configureServer(server) {
+      if (!isCustomBrandingRegistered()) return;
+      const iconMap = resolveBrandedWebIconMap();
+      server.middlewares.use((req, res, next) => {
+        const pathname = req.url?.split("?")[0];
+        if (!pathname) {
+          next();
+          return;
+        }
+        if (pathname === "/manifest.webmanifest") {
+          res.setHeader("Content-Type", "application/manifest+json; charset=utf-8");
+          res.end(buildManifestJson());
+          return;
+        }
+        const icon = iconMap.get(pathname);
+        if (icon && NodeFS.existsSync(icon.filePath)) {
+          res.setHeader("Content-Type", icon.contentType);
+          res.end(NodeFS.readFileSync(icon.filePath));
+          return;
+        }
+        next();
+      });
     },
     transformIndexHtml(html) {
+      const branding = getAppBranding();
       const stageLabel = resolveWebAppStageLabel({
         hostedAppChannel: configuredHostedAppChannel,
         development,
       });
-      const title = formatAppDisplayName({ baseName: "T3 Code", stageLabel });
-      return html.replace(/<title>[^<]*<\/title>/, `<title>${title}</title>`);
+      const title = formatAppDisplayName({ baseName: branding.baseName, stageLabel });
+      return html
+        .replace(/<title>[^<]*<\/title>/, `<title>${title}</title>`)
+        .replace(
+          'aria-label="T3 Code splash screen"',
+          `aria-label="${branding.baseName} splash screen"`,
+        )
+        .replace('alt="T3 Code"', `alt="${branding.baseName}"`);
+    },
+    closeBundle() {
+      if (development || !isCustomBrandingRegistered() || !resolvedOutDir) return;
+      if (!NodeFS.existsSync(resolvedOutDir)) return;
+      NodeFS.writeFileSync(
+        NodePath.join(resolvedOutDir, "manifest.webmanifest"),
+        buildManifestJson(),
+        "utf8",
+      );
+      for (const [pathname, icon] of resolveBrandedWebIconMap()) {
+        if (!NodeFS.existsSync(icon.filePath)) continue;
+        NodeFS.copyFileSync(icon.filePath, NodePath.join(resolvedOutDir, pathname.slice(1)));
+      }
+    },
+    load(id) {
+      if (!isCustomBrandingRegistered()) return null;
+      const cleanId = id.split("?")[0] ?? id;
+      const enCatalogPath = NodePath.resolve(import.meta.dirname, "src/i18n/translations/en.json");
+      if (cleanId !== enCatalogPath) return null;
+      const raw = JSON.parse(NodeFS.readFileSync(enCatalogPath, "utf8")) as Record<string, unknown>;
+      const filtered: Record<string, unknown> = {};
+      for (const [key, value] of Object.entries(raw)) {
+        if (JSON.stringify(value).includes("T3")) {
+          filtered[key] = value;
+        }
+      }
+      return JSON.stringify(filtered);
     },
   };
 }

@@ -13,6 +13,8 @@ import * as Exit from "effect/Exit";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import { registerPapilotBranding } from "@papilot/branding";
+import { resetAppBrandingForTests } from "@t3tools/shared/branding";
 import { fromYaml } from "@t3tools/shared/schemaYaml";
 
 import {
@@ -21,6 +23,8 @@ import {
   BuildCommandFailedError,
   readWorkspaceConfig,
   createBuildConfig,
+  resolveDesktopBuildIconAssets,
+  resolveDesktopProductName,
   DESKTOP_FILE_EXCLUSIONS,
   packWindowsServerAsar,
   renderMacPasskeyEntitlements,
@@ -1058,5 +1062,88 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
         assert.equal(hash, `${NodeCrypto.createHash("sha256").update(source).digest("hex")}\n`);
       }),
     ),
+  );
+
+  it.effect(
+    "applies Papilot electron-builder config and icon assets when branding is registered",
+    () =>
+      Effect.gen(function* () {
+        const unregister = registerPapilotBranding();
+        try {
+          assert.equal(resolveDesktopProductName("0.1.0"), "Papilot");
+          assert.equal(resolveDesktopProductName("0.1.0-nightly.20261208.1"), "Papilot (Nightly)");
+          assert.deepStrictEqual(resolveDesktopBuildIconAssets("0.1.0"), {
+            macIconPng: "papilot/branding/assets/desktop/macos-1024.png",
+            linuxIconPng: "papilot/branding/assets/desktop/universal-1024.png",
+            windowsIconIco: "papilot/branding/assets/desktop/windows.ico",
+          });
+
+          const macConfig = yield* createBuildConfig(
+            "mac",
+            "dmg",
+            "0.1.0",
+            false,
+            false,
+            undefined,
+            undefined,
+            false,
+            "arm64",
+          );
+          assert.equal(macConfig.appId, "ai.papilot.desktop");
+          assert.equal(macConfig.productName, "Papilot");
+          assert.equal(macConfig.artifactName, "Papilot-${version}-${arch}.${ext}");
+          const macSection = macConfig.mac as {
+            readonly protocols: ReadonlyArray<{
+              readonly name: string;
+              readonly schemes: readonly string[];
+            }>;
+            readonly extendInfo: Record<string, unknown>;
+          };
+          assert.deepStrictEqual(macSection.protocols[0], {
+            name: "Papilot",
+            schemes: ["papilot", "papilot-dev"],
+          });
+          assert.isTrue(
+            String(macSection.extendInfo.NSLocalNetworkUsageDescription).includes("Papilot"),
+          );
+          assert.isFalse(JSON.stringify(macConfig).includes("T3 Code"));
+
+          const dmgSection = macConfig.dmg as {
+            readonly title: string;
+            readonly window: { readonly width: number; readonly height: number };
+          };
+          assert.equal(dmgSection.title, "Papilot 0.1.0 Installer");
+          assert.deepStrictEqual(dmgSection.window, { width: 800, height: 500 });
+
+          const linuxConfig = yield* createBuildConfig(
+            "linux",
+            "AppImage",
+            "0.1.0",
+            false,
+            false,
+            undefined,
+            undefined,
+            false,
+            "x64",
+          );
+          const linuxSection = linuxConfig.linux as {
+            readonly executableName: string;
+            readonly maintainer: string;
+            readonly desktop: { readonly entry: { readonly StartupWMClass: string } };
+          };
+          const debSection = linuxConfig.deb as { readonly fpm: ReadonlyArray<string> };
+          assert.equal(linuxSection.executableName, "papilot");
+          assert.equal(linuxSection.desktop.entry.StartupWMClass, "ai.papilot.desktop");
+          assert.isFalse(linuxSection.maintainer.includes("t3.codes"));
+          assert.isTrue(
+            debSection.fpm.some((entry) =>
+              entry.endsWith("=/usr/share/metainfo/ai.papilot.desktop.metainfo.xml"),
+            ),
+          );
+        } finally {
+          unregister();
+          resetAppBrandingForTests();
+        }
+      }),
   );
 });

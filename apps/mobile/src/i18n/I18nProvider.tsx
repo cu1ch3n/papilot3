@@ -1,4 +1,8 @@
 import { resolveLocaleSelection } from "@t3tools/client-runtime/locales";
+import {
+  applyBrandToTranslationCatalog,
+  isCustomBrandingRegistered,
+} from "@t3tools/shared/branding";
 import { useAtomValue } from "@effect/atom-react";
 import { AsyncResult } from "effect/reactivity";
 import { getNativeLocales, GTProvider, initializeGT, useLocale } from "gt-react-native";
@@ -9,10 +13,13 @@ import { mobilePreferencesAtom } from "../state/preferences";
 import { FormattingLocaleContext } from "./formattingLocale";
 import { DEFAULT_LOCALE, SUPPORTED_LOCALES } from "./locales";
 
+const CUSTOM_BRANDING_DEFAULT_LOCALE = "qaa";
+
 // Committed catalogs, so forks and offline installs never reach GT's CDN. English is the source.
 // Required on demand: Metro runs every statically imported module at startup, and only one
 // locale's catalog is ever used.
 const CATALOGS: Readonly<Record<string, () => unknown>> = {
+  en: () => require("./translations/en.json"),
   es: () => require("./translations/es.json"),
   zh: () => require("./translations/zh.json"),
   "pt-BR": () => require("./translations/pt-BR.json"),
@@ -26,9 +33,15 @@ const CATALOGS: Readonly<Record<string, () => unknown>> = {
 };
 
 initializeGT({
-  defaultLocale: DEFAULT_LOCALE,
+  defaultLocale: isCustomBrandingRegistered() ? CUSTOM_BRANDING_DEFAULT_LOCALE : DEFAULT_LOCALE,
   locales: [...SUPPORTED_LOCALES],
-  loadTranslations: async (locale: string) => CATALOGS[locale]?.() ?? {},
+  loadTranslations: async (locale: string) => {
+    if (locale === DEFAULT_LOCALE && !isCustomBrandingRegistered()) return {};
+    const catalog = CATALOGS[locale]?.() ?? {};
+    return catalog !== null && typeof catalog === "object"
+      ? applyBrandToTranslationCatalog(catalog as Readonly<Record<string, unknown>>)
+      : catalog;
+  },
 });
 
 export function useLanguagePreference(): string {

@@ -1,3 +1,4 @@
+import { getAppBranding } from "@t3tools/shared/branding";
 import { msg, T, useGT, useMessages, Var } from "gt-react";
 
 import { AndroidIcon, AppleIcon } from "../Icons";
@@ -7,25 +8,41 @@ import { QRCodeSvg } from "../ui/qr-code";
 import { SettingsRow } from "./settingsLayout";
 import { useSearchableSetting } from "./settingsSearch";
 
-const stores = [
-  {
-    label: msg("iPhone and iPad"),
-    store: "App Store",
-    url: "https://apps.apple.com/us/app/t3-code-remote-claude-more/id6787819824",
-    Icon: AppleIcon,
-  },
-  {
-    label: "Android",
-    store: "Google Play",
-    url: "https://play.google.com/store/apps/details?id=com.t3tools.t3code",
-    Icon: AndroidIcon,
-  },
-];
+function getMobileStoreLinks() {
+  const { urls } = getAppBranding();
+  return [
+    {
+      label: msg("iPhone and iPad"),
+      store: "App Store",
+      url: urls.iosAppStore,
+      Icon: AppleIcon,
+    },
+    {
+      label: "Android",
+      store: "Google Play",
+      url: urls.androidPlayStore,
+      Icon: AndroidIcon,
+    },
+  ].filter(
+    (
+      entry,
+    ): entry is {
+      readonly label: typeof entry.label;
+      readonly store: string;
+      readonly url: string;
+      readonly Icon: typeof entry.Icon;
+    } => entry.url !== null,
+  );
+}
 
 export function MobileAppSettingsRow() {
   const searchableSetting = useSearchableSetting();
   const gt = useGT();
   const m = useMessages();
+  const stores = getMobileStoreLinks();
+  if (stores.length === 0) {
+    return null;
+  }
   return (
     <SettingsRow
       {...searchableSetting("mobile-app")}

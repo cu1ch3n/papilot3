@@ -1,4 +1,13 @@
 import type { NavigationState, PartialState } from "@react-navigation/native";
+import { getAppBranding } from "@t3tools/shared/branding";
+
+function isBareAppSchemeUrl(url: string): boolean {
+  const { scheme, devScheme, previewScheme } = getAppBranding().mobile;
+  const escaped = [scheme, devScheme, previewScheme]
+    .map((value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+    .join("|");
+  return new RegExp(`^(?:${escaped}):\\/*$`).test(url);
+}
 
 /**
  * The Expo dev client launches the app via
@@ -12,7 +21,7 @@ export function shouldHandleAppLink(url: string, cloudConfigured: boolean): bool
   return (
     !route.includes("://expo-development-client") &&
     !route.includes("://expo-sharing") &&
-    !/^t3code(-dev|-preview)?:\/*$/.test(url) &&
+    !isBareAppSchemeUrl(url) &&
     (cloudConfigured || !CLOUD_ONLY_LINK_PATH.test(route))
   );
 }

@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <title>Papilot</title>
+  <g transform="translate(34.4715 29.5285) scale(0.1125) rotate(-45)">
+    <rect x="-174" y="-229" width="236" height="68" rx="34" fill="#D8E2F9"/>
+    <rect x="-124" y="-127" width="336" height="68" rx="34" fill="#D8E2F9"/>
+    <rect x="-323" y="-24" width="634" height="48" rx="24" fill="#FF6A64"/>
+    <rect x="-124" y="59" width="336" height="68" rx="34" fill="#4D93F8"/>
+    <rect x="-174" y="161" width="236" height="68" rx="34" fill="#4D93F8"/>
+  </g>
+</svg>

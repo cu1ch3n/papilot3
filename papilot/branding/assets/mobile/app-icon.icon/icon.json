@@ -1,0 +1,38 @@
+{
+  "fill": {
+    "linear-gradient": [
+      "srgb:0.94902,0.97255,1.00000,1.00000",
+      "srgb:0.78824,0.87059,0.97255,1.00000"
+    ],
+    "orientation": {
+      "start": { "x": 0.3, "y": 0.0 },
+      "stop": { "x": 0.7, "y": 1.0 }
+    }
+  },
+  "groups": [
+    {
+      "layers": [
+        {
+          "image-name": "foreground.svg",
+          "name": "Papilot Mark",
+          "position": {
+            "scale": 1.0,
+            "translation-in-points": [0, 0]
+          }
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.16
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.4
+      }
+    }
+  ],
+  "supported-platforms": {
+    "circles": ["watchOS"],
+    "squares": "shared"
+  }
+}

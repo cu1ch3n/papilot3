@@ -1,4 +1,4 @@
-import { DEFAULT_HOSTED_APP_URL } from "./connectAuth.ts";
+import { getAppBranding } from "./branding.ts";
 import { trimMessageText } from "./model.ts";
 import { parseUrl } from "./url.ts";
 
@@ -220,7 +220,8 @@ export function buildNewThreadLink(input: {
   readonly model?: string | null;
   readonly origin?: string;
 }): string {
-  const url = new URL("/new", input.origin ?? DEFAULT_HOSTED_APP_URL);
+  const origin = (input.origin ?? getAppBranding().urls.defaultHostedAppUrl).trim();
+  const url = origin ? new URL("/new", origin) : new URL(`${getAppBranding().urlScheme}://new`);
   url.searchParams.set("prompt", input.prompt);
   if (input.repository) {
     const { host, path, url: repositoryUrl } = input.repository;
@@ -234,13 +235,26 @@ export function buildNewThreadLink(input: {
 const APP_SCHEME = /^t3code(?:-[a-z]+)?:$/;
 const THREAD_PATH = /^\/([^/]+)\/([^/]+)\/?$/;
 
+function isAppSchemeProtocol(protocol: string): boolean {
+  if (APP_SCHEME.test(protocol)) {
+    return true;
+  }
+  const branding = getAppBranding();
+  const normalized = protocol.replace(/:$/, "").toLowerCase();
+  return (
+    normalized === branding.urlScheme ||
+    normalized === branding.devUrlScheme ||
+    normalized === branding.mobile.previewScheme
+  );
+}
+
 export function promptLinkAppPath(
   value: string,
-  hostedAppUrl: string = DEFAULT_HOSTED_APP_URL,
+  hostedAppUrl: string = getAppBranding().urls.defaultHostedAppUrl,
 ): string | null {
   const url = parseUrl(value);
   if (!url) return null;
-  if (APP_SCHEME.test(url.protocol)) {
+  if (isAppSchemeProtocol(url.protocol)) {
     if (url.host === "new" && (url.pathname === "" || url.pathname === "/")) {
       return `/new${url.search}`;
     }

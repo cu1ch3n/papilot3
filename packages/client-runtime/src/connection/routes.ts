@@ -1,3 +1,4 @@
+import { getAppBranding } from "@t3tools/shared/branding";
 import {
   isLocalLoopbackHost,
   isPrivateNetworkHost,
@@ -224,13 +225,11 @@ function routeAddressKey(route: ConnectionRoute): string | null {
   }
 }
 
-const T3_CONNECT_NAME = "T3 Connect";
-
 /** @public */
 export function connectionRouteLabelText(route: ConnectionRoute, resolve: M = mFallback): string {
   switch (connectionRouteKind(route)) {
     case "relay":
-      return T3_CONNECT_NAME;
+      return getAppBranding().connectName;
     case "loopback":
       return resolve(msg("This device"));
     case "lan":

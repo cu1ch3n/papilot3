@@ -1,3 +1,4 @@
+import { getAppBranding } from "@t3tools/shared/branding";
 import { T, useGT, useMessages } from "gt-react-native";
 import { NativeScrollView } from "../../native/NativeScrollViewMarker";
 import { useSearchToolbarInset } from "../../components/ui/useBarInset";
@@ -63,8 +64,19 @@ export function SettingsOpenSourceLicensesRouteScreen() {
   };
   const searchInset = useSearchToolbarInset(search);
   const manifest = useMobileThirdPartyLicenses();
+  const attribution = getAppBranding().attribution;
   const entries = manifest?.entries ?? [];
   const filteredEntries = filterThirdPartyLicenseEntries(entries, query, messages);
+  const attributionCard = attribution ? (
+    <View className="border-b border-border px-5 py-4">
+      <Text className="text-xs font-t3-semibold uppercase tracking-wide text-foreground-muted">
+        {messages(attribution.label)}
+      </Text>
+      <Text className="mt-1.5 text-sm leading-relaxed text-foreground-muted">
+        {messages(attribution.text)}
+      </Text>
+    </View>
+  ) : null;
   const renderItem = ({ item }: { readonly item: ThirdPartyLicenseEntry }) => (
     <LicenseRow
       entry={item}
@@ -79,6 +91,7 @@ export function SettingsOpenSourceLicensesRouteScreen() {
   if (!manifest) {
     return (
       <SettingsScreen title={gt`Open source licenses`}>
+        {attributionCard}
         <View className="flex-1 items-center justify-center px-6">
           <Text className="text-center text-base text-foreground-muted">
             <T>License notices are unavailable in this build.</T>
@@ -103,6 +116,7 @@ export function SettingsOpenSourceLicensesRouteScreen() {
         keyboardDismissMode="on-drag"
         keyboardShouldPersistTaps="handled"
         keyExtractor={thirdPartyLicenseEntryKey}
+        ListHeaderComponent={query.trim().length === 0 ? attributionCard : null}
         ListEmptyComponent={
           <View className="items-center px-6 py-12">
             <Text className="text-center text-base text-foreground-muted">
