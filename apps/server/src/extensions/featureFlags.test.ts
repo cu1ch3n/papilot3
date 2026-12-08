@@ -478,6 +478,15 @@ describe("server extension feature flags", () => {
                 assert.strictEqual(yield* Ref.get(summaryCalls), summaryAfterStop);
                 assert.strictEqual(yield* Ref.get(watchDetailCalls), watchAfterStop);
                 assert.strictEqual(yield* Ref.get(branchLookups), branchAfterStop);
+
+                // Re-enable: the same reactor instances start again after a stop.
+                yield* settings.updateSettings({
+                  extensionFeatureFlags: { [PULL_REQUESTS_AND_ISSUES_FLAG_ID]: true },
+                });
+                yield* TestClock.adjust("5 minutes");
+                assert.isAbove(yield* Ref.get(summaryCalls), summaryAfterStop);
+                assert.isAbove(yield* Ref.get(watchDetailCalls), watchAfterStop);
+                assert.isAbove(yield* Ref.get(branchLookups), branchAfterStop);
               }).pipe(Effect.provide(dependencies)),
             );
           } finally {
