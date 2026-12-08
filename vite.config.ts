@@ -213,6 +213,11 @@ export default defineConfig({
       "apps/mobile/modules/t3-highlights/nitrogen/generated/**",
       "apps/mobile-nitro/Modules/T3Highlights/lexer/Vendor/**",
       "apps/mobile-nitro/Modules/T3Highlights/lexer/generated/**",
+      // Verbatim ported Papilot 0.15 engine files kept unchanged during runtime spike.
+      "papilot/packages/engine/src/core/**",
+      "papilot/packages/engine/src/render/**",
+      "papilot/packages/engine/src/types.ts",
+      "papilot/packages/engine/tests/**",
       "*.icon/**",
     ],
     sortPackageJson: {},
@@ -242,6 +247,11 @@ export default defineConfig({
       "apps/mobile/android/**",
       "apps/mobile/ios/**",
       "apps/mobile/uniwind-types.d.ts",
+      // Verbatim ported Papilot 0.15 engine files kept unchanged during runtime spike.
+      "papilot/packages/engine/src/core/**",
+      "papilot/packages/engine/src/render/**",
+      "papilot/packages/engine/src/types.ts",
+      "papilot/packages/engine/tests/**",
     ],
     plugins: ["eslint", "oxc", "react", "unicorn", "typescript"],
     jsPlugins: ["./oxlint-plugin-t3code/index.ts", "@shadcn/lint"],

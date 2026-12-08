@@ -12,16 +12,26 @@ against the merge base with `upstream/main`.
 
 ## Workspace and extension wiring
 
-| File                                  | Seam                                                 | Why                                                                                    |
-| ------------------------------------- | ---------------------------------------------------- | -------------------------------------------------------------------------------------- |
-| `pnpm-workspace.yaml`                 | Workspace glob (`papilot/*`)                         | Include `@papilot/*` packages in pnpm workspace resolution, typecheck, lint, and tests |
-| `pnpm-lock.yaml`                      | Workspace lockfile                                   | Record workspace links for `@papilot/web` and `@papilot/server`                        |
-| `package.json`                        | Root scripts (`check:upstream-diff`, `check:parity`) | Expose the upstream-diff guard and the parity coverage checker as repo scripts         |
-| `apps/web/package.json`               | `@papilot/web` workspace dependency                  | Allow the web app entry point to import Papilot's web registrations                    |
-| `apps/web/src/main.tsx`               | Extension entry import                               | Load `@papilot/web` registrations before app boot                                      |
-| `apps/web/src/i18n/initializeI18n.ts` | Extension translation loader merge                   | Merge registered extension locale catalogs into `gt-react`'s `loadTranslations`        |
-| `apps/server/package.json`            | `@papilot/server` workspace dependency               | Allow the server CLI entry point to import Papilot's server registrations              |
-| `apps/server/src/binCli.ts`           | Extension entry import                               | Load `@papilot/server` registrations before server commands start                      |
+| File                                                  | Seam                                                                  | Why                                                                                      |
+| ----------------------------------------------------- | --------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| `pnpm-workspace.yaml`                                 | Workspace globs (`papilot/*`, `papilot/packages/*`)                   | Include `@papilot/*` packages in pnpm workspace resolution, typecheck, lint, and tests   |
+| `pnpm-lock.yaml`                                      | Workspace lockfile                                                    | Record workspace links and external runtime dependencies (`mupdf`) for `@papilot/*`      |
+| `package.json`                                        | Root scripts (`check:upstream-diff`, `check:parity`)                  | Expose the upstream-diff guard and the parity coverage checker as repo scripts           |
+| `apps/web/package.json`                               | `@papilot/web` workspace dependency                                   | Allow the web app entry point to import Papilot's web registrations                      |
+| `apps/web/src/main.tsx`                               | Extension entry import                                                | Load `@papilot/web` registrations before app boot                                        |
+| `apps/web/src/i18n/initializeI18n.ts`                 | Extension translation loader merge                                    | Merge registered extension locale catalogs into `gt-react`'s `loadTranslations`          |
+| `apps/server/package.json`                            | `@papilot/server`, `@papilot/engine`, `mupdf` deps                    | Allow the server CLI entry point to load Papilot extensions and stage `mupdf` runtime    |
+| `apps/server/src/binCli.ts`                           | Extension entry import                                                | Load `@papilot/server` registrations before server commands start                        |
+| `apps/server/src/binMain.ts`                          | Generic worker subcommand seam                                        | Dispatch registered extension `__*` worker subcommands before loading full Effect CLI    |
+| `apps/server/vite.config.ts`                          | Generic runtime asset staging plugin                                  | Copy registered companion runtime assets (e.g. `synctex.wasm`) into packed/SEA outputs   |
+| `apps/server/scripts/cli.ts`                          | SEA `.mjs`-only import check filter                                   | Skip non-JS companion assets (`.wasm`) when scanning SEA chunks for external ESM imports |
+| `packages/shared/package.json`                        | Subpath exports (`./serverFeatureFlags`, `./serverWorkerSubcommands`) | Expose shared server feature-flag and worker/runtime-asset registries                    |
+| `packages/shared/src/serverWorkerSubcommands.ts`      | Generic server worker & runtime-asset registry                        | Let extensions register lazy `__*` worker subcommands and companion runtime assets       |
+| `packages/shared/src/serverWorkerSubcommands.test.ts` | Unit tests for worker/asset registry                                  | Verify lazy worker dispatch, unregister, and companion runtime asset registration        |
+| `scripts/lib/cli-assets.ts`                           | Include `.wasm` companion assets in SEA asset map                     | Embed staged `.wasm` runtime assets into the Node SEA binary alongside `.mjs` chunks     |
+| `scripts/lib/cli-external-packages.ts`                | Add `mupdf` to `CLI_RUNTIME_EXTERNAL_PREFIXES`                        | Keep `mupdf` and its companion `mupdf-wasm.wasm` external and staged in CLI/desktop      |
+| `knip.jsonc`                                          | Ignore staged `mupdf` external dependency in server                   | Match other disk-loaded externals staged from `apps/server/package.json`                 |
+| `vite.config.ts`                                      | Ignore verbatim ported engine files in fmt/lint                       | Keep ported Papilot 0.15 engine core/render/tests unchanged during the runtime spike     |
 
 ## Generic feature-flag seam
 

@@ -1,7 +1,10 @@
 import "vite-plus/test/config";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- tsdown needs the asset path when it reads this config.
+// @effect-diagnostics nodeBuiltinImport:off -- tsdown needs the asset path and fs copy when it reads this config.
+import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import { defineConfig, mergeConfig } from "vite-plus";
+import "@papilot/engine/probe/assets";
+import { getServerRuntimeAssets } from "@t3tools/shared/serverWorkerSubcommands";
 
 import baseConfig from "../../vite.config.ts";
 import { loadRepoEnv } from "../../scripts/lib/public-config.ts";
@@ -106,6 +109,22 @@ export default mergeConfig(
             };
           },
         },
+        ...(!packBootstrap
+          ? [
+              {
+                name: "t3code:stage-runtime-assets",
+                writeBundle() {
+                  const targetDir = NodePath.resolve(
+                    import.meta.dirname,
+                    packExecutable ? cliAssetDir : "dist",
+                  );
+                  for (const asset of getServerRuntimeAssets()) {
+                    NodeFS.copyFileSync(asset.sourcePath, NodePath.join(targetDir, asset.fileName));
+                  }
+                },
+              },
+            ]
+          : []),
       ],
       // SEA embeds one entry; expose the workers as hidden subcommands.
       entry: packBootstrap

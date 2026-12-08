@@ -444,6 +444,10 @@
       "types": "./src/serverFeatureFlags.ts",
       "import": "./src/serverFeatureFlags.ts"
     },
+    "./serverWorkerSubcommands": {
+      "types": "./src/serverWorkerSubcommands.ts",
+      "import": "./src/serverWorkerSubcommands.ts"
+    },
     "./branding": {
       "types": "./src/branding.ts",
       "import": "./src/branding.ts"

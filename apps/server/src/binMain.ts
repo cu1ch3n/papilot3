@@ -51,6 +51,14 @@ export async function runCliCommand() {
     ]);
     await runCursorSdkWorker(NodeServices.layer);
   } else {
+    if (command?.startsWith("__")) {
+      await import("@papilot/engine/probe/register");
+      const { runRegisteredServerWorkerSubcommand } =
+        await import("@t3tools/shared/serverWorkerSubcommands");
+      if (await runRegisteredServerWorkerSubcommand(command, process.argv.slice(3))) {
+        return;
+      }
+    }
     enableCliCompileCache();
     // Windows desktop launches without stdin; attach before reading, except on fast paths using pipes.
     const { attachConsoleStdin } = await import("./cli/consoleStdin.ts");

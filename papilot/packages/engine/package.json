@@ -1,0 +1,51 @@
+{
+  "name": "@papilot/engine",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    "./pdf": {
+      "types": "./src/render/pdf.ts",
+      "default": "./src/render/pdf.ts"
+    },
+    "./synctex": {
+      "types": "./src/render/synctex.ts",
+      "default": "./src/render/synctex.ts"
+    },
+    "./diff": {
+      "types": "./src/core/diff.ts",
+      "default": "./src/core/diff.ts"
+    },
+    "./probe": {
+      "types": "./src/probe/pdfProbeWorker.ts",
+      "default": "./src/probe/pdfProbeWorker.ts"
+    },
+    "./probe/register": {
+      "types": "./src/probe/registerProbe.d.ts",
+      "default": "./src/probe/registerProbe.ts"
+    },
+    "./probe/assets": {
+      "types": "./src/probe/registerAssets.d.ts",
+      "default": "./src/probe/registerAssets.ts"
+    },
+    "./probe/spawn": {
+      "types": "./src/probe/spawnPdfProbe.ts",
+      "default": "./src/probe/spawnPdfProbe.ts"
+    }
+  },
+  "scripts": {
+    "typecheck": "effect-tsgo tsrs --noEmit",
+    "test": "vp test run --config ../../../vite.config.ts --dir ."
+  },
+  "dependencies": {
+    "@t3tools/shared": "workspace:*",
+    "diff": "8.0.3",
+    "mupdf": "1.28.6",
+    "proper-lockfile": "4.1.2"
+  },
+  "devDependencies": {
+    "@types/node": "catalog:",
+    "@types/proper-lockfile": "^4.1.4",
+    "vite-plus": "catalog:"
+  }
+}

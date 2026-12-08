@@ -6,6 +6,7 @@ packages:
   - oxlint-plugin-t3code
   - packages/*
   - papilot/*
+  - papilot/packages/*
   - scripts
 
 # Successor to onlyBuiltDependencies/ignoredBuiltDependencies (pnpm 11+).

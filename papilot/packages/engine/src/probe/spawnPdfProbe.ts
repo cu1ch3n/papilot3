@@ -1,0 +1,128 @@
+// @effect-diagnostics nodeBuiltinImport:off -- Parent probe harness spawns an isolated worker process like DocumentText.ts.
+import * as NodeChildProcess from "node:child_process";
+import * as NodePerfHooks from "node:perf_hooks";
+import * as NodeSea from "node:sea";
+import type { PdfProbeOptions, PdfProbeResult } from "./pdfProbeWorker.ts";
+import { PAPILOT_PDF_PROBE_SUBCOMMAND } from "./registerProbe.ts";
+
+export interface SpawnPdfProbeOptions extends PdfProbeOptions {
+  /** Executable to spawn (defaults to process.execPath). */
+  readonly executablePath?: string | undefined;
+  /** Server entrypoint script to pass before the subcommand; omit for SEA executables. */
+  readonly entryPath?: string | undefined;
+  /** Whether executablePath is a standalone SEA binary (omit entryPath). */
+  readonly isExecutable?: boolean | undefined;
+  /** Working directory for the spawned worker. */
+  readonly spawnCwd?: string | undefined;
+  /** Timeout in milliseconds (default 30_000). */
+  readonly timeoutMs?: number | undefined;
+  /** Extra environment overrides. */
+  readonly env?: Readonly<Record<string, string | undefined>> | undefined;
+}
+
+export interface SpawnPdfProbeResponse {
+  readonly result: PdfProbeResult;
+  readonly wallTimeMs: number;
+  readonly command: string;
+  readonly args: ReadonlyArray<string>;
+}
+
+export async function spawnPdfProbe(options: SpawnPdfProbeOptions): Promise<SpawnPdfProbeResponse> {
+  const executable = options.executablePath ?? process.execPath;
+  const isExecutable = options.isExecutable ?? NodeSea.isSea();
+  const subcommandArgs: string[] = ["--pdf", options.pdfPath];
+  if (options.texFile !== undefined) subcommandArgs.push("--tex", options.texFile);
+  if (options.texLine !== undefined) subcommandArgs.push("--line", String(options.texLine));
+  if (options.cwd !== undefined) subcommandArgs.push("--cwd", options.cwd);
+  if (options.scale !== undefined) subcommandArgs.push("--scale", String(options.scale));
+  if (options.skipSynctex) subcommandArgs.push("--skip-synctex");
+
+  const args = [
+    ...(isExecutable || !options.entryPath ? [] : [options.entryPath]),
+    PAPILOT_PDF_PROBE_SUBCOMMAND,
+    ...subcommandArgs,
+  ];
+
+  const start = NodePerfHooks.performance.now();
+  const stdout = await new Promise<string>((resolve, reject) => {
+    NodeChildProcess.execFile(
+      executable,
+      args,
+      {
+        cwd: options.spawnCwd,
+        timeout: options.timeoutMs ?? 30_000,
+        maxBuffer: 8 * 1024 * 1024,
+        encoding: "utf8",
+        windowsHide: true,
+        env: {
+          ...process.env,
+          ...options.env,
+          ELECTRON_RUN_AS_NODE: "1",
+        },
+      },
+      (error, out, err) => {
+        if (error) {
+          const detail = [err?.trim(), out?.trim()].filter(Boolean).join("\n");
+          reject(
+            new Error(`PDF probe worker failed (${error.message})${detail ? `:\n${detail}` : ""}`),
+          );
+          return;
+        }
+        resolve(out);
+      },
+    );
+  });
+  const wallTimeMs = Math.round((NodePerfHooks.performance.now() - start) * 100) / 100;
+  const lines = stdout
+    .split(/\r?\n/u)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const lastJsonLine = lines.at(-1);
+  if (!lastJsonLine) {
+    throw new Error(`PDF probe worker returned empty stdout.`);
+  }
+  const result = JSON.parse(lastJsonLine) as PdfProbeResult;
+  return { result, wallTimeMs, command: executable, args };
+}
+
+if (import.meta.main) {
+  const raw = process.argv.slice(2);
+  let executablePath: string | undefined;
+  let entryPath: string | undefined;
+  let isExecutable: boolean | undefined;
+  let pdfPath: string | undefined;
+  let texFile: string | undefined;
+  let texLine: number | undefined;
+  let cwd: string | undefined;
+  let skipSynctex = false;
+
+  for (let i = 0; i < raw.length; i++) {
+    const arg = raw[i]!;
+    if (arg === "--exec" && raw[i + 1]) executablePath = raw[++i];
+    else if (arg === "--entry" && raw[i + 1]) entryPath = raw[++i];
+    else if (arg === "--sea") isExecutable = true;
+    else if (arg === "--pdf" && raw[i + 1]) pdfPath = raw[++i];
+    else if (arg === "--tex" && raw[i + 1]) texFile = raw[++i];
+    else if (arg === "--line" && raw[i + 1]) texLine = Number(raw[++i]);
+    else if (arg === "--cwd" && raw[i + 1]) cwd = raw[++i];
+    else if (arg === "--skip-synctex") skipSynctex = true;
+  }
+
+  if (!pdfPath) {
+    throw new Error(
+      "Usage: spawnPdfProbe.ts --pdf <path> [--exec <bin>] [--entry <bin.ts|bin.mjs>] [--sea] [--tex <file>] [--line <n>] [--cwd <dir>] [--skip-synctex]",
+    );
+  }
+
+  const response = await spawnPdfProbe({
+    executablePath,
+    entryPath,
+    isExecutable,
+    pdfPath,
+    texFile,
+    texLine,
+    cwd,
+    skipSynctex,
+  });
+  process.stdout.write(`${JSON.stringify(response, null, 2)}\n`);
+}
