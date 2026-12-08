@@ -28,19 +28,20 @@ Tasks only the maintainer can do. Agents append to this list; the integrator kee
 
 ## Self-hosted relay (see `docs/papilot/relay.md`)
 
-- [ ] Decide the identity provider for Papilot Connect: Clerk now (recommended, no relay code
-      changes), or Papilot Cloud accounts (needs federation or an identity seam).
-- [ ] Choose domains: relay API zone (e.g. `relay.papilot.ai`) and tunnel zone for environment
-      hostnames (can be a separate domain), both on the Papilot Cloudflare account.
-- [ ] Cloudflare: confirm the account (`cf --profile papilot`) has Workers Paid, Durable Objects,
-      Queues, Hyperdrive and Email Sending, and create an API token for Alchemy deploys.
-- [ ] PlanetScale: create an organization and a Postgres database for the relay (paid).
+- [x] Identity provider: Clerk (decided 2026-12-08).
+- [x] Domains (decided 2026-12-08): relay API on `papilot.ai` (`relay.papilot.ai`, staging
+      `relay-staging.papilot.ai`), environment tunnels on `papilot.app`. Both zones are on the
+      Papilot Cloudflare account (`cf --profile papilot`).
+- [ ] Cloudflare: the Papilot account has no paid subscription yet. Enable Workers Paid if the
+      staging deploy reports plan limits (Queues, Email Sending).
+- [ ] PlanetScale (unchanged upstream setup, decided 2026-12-08): create an organization and an API
+      token (ID + secret). Alchemy creates the database itself.
 - [ ] Clerk: create the instance, CLI OAuth application with device authorization grant, JWT
       template `papilot-relay`, redirect schemes `papilot://` and `papilot-dev://`, and the
       `user.deleted` webhook.
 - [ ] APNs key from the Apple Developer account for `ai.papilot.app`, and a Firebase project with an
       FCM service account for Android.
-- [ ] Axiom account for relay traces and monitors (optional but recommended).
+- [ ] Axiom: create an org and an API token for relay traces and monitors.
 - [ ] Store all relay secrets in GitHub Actions secrets (or Alchemy's secret store) for `staging` and
       `prod`.
 
