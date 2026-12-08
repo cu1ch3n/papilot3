@@ -18,16 +18,17 @@ against the merge base with `upstream/main`.
 
 ## Workspace and extension wiring
 
-| File                                  | Seam                                                            | Why                                                                                     |
-| ------------------------------------- | --------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
-| `pnpm-workspace.yaml`                 | Workspace glob (`papilot/*`)                                    | Include `@papilot/*` packages in pnpm workspace resolution, typecheck, lint, and tests  |
-| `pnpm-lock.yaml`                      | Workspace lockfile                                              | Record workspace links for `@papilot/web` and `@papilot/server`                         |
-| `package.json`                        | Root scripts (`check:upstream-diff`, `check:parity`, `rebrand`) | Expose the upstream-diff guard, parity coverage checker, and env-prefix rebrand codemod |
-| `apps/web/package.json`               | `@papilot/web` workspace dependency                             | Allow the web app entry point to import Papilot's web registrations                     |
-| `apps/web/src/main.tsx`               | Extension entry import                                          | Load `@papilot/web` registrations before app boot                                       |
-| `apps/web/src/i18n/initializeI18n.ts` | Extension translation loader merge                              | Merge registered extension locale catalogs into `gt-react`'s `loadTranslations`         |
-| `apps/server/package.json`            | `@papilot/server` workspace dependency & `papilot` CLI bin      | Register Papilot server extensions and expose the `papilot` CLI binary name             |
-| `apps/server/src/binCli.ts`           | Extension entry import & branded CLI root/help                  | Load `@papilot/server` registrations and brand the root CLI command and help output     |
+| File                                  | Seam                                                            | Why                                                                                                    |
+| ------------------------------------- | --------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| `pnpm-workspace.yaml`                 | Workspace glob (`papilot/*`)                                    | Include `@papilot/*` packages in pnpm workspace resolution, typecheck, lint, and tests                 |
+| `pnpm-lock.yaml`                      | Workspace lockfile                                              | Record workspace links for `@papilot/web` and `@papilot/server`                                        |
+| `package.json`                        | Root scripts (`check:upstream-diff`, `check:parity`, `rebrand`) | Expose the upstream-diff guard, parity coverage checker, and env-prefix rebrand codemod                |
+| `apps/web/package.json`               | `@papilot/web` workspace dependency                             | Allow the web app entry point to import Papilot's web registrations                                    |
+| `apps/web/src/main.tsx`               | Extension entry import                                          | Load `@papilot/web` registrations before app boot                                                      |
+| `apps/web/src/i18n/initializeI18n.ts` | Extension translation loader merge                              | Merge registered extension locale catalogs into `gt-react`'s `loadTranslations`                        |
+| `apps/server/package.json`            | `@papilot/server` workspace dependency & `papilot` CLI bin      | Register Papilot server extensions and expose the `papilot` CLI binary name                            |
+| `apps/server/src/binCli.ts`           | Extension entry import & branded CLI root/help                  | Load `@papilot/server` registrations and brand the root CLI command and help output                    |
+| `apps/server/src/cliVersion.ts`       | Branded `--version` fast path                                   | Load `@papilot/server` and print `<cliCommand> v<version>` so `--version` matches SSH and CLI branding |
 
 ## Generic feature-flag seam
 

@@ -7,8 +7,10 @@ import { resetServerFeatureFlagsForTests } from "@t3tools/shared/serverFeatureFl
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import { vi } from "vite-plus/test";
 
 import { makeCli } from "../binCli.ts";
+import { printCliVersion } from "../cliVersion.ts";
 import {
   getBootServiceLaunchdLabel,
   getBootServiceUnitFile,
@@ -85,6 +87,19 @@ it.layer(NodeServices.layer)("server branding seam", (it) => {
         assert.isTrue(html.includes(">Papilot<"));
         assert.isFalse(html.includes("T3 Code"));
         assert.isFalse(html.includes("T3 Connect"));
+
+        const written: Array<string> = [];
+        const writeSpy = vi.spyOn(process.stdout, "write").mockImplementation((chunk) => {
+          written.push(String(chunk));
+          return true;
+        });
+        try {
+          printCliVersion();
+        } finally {
+          writeSpy.mockRestore();
+        }
+        assert.isTrue(written.join("").includes("papilot"));
+        assert.isFalse(written.join("").includes("t3 v"));
       } finally {
         unregister();
         resetAppBrandingForTests();
