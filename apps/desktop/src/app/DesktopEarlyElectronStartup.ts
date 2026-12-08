@@ -1,3 +1,4 @@
+import { getAppBranding } from "@t3tools/shared/branding";
 import { fromLenientJson } from "@t3tools/shared/schemaJson";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -30,8 +31,12 @@ export interface EarlyLinuxElectronOptions {
   readonly passwordStore: LinuxPasswordStoreSwitch | null;
 }
 
-export const resolveLinuxDesktopEntryName = (isDevelopment: boolean): string =>
-  isDevelopment ? "com.t3tools.T3Code.Development.desktop" : "com.t3tools.T3Code.desktop";
+export const resolveLinuxDesktopEntryName = (isDevelopment: boolean): string => {
+  const desktopBranding = getAppBranding().desktop;
+  return isDevelopment
+    ? desktopBranding.linuxDevDesktopEntryName
+    : desktopBranding.linuxDesktopEntryName;
+};
 
 const trimNonEmpty = (value: string | undefined): string | null => {
   const trimmed = value?.trim();

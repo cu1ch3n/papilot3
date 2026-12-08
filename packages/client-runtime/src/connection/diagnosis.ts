@@ -3,6 +3,7 @@ import {
   type T3ConnectTroubleshootingSection,
 } from "@t3tools/contracts";
 import type { RelayEnvironmentStatusResponse } from "@t3tools/contracts/relay";
+import { getAppBranding } from "@t3tools/shared/branding";
 import * as DateTime from "effect/DateTime";
 
 import type {
@@ -333,8 +334,6 @@ function helpSection(
   }
 }
 
-const T3_CONNECT_NAME = "T3 Connect";
-
 const HOP_ORDER = {
   relay: ["device", "relay", "tunnel", "server"],
   direct: ["device", "server"],
@@ -345,7 +344,7 @@ function hopLabel(hop: ConnectionHop, host: string, resolve: M): string {
     case "device":
       return resolve(msg("This device"));
     case "relay":
-      return T3_CONNECT_NAME;
+      return getAppBranding().connectName;
     case "tunnel":
       return resolve(msg`${{ host }} tunnel`);
     case "server":
@@ -406,7 +405,9 @@ export function presentConnectionDiagnosis(
   );
   add(
     resolve(msg({ context: "diagnostics field label" })`Route`),
-    relayPath ? "T3 Connect" : resolve(msg({ context: "connection route" })`Direct`),
+    relayPath
+      ? getAppBranding().connectName
+      : resolve(msg({ context: "connection route" })`Direct`),
   );
   add(resolve(msg("App version")), input.clientVersion);
   add(resolve(msg("Host version")), input.serverVersion);
@@ -430,7 +431,7 @@ const HOP_MARK = { ok: "ok", failed: "FAILED", unchecked: "not checked" } as con
 /** One plain-text block for bug reports. */
 export function connectionDiagnosisText(hostLabel: string, diagnosis: ConnectionDiagnosis): string {
   return [
-    `T3 Code connection to ${hostLabel}: ${diagnosis.headline}`,
+    `${getAppBranding().baseName} connection to ${hostLabel}: ${diagnosis.headline}`,
     "",
     ...diagnosis.hops.map((hop) => `${hop.label}: ${HOP_MARK[hop.result]}`),
     "",

@@ -1,3 +1,4 @@
+import { getAppBranding } from "@t3tools/shared/branding";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -39,11 +40,18 @@ export const resolveUserDataPath = Effect.fn("desktop.userData.resolveUserDataPa
   }) {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
+    const desktopBranding = getAppBranding().desktop;
     const names = input.isDevelopment
-      ? { current: "t3code-dev", legacy: "T3 Code (Dev)" }
-      : { current: "t3code-v2", legacy: "T3 Code (Alpha)" };
+      ? {
+          current: desktopBranding.devUserDataDirName,
+          legacy: desktopBranding.legacyDevUserDataDirName,
+        }
+      : {
+          current: desktopBranding.userDataDirName,
+          legacy: desktopBranding.legacyUserDataDirName,
+        };
     const destinationPath = path.join(input.appDataDirectory, names.current);
-    const legacyPath = path.join(input.appDataDirectory, names.legacy);
+    const legacyPath = names.legacy ? path.join(input.appDataDirectory, names.legacy) : null;
     const inspect = (resourcePath: string) =>
       fs
         .exists(resourcePath)
@@ -53,10 +61,10 @@ export const resolveUserDataPath = Effect.fn("desktop.userData.resolveUserDataPa
           ),
         );
     if (input.isDevelopment) {
-      return (yield* inspect(legacyPath)) ? legacyPath : destinationPath;
+      return legacyPath && (yield* inspect(legacyPath)) ? legacyPath : destinationPath;
     }
     // Chromium databases require their own profile for each running version.
-    if (input.platform !== "win32") return destinationPath;
+    if (input.platform !== "win32" || legacyPath === null) return destinationPath;
     const destinationState = path.join(destinationPath, "Local State");
     if (yield* inspect(destinationState)) return destinationPath;
     const legacyState = path.join(legacyPath, "Local State");

@@ -33,6 +33,7 @@
     "@legendapp/list": "catalog:",
     "@noble/ciphers": "2.4.0",
     "@noble/hashes": "catalog:",
+    "@papilot/branding": "workspace:*",
     "@papilot/web": "workspace:*",
     "@pierre/diffs": "catalog:",
     "@pierre/trees": "catalog:",

@@ -1,4 +1,5 @@
-import { T, useGT } from "gt-react-native";
+import { getAppBranding } from "@t3tools/shared/branding";
+import { T, useGT, useMessages } from "gt-react-native";
 import * as Dialog from "../../components/ui/Dialog";
 import { ScreenScrollView as ScrollView } from "../../components/ui/ScreenScrollView";
 import * as Application from "expo-application";
@@ -23,6 +24,8 @@ import { SettingsScreen } from "./components/SettingsScreen";
 
 export function SettingsAboutRouteScreen() {
   const gt = useGT();
+  const messages = useMessages();
+  const attribution = getAppBranding().attribution;
   const insets = useSafeAreaInsets();
 
   return (
@@ -35,6 +38,15 @@ export function SettingsAboutRouteScreen() {
         contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 18) + 18 }}
       >
         <AppSettingsSection />
+        {attribution ? (
+          <SettingsSection title={messages(attribution.label)}>
+            <View className="p-4">
+              <Text className="text-sm leading-relaxed text-foreground-muted">
+                {messages(attribution.text)}
+              </Text>
+            </View>
+          </SettingsSection>
+        ) : null}
       </ScrollView>
     </SettingsScreen>
   );

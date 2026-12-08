@@ -1,5 +1,6 @@
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { serverUpdateFailureText } from "@t3tools/client-runtime/state/server";
+import { getAppBranding } from "@t3tools/shared/branding";
 import { T, useGT, useMessages, Var } from "gt-react-native";
 import * as Dialog from "../../components/ui/Dialog";
 import { useAtom, useAtomValue } from "@effect/atom-react";
@@ -281,7 +282,7 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
             {notice ? <Text className="px-2 text-sm text-foreground-muted">{notice}</Text> : null}
             {config && !outdated ? (
               <>
-                <SettingsSection title="T3 Code">
+                <SettingsSection title={getAppBranding().baseName}>
                   <View className="gap-1 p-4">
                     <Text className="text-base text-foreground">
                       <T>
@@ -322,7 +323,7 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
                       <Text className="text-sm text-foreground-muted">
                         {capabilities?.serverSelfUpdate === "desktop-managed"
                           ? gt`Update the desktop app on this machine.`
-                          : gt`Update and restart ${{ product: "T3 Code" }} on this machine.`}
+                          : gt`Update and restart ${{ product: getAppBranding().baseName }} on this machine.`}
                       </Text>
                     ) : null}
                   </View>

@@ -1,3 +1,4 @@
+import { applyBrandProductNames, getAppBranding } from "@t3tools/shared/branding";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { m as resolveMessage } from "~/i18n/messages";
 import { useAtomValue } from "@effect/atom-react";
@@ -2559,11 +2560,11 @@ export function AboutSettingsPanel() {
       <SettingsSection id="legal" title={gt`Legal`}>
         <SettingsRow
           {...setting("privacy-policy")}
-          description={
+          description={applyBrandProductNames(
             telemetryOff === undefined
               ? gt`How we handle your data, including the pseudonymous product usage data T3 Code collects.`
-              : gt`How we handle your data. ${{ telemetryOff }}`
-          }
+              : gt`How we handle your data. ${{ telemetryOff }}`,
+          )}
           control={
             <Button
               render={<a href={PRIVACY_POLICY_URL} target="_blank" rel="noreferrer noopener" />}
@@ -2576,7 +2577,9 @@ export function AboutSettingsPanel() {
         />
         <SettingsRow
           {...setting("open-source-licenses")}
-          description={gt`Notices for dependencies, assets, and optional tools used by T3 Code.`}
+          description={applyBrandProductNames(
+            gt`Notices for dependencies, assets, and optional tools used by T3 Code.`,
+          )}
           control={
             <Button
               render={<Link to="/settings/open-source-licenses" />}
@@ -2587,6 +2590,12 @@ export function AboutSettingsPanel() {
             </Button>
           }
         />
+        {getAppBranding().attribution ? (
+          <SettingsRow
+            title={messages(getAppBranding().attribution!.label)}
+            description={messages(getAppBranding().attribution!.text)}
+          />
+        ) : null}
       </SettingsSection>
     </SettingsPageContainer>
   );

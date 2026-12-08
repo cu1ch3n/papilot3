@@ -72,4 +72,40 @@ describe("DesktopEnvironment", () => {
       assert.equal(production.stateDir, "/Users/alice/.t3/userdata");
     }),
   );
+
+  it.effect("reads app name, appId, desktop entry, and data dir from registered branding", () =>
+    Effect.gen(function* () {
+      const { registerPapilotBranding } = yield* Effect.promise(() => import("@papilot/branding"));
+      const { resetAppBrandingForTests } = yield* Effect.promise(
+        () => import("@t3tools/shared/branding"),
+      );
+      const { getDesktopScheme } = yield* Effect.promise(
+        () => import("../electron/ElectronProtocol.ts"),
+      );
+      const unregister = registerPapilotBranding();
+      try {
+        const production = yield* makeEnvironment();
+        const development = yield* makeEnvironment(
+          {},
+          { VITE_DEV_SERVER_URL: "http://localhost:5173" },
+        );
+
+        assert.equal(production.branding.baseName, "Papilot");
+        assert.equal(production.displayName, "Papilot (Beta)");
+        assert.equal(production.appUserModelId, "ai.papilot.desktop");
+        assert.equal(production.linuxDesktopEntryName, "ai.papilot.desktop.desktop");
+        assert.equal(production.baseDir, "/Users/alice/.papilot3");
+        assert.equal(production.stateDir, "/Users/alice/.papilot3/userdata");
+        assert.equal(getDesktopScheme(false), "papilot");
+
+        assert.equal(development.appUserModelId, "ai.papilot.desktop.dev");
+        assert.equal(development.linuxDesktopEntryName, "ai.papilot.desktop.Development.desktop");
+        assert.equal(development.stateDir, "/Users/alice/.papilot3/dev");
+        assert.equal(getDesktopScheme(true), "papilot-dev");
+      } finally {
+        unregister();
+        resetAppBrandingForTests();
+      }
+    }),
+  );
 });

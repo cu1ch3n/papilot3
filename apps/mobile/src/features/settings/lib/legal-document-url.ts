@@ -1,10 +1,15 @@
-const DEFAULT_MARKETING_SITE_URL = "https://t3.codes";
+import { getAppBranding } from "@t3tools/shared/branding";
+
+function defaultMarketingSiteUrl(): string {
+  return getAppBranding().urls.website;
+}
 
 function resolveMarketingSiteUrl(override: string | undefined): URL {
+  const fallback = defaultMarketingSiteUrl();
   try {
-    const url = new URL(override?.trim() || DEFAULT_MARKETING_SITE_URL);
+    const url = new URL(override?.trim() || fallback);
     if (url.protocol !== "https:" && url.protocol !== "http:") {
-      return new URL(DEFAULT_MARKETING_SITE_URL);
+      return new URL(fallback);
     }
 
     url.search = "";
@@ -12,7 +17,7 @@ function resolveMarketingSiteUrl(override: string | undefined): URL {
     url.pathname = `${url.pathname.replace(/\/+$/, "")}/`;
     return url;
   } catch {
-    return new URL(DEFAULT_MARKETING_SITE_URL);
+    return new URL(fallback);
   }
 }
 

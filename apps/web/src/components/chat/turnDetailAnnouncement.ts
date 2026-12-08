@@ -1,5 +1,6 @@
 import type { RunId, ScreenReaderAnnouncements } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import { getAppBranding } from "@t3tools/shared/branding";
 import { searchToolLabelParts } from "@t3tools/shared/toolActivity";
 import { msg } from "gt-react";
 
@@ -198,7 +199,7 @@ export interface TurnDetailMemory {
 }
 
 /** The heading every agent message has in the timeline. */
-const MESSAGE_AUTHOR = "T3 Code";
+const MESSAGE_AUTHOR = getAppBranding().baseName;
 
 /**
  * Decides which of the turn's messages and steps a screen reader hears next.

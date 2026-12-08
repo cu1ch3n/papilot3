@@ -1,3 +1,4 @@
+import { getAppBranding } from "@t3tools/shared/branding";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { ChevronRightIcon, ExternalLinkIcon, SearchIcon } from "lucide-react";
 import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
@@ -268,8 +269,17 @@ export function OpenSourceLicensesPanel() {
         })
       : null;
 
+  const attribution = getAppBranding().attribution;
+
   return (
     <SettingsPageContainer>
+      {attribution ? (
+        <SettingsSection title={messages(attribution.label)}>
+          <p className="px-3 py-3 text-xs/5 text-muted-foreground sm:px-4">
+            {messages(attribution.text)}
+          </p>
+        </SettingsSection>
+      ) : null}
       <SettingsSection
         title={gt`Third-party notices`}
         headerAction={

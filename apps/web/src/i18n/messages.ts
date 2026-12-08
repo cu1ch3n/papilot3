@@ -1,3 +1,4 @@
+import { applyBrandProductNames } from "@t3tools/shared/branding";
 import { getCurrentMessages, mFallback, type M, type Msg } from "gt-react";
 
 import { DEFAULT_LOCALE } from "./locales";
@@ -27,4 +28,7 @@ export function getActiveLocale(): string {
  * text set outside React is set again in a GT `onCurrentMessagesChange()` listener.
  * English when no I18nProvider is mounted, which is also all a unit test without one gets.
  */
-export const m = ((message, values) => (getCurrentMessages() ?? mFallback)(message, values)) as M;
+export const m = ((message, values) => {
+  const resolved = (getCurrentMessages() ?? mFallback)(message, values);
+  return typeof resolved === "string" ? applyBrandProductNames(resolved) : resolved;
+}) as M;

@@ -1,5 +1,6 @@
-import type { ColorValue } from "react-native";
-import Svg, { Path } from "react-native-svg";
+import { getAppBranding } from "@t3tools/shared/branding";
+import { useColorScheme, type ColorValue } from "react-native";
+import Svg, { G, Path, Rect } from "react-native-svg";
 import { withUniwind } from "uniwind";
 
 const ThemedPath = withUniwind(Path);
@@ -9,6 +10,34 @@ export function T3Wordmark(props: {
   readonly color?: ColorValue;
   readonly colorClassName?: string;
 }) {
+  const colorScheme = useColorScheme();
+  const branding = getAppBranding();
+  if (branding.vectorMark) {
+    const isDark = colorScheme === "dark";
+    return (
+      <Svg
+        accessibilityLabel={branding.baseName}
+        height={props.height}
+        width={props.height}
+        viewBox={branding.vectorMark.viewBox}
+      >
+        <G transform={branding.vectorMark.transform}>
+          {branding.vectorMark.rects.map((rect) => (
+            <Rect
+              key={`${rect.x}:${rect.y}:${rect.width}:${rect.height}`}
+              x={rect.x}
+              y={rect.y}
+              width={rect.width}
+              height={rect.height}
+              rx={rect.rx}
+              fill={isDark ? (rect.darkFill ?? rect.fill) : rect.fill}
+            />
+          ))}
+        </G>
+      </Svg>
+    );
+  }
+
   const aspectRatio = 94.3941 / 56.96;
   return (
     <Svg
@@ -23,6 +52,34 @@ export function T3Wordmark(props: {
         colorClassName={props.colorClassName}
         fill="currentColor"
       />
+    </Svg>
+  );
+}
+
+export function BrandWordmarkText(props: {
+  readonly height: number;
+  readonly color?: ColorValue;
+  readonly colorClassName?: string;
+}) {
+  const branding = getAppBranding();
+  const wordmark = branding.vectorMark?.wordmark;
+  if (!wordmark) return null;
+  const aspectRatio = 192 / 64;
+  return (
+    <Svg
+      accessibilityLabel={branding.baseName}
+      height={props.height}
+      width={props.height * aspectRatio}
+      viewBox={wordmark.viewBox}
+    >
+      <G transform={wordmark.transform}>
+        <ThemedPath
+          d={wordmark.path}
+          color={props.color}
+          colorClassName={props.colorClassName}
+          fill="currentColor"
+        />
+      </G>
     </Svg>
   );
 }

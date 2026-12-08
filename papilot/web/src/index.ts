@@ -1,3 +1,4 @@
+import { registerPapilotBranding } from "@papilot/branding";
 import { registerExtensionTranslationLoader } from "@t3tools/client-runtime/extension-translations";
 import {
   PULL_REQUESTS_AND_ISSUES_FLAG_ID,
@@ -39,9 +40,11 @@ async function loadPapilotTranslations(locale: string): Promise<Readonly<Record<
 }
 
 export function registerPapilotWeb(): () => void {
+  const unregisterBranding = registerPapilotBranding();
   const unregisterFlag = registerFeatureFlag(PAPILOT_PULL_REQUESTS_AND_ISSUES_FLAG);
   const unregisterTranslations = registerExtensionTranslationLoader(loadPapilotTranslations);
   return () => {
+    unregisterBranding();
     unregisterFlag();
     unregisterTranslations();
   };

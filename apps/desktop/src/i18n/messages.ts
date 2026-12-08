@@ -1,6 +1,7 @@
 import { resolveLocale } from "@t3tools/client-runtime/locales";
+import { applyBrandProductNames, applyBrandToTranslationCatalog } from "@t3tools/shared/branding";
 import * as Effect from "effect/Effect";
-import { initializeGT, setLocale } from "gt-i18n";
+import { initializeGT, m as rawM, setLocale, type M } from "gt-i18n";
 
 import * as ElectronApp from "../electron/ElectronApp.ts";
 
@@ -10,7 +11,12 @@ import * as ElectronApp from "../electron/ElectronApp.ts";
  * listener after each switch to a different UI language. Import both from here, not from
  * gt-i18n: this module sets GT up, so English renders before a language is applied.
  */
-export { m, onLocaleChange } from "gt-i18n";
+export { onLocaleChange } from "gt-i18n";
+
+export const m: M = ((...args: Parameters<M>) => {
+  const resolved = rawM(...args);
+  return typeof resolved === "string" ? applyBrandProductNames(resolved) : resolved;
+}) as M;
 
 const DEFAULT_LOCALE = "en";
 
@@ -33,7 +39,12 @@ const SUPPORTED_LOCALES = [DEFAULT_LOCALE, ...Object.keys(CATALOGS)];
 void initializeGT({
   defaultLocale: DEFAULT_LOCALE,
   locales: SUPPORTED_LOCALES,
-  loadTranslations: async (locale) => (await CATALOGS[locale]!()).default,
+  loadTranslations: async (locale) => {
+    const catalog = (await CATALOGS[locale]!()).default;
+    return catalog !== null && typeof catalog === "object"
+      ? applyBrandToTranslationCatalog(catalog as Readonly<Record<string, unknown>>)
+      : catalog;
+  },
 });
 
 /** Activates the saved `language` client setting; "system" follows the OS language order. */

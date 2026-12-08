@@ -1,14 +1,12 @@
-import {
-  connectLoopbackRedirectUri,
-  CONNECT_OAUTH_SCOPES,
-  DEFAULT_HOSTED_APP_URL,
-} from "@t3tools/shared/connectAuth";
+import { getAppBranding } from "@t3tools/shared/branding";
+import { connectLoopbackRedirectUri, CONNECT_OAUTH_SCOPES } from "@t3tools/shared/connectAuth";
 import { clerkFrontendApiUrlFromPublishableKey } from "@t3tools/shared/relayAuth";
 import { isRelayTracingEnabled } from "@t3tools/shared/otelEnvironment";
 import { normalizeSecureRelayUrl } from "@t3tools/shared/relayUrl";
 import * as Config from "effect/Config";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SchemaIssue from "effect/SchemaIssue";
 
@@ -110,22 +108,51 @@ function makeRelayUrlConfig(fallback = buildTimeRelayUrl) {
 
 export const relayUrlConfig = makeRelayUrlConfig();
 
-export const hostedAppUrlConfig = makePublicValueConfig(
+function makeDynamicPublicValueConfig(name: string, getFallback: () => string) {
+  return Config.String(name).pipe(
+    Config.option,
+    Config.mapEffect((value) => {
+      if (Option.isSome(value)) {
+        const trimmed = value.value.trim();
+        if (trimmed.length > 0) return Effect.succeed(trimmed);
+        return Effect.fail(
+          new Config.ConfigError(
+            new Schema.SchemaError(
+              new SchemaIssue.InvalidValue({ message: `${name} must not be empty.` }),
+            ),
+          ),
+        );
+      }
+      const fallback = getFallback().trim();
+      if (fallback.length > 0) return Effect.succeed(fallback);
+      return Effect.fail(
+        new Config.ConfigError(
+          new ConfigProvider.SourceError({
+            message: `${name} is not configured.`,
+          }),
+        ),
+      );
+    }),
+  );
+}
+
+export const hostedAppUrlConfig = makeDynamicPublicValueConfig(
   "T3CODE_HOSTED_APP_URL",
-  DEFAULT_HOSTED_APP_URL,
+  () => getAppBranding().urls.defaultHostedAppUrl,
 ).pipe(Config.mapEffect(validateHostedAppUrl));
 
-const NIGHTLY_HOSTED_APP_URL = "https://nightly.app.t3.codes";
-
 /**
- * Where agent sign-ins on the T3 Connect address are approved. A nightly build defaults to the
- * nightly hosted app, which ships the same approval page; app.t3.codes serves stable.
+ * Where agent sign-ins on the Connect address are approved. A nightly build defaults to the
+ * nightly hosted app when configured by branding; otherwise it falls back to the stable hosted app.
  */
-export const agentApprovalAppUrlConfig = makePublicValueConfig(
+export const agentApprovalAppUrlConfig = makeDynamicPublicValueConfig(
   "T3CODE_HOSTED_APP_URL",
-  typeof __T3CODE_BUILD_CHANNEL__ !== "undefined" && __T3CODE_BUILD_CHANNEL__ === "nightly"
-    ? NIGHTLY_HOSTED_APP_URL
-    : DEFAULT_HOSTED_APP_URL,
+  () => {
+    const urls = getAppBranding().urls;
+    return typeof __T3CODE_BUILD_CHANNEL__ !== "undefined" && __T3CODE_BUILD_CHANNEL__ === "nightly"
+      ? urls.nightlyHostedAppUrl
+      : urls.defaultHostedAppUrl;
+  },
 ).pipe(Config.mapEffect(validateHostedAppUrl));
 
 function validateHostedAppUrl(value: string) {

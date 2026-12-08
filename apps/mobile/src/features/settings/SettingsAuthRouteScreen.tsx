@@ -4,6 +4,7 @@ import {
   type UserProfileCustomPage,
   UserProfileView,
 } from "@clerk/expo/native-components";
+import { getAppBranding } from "@t3tools/shared/branding";
 import { useNavigation } from "@react-navigation/native";
 import { useEffect, useState } from "react";
 import { View } from "react-native";
@@ -14,7 +15,9 @@ import { T3ConnectProfilePage } from "../cloud/T3ConnectProfilePage";
 const USER_PROFILE_CUSTOM_PAGES = [
   {
     path: "t3-connect",
-    label: "T3 Connect",
+    get label() {
+      return getAppBranding().connectName;
+    },
     icon: "globe",
     content: <T3ConnectProfilePage />,
   },

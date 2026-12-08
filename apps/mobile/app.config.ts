@@ -1,3 +1,5 @@
+import "@papilot/branding/register";
+import { getAppBranding } from "@t3tools/shared/branding";
 import type { ExpoConfig } from "expo/config";
 
 import { BRAND_ASSET_PATHS } from "../../scripts/lib/brand-assets.ts";
@@ -38,7 +40,26 @@ if (
   );
 }
 
-const DEVELOPMENT_ASSETS = {
+const branding = getAppBranding();
+const mobileBranding = branding.mobile;
+const customMobileAssets = branding.assets?.mobile;
+
+const CUSTOM_BRAND_ASSETS = customMobileAssets
+  ? {
+      appIcon: fromRepoRoot(customMobileAssets.appIcon),
+      iosIcon: fromRepoRoot(customMobileAssets.iosIcon),
+      androidAdaptiveForeground: fromRepoRoot(customMobileAssets.androidAdaptiveForeground),
+      androidAdaptiveBackgroundColor: customMobileAssets.androidAdaptiveBackgroundColor,
+      androidAdaptiveBackgroundImage: customMobileAssets.androidAdaptiveBackgroundImage
+        ? fromRepoRoot(customMobileAssets.androidAdaptiveBackgroundImage)
+        : undefined,
+      androidMonochromeIcon: fromRepoRoot(customMobileAssets.androidMonochromeIcon),
+      androidNotificationIcon: fromRepoRoot(customMobileAssets.androidNotificationIcon),
+      androidNotificationColor: customMobileAssets.androidNotificationColor,
+    }
+  : null;
+
+const DEVELOPMENT_ASSETS = CUSTOM_BRAND_ASSETS ?? {
   appIcon: fromRepoRoot(BRAND_ASSET_PATHS.developmentIosIconPng),
   iosIcon: fromRepoRoot(BRAND_ASSET_PATHS.developmentIconComposerProject),
   androidAdaptiveForeground,
@@ -47,9 +68,9 @@ const DEVELOPMENT_ASSETS = {
   androidMonochromeIcon: "./assets/android-icon-mark.png",
   androidNotificationIcon: "./assets/android-notification-icon.png",
   androidNotificationColor: "#00639B",
-} as const;
+};
 
-const PREVIEW_ASSETS = {
+const PREVIEW_ASSETS = CUSTOM_BRAND_ASSETS ?? {
   appIcon: fromRepoRoot(BRAND_ASSET_PATHS.nightlyIosIconPng),
   iosIcon: fromRepoRoot(BRAND_ASSET_PATHS.nightlyIconComposerProject),
   androidAdaptiveForeground,
@@ -58,9 +79,9 @@ const PREVIEW_ASSETS = {
   androidMonochromeIcon: "./assets/android-icon-mark.png",
   androidNotificationIcon: "./assets/android-notification-icon.png",
   androidNotificationColor: "#7565C7",
-} as const;
+};
 
-const RELEASE_ASSETS = {
+const RELEASE_ASSETS = CUSTOM_BRAND_ASSETS ?? {
   appIcon: fromRepoRoot(BRAND_ASSET_PATHS.productionIosIconPng),
   iosIcon: fromRepoRoot(BRAND_ASSET_PATHS.productionIconComposerProject),
   androidAdaptiveForeground,
@@ -69,31 +90,31 @@ const RELEASE_ASSETS = {
   androidMonochromeIcon: "./assets/android-icon-mark.png",
   androidNotificationIcon: "./assets/android-notification-icon.png",
   androidNotificationColor: "#FFFFFF",
-} as const;
+};
 
 const VARIANT_CONFIG = {
   development: {
-    appName: "T3 Code Dev",
-    scheme: "t3code-dev",
-    iosBundleIdentifier: "com.t3tools.t3code.dev",
-    androidPackage: "com.t3tools.t3code.dev",
-    relyingParty: "clerk.t3.codes",
+    appName: mobileBranding.devName,
+    scheme: mobileBranding.devScheme,
+    iosBundleIdentifier: mobileBranding.iosDevBundleIdentifier,
+    androidPackage: mobileBranding.androidDevPackage,
+    relyingParty: branding.urls.relyingPartyHost,
     assets: DEVELOPMENT_ASSETS,
   },
   preview: {
-    appName: "T3 Code Preview",
-    scheme: "t3code-preview",
-    iosBundleIdentifier: "com.t3tools.t3code.preview",
-    androidPackage: "com.t3tools.t3code.preview",
-    relyingParty: "clerk.t3.codes",
+    appName: mobileBranding.previewName,
+    scheme: mobileBranding.previewScheme,
+    iosBundleIdentifier: mobileBranding.iosPreviewBundleIdentifier,
+    androidPackage: mobileBranding.androidPreviewPackage,
+    relyingParty: branding.urls.relyingPartyHost,
     assets: PREVIEW_ASSETS,
   },
   production: {
-    appName: "T3 Code",
-    scheme: "t3code",
-    iosBundleIdentifier: "com.t3tools.t3code",
-    androidPackage: "com.t3tools.t3code",
-    relyingParty: "clerk.t3.codes",
+    appName: mobileBranding.name,
+    scheme: mobileBranding.scheme,
+    iosBundleIdentifier: mobileBranding.iosBundleIdentifier,
+    androidPackage: mobileBranding.androidPackage,
+    relyingParty: branding.urls.relyingPartyHost,
     assets: RELEASE_ASSETS,
   },
 } as const;
@@ -112,11 +133,16 @@ function resolveAppVariant(value: string | undefined): AppVariant {
 }
 
 const variant = VARIANT_CONFIG[APP_VARIANT];
-// Copied thread links open the app. app.t3.codes/.well-known lists every variant's identifiers.
-const HOSTED_APP_HOST = "app.t3.codes";
+const HOSTED_APP_HOST = branding.urls.hostedAppHost;
 const iosBundleIdentifier = isIosPersonalTeamBuild
   ? personalTeamBundleIdentifier!
   : variant.iosBundleIdentifier;
+const associatedDomains = [
+  ...(variant.relyingParty
+    ? [`applinks:${variant.relyingParty}`, `webcredentials:${variant.relyingParty}`]
+    : []),
+  ...(HOSTED_APP_HOST ? [`applinks:${HOSTED_APP_HOST}`] : []),
+];
 
 const dmSansFonts = {
   regular: "@expo-google-fonts/dm-sans/400Regular/DMSans_400Regular.ttf",
@@ -142,7 +168,7 @@ const widgetsPlugin: NonNullable<ExpoConfig["plugins"]>[number] = [
       {
         name: "SubscriptionUsage",
         displayName: "Subscription usage",
-        description: "Subscription quotas from your connected T3 Code environments.",
+        description: `Subscription quotas from your connected ${branding.baseName} environments.`,
         ios: {
           configuration: {
             title: "Subscription usage",
@@ -194,7 +220,7 @@ const widgetsPlugin: NonNullable<ExpoConfig["plugins"]>[number] = [
       {
         name: "AgentActivity",
         displayName: "Agent Activity",
-        description: "Shows the current state of active T3 Code agents.",
+        description: `Shows the current state of active ${branding.baseName} agents.`,
         android: null,
         ios: {
           supportedFamilies: ["systemSmall", "systemMedium", "accessoryRectangular"],
@@ -233,9 +259,17 @@ const sharingPlugin: NonNullable<ExpoConfig["plugins"]>[number] = [
 
 // Match iOS PostScript names on Android so RN and the native composer share fonts before runtime loading.
 
+const widgetLogoPlugin: NonNullable<ExpoConfig["plugins"]>[number] =
+  customMobileAssets?.widgetMarkSvg
+    ? [
+        "./plugins/withWidgetLogoAsset.cjs",
+        { svgPath: fromRepoRoot(customMobileAssets.widgetMarkSvg) },
+      ]
+    : "./plugins/withWidgetLogoAsset.cjs";
+
 const config: ExpoConfig = {
   name: variant.appName,
-  slug: "t3-code",
+  slug: mobileBranding.slug,
   platforms: ["ios", "android"],
   scheme: variant.scheme,
   version: repoEnv.T3CODE_MOBILE_VERSION ?? "2.5.0",
@@ -246,24 +280,25 @@ const config: ExpoConfig = {
   orientation: "portrait",
   icon: variant.assets.appIcon,
   userInterfaceStyle: "automatic",
-  updates: {
-    enabled: repoEnv.T3CODE_MOBILE_UPDATES_ENABLED !== "0",
-    url: "https://u.expo.dev/d763fcb8-d37c-41ea-a773-b54a0ab4a454",
-    checkAutomatically: "ON_LOAD",
-    fallbackToCacheTimeout: 0,
-  },
+  updates: mobileBranding.updatesUrl
+    ? {
+        enabled: repoEnv.T3CODE_MOBILE_UPDATES_ENABLED !== "0",
+        url: mobileBranding.updatesUrl,
+        checkAutomatically: "ON_LOAD",
+        fallbackToCacheTimeout: 0,
+      }
+    : {
+        enabled: false,
+        checkAutomatically: "NEVER",
+        fallbackToCacheTimeout: 0,
+      },
   ios: {
     icon: variant.assets.iosIcon,
     supportsTablet: true,
     requireFullScreen: process.env.T3_SHOWCASE_CAPTURE_BUILD === "1",
     bundleIdentifier: iosBundleIdentifier,
-    // Avoid Personal Team fallback: it cannot sign App Groups, Apple sign-in or push entitlements.
-    appleTeamId: "ARK85ZXQ4Z",
-    associatedDomains: [
-      `applinks:${variant.relyingParty}`,
-      `webcredentials:${variant.relyingParty}`,
-      `applinks:${HOSTED_APP_HOST}`,
-    ],
+    ...(mobileBranding.appleTeamId ? { appleTeamId: mobileBranding.appleTeamId } : {}),
+    ...(associatedDomains.length > 0 ? { associatedDomains } : {}),
     entitlements: {
       "keychain-access-groups": [`$(AppIdentifierPrefix)${variant.iosBundleIdentifier}`],
     },
@@ -276,12 +311,10 @@ const config: ExpoConfig = {
       NSAppTransportSecurity: {
         NSAllowsArbitraryLoads: true,
       },
-      NSLocalNetworkUsageDescription:
-        "Allow T3 Code to connect to T3 Code servers on your local network or tailnet.",
+      NSLocalNetworkUsageDescription: `Allow ${branding.baseName} to connect to ${branding.baseName} servers on your local network or tailnet.`,
       // Built with the iOS 27 SDK, only view controllers can hide or style the status bar.
       UIViewControllerBasedStatusBarAppearance: true,
-      NSPhotoLibraryAddUsageDescription:
-        "Allow T3 Code to save images and videos to your photo library.",
+      NSPhotoLibraryAddUsageDescription: `Allow ${branding.baseName} to save images and videos to your photo library.`,
       // System picture in picture needs background audio to start and survive outside the app.
       UIBackgroundModes: ["audio"],
       ITSAppUsesNonExemptEncryption: false,
@@ -316,14 +349,18 @@ const config: ExpoConfig = {
     predictiveBackGestureEnabled: true,
     // expo-sensors declares this for its pedometer, which the app does not use.
     blockedPermissions: ["android.permission.ACTIVITY_RECOGNITION"],
-    intentFilters: [
-      {
-        action: "VIEW",
-        autoVerify: true,
-        data: [{ scheme: "https", host: HOSTED_APP_HOST, pathPrefix: "/threads/" }],
-        category: ["BROWSABLE", "DEFAULT"],
-      },
-    ],
+    ...(HOSTED_APP_HOST
+      ? {
+          intentFilters: [
+            {
+              action: "VIEW",
+              autoVerify: true,
+              data: [{ scheme: "https", host: HOSTED_APP_HOST, pathPrefix: "/threads/" }],
+              category: ["BROWSABLE", "DEFAULT"],
+            },
+          ],
+        }
+      : {}),
   },
   web: {
     favicon: variant.assets.appIcon,
@@ -406,7 +443,7 @@ const config: ExpoConfig = {
     [
       "expo-audio",
       {
-        microphonePermission: "Allow T3 Code to use your microphone for voice input.",
+        microphonePermission: `Allow ${branding.baseName} to use your microphone for voice input.`,
         recordAudioAndroid: true,
         enableBackgroundPlayback: true,
         enableBackgroundRecording: false,
@@ -415,8 +452,7 @@ const config: ExpoConfig = {
     [
       "expo-camera",
       {
-        cameraPermission:
-          "Allow T3 Code to use your camera to scan pairing QR codes and take photos to attach.",
+        cameraPermission: `Allow ${branding.baseName} to use your camera to scan pairing QR codes and take photos to attach.`,
         microphonePermission: false,
         barcodeScannerEnabled: true,
         recordAudioAndroid: false,
@@ -427,7 +463,7 @@ const config: ExpoConfig = {
       {
         photosPermission: false,
         // `false` makes this plugin add RECORD_AUDIO to blockedPermissions, breaking Android dictation.
-        microphonePermission: "Allow T3 Code to use your microphone for voice input.",
+        microphonePermission: `Allow ${branding.baseName} to use your microphone for voice input.`,
       },
     ],
     [
@@ -464,7 +500,7 @@ const config: ExpoConfig = {
     // Compile out the unused pedometer to avoid an iOS motion purpose string.
     ["expo-sensors", { motionPermission: false }],
     // Mods run in reverse order; expo-widgets must create and wipe the target before assets are added.
-    ...(!isIosPersonalTeamBuild ? ["./plugins/withWidgetLogoAsset.cjs", widgetsPlugin] : []),
+    ...(!isIosPersonalTeamBuild ? [widgetLogoPlugin, widgetsPlugin] : []),
     "./plugins/withAndroidNetworkSecurityConfig.cjs",
     "./plugins/withAndroidGradleHeap.cjs",
     "./plugins/withAndroidInputBackground.cjs",
@@ -493,16 +529,16 @@ const config: ExpoConfig = {
     EXPO_PUBLIC_CLERK_GOOGLE_ANDROID_CLIENT_ID: repoEnv.EXPO_PUBLIC_CLERK_GOOGLE_ANDROID_CLIENT_ID,
     EXPO_PUBLIC_CLERK_GOOGLE_IOS_URL_SCHEME: repoEnv.EXPO_PUBLIC_CLERK_GOOGLE_IOS_URL_SCHEME,
     observability: {
-      tracesUrl: repoEnv.EXPO_PUBLIC_OTLP_TRACES_URL ?? "https://api.axiom.co/v1/traces",
+      tracesUrl: repoEnv.EXPO_PUBLIC_OTLP_TRACES_URL ?? mobileBranding.defaultOtlpTracesUrl,
       tracesDataset: repoEnv.EXPO_PUBLIC_OTLP_TRACES_DATASET ?? null,
       tracesToken: repoEnv.EXPO_PUBLIC_OTLP_TRACES_TOKEN ?? null,
     },
     eas: {
-      projectId: "d763fcb8-d37c-41ea-a773-b54a0ab4a454",
+      ...(mobileBranding.easProjectId ? { projectId: mobileBranding.easProjectId } : {}),
       observe: { endpointUrl: observeEndpointUrl },
     },
   },
-  owner: "pingdotgg",
+  ...(mobileBranding.expoOwner ? { owner: mobileBranding.expoOwner } : {}),
   experiments: {
     // Metro only runs babel-plugin-react-compiler when this is set; see src/reactCompilerCoverage.test.ts.
     reactCompiler: true,

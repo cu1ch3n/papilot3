@@ -1,6 +1,7 @@
 {
   "name": "@papilot/web",
   "private": true,
+  "license": "MIT",
   "type": "module",
   "exports": {
     ".": {
@@ -15,6 +16,7 @@
     "i18n:check": "node ../../apps/web/node_modules/gt/bin/main.js generate --check"
   },
   "dependencies": {
+    "@papilot/branding": "workspace:*",
     "@t3tools/client-runtime": "workspace:*",
     "gt-i18n": "2.0.0-samsara.15"
   },

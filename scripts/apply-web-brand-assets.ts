@@ -65,6 +65,7 @@ export const applyWebBrandAssetsCommand = Command.make(
 ).pipe(Command.withDescription("Copy web brand assets into a built hosted web app."));
 
 if (import.meta.main) {
+  await import("@papilot/branding/register");
   Command.run(applyWebBrandAssetsCommand, { version: "0.0.0" }).pipe(
     Effect.provide(NodeServices.layer),
     NodeRuntime.runMain,

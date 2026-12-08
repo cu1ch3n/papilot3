@@ -1,6 +1,54 @@
+import { getAppBranding } from "@t3tools/shared/branding";
 import type { SVGProps } from "react";
 
+import { cn } from "../lib/utils";
+
 export function T3Wordmark(props: SVGProps<SVGSVGElement>) {
+  const vectorMark = getAppBranding().vectorMark;
+  if (vectorMark) {
+    return (
+      <svg {...props} viewBox={vectorMark.viewBox} fill="none" xmlns="http://www.w3.org/2000/svg">
+        <g transform={vectorMark.transform}>
+          {vectorMark.rects.map((rect) => {
+            const rectKey = `${rect.x}:${rect.y}:${rect.width}:${rect.height}`;
+            return rect.darkFill && rect.darkFill !== rect.fill ? (
+              <g key={rectKey}>
+                <rect
+                  x={rect.x}
+                  y={rect.y}
+                  width={rect.width}
+                  height={rect.height}
+                  rx={rect.rx}
+                  fill={rect.fill}
+                  className="dark:hidden"
+                />
+                <rect
+                  x={rect.x}
+                  y={rect.y}
+                  width={rect.width}
+                  height={rect.height}
+                  rx={rect.rx}
+                  fill={rect.darkFill}
+                  className="hidden dark:block"
+                />
+              </g>
+            ) : (
+              <rect
+                key={rectKey}
+                x={rect.x}
+                y={rect.y}
+                width={rect.width}
+                height={rect.height}
+                rx={rect.rx}
+                fill={rect.fill}
+              />
+            );
+          })}
+        </g>
+      </svg>
+    );
+  }
+
   return (
     <svg {...props} viewBox="15.5309 37 94.3941 56.96" xmlns="http://www.w3.org/2000/svg">
       <path
@@ -8,5 +56,83 @@ export function T3Wordmark(props: SVGProps<SVGSVGElement>) {
         fill="currentColor"
       />
     </svg>
+  );
+}
+
+export function BrandWordmark({
+  onBackdrop = false,
+  size = "sm",
+}: {
+  readonly onBackdrop?: boolean;
+  readonly size?: "sm" | "lg";
+}) {
+  const branding = getAppBranding();
+  const vectorMark = branding.vectorMark;
+
+  if (vectorMark) {
+    return (
+      <span
+        className={cn(
+          "inline-flex min-w-0 items-center",
+          size === "lg" ? "gap-2" : "gap-1.5",
+          onBackdrop ? "text-white" : "text-foreground",
+        )}
+      >
+        <T3Wordmark
+          aria-hidden
+          className={cn("shrink-0", size === "lg" ? "size-6" : "size-[18px]")}
+        />
+        {vectorMark.wordmark ? (
+          <svg
+            aria-hidden
+            viewBox={vectorMark.wordmark.viewBox}
+            className={cn("w-auto shrink-0", size === "lg" ? "h-[22px]" : "h-[16px]")}
+            fill="none"
+            xmlns="http://www.w3.org/2000/svg"
+          >
+            <path
+              d={vectorMark.wordmark.path}
+              transform={vectorMark.wordmark.transform}
+              fill="currentColor"
+            />
+          </svg>
+        ) : (
+          <span
+            className={cn(
+              "truncate font-medium tracking-tight",
+              size === "lg" ? "text-lg" : "text-sm",
+            )}
+          >
+            {branding.baseName}
+          </span>
+        )}
+      </span>
+    );
+  }
+
+  return (
+    <span
+      className={cn(
+        "inline-flex min-w-0 items-baseline tracking-tight",
+        size === "lg" ? "gap-1.5" : "gap-1 text-sm font-medium",
+      )}
+    >
+      <T3Wordmark
+        aria-label="T3"
+        className={cn("w-auto shrink-0", size === "lg" ? "h-3 text-foreground" : "h-[1cap]")}
+      />
+      <span
+        className={cn(
+          "truncate",
+          size === "lg"
+            ? "text-lg font-medium"
+            : "[text-box:trim-both_cap_alphabetic] supports-[text-box:trim-both_cap_alphabetic]:py-1",
+          onBackdrop ? "text-white/70" : "text-muted-foreground",
+        )}
+      >
+        {/* oxlint-disable-next-line t3code/no-untranslated-copy -- product wordmark */}
+        {"Code"}
+      </span>
+    </span>
   );
 }

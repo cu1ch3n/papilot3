@@ -1,3 +1,5 @@
+import { getAppBranding } from "@t3tools/shared/branding";
+
 export type LoopbackAuthorizationStage = "dev" | "nightly" | "latest";
 
 declare const __T3CODE_BUILD_CHANNEL__: "nightly" | "latest" | undefined;
@@ -6,16 +8,23 @@ function resolveLoopbackAuthorizationStage(): LoopbackAuthorizationStage {
   return typeof __T3CODE_BUILD_CHANNEL__ === "undefined" ? "dev" : __T3CODE_BUILD_CHANNEL__;
 }
 
-const stageBrands = {
-  dev: "T3 Code (Dev)",
-  nightly: "T3 Code (Nightly)",
-  latest: "T3 Code",
-} as const satisfies Record<LoopbackAuthorizationStage, string>;
+function resolveStageBrand(stage: LoopbackAuthorizationStage): string {
+  const baseName = getAppBranding().baseName;
+  switch (stage) {
+    case "dev":
+      return `${baseName} (Dev)`;
+    case "nightly":
+      return `${baseName} (Nightly)`;
+    case "latest":
+      return baseName;
+  }
+}
 
 export function renderLoopbackAuthorizationCompleteHtml(
   stage: LoopbackAuthorizationStage = resolveLoopbackAuthorizationStage(),
 ): string {
-  const stageBrand = stageBrands[stage];
+  const stageBrand = resolveStageBrand(stage);
+  const connectName = getAppBranding().connectName;
 
   return `<!doctype html>
 <html lang="en">
@@ -23,7 +32,7 @@ export function renderLoopbackAuthorizationCompleteHtml(
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="color-scheme" content="light dark" />
-    <title>T3 Connect authorization complete</title>
+    <title>${connectName} authorization complete</title>
     <style>
       :root {
         color-scheme: light dark;
@@ -147,7 +156,7 @@ export function renderLoopbackAuthorizationCompleteHtml(
       <section class="content">
         <p class="eyebrow">Browser authorization complete</p>
         <h1>You're connected</h1>
-        <p class="description">Return to your terminal to finish setting up T3 Connect. You can close this window.</p>
+        <p class="description">Return to your terminal to finish setting up ${connectName}. You can close this window.</p>
       </section>
     </main>
   </body>

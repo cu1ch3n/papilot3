@@ -1,3 +1,4 @@
+import { getAppBranding } from "@t3tools/shared/branding";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -78,7 +79,23 @@ function resolveSourceTreeIconPath(
   environment: DesktopEnvironment.DesktopEnvironment["Service"],
   ext: keyof DesktopIconPaths,
 ): string | undefined {
-  if (environment.isPackaged || ext === "icns") return undefined;
+  if (environment.isPackaged) return undefined;
+  const customDesktopAssets = getAppBranding().assets?.desktop;
+  if (customDesktopAssets) {
+    if (ext === "icns") {
+      return customDesktopAssets.macIconIcns
+        ? environment.path.join(environment.rootDir, customDesktopAssets.macIconIcns)
+        : undefined;
+    }
+    const relativePath =
+      ext === "ico"
+        ? customDesktopAssets.windowsIconIco
+        : environment.platform === "darwin"
+          ? customDesktopAssets.macIconPng
+          : customDesktopAssets.linuxIconPng;
+    return environment.path.join(environment.rootDir, relativePath);
+  }
+  if (ext === "icns") return undefined;
   const brand = environment.isDevelopment ? "dev" : "prod";
   const fileNames = sourceTreeIconFileNames[brand];
   const fileName =
