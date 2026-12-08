@@ -1,6 +1,5 @@
-// @effect-diagnostics nodeBuiltinImport:off -- Uses node:crypto, node:net, and node:path for SHA-256 hashing, IP parsing, and path manipulation.
+// @effect-diagnostics nodeBuiltinImport:off -- Uses node:crypto and node:path for SHA-256 hashing and path manipulation.
 import * as NodeCrypto from "node:crypto";
-import * as NodeNet from "node:net";
 import * as NodePath from "node:path";
 import type {
   Clock,
@@ -17,6 +16,7 @@ import type {
   ZoteroReader,
   ZoteroWebCache,
 } from "./deps.ts";
+import { guardedFetch, publicAddress, publicUrl } from "./net.ts";
 import {
   nodeClock,
   nodeDnsLookup,
@@ -101,7 +101,6 @@ const PACE: Record<string, number> = {
 const STALL = 30000;
 const RETRY = 7 * 24 * 3600 * 1000;
 const RETRY_FAILED = 120000;
-const REDIRECTS = 20;
 const ARXIV_URL = /arxiv\.org\/(?:abs|pdf)\/(\d{4}\.\d{4,5}|[a-z-]+(?:\.[a-z]{2})?\/\d{7})/i;
 const DOI_TEXT = /\b(10\.\d{4,9}\/[^\s"<>]+[^\s"<>.,;)\]])/gi;
 const ARXIV_TEXT = /arXiv:\s*(\d{4}\.\d{4,5}|[a-z-]+(?:\.[a-z]{2})?\/\d{7})/gi;
@@ -175,48 +174,7 @@ export function matchPdf(snapshot: PdfSnapshot, inputs: LibraryInput[]): Library
   return titled.length === 1 ? (titled[0]?.input ?? null) : null;
 }
 
-export function publicAddress(address: string): boolean {
-  const host = address.toLowerCase();
-  if (NodeNet.isIPv4(host)) {
-    const [a = 0, b = 0] = host.split(".").map(Number);
-    return !(
-      a === 0 ||
-      a === 10 ||
-      a === 127 ||
-      a >= 224 ||
-      (a === 100 && b >= 64 && b <= 127) ||
-      (a === 169 && b === 254) ||
-      (a === 172 && b >= 16 && b <= 31) ||
-      (a === 192 && b === 168)
-    );
-  }
-  // Reject IPv6 loopback, link/site-local, IPv4-mapped/embedded, and NAT64 prefixes.
-  if (NodeNet.isIPv6(host)) {
-    return !(
-      host.startsWith("::") ||
-      /^f[cd]/.test(host) ||
-      /^fe[89ab]/.test(host) ||
-      host.startsWith("64:ff9b:")
-    );
-  }
-  return false;
-}
-
-export function publicUrl(value: string): boolean {
-  let url: URL;
-  try {
-    url = new URL(value);
-  } catch {
-    return false;
-  }
-  if (url.protocol !== "https:" && url.protocol !== "http:") return false;
-  const host = url.hostname
-    .replace(/^\[|\]$/g, "")
-    .replace(/\.+$/, "")
-    .toLowerCase();
-  if (NodeNet.isIP(host)) return publicAddress(host);
-  return host.includes(".") && !/\.(?:localhost|local|internal|home|lan)$/.test(host);
-}
+export { publicAddress, publicUrl };
 
 const isPdf = (head: Uint8Array) => Buffer.from(head.subarray(0, 5)).toString("latin1") === "%PDF-";
 
@@ -242,7 +200,14 @@ type LocalZotero = {
 };
 
 type Job = { id: string; run: () => Promise<void>; fail: () => void };
-type Lane = "local" | "online" | "account";
+export type LibraryLane = "local" | "online" | "account";
+
+export interface LibraryChangeEvent {
+  readonly lane: LibraryLane;
+  readonly jobId: string;
+  readonly ok: boolean;
+  readonly pending: number;
+}
 
 export interface LibraryOptions {
   pdfTextExtractor: PdfTextExtractor;
@@ -257,6 +222,7 @@ export interface LibraryOptions {
   zotero?: ZoteroReader | undefined;
   findZotero?: (() => ZoteroLocation | null) | undefined;
   logger?: Logger | undefined;
+  onChange?: ((event: LibraryChangeEvent) => void) | undefined;
 }
 
 export class Library {
@@ -273,13 +239,14 @@ export class Library {
   private readonly zoteroReader: ZoteroReader;
   private readonly logger: Logger;
 
-  private readonly lanes: Record<Lane, { queue: Job[]; active: string | null }> = {
+  private readonly lanes: Record<LibraryLane, { queue: Job[]; active: string | null }> = {
     local: { queue: [], active: null },
     online: { queue: [], active: null },
     account: { queue: [], active: null },
   };
   private readonly queued = new Set<string>();
   private readonly idleWaiters: (() => void)[] = [];
+  private readonly changeListeners = new Set<(event: LibraryChangeEvent) => void>();
   private readonly last = new Map<string, number>();
   private zotero?: ZoteroIndex;
   private local?: LocalZotero;
@@ -303,6 +270,7 @@ export class Library {
     this.sleepFn = options.sleep ?? ((ms) => this.clock.sleep(ms));
     this.fs = options.fs ?? nodeFileSystem();
     this.logger = options.logger ?? noopLogger;
+    if (options.onChange) this.changeListeners.add(options.onChange);
     this.fs.mkdirSync(NodePath.join(dir, "files"), { recursive: true });
     this.fs.mkdirSync(NodePath.join(dir, "text"), { recursive: true });
     this.store = options.store ?? new SqliteLibraryStore(NodePath.join(dir, "library.sqlite"));
@@ -312,6 +280,23 @@ export class Library {
       find: options.findZotero ?? defaultZotero.find,
       read: defaultZotero.read,
     };
+  }
+
+  onChange(listener: (event: LibraryChangeEvent) => void): () => void {
+    this.changeListeners.add(listener);
+    return () => {
+      this.changeListeners.delete(listener);
+    };
+  }
+
+  private emitChange(event: LibraryChangeEvent): void {
+    for (const listener of Array.from(this.changeListeners)) {
+      try {
+        listener(event);
+      } catch {
+        // Listener errors must not stall background library jobs.
+      }
+    }
   }
 
   private get now(): number {
@@ -416,31 +401,36 @@ export class Library {
     for (const waiter of waiters) waiter();
   }
 
-  private enqueue(lane: Lane, id: string, run: () => Promise<void>, fail: () => void): void {
+  private enqueue(lane: LibraryLane, id: string, run: () => Promise<void>, fail: () => void): void {
     if (this.stopped || this.queued.has(id)) return;
     this.queued.add(id);
     this.lanes[lane].queue.push({ id, run, fail });
     if (!this.lanes[lane].active) void this.pump(lane);
   }
 
-  private async pump(lane: Lane): Promise<void> {
+  private async pump(lane: LibraryLane): Promise<void> {
     const { queue } = this.lanes[lane];
     while (!this.stopped && queue.length) {
       const job = queue.shift();
       if (!job) break;
       this.lanes[lane].active = job.id;
+      let ok = true;
       try {
         await job.run();
       } catch (error) {
+        ok = false;
         this.logger.warn("Library background job failed", {
           lane,
           jobId: job.id,
-          error: error instanceof Error ? error.message : String(error),
+          reason: error instanceof Error ? error.name : "job_error",
         });
         if (!this.stopped) job.fail();
       } finally {
         this.queued.delete(job.id);
         this.lanes[lane].active = null;
+        if (!this.stopped) {
+          this.emitChange({ lane, jobId: job.id, ok, pending: this.queued.size });
+        }
       }
     }
     this.notifyIdle();
@@ -481,74 +471,51 @@ export class Library {
   ): Promise<Outcome<T>> {
     const controller = new AbortController();
     let timer: unknown;
-    let url = address;
     const watch = () => {
       if (timer !== undefined) this.clock.clearTimeout(timer);
       timer = this.clock.setTimeout(() => controller.abort(), STALL);
     };
     try {
-      for (let hop = 0; hop <= REDIRECTS; hop++) {
-        if (!publicUrl(url)) return null;
-        const { hostname: host, origin } = new URL(url);
-        if (this.backingOff(url)) return "unavailable";
-        if (!NodeNet.isIP(host.replace(/^\[|\]$/g, ""))) {
-          let addresses: ReadonlyArray<{ readonly address: string }>;
-          try {
-            addresses = await this.lookup(host);
-          } catch {
-            return "unavailable";
-          }
-          if (!addresses.length || !addresses.every((item) => publicAddress(item.address))) {
-            return null;
-          }
-        }
-        await this.pace(host);
-        watch();
+      const result = await guardedFetch({
+        url: address,
+        fetch: this.fetcher,
+        lookup: this.lookup,
+        clock: this.clock,
+        signal: controller.signal,
+        isBackingOff: (nextUrl) => this.backingOff(nextUrl),
+        pace: (host) => this.pace(host),
+        onBeforeFetch: watch,
         // Restrict Zotero-API-Key strictly to api.zotero.org; never send on redirect hops.
-        const headers: Record<string, string> = {
+        headers: ({ origin }) => ({
           "User-Agent": AGENT,
           Accept: accept,
           ...(zoteroKey && origin === API
             ? { "Zotero-API-Key": zoteroKey, "Zotero-API-Version": "3" }
             : {}),
-        };
-        let response: Response;
-        try {
-          response = await this.fetcher(url, {
-            headers,
-            redirect: "manual",
-            signal: controller.signal,
-          });
-        } catch {
-          return "unavailable";
+        }),
+        onResponse: ({ host, response }) => {
+          const backoff = Number(
+            response.headers.get("backoff") ?? response.headers.get("retry-after"),
+          );
+          if (backoff > 0) this.backoff.set(host, this.now + backoff * 1000);
+        },
+      });
+      if (!result.ok) return result.reason === "unavailable" ? "unavailable" : null;
+      const { response, url } = result;
+      if (response.status === 429 || response.status >= 500) return "unavailable";
+      if (!response.ok || !response.body) return null;
+      const body = response.body as unknown as AsyncIterable<Uint8Array>;
+      const chunks = async function* () {
+        for await (const chunk of body) {
+          watch();
+          yield chunk;
         }
-        const backoff = Number(
-          response.headers.get("backoff") ?? response.headers.get("retry-after"),
-        );
-        if (backoff > 0) this.backoff.set(host, this.now + backoff * 1000);
-        const location =
-          response.status >= 300 && response.status < 400 ? response.headers.get("location") : null;
-        if (location) {
-          await response.body?.cancel().catch(() => {});
-          url = new URL(location, url).href;
-          continue;
-        }
-        if (response.status === 429 || response.status >= 500) return "unavailable";
-        if (!response.ok || !response.body) return null;
-        const body = response.body as unknown as AsyncIterable<Uint8Array>;
-        const chunks = async function* () {
-          for await (const chunk of body) {
-            watch();
-            yield chunk;
-          }
-        };
-        try {
-          return await read(chunks(), response, url);
-        } catch {
-          return "unavailable";
-        }
+      };
+      try {
+        return await read(chunks(), response, url);
+      } catch {
+        return "unavailable";
       }
-      return null;
     } finally {
       if (timer !== undefined) this.clock.clearTimeout(timer);
       controller.abort();
@@ -647,15 +614,18 @@ export class Library {
   private localZotero(location = this.zoteroLocation()): LocalZotero | null {
     if (!location) return null;
     const stamp =
-      ["zotero.sqlite", "better-bibtex.sqlite"]
+      ["zotero.sqlite", "zotero.sqlite-wal", "better-bibtex.sqlite", "better-bibtex.sqlite-wal"]
         .map((name) => {
           try {
-            return this.fs.statSync(NodePath.join(location.dataDir, name)).mtimeMs;
+            const stat = this.fs.statSync(NodePath.join(location.dataDir, name));
+            return `${stat.size}:${stat.mtimeMs}`;
           } catch {
-            return 0;
+            return "0:0";
           }
         })
-        .join(":") + location.dataDir;
+        .join("|") +
+      "|" +
+      location.dataDir;
     if (this.local?.stamp === stamp) return this.local;
     let all: ZoteroItem[];
     try {

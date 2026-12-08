@@ -2,6 +2,9 @@
 import * as NodeCrypto from "node:crypto";
 import * as NodeDns from "node:dns";
 import * as NodeFS from "node:fs";
+import * as NodeHttp from "node:http";
+import * as NodeHttps from "node:https";
+import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
@@ -17,6 +20,8 @@ import type {
   LibraryStore,
   Logger,
   MissRecord,
+  PinnedRequestInit,
+  ResolvedAddress,
   StoredPdfRecord,
 } from "./deps.ts";
 
@@ -27,10 +32,159 @@ export const noopLogger: Logger = {
   error() {},
 };
 
-export const nodeFetch: FetchLike = (url, init) => fetch(url, init);
+const NULL_BODY_STATUSES = new Set([101, 204, 205, 304]);
+
+function normalizeHeaders(headersInit: RequestInit["headers"]): Record<string, string> {
+  const result: Record<string, string> = {};
+  if (!headersInit) return result;
+  if (headersInit instanceof Headers) {
+    headersInit.forEach((value, key) => {
+      result[key] = value;
+    });
+    return result;
+  }
+  if (Array.isArray(headersInit)) {
+    for (const [key, value] of headersInit) result[key] = value;
+    return result;
+  }
+  for (const [key, value] of Object.entries(headersInit)) {
+    if (value !== undefined) result[key] = value;
+  }
+  return result;
+}
+
+function createPinnedLookup(pinned: ReadonlyArray<ResolvedAddress>) {
+  const entries: NodeDns.LookupAddress[] = pinned.map((item) => ({
+    address: item.address,
+    family: item.family ?? (NodeNet.isIPv6(item.address) ? 6 : 4),
+  }));
+  return (
+    _hostname: string,
+    options: NodeDns.LookupOptions,
+    callback: (
+      err: NodeJS.ErrnoException | null,
+      address: string | NodeDns.LookupAddress[],
+      family?: number,
+    ) => void,
+  ) => {
+    if (options.all) {
+      callback(null, entries);
+      return;
+    }
+    const preferred =
+      options.family === 4 || options.family === 6
+        ? (entries.find((item) => item.family === options.family) ?? entries[0])
+        : entries[0];
+    if (!preferred) {
+      callback(
+        Object.assign(new Error("No validated address available"), { code: "ENOTFOUND" }),
+        "",
+      );
+      return;
+    }
+    callback(null, preferred.address, preferred.family);
+  };
+}
+
+/**
+ * Node HTTP(S) transport that binds each TCP connection directly to the already-validated
+ * `pinnedAddresses` (preventing DNS rebinding) while keeping original hostname SNI and TLS
+ * certificate verification intact.
+ */
+export function createPinnedNodeFetch(): FetchLike {
+  return (urlString: string, init?: PinnedRequestInit): Promise<Response> => {
+    const pinned = init?.pinnedAddresses;
+    if (!pinned?.length) {
+      return fetch(urlString, init);
+    }
+    return new Promise<Response>((resolve, reject) => {
+      const parsed = new URL(urlString);
+      const isHttps = parsed.protocol === "https:";
+      if (!isHttps && parsed.protocol !== "http:") {
+        reject(new TypeError(`Unsupported protocol: ${parsed.protocol}`));
+        return;
+      }
+      const rawHost = parsed.hostname.replace(/^\[|\]$/g, "");
+      const headers = normalizeHeaders(init?.headers);
+      if (!Object.keys(headers).some((key) => key.toLowerCase() === "host")) {
+        headers.Host = parsed.host;
+      }
+      const lookup = createPinnedLookup(pinned);
+      const requestOptions: NodeHttp.RequestOptions = {
+        protocol: parsed.protocol,
+        hostname: rawHost,
+        port: parsed.port || undefined,
+        path: `${parsed.pathname}${parsed.search}`,
+        method: init?.method ?? "GET",
+        headers,
+        lookup,
+        ...(init?.signal ? { signal: init.signal } : {}),
+      };
+
+      let settled = false;
+      const onResponse = (res: NodeHttp.IncomingMessage) => {
+        if (settled) return;
+        settled = true;
+        const responseHeaders = new Headers();
+        for (let i = 0; i + 1 < res.rawHeaders.length; i += 2) {
+          const name = res.rawHeaders[i];
+          const value = res.rawHeaders[i + 1];
+          if (name !== undefined && value !== undefined) responseHeaders.append(name, value);
+        }
+        const status = res.statusCode ?? 500;
+        const body =
+          NULL_BODY_STATUSES.has(status) || (init?.method ?? "GET").toUpperCase() === "HEAD"
+            ? null
+            : (NodeStream.Readable.toWeb(res) as ReadableStream<Uint8Array>);
+        if (body === null) res.resume();
+        resolve(
+          new Response(body, {
+            status,
+            statusText: res.statusMessage ?? "",
+            headers: responseHeaders,
+          }),
+        );
+      };
+
+      const req = isHttps
+        ? NodeHttps.request(
+            {
+              ...requestOptions,
+              ...(NodeNet.isIP(rawHost) ? {} : { servername: rawHost }),
+            },
+            onResponse,
+          )
+        : NodeHttp.request(requestOptions, onResponse);
+
+      req.on("error", (error) => {
+        if (settled) return;
+        settled = true;
+        reject(error);
+      });
+
+      req.end();
+    });
+  };
+}
+
+export const nodeFetch: FetchLike = createPinnedNodeFetch();
 
 export const nodeDnsLookup: DnsLookup = (host) =>
-  NodeDns.promises.lookup(host, { all: true, verbatim: true });
+  NodeDns.promises.lookup(host, { all: true, verbatim: true }).then((results) =>
+    results.map((item) => ({
+      address: item.address,
+      family: item.family === 6 ? 6 : 4,
+    })),
+  );
+
+export function nodePlatform(): NodeJS.Platform {
+  // oxlint-disable-next-line t3code/no-global-process-runtime -- Default Node adapter supplies host platform when caller does not inject one.
+  return NodeOS.platform();
+}
+
+export function nodeProcessEnv(): Readonly<Record<string, string | undefined>> {
+  return process.env;
+}
 
 export function nodeClock(): Clock {
   return {

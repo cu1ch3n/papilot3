@@ -7,9 +7,20 @@ import type {
   ZoteroLocation,
 } from "./types.ts";
 
-export type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
+export interface ResolvedAddress {
+  readonly address: string;
+  readonly family?: 4 | 6 | undefined;
+}
 
-export type DnsLookup = (host: string) => Promise<ReadonlyArray<{ readonly address: string }>>;
+export interface PinnedRequestInit extends RequestInit {
+  readonly pinnedAddresses?: ReadonlyArray<ResolvedAddress> | undefined;
+}
+
+export type FetchLike = (url: string, init?: PinnedRequestInit) => Promise<Response>;
+
+export type PinnedFetch = FetchLike;
+
+export type DnsLookup = (host: string) => Promise<ReadonlyArray<ResolvedAddress>>;
 
 export interface Clock {
   now(): number;

@@ -1,7 +1,8 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Uses node:crypto for deterministic SHA-256 entry cache keys.
 import * as NodeCrypto from "node:crypto";
-import type { Clock, FetchLike, FileSystem, JsonStore, Logger } from "./deps.ts";
-import { FileJsonStore, nodeClock, nodeFetch, noopLogger } from "./node.ts";
+import type { Clock, DnsLookup, FetchLike, FileSystem, JsonStore, Logger } from "./deps.ts";
+import { guardedFetch } from "./net.ts";
+import { FileJsonStore, nodeClock, nodeDnsLookup, nodeFetch, noopLogger } from "./node.ts";
 import type {
   CheckDifference,
   CheckRecord,
@@ -270,20 +271,24 @@ export class Http {
   private readonly down = new Map<string, number>();
   private readonly fetcher: FetchLike;
   private readonly pace: Record<string, number>;
+  private readonly clock: Clock;
   private readonly now: () => number;
   private readonly sleep: (ms: number) => Promise<unknown>;
+  private readonly lookup: DnsLookup;
 
   constructor(
     fetcher: FetchLike = nodeFetch,
     pace: Record<string, number> = PACE,
     now?: () => number,
     sleep?: (ms: number) => Promise<unknown>,
+    lookup: DnsLookup = nodeDnsLookup,
   ) {
-    const clock = nodeClock();
+    this.clock = nodeClock();
     this.fetcher = fetcher;
     this.pace = pace;
-    this.now = now ?? (() => clock.now());
-    this.sleep = sleep ?? ((ms) => clock.sleep(ms));
+    this.now = now ?? (() => this.clock.now());
+    this.sleep = sleep ?? ((ms) => this.clock.sleep(ms));
+    this.lookup = lookup;
   }
 
   get(url: string, accept: string): Promise<Lookup<Answer>> {
@@ -298,18 +303,35 @@ export class Http {
     return run;
   }
 
+  private async paceHost(host: string): Promise<void> {
+    const wait = (this.last.get(host) ?? 0) + (this.pace[host] ?? 500) - this.now();
+    if (wait > 0) await this.sleep(wait);
+    this.last.set(host, this.now());
+  }
+
   private async request(host: string, url: string, accept: string): Promise<Lookup<Answer>> {
     if ((this.down.get(host) ?? 0) > this.now()) return "unavailable";
     for (let attempt = 0; attempt < 3; attempt++) {
-      const wait = (this.last.get(host) ?? 0) + (this.pace[host] ?? 500) - this.now();
-      if (wait > 0) await this.sleep(wait);
-      this.last.set(host, this.now());
       try {
-        const response = await this.fetcher(url, {
-          headers: { Accept: accept, "User-Agent": AGENT },
-          redirect: "follow",
+        const fetched = await guardedFetch({
+          url,
+          fetch: this.fetcher,
+          lookup: this.lookup,
+          clock: this.clock,
+          headers: () => ({ Accept: accept, "User-Agent": AGENT }),
           signal: AbortSignal.timeout(15000),
+          pace: (hopHost) => this.paceHost(hopHost),
         });
+        if (!fetched.ok) {
+          if (fetched.reason === "blocked") return "unavailable";
+          if (attempt < 2) {
+            await this.sleep(1000 * (attempt + 1));
+            continue;
+          }
+          this.down.set(host, this.now() + 2 * 60000);
+          return "unavailable";
+        }
+        const { response } = fetched;
         const type = response.headers.get("content-type") ?? "";
         const body = await response.text();
         if (
@@ -874,8 +896,16 @@ export interface StoredReferenceChecks {
   checks: Record<string, ReferenceCheck>;
 }
 
+export interface ReferenceCheckChangeEvent {
+  readonly id: string;
+  readonly key: string;
+  readonly check: ReferenceCheck;
+  readonly pending: number;
+}
+
 export interface ReferenceCheckerOptions {
   fetch?: FetchLike | undefined;
+  lookup?: DnsLookup | undefined;
   pace?: Record<string, number> | undefined;
   clock?: Clock | undefined;
   now?: (() => number) | undefined;
@@ -883,6 +913,7 @@ export interface ReferenceCheckerOptions {
   concurrency?: number | undefined;
   fs?: FileSystem | undefined;
   logger?: Logger | undefined;
+  onChange?: ((event: ReferenceCheckChangeEvent) => void) | undefined;
 }
 
 export class ReferenceChecker {
@@ -891,6 +922,7 @@ export class ReferenceChecker {
   private readonly failed = new Map<string, ReferenceCheck>();
   private readonly running = new Map<string, Promise<void>>();
   private readonly waiting: (() => void)[] = [];
+  private readonly listeners = new Set<(event: ReferenceCheckChangeEvent) => void>();
   private active = 0;
   private readonly now: () => number;
   private readonly concurrency: number;
@@ -912,8 +944,26 @@ export class ReferenceChecker {
     this.now = options.now ?? (() => clock.now());
     const sleep = options.sleep ?? ((ms: number) => clock.sleep(ms));
     this.concurrency = options.concurrency ?? 3;
-    this.http = new Http(options.fetch, options.pace, this.now, sleep);
+    this.http = new Http(options.fetch, options.pace, this.now, sleep, options.lookup);
     this.logger = options.logger ?? noopLogger;
+    if (options.onChange) this.listeners.add(options.onChange);
+  }
+
+  onChange(listener: (event: ReferenceCheckChangeEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private emitChange(event: ReferenceCheckChangeEvent): void {
+    for (const listener of this.listeners) {
+      try {
+        listener(event);
+      } catch {
+        // Isolate listener failures from background check workers.
+      }
+    }
   }
 
   private results(): Record<string, ReferenceCheck> {
@@ -937,7 +987,7 @@ export class ReferenceChecker {
       this.store.write({ version: VERSION, checks: this.saved });
     } catch (error) {
       this.logger.warn("Failed to persist reference check cache", {
-        error: error instanceof Error ? error.message : String(error),
+        reason: error instanceof Error ? error.name : "persistence_error",
       });
     }
   }
@@ -977,8 +1027,15 @@ export class ReferenceChecker {
         await new Promise<void>((resolve) => this.waiting.push(resolve));
       }
       this.active++;
+      let check: ReferenceCheck = {
+        status: "failed",
+        via: null,
+        differences: [],
+        unavailable: [],
+        checked: Math.floor(this.now() / 1000),
+      };
       try {
-        const check = await checkEntry(input, this.http, this.now);
+        check = await checkEntry(input, this.http, this.now);
         if (check.status === "failed") {
           this.failed.set(key, check);
         } else {
@@ -987,17 +1044,24 @@ export class ReferenceChecker {
           this.save();
         }
       } catch {
-        this.failed.set(key, {
+        check = {
           status: "failed",
           via: null,
           differences: [],
           unavailable: [],
           checked: Math.floor(this.now() / 1000),
-        });
+        };
+        this.failed.set(key, check);
       } finally {
         this.active--;
         this.waiting.shift()?.();
         this.running.delete(key);
+        this.emitChange({
+          id: input.id,
+          key,
+          check,
+          pending: this.running.size,
+        });
       }
     })();
     this.running.set(key, task);

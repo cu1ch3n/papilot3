@@ -111,4 +111,79 @@ describe("PaperReferences", () => {
       NodeFS.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("refuses symlinked .tex and .bib files that resolve outside the paper root", async () => {
+    const root = createPaperFixture();
+    const outside = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-outside-"));
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-references-symlink-"));
+    const stateDir = NodePath.join(root, ".papilot-state");
+    const clock = createFakeClock();
+    const library = new Library(dir, {
+      pdfTextExtractor: {
+        extract: async () => {
+          throw new Error("unused");
+        },
+      },
+      findZotero: () => null,
+      clock,
+    });
+    const checker = new ReferenceChecker(null, { clock });
+    const references = new PaperReferences({
+      projectReader: {
+        resolveMainDocument: () => "main.tex",
+        resolveStateDir: () => stateDir,
+        buildOutline: buildTestOutline,
+      },
+      checker,
+      library,
+      clock,
+    });
+    try {
+      NodeFS.writeFileSync(
+        NodePath.join(outside, "secret.tex"),
+        String.raw`Leaked \cite{leakedFromOutside}.`,
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(outside, "secret.bib"),
+        `@misc{leakedBib, title = {External Secret}}\n`,
+      );
+      NodeFS.symlinkSync(
+        NodePath.join(outside, "secret.tex"),
+        NodePath.join(root, "sections", "escape.tex"),
+      );
+      NodeFS.symlinkSync(outside, NodePath.join(root, "linked-dir"));
+      NodeFS.symlinkSync(NodePath.join(outside, "secret.bib"), NodePath.join(root, "escape.bib"));
+      NodeFS.writeFileSync(
+        NodePath.join(root, "main.tex"),
+        String.raw`\documentclass{article}
+\begin{document}
+\section{Intro}
+\input{sections/body}
+\input{sections/escape}
+\input{linked-dir/secret}
+\bibliography{refs,escape}
+\end{document}
+`,
+      );
+
+      const first = await references.libraryReport(root, { online: false, zotero: false });
+      expect(first.entries.map((entry) => entry.key)).not.toContain("leakedBib");
+      expect(first.missing.map((cite) => cite.key)).not.toContain("leakedFromOutside");
+      expect(first.absent).toContain("escape.bib");
+      expect(first.missing.map((cite) => cite.key)).toContain("ghost");
+
+      // Replacing an existing valid file with an escaping symlink must invalidate the cache and refuse it.
+      const bodyPath = NodePath.join(root, "sections", "body.tex");
+      NodeFS.rmSync(bodyPath);
+      NodeFS.symlinkSync(NodePath.join(outside, "secret.tex"), bodyPath);
+      const second = await references.libraryReport(root, { online: false, zotero: false });
+      expect(second.missing.map((cite) => cite.key)).toEqual([]);
+      expect(second.entries.find((entry) => entry.key === "knuth")?.cited).toEqual([]);
+    } finally {
+      library.stop();
+      NodeFS.rmSync(root, { recursive: true, force: true });
+      NodeFS.rmSync(outside, { recursive: true, force: true });
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

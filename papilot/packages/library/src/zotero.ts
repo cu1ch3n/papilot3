@@ -1,10 +1,11 @@
-// @effect-diagnostics nodeBuiltinImport:off -- Uses node:sqlite immutable read-only mode to inspect Zotero SQLite databases safely.
+// @effect-diagnostics nodeBuiltinImport:off -- Uses node:sqlite and node:fs to inspect Zotero SQLite databases safely (including consistent WAL snapshots).
+import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeURL from "node:url";
 import type { FileSystem, ZoteroFacts, ZoteroReader } from "./deps.ts";
-import { nodeFileSystem } from "./node.ts";
+import { nodeFileSystem, nodePlatform, nodeProcessEnv } from "./node.ts";
 import type { ZoteroItem, ZoteroLocation } from "./types.ts";
 
 export function readPrefs(text: string): Record<string, string | boolean> {
@@ -52,9 +53,8 @@ function profileDirs(
 
 export function findZotero(
   home?: string,
-  // oxlint-disable-next-line t3code/no-global-process-runtime -- Fallback host platform when caller does not inject one.
-  platform: NodeJS.Platform = NodeOS.platform(),
-  env: Readonly<Record<string, string | undefined>> = {},
+  platform: NodeJS.Platform = nodePlatform(),
+  env: Readonly<Record<string, string | undefined>> = nodeProcessEnv(),
   fs: FileSystem = nodeFileSystem(),
 ): ZoteroLocation | null {
   const resolvedHome = home ?? fs.homedir();
@@ -81,11 +81,89 @@ export function findZotero(
   return fs.existsSync(NodePath.join(dataDir, "zotero.sqlite")) ? { dataDir, base } : null;
 }
 
+const SNAPSHOT_ATTEMPTS = 4;
+
+function fileStamp(file: string, fs: FileSystem): { size: number; mtimeMs: number } | null {
+  try {
+    const stat = fs.statSync(file);
+    return stat.isFile ? { size: stat.size, mtimeMs: stat.mtimeMs } : null;
+  } catch {
+    return null;
+  }
+}
+
+const sameStamp = (
+  a: { size: number; mtimeMs: number } | null,
+  b: { size: number; mtimeMs: number } | null,
+) => a !== null && b !== null && a.size === b.size && a.mtimeMs === b.mtimeMs;
+
 // Open immutable so reading never contends with a running Zotero process's locks.
 const openImmutable = (file: string) =>
   new NodeSqlite.DatabaseSync(new URL(`${NodeURL.pathToFileURL(file).href}?immutable=1`), {
     readOnly: true,
   });
+
+// Copy (db, -wal) without -shm when WAL is non-empty so SQLite replays a consistent snapshot lock-free.
+function withZoteroDatabase<T>(
+  file: string,
+  fs: FileSystem,
+  run: (db: NodeSqlite.DatabaseSync) => T,
+): T {
+  const walFile = `${file}-wal`;
+  const wal = fileStamp(walFile, fs);
+  if (!wal || wal.size === 0) {
+    const db = openImmutable(file);
+    try {
+      return run(db);
+    } finally {
+      db.close();
+    }
+  }
+
+  const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-zotero-snap-"));
+  const tempMain = NodePath.join(tempDir, NodePath.basename(file));
+  const tempWal = `${tempMain}-wal`;
+  try {
+    let copied = false;
+    for (let attempt = 0; attempt < SNAPSHOT_ATTEMPTS; attempt++) {
+      const beforeMain = fileStamp(file, fs);
+      const beforeWal = fileStamp(walFile, fs);
+      if (!beforeMain) break;
+      if (!beforeWal || beforeWal.size === 0) {
+        const db = openImmutable(file);
+        try {
+          return run(db);
+        } finally {
+          db.close();
+        }
+      }
+      NodeFS.rmSync(tempMain, { force: true });
+      NodeFS.rmSync(tempWal, { force: true });
+      NodeFS.rmSync(`${tempMain}-shm`, { force: true });
+      NodeFS.copyFileSync(file, tempMain);
+      try {
+        NodeFS.copyFileSync(walFile, tempWal);
+      } catch {
+        // The writer may have checkpointed and removed the WAL mid-copy; re-check.
+        continue;
+      }
+      const afterMain = fileStamp(file, fs);
+      const afterWal = fileStamp(walFile, fs);
+      if (sameStamp(beforeMain, afterMain) && sameStamp(beforeWal, afterWal)) {
+        copied = true;
+        break;
+      }
+    }
+    const db = copied ? new NodeSqlite.DatabaseSync(tempMain) : openImmutable(file);
+    try {
+      return run(db);
+    } finally {
+      db.close();
+    }
+  } finally {
+    NodeFS.rmSync(tempDir, { recursive: true, force: true });
+  }
+}
 
 export const cleanDoi = (value: string): string =>
   value
@@ -138,8 +216,7 @@ export function readZotero(
   location: ZoteroLocation,
   fs: FileSystem = nodeFileSystem(),
 ): ZoteroItem[] {
-  const db = openImmutable(NodePath.join(location.dataDir, "zotero.sqlite"));
-  try {
+  return withZoteroDatabase(NodePath.join(location.dataDir, "zotero.sqlite"), fs, (db) => {
     const items = new Map<
       number,
       ZoteroItem & { libraryID: number; fields: Record<string, string> }
@@ -208,27 +285,23 @@ export function readZotero(
       const keys = new Map(
         [...items.values()].map((item) => [`${item.libraryID}/${item.key}`, item]),
       );
-      let bbt: NodeSqlite.DatabaseSync | undefined;
       try {
-        bbt = openImmutable(betterBibtex);
-        for (const row of bbt
-          .prepare("SELECT libraryID, itemKey, citationKey FROM citationkey")
-          .all() as { libraryID: number; itemKey: string; citationKey: string }[]) {
-          keys.get(`${row.libraryID}/${row.itemKey}`)?.citationKeys.push(row.citationKey);
-        }
+        withZoteroDatabase(betterBibtex, fs, (bbt) => {
+          for (const row of bbt
+            .prepare("SELECT libraryID, itemKey, citationKey FROM citationkey")
+            .all() as { libraryID: number; itemKey: string; citationKey: string }[]) {
+            keys.get(`${row.libraryID}/${row.itemKey}`)?.citationKeys.push(row.citationKey);
+          }
+        });
       } catch {
         // Better BibTeX schemas older than v6 store keys differently.
-      } finally {
-        bbt?.close();
       }
     }
     return [...items.values()].map(({ libraryID: _library, fields: _fields, ...item }) => ({
       ...item,
       citationKeys: [...new Set(item.citationKeys)],
     }));
-  } finally {
-    db.close();
-  }
+  });
 }
 
 export function createNodeZoteroReader(options?: {

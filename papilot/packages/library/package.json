@@ -51,6 +51,10 @@
     "./node": {
       "types": "./src/node.ts",
       "default": "./src/node.ts"
+    },
+    "./net": {
+      "types": "./src/net.ts",
+      "default": "./src/net.ts"
     }
   },
   "scripts": {

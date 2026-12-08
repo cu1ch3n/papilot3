@@ -53,7 +53,7 @@ export class PaperReferences {
   private readonly citationSuggestionsFor: (stateDir: string) => CitationSuggestions;
   private readonly reports = new Map<
     string,
-    { main: string; seen: Map<string, string>; value: Promise<ParsedPaper> }
+    { base: string; main: string; seen: Map<string, string>; value: Promise<ParsedPaper> }
   >();
 
   constructor(options: PaperReferencesOptions) {
@@ -109,15 +109,33 @@ export class PaperReferences {
     return this.citationChecksFor(await this.projectReader.resolveStateDir(root));
   }
 
-  private reader(root: string, seen: Map<string, string>) {
-    const base = this.fs.realpathSync(root);
+  private isContained(base: string, target: string): boolean {
+    return target === base || target.startsWith(base + NodePath.sep);
+  }
+
+  private resolveContained(base: string, target: string): string | null {
+    if (!this.isContained(base, target)) return null;
+    try {
+      const real = this.fs.realpathSync(target);
+      return this.isContained(base, real) ? real : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private reader(base: string, seen: Map<string, string>) {
     return (file: string) => {
       const target = NodePath.resolve(base, file);
-      if (target !== base && !target.startsWith(base + NodePath.sep)) return null;
+      if (!this.isContained(base, target)) return null;
+      const real = this.resolveContained(base, target);
+      if (!real) {
+        seen.set(target, "");
+        return null;
+      }
       try {
-        const stat = this.fs.statSync(target);
-        seen.set(target, stat.isFile ? `${stat.size}:${stat.mtimeMs}` : "");
-        return stat.isFile ? this.fs.readFileSync(target, "utf8") : null;
+        const stat = this.fs.statSync(real);
+        seen.set(target, stat.isFile ? `${real}:${stat.size}:${stat.mtimeMs}` : "");
+        return stat.isFile ? this.fs.readFileSync(real, "utf8") : null;
       } catch {
         seen.set(target, "");
         return null;
@@ -125,10 +143,12 @@ export class PaperReferences {
     };
   }
 
-  private stamp(target: string): string {
+  private stamp(base: string, target: string): string {
+    const real = this.resolveContained(base, target);
+    if (!real) return "";
     try {
-      const stat = this.fs.statSync(target);
-      return stat.isFile ? `${stat.size}:${stat.mtimeMs}` : "";
+      const stat = this.fs.statSync(real);
+      return stat.isFile ? `${real}:${stat.size}:${stat.mtimeMs}` : "";
     } catch {
       return "";
     }
@@ -136,25 +156,27 @@ export class PaperReferences {
 
   private async report(root: string): Promise<ParsedPaper> {
     const main = await this.projectReader.resolveMainDocument(root);
+    const base = this.fs.realpathSync(root);
     const kept = this.reports.get(root);
     if (
       kept &&
+      kept.base === base &&
       kept.main === main &&
-      [...kept.seen].every(([target, value]) => this.stamp(target) === value)
+      [...kept.seen].every(([target, value]) => this.stamp(base, target) === value)
     ) {
       return kept.value;
     }
     const seen = new Map<string, string>();
-    const value = Promise.resolve().then(() => this.parse(root, main, seen));
-    this.reports.set(root, { main, seen, value });
+    const value = Promise.resolve().then(() => this.parse(base, main, seen));
+    this.reports.set(root, { base, main, seen, value });
     value.catch(() => {
       if (this.reports.get(root)?.value === value) this.reports.delete(root);
     });
     return value;
   }
 
-  private parse(root: string, main: string, seen: Map<string, string>): ParsedPaper {
-    const read = this.reader(root, seen);
+  private parse(base: string, main: string, seen: Map<string, string>): ParsedPaper {
+    const read = this.reader(base, seen);
     const doc = { read, main, outline: this.projectReader.buildOutline(read, main) };
     const result = bibliographyReport(doc);
     return {

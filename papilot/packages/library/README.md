@@ -10,16 +10,17 @@ All algorithms, network policies (timeouts, per-host pacing, `User-Agent`, `back
 | ----------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `@papilot/library` (`src/index.ts`) | Full public API (types, interfaces, core modules, default Node adapters)                                                                                                                                    |
 | `@papilot/library/bib`              | BibTeX parser (`parseBib`), `entryChanges`, `entrySpans`, `uncomment`, `citations`, `citingSentences`, `uncitedSentences`, `documentFiles`, `bibliographyEntries`, `referenceChanges`, `bibliographyReport` |
-| `@papilot/library/verify`           | LaTeX-to-plain text, author/title matching, DOI/arXiv extraction, paced `Http` client, `checkEntry` (doi.org / Crossref / DBLP / arXiv), `ReferenceChecker`, `Confirmations`                                |
-| `@papilot/library/zotero`           | Local Zotero `prefs.js` discovery (`findZotero`), read-only immutable SQLite reader (`readZotero`, Better BibTeX keys, `itemFacts`)                                                                         |
+| `@papilot/library/verify`           | LaTeX-to-plain text, author/title matching, DOI/arXiv extraction, guarded & paced `Http` client, `checkEntry` (doi.org / Crossref / DBLP / arXiv), `ReferenceChecker` (with `onChange`), `Confirmations`    |
+| `@papilot/library/zotero`           | Local Zotero `prefs.js` discovery (`findZotero`, using `process.env` by default on Windows), WAL-consistent SQLite reader (`readZotero`, Better BibTeX keys, `itemFacts`)                                   |
 | `@papilot/library/zotero-web`       | Zotero Web API v3 client (`checkKey`, incremental `syncAccount`, `webItems`, `webCounts`, `AccountStore`)                                                                                                   |
-| `@papilot/library/library`          | Content-addressed PDF store (`Library`), OpenAlex/arXiv open-access discovery, HTML `citation_pdf_url` landing-page extraction, SSRF guard (`publicUrl`, `publicAddress`), PDF text indexing cache          |
+| `@papilot/library/library`          | Content-addressed PDF store (`Library`, with `onChange`), OpenAlex/arXiv open-access discovery, HTML `citation_pdf_url` extraction, SSRF guard (`publicUrl`, `publicAddress`), PDF text indexing cache      |
+| `@papilot/library/net`              | Shared SSRF-guarded, DNS-pinning transport (`guardedFetch`, `publicUrl`, `publicAddress`) used by both `Library` and `Http` on initial requests and every redirect hop                                      |
 | `@papilot/library/citations`        | `CitationChecks` persistence, `citingReport`, `recordCitation`                                                                                                                                              |
 | `@papilot/library/citation-support` | Uncited-sentence passage index (`shelfIndex`, `candidates`), `sentenceIds`, `quote`, `CitationSuggestions`                                                                                                  |
-| `@papilot/library/citation-check`   | `terms`, `passagesFor`, `parseResults`, `QuickCitationChecks` runner                                                                                                                                        |
+| `@papilot/library/citation-check`   | `terms`, `passagesFor`, `parseResults`, `classifyAgentError`, `QuickCitationChecks` runner                                                                                                                  |
 | `@papilot/library/evidence-marks`   | `pdfText`, `locateSentence`, `evidenceMarks`, `suggestionMarks`                                                                                                                                             |
-| `@papilot/library/references`       | `PaperReferences` per-paper coordinator, `searchPdfSnapshot`, `searchLibraryPdfs`                                                                                                                           |
-| `@papilot/library/node`             | Default Node.js adapters (`nodeFetch`, `nodeDnsLookup`, `nodeClock`, `nodeFileSystem`, `FileJsonStore`, `SqliteLibraryStore`, `noopLogger`)                                                                 |
+| `@papilot/library/references`       | `PaperReferences` per-paper coordinator (realpath-contained `.tex`/`.bib` reading), `searchPdfSnapshot`, `searchLibraryPdfs`                                                                                |
+| `@papilot/library/node`             | Default Node.js adapters (`createPinnedNodeFetch`/`nodeFetch`, `nodeDnsLookup`, `nodePlatform`, `nodeProcessEnv`, `nodeClock`, `nodeFileSystem`, `FileJsonStore`, `SqliteLibraryStore`, `noopLogger`)       |
 
 ## Injected Interfaces (`src/deps.ts`)
 
@@ -30,7 +31,7 @@ All algorithms, network policies (timeouts, per-host pacing, `User-Agent`, `back
 | `Clock`                    | `now()`, `sleep(ms)`, `setTimeout`, `clearTimeout`, `yieldImmediate()` for pacing, backoff, TTLs, and batch progress throttling           | `nodeClock()`                                                                                |
 | `FileSystem`               | Sync/async file I/O, streaming reads/writes, `realpathSync`, `homedir()`, `randomId()`                                                    | `nodeFileSystem()`                                                                           |
 | `Logger`                   | Structured `debug`/`info`/`warn`/`error` sink (never logs API keys such as Zotero Web API keys)                                           | `noopLogger`                                                                                 |
-| `PdfTextExtractor`         | `extract(pdfPath, key?) => Promise<PdfSnapshot>` extracting page/line text and bounding rects for PDF indexing and title/DOI verification | Provided by host (`PdfWorkerService` / MuPDF worker)                                         |
+| `PdfTextExtractor`         | `extract(pdfPath, key?) => Promise<PdfSnapshot>` extracting page/line text and bounding rects for PDF indexing and title/DOI verification | Provided by host (`PdfWorkerService` / host PDF worker)                                      |
 | `AgentInvoker`             | `(request: AgentInvokeRequest) => Promise<{ reply, model }>` running read-only quick-model prompts for `QuickCitationChecks`              | Provided by host (T3 provider adapter)                                                       |
 | `JsonStore<T>`             | `read() / write(value) / remove?()` persistence for `ReferenceChecker`, `Confirmations`, `CitationChecks`, `CitationSuggestions`          | `FileJsonStore<T>` (atomic temp-file + rename)                                               |
 | `LibraryStore`             | Persistence for `Library` tables (`pdfs`, `links`, `rejected`, `misses`, `files`, `settings`)                                             | `SqliteLibraryStore` (`library.sqlite`, WAL, `busy_timeout=5000`)                            |
@@ -47,7 +48,7 @@ All algorithms, network policies (timeouts, per-host pacing, `User-Agent`, `back
    - Back `LibraryStore`, `JsonStore<StoredReferenceChecks>`, `JsonStore<StoredConfirmations>`, `JsonStore<StoredCitationChecks>`, `JsonStore<StoredCitationSuggestions>`, and `ZoteroAccountPersistence` on `papilot.sqlite` (`library_works`, `library_pdfs`, `library_misses`, `citation_findings`, `citation_suggestions`, `reference_confirmations`, plus secret/safe-storage for the Zotero Web API key) — or start with `SqliteLibraryStore` / `FileJsonStore` under `<ServerConfig.stateDir>/papilot/` while migrating tables.
    - Never log the Zotero Web API key in Effect logs, spans, or error messages.
 2. **PDF text extraction (`PdfTextExtractor`):**
-   - Implement `extract(pdfPath, key)` by delegating to `PdfWorkerService` (`__papilot-pdf-worker` / `__papilot-review-snapshot-worker` running MuPDF off the main event loop).
+   - Implement `extract(pdfPath, key)` by delegating to `PdfWorkerService` (the host's PDF worker running off the main event loop).
 3. **Paper project metadata (`PaperProjectReader`):**
    - `resolveMainDocument(root)`: read the registered paper's active root `.tex` file from `ManuscriptService` / `paper_projects`.
    - `resolveStateDir(root)`: map to per-project state under `<ServerConfig.stateDir>/papilot/projects/<projectId>` (or `papilot.sqlite` row scope via `confirmationsFor`, `citationChecksFor`, `citationSuggestionsFor`).
@@ -56,7 +57,7 @@ All algorithms, network policies (timeouts, per-host pacing, `User-Agent`, `back
    - Wrap T3's `ProviderAdapterRegistry` (respecting the chosen helper/quick model or thread model selection, streaming deltas to `onText`, and propagating `signal` cancellation).
 5. **Lifecycle & subscriptions:**
    - Construct one process-wide `ReferenceChecker`, `Library`, `PaperReferences`, and `QuickCitationChecks` inside `Layer.scoped`, calling `library.stop()` and `quickChecks.stopAll()` in the finalizer.
-   - Publish `papilot.library.subscribe({ projectId })` deltas whenever background lookups, PDF downloads, Zotero syncs, or `QuickCitationChecks.onState` callbacks update state.
+   - Subscribe to `checker.onChange(...)` (`ReferenceCheckChangeEvent`), `library.onChange(...)` (`LibraryChangeEvent`), and `QuickCitationChecks`'s `source.onState` callbacks to publish `papilot.library.subscribe({ projectId })` deltas as each background verification, PDF download, text index, or Zotero sync finishes.
    - Hook into `ProjectService`'s `onProjectDeleted` seam to clear per-project confirmations, citation checks, and suggestions without deleting shared library PDFs still referenced by other papers.
    - Wire `PapilotToolkit` MCP tools (`library_list`, `library_search`, `library_read`, `library_add`, `citations_list`, `citation_record`) directly to `LibraryService` methods.
 

@@ -26,6 +26,88 @@ export { terms };
 export type QuickReply = AgentInvoker;
 export type { ModelChoice };
 
+export type AgentErrorCategory =
+  | "aborted"
+  | "timeout"
+  | "auth"
+  | "rate_limit"
+  | "network"
+  | "invalid_response"
+  | "provider_error"
+  | "unknown";
+
+export interface ClassifiedAgentError {
+  readonly category: AgentErrorCategory;
+  readonly statusCode?: number | undefined;
+  readonly code?: string | undefined;
+}
+
+const SAFE_ERROR_CODE = /^E[A-Z0-9_]{1,24}$|^ABORT_ERR$|^ERR_[A-Z0-9_]{1,32}$/;
+
+/**
+ * Classify an agent error into a bounded category/status/code without ever
+ * returning raw error text (which may contain credentials or headers).
+ */
+export function classifyAgentError(error: unknown): ClassifiedAgentError {
+  const record =
+    error && typeof error === "object" ? (error as Record<string, unknown>) : undefined;
+  const rawStatus = record?.status ?? record?.statusCode;
+  const statusCode =
+    typeof rawStatus === "number" &&
+    Number.isInteger(rawStatus) &&
+    rawStatus >= 100 &&
+    rawStatus <= 599
+      ? rawStatus
+      : undefined;
+  const rawCode = typeof record?.code === "string" ? record.code : undefined;
+  const code = rawCode && SAFE_ERROR_CODE.test(rawCode) ? rawCode : undefined;
+  const name = error instanceof Error ? error.name : "";
+  const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+
+  let category: AgentErrorCategory;
+  if (name === "AbortError" || code === "ABORT_ERR") {
+    category = "aborted";
+  } else if (
+    statusCode === 408 ||
+    statusCode === 504 ||
+    code === "ETIMEDOUT" ||
+    /\btime(?:d\s*)?out\b/i.test(message)
+  ) {
+    category = "timeout";
+  } else if (
+    statusCode === 401 ||
+    statusCode === 403 ||
+    /\b(?:unauthori[sz]ed|forbidden|auth(?:entication|orization)?|api[\s_-]?key|bearer|token|sign\s*in)\b/i.test(
+      message,
+    )
+  ) {
+    category = "auth";
+  } else if (
+    statusCode === 429 ||
+    /\b(?:rate[\s_-]?limit|too many requests|quota)\b/i.test(message)
+  ) {
+    category = "rate_limit";
+  } else if (
+    (code &&
+      /^(?:ECONN|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|EPIPE|ECONNRESET)/.test(code)) ||
+    /\b(?:network|fetch failed|socket|econnrefused|enotfound)\b/i.test(message)
+  ) {
+    category = "network";
+  } else if (error instanceof SyntaxError || /\b(?:json|parse|schema)\b/i.test(message)) {
+    category = "invalid_response";
+  } else if ((statusCode !== undefined && statusCode >= 400) || error instanceof Error) {
+    category = "provider_error";
+  } else {
+    category = "unknown";
+  }
+
+  return {
+    category,
+    ...(statusCode !== undefined ? { statusCode } : {}),
+    ...(code !== undefined ? { code } : {}),
+  };
+}
+
 export interface CitationSource {
   projectId?: string | undefined;
   task?: string | undefined;
@@ -238,7 +320,10 @@ export class QuickCitationChecks {
         if (!stop.signal.aborted) {
           const message = error instanceof Error ? error.message : String(error);
           state.error = message;
-          this.logger.warn("Quick citation check failed", { key, error: message });
+          this.logger.warn("Quick citation check failed", {
+            key,
+            ...classifyAgentError(error),
+          });
         }
       })
       .finally(() => {

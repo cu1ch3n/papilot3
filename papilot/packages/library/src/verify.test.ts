@@ -3,6 +3,7 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { describe, expect, it } from "vite-plus/test";
+import type { DnsLookup, PinnedRequestInit } from "./deps.ts";
 import { createFakeClock } from "./test-helpers.ts";
 import {
   arxivOf,
@@ -18,6 +19,7 @@ import {
   titleScore,
   type CheckInput,
   type Fetch,
+  type ReferenceCheckChangeEvent,
 } from "./verify.ts";
 
 const KNUTH_CSL = {
@@ -69,13 +71,25 @@ const ATTENTION_ATOM = `<?xml version='1.0' encoding='UTF-8'?>
 const EMPTY_ATOM = `<feed xmlns="http://www.w3.org/2005/Atom"><opensearch:totalResults>0</opensearch:totalResults></feed>`;
 const BOT_PAGE = "<!doctype html><title>Making sure you&#39;re not a bot!</title>";
 
-type Reply = { status?: number; type?: string; body: unknown } | "offline";
+type Reply =
+  | { status?: number; type?: string; body: unknown; headers?: Record<string, string> }
+  | "offline";
 
-function server(routes: [RegExp, Reply][]) {
+const fakeLookup: DnsLookup = async (host) => [
+  host === "localtest.me"
+    ? { address: "::1", family: 6 }
+    : host === "data.crossref.org"
+      ? { address: "198.51.100.42", family: 4 }
+      : { address: "93.184.215.14", family: 4 },
+];
+
+function server(routes: [RegExp, Reply][], lookup: DnsLookup = fakeLookup) {
   const seen: string[] = [];
+  const calls: { url: string; init: PinnedRequestInit | undefined }[] = [];
   const clock = createFakeClock();
-  const fetcher: Fetch = async (url) => {
+  const fetcher: Fetch = async (url, init) => {
     seen.push(url);
+    calls.push({ url, init });
     const reply = routes.find(([pattern]) => pattern.test(decodeURIComponent(url)))?.[1] ?? {
       status: 404,
       type: "text/html",
@@ -89,18 +103,22 @@ function server(routes: [RegExp, Reply][]) {
         "content-type":
           reply.type ??
           (typeof reply.body === "string" ? "application/atom+xml" : "application/json"),
+        ...reply.headers,
       },
     });
   };
   return {
     fetcher,
+    lookup,
     seen,
+    calls,
     clock,
     http: new Http(
       fetcher,
       {},
       () => clock.now(),
       async () => {},
+      lookup,
     ),
   };
 }
@@ -395,16 +413,70 @@ describe("Checking an entry", () => {
       ),
     ).toMatchObject({ status: "skipped", reason: "nothing-to-check" });
   });
+  it("rejects private redirect destinations during DOI verification and pins validated IPs on public redirects", async () => {
+    const { http, seen, calls, clock } = server([
+      [
+        /doi\.org\/10\.1000\/loopback/,
+        { status: 302, body: "", headers: { location: "http://127.0.0.1:8080/internal" } },
+      ],
+      [
+        /doi\.org\/10\.1000\/metadata/,
+        { status: 302, body: "", headers: { location: "http://169.254.169.254/latest/meta-data" } },
+      ],
+      [
+        /doi\.org\/10\.1000\/dns-loopback/,
+        { status: 302, body: "", headers: { location: "https://localtest.me/secret" } },
+      ],
+      [
+        /doi\.org\/10\.1002\/spe\.4380111102/,
+        {
+          status: 302,
+          body: "",
+          headers: { location: "https://data.crossref.org/10.1002/spe.4380111102" },
+        },
+      ],
+      [/data\.crossref\.org\/10\.1002\/spe\.4380111102/, { body: KNUTH_CSL }],
+      [/api\.crossref\.org/, { body: { message: { items: [] } } }],
+      [/dblp\.org/, { body: { result: { hits: {} } } }],
+      [/export\.arxiv\.org/, { body: EMPTY_ATOM }],
+    ]);
+
+    for (const badDoi of ["10.1000/loopback", "10.1000/metadata", "10.1000/dns-loopback"]) {
+      const check = await checkEntry(
+        entry({ author: "Nobody", title: "Private Redirect Test", year: "2024", doi: badDoi }),
+        http,
+        () => clock.now(),
+      );
+      expect(check.status).not.toBe("verified");
+    }
+    expect(seen.some((url) => /127\.0\.0\.1|169\.254\.169\.254|localtest\.me/.test(url))).toBe(
+      false,
+    );
+
+    // Blocked redirects must not mark doi.org down for subsequent valid DOIs, and public redirects stay pinned.
+    const valid = await checkEntry(entry({ ...knuth, doi: "10.1002/spe.4380111102" }), http, () =>
+      clock.now(),
+    );
+    expect(valid).toMatchObject({ status: "verified", via: "doi" });
+    const doiCall = calls.find((call) => call.url === "https://doi.org/10.1002/spe.4380111102");
+    const hopCall = calls.find(
+      (call) => call.url === "https://data.crossref.org/10.1002/spe.4380111102",
+    );
+    expect(doiCall?.init?.redirect).toBe("manual");
+    expect(doiCall?.init?.pinnedAddresses).toEqual([{ address: "93.184.215.14", family: 4 }]);
+    expect(hopCall?.init?.redirect).toBe("manual");
+    expect(hopCall?.init?.pinnedAddresses).toEqual([{ address: "198.51.100.42", family: 4 }]);
+  });
 });
 
 describe("The checker", () => {
   it("checks again when the entry type changes instead of reusing an article result for a book", async () => {
-    const { fetcher, seen, clock } = server([
+    const { fetcher, lookup, seen, clock } = server([
       [/crossref/, { body: { message: { items: [KNUTH_CSL] } } }],
       [/dblp/, { body: { result: { hits: {} } } }],
       [/arxiv/, { body: EMPTY_ATOM }],
     ]);
-    const checker = new ReferenceChecker(null, { fetch: fetcher, pace: NO_PACE, clock });
+    const checker = new ReferenceChecker(null, { fetch: fetcher, lookup, pace: NO_PACE, clock });
     const article = entry(knuth);
     const book = { ...article, type: "book" };
     checker.lookup([article], true);
@@ -444,7 +516,7 @@ describe("The checker", () => {
   it("checks in the background, keeps results in a file and redoes unverified entries on request", async () => {
     const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-verify-"));
     const file = NodePath.join(dir, "references.json");
-    const { fetcher, seen, clock } = server([
+    const { fetcher, lookup, seen, clock } = server([
       [/doi\.org/, { body: KNUTH_CSL }],
       [/crossref/, { body: { message: { items: [] } } }],
       [/dblp/, { body: { result: { hits: {} } } }],
@@ -455,7 +527,7 @@ describe("The checker", () => {
       entry({ title: "Unknown work" }, "b"),
     ];
     try {
-      const checker = new ReferenceChecker(file, { fetch: fetcher, pace: NO_PACE, clock });
+      const checker = new ReferenceChecker(file, { fetch: fetcher, lookup, pace: NO_PACE, clock });
       expect(checker.lookup(inputs)).toEqual({ checks: {}, pending: 0 });
       expect(checker.lookup(inputs, true)).toEqual({ checks: {}, pending: 2 });
       expect(checker.lookup(inputs, true).pending).toBe(2);
@@ -465,7 +537,7 @@ describe("The checker", () => {
       expect(done.checks.a?.status).toBe("verified");
       expect(done.checks.b?.status).toBe("unverified");
       const requests = seen.length;
-      const later = new ReferenceChecker(file, { fetch: fetcher, pace: NO_PACE, clock });
+      const later = new ReferenceChecker(file, { fetch: fetcher, lookup, pace: NO_PACE, clock });
       expect(later.lookup(inputs, true).pending).toBe(0);
       expect(seen.length).toBe(requests);
       expect(later.lookup(inputs, true, true)).toMatchObject({
@@ -514,6 +586,95 @@ describe("The checker", () => {
         ],
       }),
     ).toEqual([{ id: "r#a", type: "misc", fields: { title: "ACM x" } }]);
+  });
+
+  it("notifies change subscribers per completed check across concurrent jobs", async () => {
+    const clock = createFakeClock();
+    const gates = new Map<string, () => void>();
+    const started = new Map<string, () => void>();
+    const waitStart = (tag: string) =>
+      new Promise<void>((resolve) => {
+        started.set(tag, resolve);
+      });
+    const firstStarted = waitStart("first");
+    const secondStarted = waitStart("second");
+
+    const fetcher: Fetch = async (url) => {
+      if (url.includes("10.1002/spe.4380111102")) {
+        started.get("first")?.();
+        await new Promise<void>((resolve) => {
+          gates.set("first", resolve);
+        });
+        return new Response(JSON.stringify(KNUTH_CSL), {
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.includes("id_list=1706.03762")) {
+        started.get("second")?.();
+        await new Promise<void>((resolve) => {
+          gates.set("second", resolve);
+        });
+        return new Response(ATTENTION_ATOM, {
+          headers: { "content-type": "application/atom+xml" },
+        });
+      }
+      return new Response("Not found", { status: 404, headers: { "content-type": "text/plain" } });
+    };
+
+    const constructorEvents: ReferenceCheckChangeEvent[] = [];
+    const subscribedEvents: ReferenceCheckChangeEvent[] = [];
+    let onFirstSubscribed!: () => void;
+    const firstSubscribed = new Promise<void>((resolve) => {
+      onFirstSubscribed = resolve;
+    });
+    const checker = new ReferenceChecker(null, {
+      fetch: fetcher,
+      lookup: fakeLookup,
+      pace: NO_PACE,
+      clock,
+      onChange: (event) => constructorEvents.push(event),
+    });
+    const unsubscribe = checker.onChange((event) => {
+      subscribedEvents.push(event);
+      onFirstSubscribed();
+    });
+
+    const first = entry({ ...knuth, doi: "10.1002/spe.4380111102" }, "refs.bib#first");
+    const second = entry(
+      {
+        author: "Ashish Vaswani and Noam Shazeer and Niki Parmar",
+        title: "Attention Is All You Need",
+        year: "2017",
+        eprint: "1706.03762",
+        archiveprefix: "arXiv",
+      },
+      "refs.bib#second",
+    );
+
+    expect(checker.lookup([first, second], true).pending).toBe(2);
+    await Promise.all([firstStarted, secondStarted]);
+
+    // Finish second before first to prove out-of-order per-completion events with accurate pending counts.
+    gates.get("second")?.();
+    await firstSubscribed;
+    expect(subscribedEvents).toHaveLength(1);
+    expect(subscribedEvents[0]).toMatchObject({
+      id: "refs.bib#second",
+      check: { status: "verified" },
+      pending: 1,
+    });
+
+    unsubscribe();
+    gates.get("first")?.();
+    await checker.idle();
+
+    expect(subscribedEvents).toHaveLength(1);
+    expect(constructorEvents.map((event) => [event.id, event.check.status, event.pending])).toEqual(
+      [
+        ["refs.bib#second", "verified", 1],
+        ["refs.bib#first", "verified", 0],
+      ],
+    );
   });
 });
 

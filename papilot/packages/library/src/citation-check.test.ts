@@ -4,12 +4,14 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { describe, expect, it } from "vite-plus/test";
 import {
+  classifyAgentError,
   parseResults,
   passagesFor,
   QuickCitationChecks,
   terms,
   type QuickReply,
 } from "./citation-check.ts";
+import type { Logger } from "./deps.ts";
 import { quote } from "./citation-support.ts";
 import {
   CitationChecks,
@@ -369,5 +371,71 @@ describe("Quick citation checks", () => {
     expect(quote(paper, "p1-l2", "p1-l2", new Set(["p1-l1", "p1-l2"]))?.quote).toMatch(
       /^We present Loom/,
     );
+  });
+
+  it("logs classified agent errors without leaking raw error text or credentials", async () => {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "quick-check-log-"));
+    const checks = new CitationChecks(NodePath.join(dir, "checks.json"));
+    const clock = createFakeClock();
+    const sentinel = "SENTINEL_SECRET_TOKEN_999";
+    const logged: { level: string; message: string; meta: Record<string, unknown> | undefined }[] =
+      [];
+    const logger: Logger = {
+      debug: (message, meta) => logged.push({ level: "debug", message, meta }),
+      info: (message, meta) => logged.push({ level: "info", message, meta }),
+      warn: (message, meta) => logged.push({ level: "warn", message, meta }),
+      error: (message, meta) => logged.push({ level: "error", message, meta }),
+    };
+    const source = {
+      citations: async () => ({ sentences: sentences(checks.all()), entries }),
+      checks: async () => checks,
+    };
+    try {
+      const authError = Object.assign(
+        new Error(`Upstream rejected Authorization: Bearer ${sentinel}`),
+        { status: 401 },
+      );
+      const failingAuth = new QuickCitationChecks(
+        () => library,
+        async () => {
+          throw authError;
+        },
+        { clock, logger },
+      );
+      failingAuth.start("auth-run", source);
+      await failingAuth.idle("auth-run");
+
+      const timeoutError = Object.assign(new Error(`Timed out using api_key=${sentinel}`), {
+        code: "ETIMEDOUT",
+      });
+      const failingTimeout = new QuickCitationChecks(
+        () => library,
+        async () => {
+          throw timeoutError;
+        },
+        { clock, logger },
+      );
+      failingTimeout.start("timeout-run", source);
+      await failingTimeout.idle("timeout-run");
+
+      expect(logged).toEqual([
+        {
+          level: "warn",
+          message: "Quick citation check failed",
+          meta: { key: "auth-run", category: "auth", statusCode: 401 },
+        },
+        {
+          level: "warn",
+          message: "Quick citation check failed",
+          meta: { key: "timeout-run", category: "timeout", code: "ETIMEDOUT" },
+        },
+      ]);
+      expect(JSON.stringify(logged)).not.toContain(sentinel);
+      expect(classifyAgentError(Object.assign(new Error(sentinel), { code: sentinel }))).toEqual({
+        category: "provider_error",
+      });
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

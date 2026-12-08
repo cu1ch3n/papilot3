@@ -1,18 +1,32 @@
-// @effect-diagnostics nodeBuiltinImport:off -- Uses disposable temp directories and SQLite fixtures, never a real Zotero profile or network.
+// @effect-diagnostics nodeBuiltinImport:off -- Uses disposable temp directories, loopback HTTP server, and SQLite fixtures, never a real Zotero profile or external network.
 import * as NodeFS from "node:fs";
+import * as NodeHttp from "node:http";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 import { describe, expect, it } from "vite-plus/test";
 import { QuickCitationChecks } from "./citation-check.ts";
-import type { FetchLike, FileSystem, PdfTextExtractor } from "./deps.ts";
-import { identify, Library, matchPdf, publicUrl, type LibraryInput } from "./library.ts";
-import { nodeFileSystem } from "./node.ts";
+import type {
+  DnsLookup,
+  FetchLike,
+  FileSystem,
+  PdfTextExtractor,
+  PinnedRequestInit,
+} from "./deps.ts";
+import {
+  identify,
+  Library,
+  matchPdf,
+  publicUrl,
+  type LibraryChangeEvent,
+  type LibraryInput,
+} from "./library.ts";
+import { createPinnedNodeFetch, nodeFileSystem } from "./node.ts";
 import { PaperReferences, searchLibraryPdfs } from "./references.ts";
 import { buildTestOutline, createFakeClock } from "./test-helpers.ts";
 import type { PdfSnapshot } from "./types.ts";
 import { ReferenceChecker } from "./verify.ts";
-import { findZotero, readZotero } from "./zotero.ts";
+import { createNodeZoteroReader, findZotero, readZotero } from "./zotero.ts";
 
 // Stand-in PDF: header followed by one text line per line and form feed between pages.
 const pdf = (...pages: string[]) => Buffer.from(`%PDF-1.4\n${pages.join("\n\f\n")}`);
@@ -1640,6 +1654,309 @@ describe("Library, Zotero, SSRF guard, and citations", () => {
     } finally {
       library.stop();
       NodeFS.rmSync(root, { recursive: true, force: true });
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("pins validated DNS addresses on initial PDF requests and redirects to defeat DNS rebinding", async () => {
+    const dir = temporary("library-rebind");
+    const lookupCounts = new Map<string, number>();
+    // Simulate a DNS-rebinding resolver that returns a public IP once and a private IP on any second lookup.
+    const hostileLookup: DnsLookup = async (host) => {
+      const seenCount = (lookupCounts.get(host) ?? 0) + 1;
+      lookupCounts.set(host, seenCount);
+      if (host === "evil-redirect.example") {
+        return [{ address: "127.0.0.1", family: 4 }];
+      }
+      if (host === "cdn.example") {
+        return [{ address: seenCount === 1 ? "198.51.100.7" : "10.0.0.1", family: 4 }];
+      }
+      return [{ address: seenCount === 1 ? "93.184.215.14" : "127.0.0.1", family: 4 }];
+    };
+    const seenCalls: { url: string; init: PinnedRequestInit | undefined }[] = [];
+    const fakeFetch: FetchLike = async (url, init) => {
+      seenCalls.push({ url, init });
+      if (url === "https://rebind.example/start.pdf") {
+        return new Response(null, {
+          status: 302,
+          headers: { location: "https://cdn.example/final.pdf" },
+        });
+      }
+      if (url === "https://cdn.example/final.pdf") {
+        return new Response(pdf("Pinned Download Title", "10.1000/pinned"), {
+          headers: { "content-type": "application/pdf" },
+        });
+      }
+      if (url === "https://rebind.example/to-private.pdf") {
+        return new Response(null, {
+          status: 302,
+          headers: { location: "https://evil-redirect.example/secret.pdf" },
+        });
+      }
+      return new Response("Not found", { status: 404 });
+    };
+    const library = new Library(dir, {
+      pdfTextExtractor: createTestExtractor(),
+      fetch: fakeFetch,
+      lookup: hostileLookup,
+      findZotero: () => null,
+      clock: createFakeClock(),
+    });
+    try {
+      const work = entry("pinned", { title: "Pinned Download Title", doi: "10.1000/pinned" });
+      const added = await library.addFrom("https://rebind.example/start.pdf", work);
+      expect(added.hash).toMatch(/^[a-f0-9]{64}$/);
+      expect(lookupCounts.get("rebind.example")).toBe(1);
+      expect(lookupCounts.get("cdn.example")).toBe(1);
+      expect(seenCalls[0]?.url).toBe("https://rebind.example/start.pdf");
+      expect(seenCalls[0]?.init?.redirect).toBe("manual");
+      expect(seenCalls[0]?.init?.pinnedAddresses).toEqual([
+        { address: "93.184.215.14", family: 4 },
+      ]);
+      expect(seenCalls[1]?.url).toBe("https://cdn.example/final.pdf");
+      expect(seenCalls[1]?.init?.redirect).toBe("manual");
+      expect(seenCalls[1]?.init?.pinnedAddresses).toEqual([{ address: "198.51.100.7", family: 4 }]);
+
+      // Redirect to a host resolving to loopback is rejected before fetch is ever invoked on it.
+      const second = entry("blocked", { title: "Other Work", doi: "10.1000/other" });
+      await expect(
+        library.addFrom("https://rebind.example/to-private.pdf", second),
+      ).rejects.toThrow(/gave no PDF/);
+      expect(seenCalls.some((call) => call.url.includes("evil-redirect.example"))).toBe(false);
+    } finally {
+      library.stop();
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("binds createPinnedNodeFetch TCP sockets directly to pinnedAddresses without re-resolving DNS", async () => {
+    let receivedHostHeader: string | undefined;
+    const server = NodeHttp.createServer((req, res) => {
+      receivedHostHeader = req.headers.host;
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.end("pinned-ok");
+    });
+    await new Promise<void>((resolve) => {
+      server.listen(0, "127.0.0.1", resolve);
+    });
+    try {
+      const address = server.address();
+      if (!address || typeof address === "string") {
+        throw new Error("Expected TCP address");
+      }
+      const pinnedFetch = createPinnedNodeFetch();
+      // .invalid is guaranteed unresolvable by OS DNS; success proves socket used pinnedAddresses.
+      const response = await pinnedFetch(`http://rebind-proof.invalid:${address.port}/ok`, {
+        redirect: "manual",
+        pinnedAddresses: [{ address: "127.0.0.1", family: 4 }],
+      });
+      expect(response.status).toBe(200);
+      expect(await response.text()).toBe("pinned-ok");
+      expect(receivedHostHeader).toBe(`rebind-proof.invalid:${address.port}`);
+    } finally {
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      });
+    }
+  });
+
+  it("uses process.env by default on Windows so redirected %APPDATA% is honored", () => {
+    const home = temporary("win-home");
+    const redirected = temporary("win-appdata");
+    const data = NodePath.join(home, "CustomZotero");
+    const previousAppData = process.env.APPDATA;
+    try {
+      NodeFS.mkdirSync(data, { recursive: true });
+      NodeFS.writeFileSync(NodePath.join(data, "zotero.sqlite"), "");
+      const profile = NodePath.join(redirected, "Zotero", "Zotero", "Profiles", "win.default");
+      NodeFS.mkdirSync(profile, { recursive: true });
+      NodeFS.writeFileSync(
+        NodePath.join(profile, "prefs.js"),
+        `user_pref("extensions.zotero.dataDir", ${JSON.stringify(data)});\nuser_pref("extensions.zotero.useDataDir", true);\n`,
+      );
+
+      // Explicit env override still works.
+      expect(findZotero(home, "win32", { APPDATA: redirected })).toEqual({
+        dataDir: data,
+        base: null,
+      });
+      expect(findZotero(home, "win32", {})).toBeNull();
+
+      // Default Node adapter supplies process.env when caller omits env.
+      process.env.APPDATA = redirected;
+      const reader = createNodeZoteroReader({ home, platform: "win32" });
+      expect(reader.find()).toEqual({ dataDir: data, base: null });
+    } finally {
+      if (previousAppData === undefined) {
+        delete process.env.APPDATA;
+      } else {
+        process.env.APPDATA = previousAppData;
+      }
+      NodeFS.rmSync(home, { recursive: true, force: true });
+      NodeFS.rmSync(redirected, { recursive: true, force: true });
+    }
+  });
+
+  it("invalidates Zotero cache and reads consistent snapshots when a live writer commits to WAL", async () => {
+    const home = temporary("zotero-wal");
+    const dir = temporary("library-wal");
+    const { data, base } = createDisposableZotero(home);
+    const zoteroDbPath = NodePath.join(data, "zotero.sqlite");
+    const bbtDbPath = NodePath.join(data, "better-bibtex.sqlite");
+    const liveZotero = new NodeSqlite.DatabaseSync(zoteroDbPath);
+    const liveBbt = new NodeSqlite.DatabaseSync(bbtDbPath);
+    liveZotero.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;");
+    liveBbt.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;");
+
+    const library = new Library(dir, {
+      pdfTextExtractor: createTestExtractor(),
+      lookup,
+      clock: createFakeClock(),
+      findZotero: () => ({ dataDir: data, base }),
+    });
+    try {
+      const initial = library.zoteroStatus().local;
+      expect(initial).toMatchObject({ state: "ready", items: 3, withPdf: 2, citationKeys: 3 });
+
+      // Live writer adds a new item, PDF attachment, and Better BibTeX key purely in WAL (no checkpoint).
+      NodeFS.mkdirSync(NodePath.join(data, "storage", "ATT00099"), { recursive: true });
+      NodeFS.writeFileSync(
+        NodePath.join(data, "storage", "ATT00099", "WAL 2026.pdf"),
+        pdf("Live WAL Paper", "10.1000/wal-live"),
+      );
+      liveZotero.exec(`
+        INSERT INTO items VALUES (10, 1, 1, 'EEEE5555'), (11, 2, 1, 'ATT00099');
+        INSERT INTO itemDataValues VALUES (20, 'Live WAL Paper'), (21, '10.1000/wal-live'), (22, '2026');
+        INSERT INTO itemData VALUES (10, 1, 20), (10, 2, 21), (10, 3, 22);
+        INSERT INTO itemAttachments VALUES (11, 10, 1, 'application/pdf', 'storage:WAL 2026.pdf');
+      `);
+      liveBbt.exec(`INSERT INTO citationkey VALUES (10, 'EEEE5555', 1, 'walLive2026', 0);`);
+
+      expect(NodeFS.statSync(`${zoteroDbPath}-wal`).size).toBeGreaterThan(0);
+      expect(NodeFS.statSync(`${bbtDbPath}-wal`).size).toBeGreaterThan(0);
+
+      // Cache must invalidate on -wal changes and observe the uncommitted-to-main-db WAL rows.
+      const updated = library.zoteroStatus().local;
+      expect(updated).toMatchObject({ state: "ready", items: 4, withPdf: 3, citationKeys: 4 });
+
+      const walWork = entry("walLive2026", { title: "Live WAL Paper" });
+      library.status([walWork], { online: false, zotero: true });
+      await library.idle();
+      const matched = library.status([walWork], { online: false, zotero: true });
+      expect(matched.entries["refs.bib#walLive2026"]?.pdf?.source).toBe("zotero");
+      expect(matched.entries["refs.bib#walLive2026"]?.pdf?.text).toBe("ready");
+
+      // Live writer remains unblocked and can still commit after reads.
+      liveZotero.exec(`INSERT INTO itemDataValues VALUES (23, 'Follow-up write');`);
+    } finally {
+      library.stop();
+      liveZotero.close();
+      liveBbt.close();
+      NodeFS.rmSync(home, { recursive: true, force: true });
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("notifies change subscribers per completed background job across concurrent lanes", async () => {
+    const home = temporary("library-notify-zotero");
+    const dir = temporary("library-notify");
+    const { data, base } = createDisposableZotero(home);
+
+    let releaseLocal!: () => void;
+    let notifyLocalStarted!: () => void;
+    const localStarted = new Promise<void>((resolve) => {
+      notifyLocalStarted = resolve;
+    });
+    const baseExtractor = createTestExtractor();
+    const gatedExtractor: PdfTextExtractor = {
+      async extract(file, key) {
+        if (file.endsWith("Zhao 2019.pdf")) {
+          notifyLocalStarted();
+          await new Promise<void>((resolve) => {
+            releaseLocal = resolve;
+          });
+        }
+        return baseExtractor.extract(file, key);
+      },
+    };
+
+    let releaseOnline!: () => void;
+    let notifyOnlineStarted!: () => void;
+    const onlineStarted = new Promise<void>((resolve) => {
+      notifyOnlineStarted = resolve;
+    });
+    const gatedFetch: FetchLike = async (url) => {
+      if (url === "https://export.arxiv.org/pdf/1706.03762") {
+        notifyOnlineStarted();
+        await new Promise<void>((resolve) => {
+          releaseOnline = resolve;
+        });
+        return new Response(pdf("Attention Is All You Need"), {
+          headers: { "content-type": "application/pdf" },
+        });
+      }
+      return new Response("Not found", { status: 404 });
+    };
+
+    const constructorEvents: LibraryChangeEvent[] = [];
+    const subscribedEvents: LibraryChangeEvent[] = [];
+    let notifyFirstSubscribed!: () => void;
+    const firstSubscribed = new Promise<void>((resolve) => {
+      notifyFirstSubscribed = resolve;
+    });
+
+    const library = new Library(dir, {
+      pdfTextExtractor: gatedExtractor,
+      fetch: gatedFetch,
+      lookup,
+      clock: createFakeClock(),
+      findZotero: () => ({ dataDir: data, base }),
+      onChange: (event) => constructorEvents.push(event),
+    });
+    const unsubscribe = library.onChange((event) => {
+      subscribedEvents.push(event);
+      notifyFirstSubscribed();
+    });
+
+    try {
+      const inputs = [
+        entry("zhaoMechanical2019", {
+          title: "A mechanical formalization of higher-ranked polymorphic type inference",
+        }),
+        entry("attention", {
+          title: "Attention Is All You Need",
+          eprint: "1706.03762",
+          archiveprefix: "arXiv",
+        }),
+      ];
+      const status = library.status(inputs, { online: true, zotero: true });
+      expect(status.pending).toBe(2);
+      await Promise.all([localStarted, onlineStarted]);
+
+      // Complete the online lane job while the local lane job is still running.
+      releaseOnline();
+      await firstSubscribed;
+      expect(subscribedEvents).toEqual([
+        { lane: "online", jobId: "find:arxiv:1706.03762", ok: true, pending: 1 },
+      ]);
+
+      unsubscribe();
+      releaseLocal();
+      await library.idle();
+
+      expect(subscribedEvents).toHaveLength(1);
+      expect(constructorEvents).toEqual([
+        { lane: "online", jobId: "find:arxiv:1706.03762", ok: true, pending: 1 },
+        {
+          lane: "local",
+          jobId: "zotero:title:amechanicalformalizationofhigherrankedpolymorphictypeinference|",
+          ok: true,
+          pending: 0,
+        },
+      ]);
+    } finally {
+      library.stop();
+      NodeFS.rmSync(home, { recursive: true, force: true });
       NodeFS.rmSync(dir, { recursive: true, force: true });
     }
   });
