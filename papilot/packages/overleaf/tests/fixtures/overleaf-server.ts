@@ -45,6 +45,14 @@ interface Client {
   publicId: string;
 }
 
+export interface FakeOperation {
+  op: "upload" | "delete" | "rename" | "move" | "ot";
+  id: string;
+  path: string;
+  from?: string | undefined;
+  hash?: string | undefined;
+}
+
 const objectId = () => NodeCrypto.randomBytes(12).toString("hex");
 const encodeLine = (line: string) => Buffer.from(line, "utf8").toString("latin1");
 
@@ -79,6 +87,7 @@ export class FakeOverleaf {
   invite = `invite-${objectId()}`;
   member = true;
   requests: string[] = [];
+  operations: FakeOperation[] = [];
   trackChanges: boolean | Record<string, boolean> = false;
   rootDoc = "";
   compiler = "pdflatex";
@@ -496,6 +505,17 @@ export class FakeOverleaf {
         }
         const result = this.apply(doc, update, client.publicId);
         if (result.dup) this.send(client, "otUpdateApplied", [{ v: result.v, doc: doc.id }]);
+        else {
+          const docPath = this.byId(doc.id)?.path ?? doc.name;
+          const afterText =
+            doc.type === "history-ot" ? visibleText(doc.text as TrackedText) : (doc.text as string);
+          this.operations.push({
+            op: "ot",
+            id: doc.id,
+            path: docPath,
+            hash: blobHash(afterText),
+          });
+        }
       } else if (name === "clientTracking.getConnectedUsers") {
         ack(null, [
           ...[...this.clients]
@@ -662,12 +682,20 @@ export class FakeOverleaf {
         send(500, "Internal error", "text/plain");
         return;
       }
-      const folder = this.byId(url.searchParams.get("folder_id") || this.root.id)!.entity as Folder;
+      const folderFound = this.byId(url.searchParams.get("folder_id") || this.root.id)!;
+      const folder = folderFound.entity as Folder;
+      const fullPath = folderFound.path ? `${folderFound.path}/${name}` : name;
       const existing = folder.children.find((entity) => entity.name === name);
       const textual =
         /\.(?:tex|bib|cls|sty|bst|txt|md)$/i.test(name) && !existing?.kind.startsWith("file");
       if (existing && existing.kind === "doc" && textual) {
         existing.text = data.toString("utf8").replace(/\r/g, "");
+        this.operations.push({
+          op: "upload",
+          id: existing.id,
+          path: fullPath,
+          hash: blobHash(data),
+        });
         send(200, { success: true, entity_id: existing.id, entity_type: "doc" });
         return;
       }
@@ -686,12 +714,14 @@ export class FakeOverleaf {
           ops: [],
         };
         folder.children.push(doc);
+        this.operations.push({ op: "upload", id: doc.id, path: fullPath, hash: blobHash(data) });
         this.broadcast("reciveNewDoc", [folder.id, { _id: doc.id, name }, "upload", this.userId]);
         send(200, { success: true, entity_id: doc.id, entity_type: "doc" });
         return;
       }
       const created: File = { kind: "file", id: objectId(), name, data, hash: blobHash(data) };
       folder.children.push(created);
+      this.operations.push({ op: "upload", id: created.id, path: fullPath, hash: created.hash });
       this.broadcast("reciveNewFile", [
         folder.id,
         { _id: created.id, name, hash: created.hash },
@@ -724,6 +754,7 @@ export class FakeOverleaf {
         return;
       }
       if (method === "DELETE") {
+        this.operations.push({ op: "delete", id: found.entity.id, path: found.path });
         found.parent.children.splice(found.parent.children.indexOf(found.entity), 1);
         this.broadcast("removeEntity", [found.entity.id, "editor"]);
         response.writeHead(204);
@@ -731,16 +762,22 @@ export class FakeOverleaf {
         return;
       }
       if (entity[3] === "rename") {
+        const oldPath = found.path;
         found.entity.name = json().name!;
+        const newPath = this.byId(found.entity.id)?.path ?? found.entity.name;
+        this.operations.push({ op: "rename", id: found.entity.id, from: oldPath, path: newPath });
         this.broadcast("reciveEntityRename", [found.entity.id, found.entity.name]);
         response.writeHead(204);
         response.end();
         return;
       }
       if (entity[3] === "move") {
+        const oldPath = found.path;
         const target = this.byId(json().folder_id!)!.entity as Folder;
         found.parent.children.splice(found.parent.children.indexOf(found.entity), 1);
         target.children.push(found.entity);
+        const newPath = this.byId(found.entity.id)?.path ?? found.entity.name;
+        this.operations.push({ op: "move", id: found.entity.id, from: oldPath, path: newPath });
         this.broadcast("reciveEntityMove", [found.entity.id, target.id]);
         response.writeHead(204);
         response.end();

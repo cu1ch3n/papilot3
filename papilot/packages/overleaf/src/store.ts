@@ -3,6 +3,7 @@ import * as NodeCrypto from "node:crypto";
 import * as NodePath from "node:path";
 import { blobHash } from "./files.ts";
 import {
+  LEGACY_EXCLUDED_PREFIX,
   nodeFileSystem,
   systemClock,
   type Account,
@@ -174,8 +175,10 @@ export class OverleafStore implements OverleafPersistence {
         this.writeAtomic(target, text);
       }
     };
-    for (const [file, entry] of Object.entries(base)) {
-      if (entry.kind === "doc") keep(entry.hash, texts.get(file));
+    for (const [key, entry] of Object.entries(base)) {
+      if (entry.kind === "doc") {
+        keep(entry.hash, texts.get(key) ?? (entry.path ? texts.get(entry.path) : undefined));
+      }
     }
     if (authors) {
       for (const [hash, text] of authors.texts) keep(hash, text);
@@ -203,7 +206,19 @@ export class OverleafStore implements OverleafPersistence {
 
   excluded(id: string): ExcludedEntities {
     const raw = this.readJson<unknown>(NodePath.join(this.dir(id), "excluded.json"));
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+    if (Array.isArray(raw)) {
+      const migrated: ExcludedEntities = {};
+      for (const item of raw) {
+        if (typeof item === "string" && item) {
+          migrated[`${LEGACY_EXCLUDED_PREFIX}${item.toLowerCase()}`] = {
+            path: item,
+            mode: "skip-remote-only",
+          };
+        }
+      }
+      return migrated;
+    }
+    if (!raw || typeof raw !== "object") return {};
     return raw as ExcludedEntities;
   }
 

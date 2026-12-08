@@ -132,8 +132,11 @@ export interface Link {
 export interface BaseEntry {
   kind: "doc" | "file";
   hash: string;
+  /** Path where this entity was last synced (present on ID-keyed entries). */
+  path?: string | undefined;
 }
 
+/** Keyed by Overleaf entity ID (legacy path-keyed records without `path` are migrated on load). */
 export type Base = Record<string, BaseEntry>;
 
 export type EntitySyncMode = "sync" | "skip-local-owned" | "skip-remote-only";
@@ -144,6 +147,9 @@ export interface ExcludedEntity {
 }
 
 export type ExcludedEntities = Record<string, ExcludedEntity>;
+
+/** Sentinel key prefix used when migrating legacy path-array excluded.json files to entity IDs. */
+export const LEGACY_EXCLUDED_PREFIX = "legacy-path:";
 
 export interface StoredAuthors {
   people: Record<string, string>;
