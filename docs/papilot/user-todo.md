@@ -4,6 +4,11 @@ Tasks only the maintainer can do. Agents append to this list; the integrator kee
 
 ## Now
 
+- [ ] Free disk space on the Mac (about 3 GB free on 2026-12-08). Each agent worktree of this repo
+      needs several GB, so parallel agents are blocked until more space is free. Candidates:
+      `pnpm store prune` (store is 8 GB), `~/Library/Caches` (8 GB), `~/.cache` (2.3 GB), unavailable
+      iOS simulators (`xcrun simctl delete unavailable`), and finished T3 worktrees under
+      `~/.t3/worktrees` (some still have uncommitted changes; check before removing).
 - [ ] Commit or branch the uncommitted workspace redesign in `/Users/chen/papilot` (command palette,
       sidebar tree, context menu, task unread, composer queue, locale updates). It is input to the
       parity inventory and is easy to lose.
