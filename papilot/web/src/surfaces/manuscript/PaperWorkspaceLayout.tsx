@@ -58,7 +58,7 @@ import {
   EMPTY_SCOPED_HISTORY,
   hasOpenModalDialog,
   isEditableTarget,
-  PDF_TOOL_ARIA_KEYSHORTCUTS,
+  pdfToolAriaKeyshortcuts,
   popScopedRedo,
   popScopedUndo,
   PRESET_STAMPS,
@@ -767,13 +767,15 @@ export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
       : []),
   ];
 
+  const activePdfKeyshortcuts = pdfSurfaceVisible ? pdfToolAriaKeyshortcuts(tool) : undefined;
+
   const mainArea = (
     <section
       ref={manuscriptSurfaceRef}
       data-papilot-manuscript-workspace
       aria-label={gt`Manuscript workspace`}
-      aria-keyshortcuts={pdfSurfaceVisible ? PDF_TOOL_ARIA_KEYSHORTCUTS : undefined}
-      data-active-surface-keyshortcuts={pdfSurfaceVisible ? PDF_TOOL_ARIA_KEYSHORTCUTS : undefined}
+      aria-keyshortcuts={activePdfKeyshortcuts}
+      data-active-surface-keyshortcuts={activePdfKeyshortcuts}
       className="papilot-manuscript-main flex min-h-0 min-w-0 flex-1 flex-col bg-background"
     >
       <ManuscriptTopBar

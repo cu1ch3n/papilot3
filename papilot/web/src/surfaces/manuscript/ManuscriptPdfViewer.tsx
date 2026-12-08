@@ -36,7 +36,7 @@ import {
   visiblePdfPages,
 } from "~/components/files/pdfLayout";
 import "~/components/files/pdfViewer.css";
-import { countPdfFindOccurrences, findPdfPageMatchRunGroups } from "./pdfFindLogic";
+import { countPdfFindOccurrences, findPdfPageMatchSlices } from "./pdfFindLogic";
 import { Button } from "~/components/ui/button";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "~/components/ui/input-group";
 import {
@@ -74,6 +74,37 @@ export interface ManuscriptPdfHandle {
   readonly openFind: () => void;
   readonly focusFind: () => void;
   readonly fitWidth: () => void;
+}
+
+function createElementTextRange(element: Element, start: number, end: number): Range | null {
+  if (end <= start) return null;
+  const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+  let offset = 0;
+  let startNode: Text | null = null;
+  let startOffset = 0;
+  let endNode: Text | null = null;
+  let endOffset = 0;
+  let current = walker.nextNode();
+  while (current !== null) {
+    const textNode = current as Text;
+    const len = textNode.data.length;
+    if (startNode === null && start <= offset + len) {
+      startNode = textNode;
+      startOffset = Math.max(0, start - offset);
+    }
+    if (startNode !== null && end <= offset + len) {
+      endNode = textNode;
+      endOffset = Math.max(0, end - offset);
+      break;
+    }
+    offset += len;
+    current = walker.nextNode();
+  }
+  if (startNode === null || endNode === null) return null;
+  const range = document.createRange();
+  range.setStart(startNode, startOffset);
+  range.setEnd(endNode, endOffset);
+  return range;
 }
 
 function clampUnit(value: number): number {
@@ -150,6 +181,12 @@ function ManuscriptPdfPage(props: {
   const textRef = useRef<HTMLDivElement>(null);
   const pageBoxRef = useRef<HTMLDivElement>(null);
   const paintedRef = useRef<PDFDocumentProxy | null>(null);
+  const [findHitRects, setFindHitRects] = useState<
+    ReadonlyArray<{
+      readonly occurrence: number;
+      readonly boxes: ReadonlyArray<{ readonly id: string; readonly rect: ManuscriptRect }>;
+    }>
+  >([]);
   const [regionDraftState, setRegionDraftState] = useState<{
     readonly scopeClient: unknown;
     readonly scopeProjectId: string | null;
@@ -251,6 +288,7 @@ function ManuscriptPdfPage(props: {
     };
   }, [pdf, index, width, onSize]);
 
+  const findOverlayRef = useRef<HTMLDivElement>(null);
   const onRevealMatchElementRef = useRef(onRevealMatchElement);
   useLayoutEffect(() => {
     onRevealMatchElementRef.current = onRevealMatchElement;
@@ -259,37 +297,78 @@ function ManuscriptPdfPage(props: {
   useEffect(() => {
     const node = textRef.current;
     if (!node) return;
-    let revealedElement: HTMLElement | null = null;
-    const mark = () => {
+    const trimmed = query.trim();
+    if (!trimmed) return;
+    const computeHits = () => {
+      const pageEl = pageBoxRef.current;
+      if (!pageEl) return;
+      const pageBox = pageEl.getBoundingClientRect();
+      if (pageBox.width <= 0 || pageBox.height <= 0) return;
       const elements = Array.from(node.querySelectorAll('span[role="presentation"], br'));
-      const groups = findPdfPageMatchRunGroups(
+      const occurrences = findPdfPageMatchSlices(
         elements.map((element) => (element.tagName === "BR" ? "\n" : (element.textContent ?? ""))),
-        query,
+        trimmed,
       );
-      const matchedRuns = new Set<number>();
-      for (const group of groups) {
-        for (const runIndex of group) matchedRuns.add(runIndex);
-      }
-      const activeGroup =
-        activeMatchOccurrence !== null ? (groups[activeMatchOccurrence] ?? null) : null;
-      const activeRuns = new Set<number>(activeGroup ?? []);
-      elements.forEach((element, idx) => {
-        element.classList.toggle("pdf-find-match", matchedRuns.has(idx));
-        element.classList.toggle("pdf-find-match-current", activeRuns.has(idx));
-      });
-      if (activeGroup !== null && activeGroup.length > 0) {
-        const firstActive = elements[activeGroup[0]!];
-        if (firstActive instanceof HTMLElement && firstActive !== revealedElement) {
-          revealedElement = firstActive;
-          onRevealMatchElementRef.current?.(firstActive);
+      const nextHits: Array<{
+        readonly occurrence: number;
+        readonly boxes: ReadonlyArray<{ readonly id: string; readonly rect: ManuscriptRect }>;
+      }> = [];
+      occurrences.forEach((slices, occurrence) => {
+        const boxes: Array<{ readonly id: string; readonly rect: ManuscriptRect }> = [];
+        for (const slice of slices) {
+          const element = elements[slice.run];
+          if (!element || element.tagName === "BR") continue;
+          const range = createElementTextRange(element, slice.start, slice.end);
+          if (!range) continue;
+          const clientRects = Array.from(range.getClientRects()).filter(
+            (r) => r.width > 0.5 && r.height > 0.5,
+          );
+          clientRects.forEach((rect, part) => {
+            boxes.push({
+              id: `${occurrence}:${slice.run}:${slice.start}:${part}`,
+              rect: [
+                clampUnit((rect.left - pageBox.left) / pageBox.width),
+                clampUnit((rect.top - pageBox.top) / pageBox.height),
+                clampUnit((rect.right - pageBox.left) / pageBox.width),
+                clampUnit((rect.bottom - pageBox.top) / pageBox.height),
+              ],
+            });
+          });
         }
-      }
+        if (boxes.length > 0) {
+          nextHits.push({ occurrence, boxes });
+        }
+      });
+      setFindHitRects(nextHits);
     };
-    mark();
-    const observer = new MutationObserver(mark);
-    observer.observe(node, { childList: true, subtree: true });
-    return () => observer.disconnect();
-  }, [query, activeMatchOccurrence]);
+    computeHits();
+    const mutationObserver = new MutationObserver(computeHits);
+    mutationObserver.observe(node, { childList: true, subtree: true });
+    const pageEl = pageBoxRef.current;
+    const resizeObserver = pageEl ? new ResizeObserver(computeHits) : null;
+    if (pageEl && resizeObserver) {
+      resizeObserver.observe(pageEl);
+    }
+    return () => {
+      mutationObserver.disconnect();
+      resizeObserver?.disconnect();
+    };
+  }, [query]);
+
+  const activeHitBoxCount =
+    activeMatchOccurrence === null
+      ? 0
+      : (findHitRects.find((hit) => hit.occurrence === activeMatchOccurrence)?.boxes.length ?? 0);
+
+  useEffect(() => {
+    if (activeMatchOccurrence === null || activeHitBoxCount === 0) return;
+    const overlay = findOverlayRef.current;
+    if (!overlay) return;
+    const activeEl = overlay.querySelector<HTMLElement>('[data-pdf-find-current="true"]');
+    if (activeEl) {
+      onRevealMatchElementRef.current?.(activeEl);
+    }
+  }, [activeMatchOccurrence, activeHitBoxCount]);
 
   const handleMouseUp = () => {
     if (props.tool !== "note" && props.tool !== "delete" && props.tool !== "magic") {
@@ -427,10 +506,36 @@ function ManuscriptPdfPage(props: {
         )}
       />
 
+      <div
+        ref={findOverlayRef}
+        data-pdf-find-overlay
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-0 z-[5]"
+      >
+        {(query.trim() ? findHitRects : []).map((hit) => {
+          const isCurrent = activeMatchOccurrence === hit.occurrence;
+          return hit.boxes.map((box) => (
+            <div
+              key={box.id}
+              data-pdf-find-hit={hit.occurrence}
+              data-pdf-find-current={isCurrent ? "true" : undefined}
+              style={rectToPercentStyle(box.rect)}
+              className={cn(
+                "absolute rounded-[2px]",
+                isCurrent ? "pdf-find-match-current" : "pdf-find-match",
+              )}
+            />
+          ));
+        })}
+      </div>
+
       {props.tool === "region" || props.tool === "point" ? (
         <div
           data-pdf-capture-overlay
-          className="absolute inset-0 z-10 cursor-crosshair"
+          className={cn(
+            "absolute inset-0 z-10 cursor-crosshair",
+            props.tool === "region" && "touch-none",
+          )}
           onPointerDown={handleOverlayPointerDown}
           onPointerMove={handleOverlayPointerMove}
           onPointerUp={handleOverlayPointerUp}

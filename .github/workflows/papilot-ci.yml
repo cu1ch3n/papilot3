@@ -238,7 +238,8 @@ jobs:
         run: vp test run --passWithNoTests --project papilot-web-browser
 
       - name: Test Seam W9 browser suite
-        run: vp test run apps/web/src/components/ThreadRouteView.threadLayout.browser.test.tsx apps/web/src/components/chat/ChatRightPanel.browser.test.tsx
+        working-directory: apps/web
+        run: vp test run --project browser src/components/ThreadRouteView.threadLayout.browser.test.tsx src/components/chat/ChatRightPanel.browser.test.tsx
 
   # Server tests (550 files, serial per file) run only when apps/server or its workspace deps
   # change, or when explicitly requested. Caching node_modules/.vite/task-cache and .vitest-cache

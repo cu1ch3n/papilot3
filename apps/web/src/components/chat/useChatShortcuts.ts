@@ -206,6 +206,7 @@ export function useChatShortcuts(input: ChatShortcutsInput) {
   });
   const dismissFind = useEffectEvent((event: KeyboardEvent) => {
     if (
+      !input.enabled ||
       event.key !== "Escape" ||
       !input.threadFindActive ||
       event.defaultPrevented ||

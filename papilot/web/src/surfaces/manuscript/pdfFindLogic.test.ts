@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
-import { countPdfFindOccurrences, findPdfPageMatchRunGroups } from "./pdfFindLogic";
+import { countPdfFindOccurrences, findPdfPageMatchSlices } from "./pdfFindLogic";
 
 describe("pdfFindLogic", () => {
   it("counts multiple non-overlapping occurrences on a single page including wrapped hyphens and curly quotes", () => {
@@ -10,8 +10,22 @@ describe("pdfFindLogic", () => {
     expect(countPdfFindOccurrences(pageText, "   ")).toBe(0);
   });
 
-  it("maps every occurrence to its exact run indices across split spans", () => {
+  it("distinguishes two hits inside a single text span with exact character offsets", () => {
+    const runs = ["the proof uses the bound"];
+    expect(findPdfPageMatchSlices(runs, "the")).toEqual([
+      [{ run: 0, start: 0, end: 3 }],
+      [{ run: 0, start: 15, end: 18 }],
+    ]);
+  });
+
+  it("maps split-span occurrences to their exact character slices across runs", () => {
     const runs = ["First ", "no", "te", " and second ", "note", " end"];
-    expect(findPdfPageMatchRunGroups(runs, "note")).toEqual([[1, 2], [4]]);
+    expect(findPdfPageMatchSlices(runs, "note")).toEqual([
+      [
+        { run: 1, start: 0, end: 2 },
+        { run: 2, start: 0, end: 2 },
+      ],
+      [{ run: 4, start: 0, end: 4 }],
+    ]);
   });
 });

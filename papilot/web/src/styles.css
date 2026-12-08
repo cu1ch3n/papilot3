@@ -257,10 +257,13 @@
   display: none;
 }
 
-[data-pdf-text-layer] .pdf-find-match-current {
-  background: color-mix(in srgb, var(--primary) 42%, #f59e0b);
-  outline: 1.5px solid var(--primary);
-  border-radius: 2px;
+[data-pdf-find-overlay] .pdf-find-match {
+  background: rgb(250 204 21 / 0.42);
+}
+
+[data-pdf-find-overlay] .pdf-find-match-current {
+  background: rgb(249 115 22 / 0.44);
+  outline: 1.5px solid #ea580c;
 }
 
 /* Manuscript container queries & floating PDF tool rail */

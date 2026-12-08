@@ -10,24 +10,49 @@ export function normalizePdfFindNeedle(query: string): string {
   return foldPdfFindCharacters(query).replace(/\s+/g, " ").trim();
 }
 
+export interface PdfFindRunSlice {
+  readonly run: number;
+  readonly start: number;
+  readonly end: number;
+}
+
+interface IndexedChar {
+  readonly char: string;
+  readonly run: number;
+  readonly start: number;
+  readonly end: number;
+}
+
 function buildNormalizedRunsText(runs: readonly string[]): {
   readonly text: string;
-  readonly owner: readonly number[];
+  readonly owner: readonly IndexedChar[];
 } {
-  const chars = runs.flatMap((run, index) =>
-    Array.from(foldPdfFindCharacters(run), (char) => ({ char, run: index })),
-  );
+  const chars: IndexedChar[] = [];
+  for (let runIndex = 0; runIndex < runs.length; runIndex += 1) {
+    const raw = runs[runIndex] ?? "";
+    let offset = 0;
+    for (const rawChar of raw) {
+      const start = offset;
+      const end = offset + rawChar.length;
+      offset = end;
+      const folded = foldPdfFindCharacters(rawChar);
+      for (const foldedChar of folded) {
+        chars.push({ char: foldedChar, run: runIndex, start, end });
+      }
+    }
+  }
+
   let text = "";
   let last = "";
-  const owner: number[] = [];
+  const owner: IndexedChar[] = [];
   for (let index = 0; index < chars.length; index += 1) {
     const entry = chars[index]!;
-    const { char, run } = entry;
+    const { char } = entry;
     if (/\s/.test(char)) {
       if (!text.endsWith(" ")) {
         text += " ";
         last = " ";
-        owner.push(run);
+        owner.push(entry);
       }
     } else if (
       char === "-" &&
@@ -40,7 +65,7 @@ function buildNormalizedRunsText(runs: readonly string[]): {
       text += char;
       last = char;
       for (let unit = 0; unit < char.length; unit += 1) {
-        owner.push(run);
+        owner.push(entry);
       }
     }
   }
@@ -66,28 +91,42 @@ export function countPdfFindOccurrences(pageText: string, query: string): number
 }
 
 /**
- * Returns the run indices owned by each non-overlapping occurrence on a PDF page,
- * preserving document order so match `k` maps directly to `groups[k]`.
+ * Returns exact UTF-16 character slices per run for each non-overlapping occurrence
+ * on a PDF page, preserving document order so multiple hits inside one text span
+ * produce distinct slices.
  */
-export function findPdfPageMatchRunGroups(
+export function findPdfPageMatchSlices(
   runs: readonly string[],
   query: string,
-): ReadonlyArray<ReadonlyArray<number>> {
+): ReadonlyArray<ReadonlyArray<PdfFindRunSlice>> {
   const needle = normalizePdfFindNeedle(query);
   if (needle.length === 0) return [];
   const { text, owner } = buildNormalizedRunsText(runs);
-  const groups: Array<ReadonlyArray<number>> = [];
+  const occurrences: Array<ReadonlyArray<PdfFindRunSlice>> = [];
   for (
     let match = text.indexOf(needle);
     match !== -1;
     match = text.indexOf(needle, match + needle.length)
   ) {
-    const runSet = new Set<number>();
+    const byRun = new Map<number, { start: number; end: number }>();
     for (let index = match; index < match + needle.length; index += 1) {
-      const runIndex = owner[index];
-      if (runIndex !== undefined) runSet.add(runIndex);
+      const entry = owner[index];
+      if (!entry) continue;
+      const existing = byRun.get(entry.run);
+      if (!existing) {
+        byRun.set(entry.run, { start: entry.start, end: entry.end });
+      } else {
+        existing.start = Math.min(existing.start, entry.start);
+        existing.end = Math.max(existing.end, entry.end);
+      }
     }
-    groups.push(Array.from(runSet));
+    occurrences.push(
+      Array.from(byRun.entries()).map(([run, span]) => ({
+        run,
+        start: span.start,
+        end: span.end,
+      })),
+    );
   }
-  return groups;
+  return occurrences;
 }

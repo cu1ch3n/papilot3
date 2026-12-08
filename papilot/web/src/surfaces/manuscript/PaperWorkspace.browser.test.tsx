@@ -53,6 +53,32 @@ function StatefulChatPane(props: {
   );
 }
 
+function makeSingleRunPdfBytes(lineText: string): ArrayBuffer {
+  const escaped = lineText.replace(/([\\()])/g, "\\$1");
+  const stream = `BT /F1 18 Tf 72 720 Td (${escaped}) Tj ET\n`;
+  const parts = [
+    "%PDF-1.4\n",
+    "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+    "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+    "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n",
+    "4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+    `5 0 obj\n<< /Length ${stream.length} >>\nstream\n${stream}endstream\nendobj\n`,
+  ];
+  const offsets: number[] = [];
+  let body = parts[0]!;
+  for (let i = 1; i < parts.length; i += 1) {
+    offsets.push(body.length);
+    body += parts[i]!;
+  }
+  const xrefStart = body.length;
+  let xref = `xref\n0 ${parts.length}\n0000000000 65535 f \n`;
+  for (const offset of offsets) {
+    xref += `${String(offset).padStart(10, "0")} 00000 n \n`;
+  }
+  const pdf = `${body}${xref}trailer\n<< /Size ${parts.length} /Root 1 0 R >>\nstartxref\n${xrefStart}\n%%EOF\n`;
+  return new TextEncoder().encode(pdf).buffer;
+}
+
 describe("PaperWorkspaceLayout", () => {
   it("supports tool rail keyboard shortcuts, Space hand-hold, Escape reset, and non-skipped undo/redo", async () => {
     await page.viewport(1280, 800);
@@ -1265,14 +1291,249 @@ describe("PaperWorkspaceLayout", () => {
       })
       .toBeGreaterThan(2);
 
-    const firstActiveSpan = screen.container.querySelector(".pdf-find-match-current");
-    expect(firstActiveSpan).not.toBeNull();
+    const firstActiveBox = screen.container
+      .querySelector('[data-pdf-find-current="true"]')
+      ?.getBoundingClientRect();
+    expect(firstActiveBox).toBeDefined();
 
     await userEvent.click(screen.getByRole("button", { name: "Next match" }));
     await expect.poll(() => countEl().textContent?.trim().startsWith("2 of ")).toBe(true);
-    const secondActiveSpan = screen.container.querySelector(".pdf-find-match-current");
-    expect(secondActiveSpan).not.toBeNull();
-    expect(secondActiveSpan).not.toBe(firstActiveSpan);
+    const secondActiveEl = screen.container.querySelector('[data-pdf-find-current="true"]');
+    expect(secondActiveEl).not.toBeNull();
+    expect(secondActiveEl?.getAttribute("data-pdf-find-hit")).toBe("1");
+  });
+
+  it("highlights two Find hits inside a single text span as distinct sub-span ranges", async () => {
+    await page.viewport(1280, 800);
+    const storageKey = "papilot:test:panels:find-two-in-one-span";
+    window.localStorage.removeItem(storageKey);
+    const singleRunBytes = makeSingleRunPdfBytes("the proof uses the bound");
+    const client = createFixtureManuscriptClient({
+      compileDelayMs: 0,
+      pdfBytes: async () => singleRunBytes.slice(0),
+    });
+    const container = document.createElement("div");
+    container.style.width = "1280px";
+    container.style.height = "800px";
+
+    await using screen = await render(
+      <PaperWorkspaceLayout
+        chat={<div data-testid="docked-chat">Chat</div>}
+        target={makeTarget()}
+        chatInstanceKey="thread-paper-1"
+        projectId={ProjectId.make("project-two-hits-one-span")}
+        threadTitle="Two hits in one span"
+        client={client}
+        storageKey={storageKey}
+      />,
+      { container },
+    );
+
+    await expect
+      .poll(
+        () =>
+          screen.container.querySelectorAll('[data-pdf-page="1"] [data-pdf-text-layer] span')
+            .length,
+        { timeout: 10_000 },
+      )
+      .toBeGreaterThan(0);
+
+    // Confirm the PDF line actually renders in a single span containing both "the" occurrences.
+    const textSpans = Array.from(
+      screen.container.querySelectorAll('[data-pdf-page="1"] [data-pdf-text-layer] span'),
+    );
+    const fullSpan = textSpans.find((el) =>
+      el.textContent?.includes("the proof uses the bound"),
+    ) as HTMLElement | undefined;
+    expect(fullSpan).toBeDefined();
+    const fullSpanRect = fullSpan!.getBoundingClientRect();
+
+    await userEvent.click(screen.getByRole("button", { name: "Find in PDF" }));
+    await userEvent.type(screen.getByRole("textbox", { name: "Search the PDF" }), "the");
+
+    const countEl = () => screen.container.querySelector("[data-pdf-find-count]") as HTMLElement;
+    await expect.poll(() => countEl().textContent?.trim()).toBe("1 of 2");
+
+    const hit0 = screen.container.querySelector(
+      '[data-pdf-find-overlay] [data-pdf-find-hit="0"]',
+    ) as HTMLElement | null;
+    const hit1 = screen.container.querySelector(
+      '[data-pdf-find-overlay] [data-pdf-find-hit="1"]',
+    ) as HTMLElement | null;
+    expect(hit0).not.toBeNull();
+    expect(hit1).not.toBeNull();
+    expect(hit0!.getAttribute("data-pdf-find-current")).toBe("true");
+    expect(hit1!.getAttribute("data-pdf-find-current")).toBeNull();
+
+    const rect0 = hit0!.getBoundingClientRect();
+    const rect1 = hit1!.getBoundingClientRect();
+    // Both highlights must be narrower than the full span and sit at distinct horizontal positions.
+    expect(rect0.width).toBeLessThan(fullSpanRect.width * 0.4);
+    expect(rect1.width).toBeLessThan(fullSpanRect.width * 0.4);
+    expect(rect1.left).toBeGreaterThan(rect0.right + 10);
+
+    await userEvent.click(screen.getByRole("button", { name: "Next match" }));
+    await expect.poll(() => countEl().textContent?.trim()).toBe("2 of 2");
+    expect(hit0!.getAttribute("data-pdf-find-current")).toBeNull();
+    expect(hit1!.getAttribute("data-pdf-find-current")).toBe("true");
+  });
+
+  it("sets touch-action: none on the region overlay and completes a touch drag annotation without cancelling", async () => {
+    await page.viewport(390, 844);
+    const storageKey = "papilot:test:panels:touch-region-drag";
+    window.localStorage.removeItem(storageKey);
+    const client = createFixtureManuscriptClient({ compileDelayMs: 0 });
+    const container = document.createElement("div");
+    container.style.width = "100vw";
+    container.style.height = "100vh";
+
+    await using screen = await render(
+      <PaperWorkspaceLayout
+        chat={<div data-testid="docked-chat">Chat</div>}
+        target={makeTarget()}
+        chatInstanceKey="thread-paper-1"
+        projectId={ProjectId.make("project-touch-region")}
+        threadTitle="Touch region drag"
+        client={client}
+        storageKey={storageKey}
+      />,
+      { container },
+    );
+
+    await expect
+      .poll(() => screen.container.querySelector('[data-pdf-page="1"]'), { timeout: 10_000 })
+      .not.toBeNull();
+
+    await userEvent.click(screen.getByRole("button", { name: "Region" }));
+    const overlay = screen.container.querySelector(
+      '[data-pdf-page="1"] [data-pdf-capture-overlay]',
+    ) as HTMLElement;
+    expect(overlay).not.toBeNull();
+    expect(window.getComputedStyle(overlay).touchAction).toBe("none");
+
+    const box = overlay.getBoundingClientRect();
+    const startX = box.left + box.width * 0.2;
+    const startY = box.top + box.height * 0.2;
+    const endX = box.left + box.width * 0.65;
+    const endY = box.top + box.height * 0.4;
+
+    overlay.dispatchEvent(
+      new PointerEvent("pointerdown", {
+        pointerId: 7,
+        pointerType: "touch",
+        button: 0,
+        clientX: startX,
+        clientY: startY,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    overlay.dispatchEvent(
+      new PointerEvent("pointermove", {
+        pointerId: 7,
+        pointerType: "touch",
+        button: 0,
+        clientX: endX,
+        clientY: endY,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    await expect
+      .poll(() => screen.container.querySelector('[data-pdf-page="1"] .border-dashed'))
+      .not.toBeNull();
+
+    overlay.dispatchEvent(
+      new PointerEvent("pointerup", {
+        pointerId: 7,
+        pointerType: "touch",
+        button: 0,
+        clientX: endX,
+        clientY: endY,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+
+    const draftInput = screen.getByRole("textbox", { name: "Note instruction" });
+    await expect.element(draftInput).toBeVisible();
+    await userEvent.type(draftInput, "Touch region note");
+    await userEvent.click(screen.getByRole("button", { name: "Add note" }));
+
+    await expect.poll(() => client.listAnnotations("project-touch-region").length).toBe(2);
+    expect(client.listAnnotations("project-touch-region")[1]).toMatchObject({
+      kind: "region",
+      comment: "Touch region note",
+    });
+  });
+
+  it("only advertises digit shortcuts while Magic Pen is active so digits reach the composer in Select mode", async () => {
+    await page.viewport(1280, 800);
+    const storageKey = "papilot:test:panels:digits-outside-magic";
+    window.localStorage.removeItem(storageKey);
+    const client = createFixtureManuscriptClient({ compileDelayMs: 0 });
+    const container = document.createElement("div");
+    container.style.width = "1280px";
+    container.style.height = "800px";
+    const typed: string[] = [];
+
+    function DigitCaptureChatStub() {
+      const backgroundThread = use(BackgroundThreadContext);
+      useEffect(() => {
+        if (backgroundThread) return;
+        const onKeyDown = (event: KeyboardEvent) => {
+          if (shouldTypeToFocusComposer(event)) {
+            typed.push(event.key);
+            event.preventDefault();
+            event.stopPropagation();
+          }
+        };
+        window.addEventListener("keydown", onKeyDown, true);
+        return () => window.removeEventListener("keydown", onKeyDown, true);
+      }, [backgroundThread]);
+      return (
+        <div data-testid="docked-chat" data-chat-docked="true">
+          Chat
+        </div>
+      );
+    }
+
+    await using screen = await render(
+      <PaperWorkspaceLayout
+        chat={<DigitCaptureChatStub />}
+        target={makeTarget()}
+        chatInstanceKey="thread-paper-1"
+        projectId={ProjectId.make("project-digits")}
+        threadTitle="Digit ownership test"
+        client={client}
+        storageKey={storageKey}
+      />,
+      { container },
+    );
+
+    const manuscript = screen.container.querySelector(
+      "[data-papilot-manuscript-workspace]",
+    ) as HTMLElement;
+    expect(manuscript.getAttribute("data-active-surface-keyshortcuts")?.split(/\s+/)).not.toContain(
+      "1",
+    );
+
+    // With Select active and focus on body, typing '1' must reach the composer instead of being swallowed.
+    if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+    await userEvent.keyboard("1");
+    expect(typed).toEqual(["1"]);
+
+    // Switch to Magic Pen ('q'): now '1' is advertised and consumed by Magic Pen without leaking to composer.
+    await userEvent.keyboard("q");
+    await expect
+      .element(screen.getByRole("button", { name: "Magic pen" }))
+      .toHaveAttribute("aria-pressed", "true");
+    expect(manuscript.getAttribute("data-active-surface-keyshortcuts")?.split(/\s+/)).toContain(
+      "1",
+    );
+
+    await userEvent.keyboard("1");
+    expect(typed).toEqual(["1"]);
   });
 
   it("hides the resize separator on phone viewports and resizes the intermediate split when dragged", async () => {
@@ -1314,13 +1575,47 @@ describe("PaperWorkspaceLayout", () => {
 
     const panelHeightBefore = panelGroup.getBoundingClientRect().height;
     const middleHeightBefore = middlePane.getBoundingClientRect().height;
+    const sepBox = separator.getBoundingClientRect();
+    const startX = sepBox.left + sepBox.width / 2;
+    const startY = sepBox.top + sepBox.height / 2;
 
-    separator.focus();
-    await userEvent.keyboard("{ArrowUp}{ArrowUp}{ArrowUp}");
+    separator.dispatchEvent(
+      new PointerEvent("pointerdown", {
+        pointerId: 1,
+        pointerType: "mouse",
+        button: 0,
+        clientX: startX,
+        clientY: startY,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    separator.dispatchEvent(
+      new PointerEvent("pointermove", {
+        pointerId: 1,
+        pointerType: "mouse",
+        button: 0,
+        clientX: startX,
+        clientY: startY - 96,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    separator.dispatchEvent(
+      new PointerEvent("pointerup", {
+        pointerId: 1,
+        pointerType: "mouse",
+        button: 0,
+        clientX: startX,
+        clientY: startY - 96,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
 
     await expect
       .poll(() => Math.round(panelGroup.getBoundingClientRect().height))
-      .toBeGreaterThan(Math.round(panelHeightBefore) + 40);
-    expect(middlePane.getBoundingClientRect().height).toBeLessThan(middleHeightBefore - 40);
+      .toBeGreaterThan(Math.round(panelHeightBefore) + 60);
+    expect(middlePane.getBoundingClientRect().height).toBeLessThan(middleHeightBefore - 60);
   });
 });

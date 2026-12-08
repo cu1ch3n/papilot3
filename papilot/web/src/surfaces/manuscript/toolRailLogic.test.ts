@@ -4,6 +4,7 @@ import {
   EMPTY_ANNOTATION_HISTORY,
   EMPTY_SCOPED_HISTORY,
   PDF_TOOL_ARIA_KEYSHORTCUTS,
+  pdfToolAriaKeyshortcuts,
   popRedoEntry,
   popScopedRedo,
   popScopedUndo,
@@ -183,6 +184,17 @@ describe("toolRailLogic", () => {
     expect(redoB.entry?.annotation.id).toBe("note-b");
     expect(PDF_TOOL_ARIA_KEYSHORTCUTS.split(/\s+/)).toContain("Q");
     expect(PDF_TOOL_ARIA_KEYSHORTCUTS.split(/\s+/)).toContain("Space");
+
+    // Digits are advertised only when Magic Pen is active (matching resolveToolShortcut).
+    const selectKeys = pdfToolAriaKeyshortcuts("select").split(/\s+/);
+    expect(selectKeys).toContain("Q");
+    expect(selectKeys).not.toContain("0");
+    expect(selectKeys).not.toContain("1");
+    const magicKeys = pdfToolAriaKeyshortcuts("magic", 5).split(/\s+/);
+    expect(magicKeys).toContain("0");
+    expect(magicKeys).toContain("1");
+    expect(magicKeys).toContain("5");
+    expect(magicKeys).not.toContain("6");
 
     // Updating a note snapshot refreshes past/future entries for that scope only.
     const editedB: ManuscriptAnnotation = { ...noteB, comment: "Updated comment" };

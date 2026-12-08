@@ -26,26 +26,6 @@ export const TOOL_KEYS: Readonly<Record<string, PdfTool>> = {
   h: "hand",
 };
 
-/**
- * Space-delimited ARIA keyshortcuts string matching `composerFocusRedirect.ts`'s
- * `isKeyClaimedInPath` check so T3's type-to-focus capture listener yields tool
- * keys while the PDF surface holds focus.
- */
-export const PDF_TOOL_ARIA_KEYSHORTCUTS = [
-  ...Object.keys(TOOL_KEYS).map((key) => key.toUpperCase()),
-  "Space",
-  "0",
-  "1",
-  "2",
-  "3",
-  "4",
-  "5",
-  "6",
-  "7",
-  "8",
-  "9",
-].join(" ");
-
 export interface QuickNoteStamp {
   readonly id: string;
   readonly label: string | Msg;
@@ -87,6 +67,32 @@ export const PRESET_STAMPS: ReadonlyArray<QuickNoteStamp> = [
     ),
   },
 ];
+
+const BASE_PDF_TOOL_ARIA_KEYSHORTCUTS = [
+  ...Object.keys(TOOL_KEYS).map((key) => key.toUpperCase()),
+  "Space",
+];
+
+/**
+ * Space-delimited ARIA keyshortcuts string matching `composerFocusRedirect.ts`'s
+ * `isKeyClaimedInPath` / `isKeyClaimedByVisibleActiveSurface` checks. Only advertises
+ * stamp digit keys (`0` plus active stamp slots) while Magic Pen is active.
+ */
+export function pdfToolAriaKeyshortcuts(
+  tool: PdfTool,
+  stampCount: number = PRESET_STAMPS.length,
+): string {
+  if (tool !== "magic") {
+    return BASE_PDF_TOOL_ARIA_KEYSHORTCUTS.join(" ");
+  }
+  const digits = [
+    "0",
+    ...Array.from({ length: Math.min(9, stampCount) }, (_, idx) => String(idx + 1)),
+  ];
+  return [...BASE_PDF_TOOL_ARIA_KEYSHORTCUTS, ...digits].join(" ");
+}
+
+export const PDF_TOOL_ARIA_KEYSHORTCUTS = pdfToolAriaKeyshortcuts("magic");
 
 export const COLOR_GROUPS: ReadonlyArray<{
   readonly id: AnnotationColorGroup;

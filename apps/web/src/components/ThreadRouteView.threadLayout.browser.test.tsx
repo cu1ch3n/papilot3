@@ -300,8 +300,7 @@ describe("ThreadRouteView Seam W9 integration", () => {
       );
       expect(readComposerDraftPrompt(scopeThreadRef(ENVIRONMENT_ID, threadId))).toBe("");
 
-      // Unhide chat, focus inside docked ChatView: Mod+F opens real ThreadFindBar, and typing
-      // goes to the composer.
+      // Unhide chat, focus inside docked ChatView: Mod+F opens real ThreadFindBar.
       await userEvent.click(page.getByTestId("stub-toggle-chat"));
       const composer = document.querySelector('[data-testid="composer-editor"]') as HTMLElement;
       composer.focus();
@@ -310,6 +309,23 @@ describe("ThreadRouteView Seam W9 integration", () => {
       );
       await expect.poll(() => document.querySelector("[data-thread-find-bar]")).not.toBeNull();
       expect(document.querySelector('[data-stub-sibling-find="true"]')).toBeNull();
+
+      // Hide chat while ThreadFindBar is open: pressing Escape over the visible sibling surface
+      // must NOT close the hidden chat's Find bar or prevent Escape from reaching the sibling.
+      await userEvent.click(page.getByTestId("stub-toggle-chat"));
+      sibling.focus();
+      const escOverSibling = new KeyboardEvent("keydown", {
+        key: "Escape",
+        code: "Escape",
+        bubbles: true,
+        cancelable: true,
+      });
+      sibling.dispatchEvent(escOverSibling);
+      expect(escOverSibling.defaultPrevented).toBe(false);
+
+      // Show chat again: ThreadFindBar must still be open until Escape is pressed while visible.
+      await userEvent.click(page.getByTestId("stub-toggle-chat"));
+      expect(document.querySelector("[data-thread-find-bar]")).not.toBeNull();
 
       await userEvent.keyboard("{Escape}");
       await expect.poll(() => document.querySelector("[data-thread-find-bar]")).toBeNull();
