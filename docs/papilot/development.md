@@ -1,0 +1,183 @@
+# Papilot Development Guide
+
+Local toolchain, isolated dev workflows, verification commands, upstream sync procedure, and CI policy for `PapilotAI/papilot-next`.
+
+## Toolchain
+
+| Tool    | Version / Source                                                   | Notes                                                                                                      |
+| ------- | ------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------- |
+| Node.js | `26.14.0` via `nvm`                                                | Pinned in `package.json` (`engines.node`). Run `source ~/.nvm/nvm.sh && nvm use 26.14.0` before commands.  |
+| pnpm    | `12.26.0` global under Node 26.14.0                                | Node 26 does not ship `corepack`; install once with `npm install -g pnpm@12.26.0` while on Node `26.14.0`. |
+| Vite+   | `node_modules/.bin/vp` (workspace `vite-plus`)                     | Invoked via `pnpm <script>` or `pnpm exec vp ...` (or install global `vp` from https://vite.plus).         |
+| Rust    | Stable `cargo` (optional)                                          | Needed only for `native/resource-monitor` telemetry on first dev start and desktop builds.                 |
+| TeX     | TeX Live / MacTeX with `latexmk` and `synctex` (optional for core) | Required when developing or testing Papilot manuscript compilation.                                        |
+
+## First-time setup
+
+```sh
+source ~/.nvm/nvm.sh && nvm use 26.14.0
+# One-time if pnpm 12.26.0 is not installed under this Node version:
+npm install -g pnpm@12.26.0
+
+pnpm install
+```
+
+- In T3 Code worktrees, wait while `.t3/setup-running` names a live PID; do not run `pnpm install` concurrently.
+- Optional heavy runtimes are fetched only when needed: Electron (`pnpm --filter @t3tools/desktop ensure:electron`, ~200 MB) and Playwright Chromium (`node apps/web/node_modules/playwright/cli.js install --only-shell chromium`, ~350 MB).
+- Never point a dev server at `~/.t3/userdata` (the maintainer's live T3 Code database).
+
+## Running dev servers (isolated state and ports)
+
+All dev scripts go through `scripts/dev-runner.ts`:
+
+```sh
+# Full stack (contracts + web + server), clean DB, explicit port offset:
+T3CODE_DEV_SEED=0 T3CODE_PORT_OFFSET=20 pnpm dev --home-dir /tmp/papilot-dev
+
+# Server only:
+T3CODE_DEV_SEED=0 T3CODE_PORT_OFFSET=20 pnpm dev:server --home-dir /tmp/papilot-dev
+
+# Web only (single-origin Vite proxy to the backend port for the same offset):
+T3CODE_PORT_OFFSET=20 pnpm dev:web
+
+# Electron desktop + web (requires ensure:electron first):
+T3CODE_DEV_SEED=0 T3CODE_PORT_OFFSET=20 pnpm dev:desktop --home-dir /tmp/papilot-dev
+```
+
+How `scripts/dev-runner.ts` resolves state and ports:
+
+- **Home directory (`--home-dir` / `T3CODE_HOME`):**
+  1. `--home-dir <dir>` always wins (runtime state is stored under `<dir>/userdata`).
+  2. Inside a **linked git worktree**, `dev-runner.ts` defaults to `<worktree>/.t3` (`packages/shared/src/devHome.ts`), which **outranks** an ambient `T3CODE_HOME` env var so worktrees never accidentally share state. Pass `--home-dir` when overriding inside a worktree.
+  3. In a **main checkout or plain clone**, `T3CODE_HOME` is used unless it resolves to `~/.t3`, in which case `dev-runner.ts` strips it so dev state goes to `~/.t3/dev` rather than `~/.t3/userdata`.
+- **Database seeding (`T3CODE_DEV_SEED=0` / `--no-seed`):**
+  - On first start in a linked worktree using `<worktree>/.t3`, if no `statev2.sqlite` or `state.sqlite` exists yet and `~/.t3/userdata/statev2.sqlite` is at most 500 MiB, `dev-runner.ts` seeds a pruned read-only copy via `apps/server/scripts/migrate-dev-db.ts`.
+  - Pass `T3CODE_DEV_SEED=0` or `--no-seed` for an empty database.
+- **Port selection (`T3CODE_PORT_OFFSET`):**
+  - Base ports are `13773` (server) and `5733` (web).
+  - Precedence: `T3CODE_PORT_OFFSET` (integer ≥ 0) > `T3CODE_DEV_INSTANCE` (numeric or hashed `1..3000`) > linked worktree path hash (`1..3000`) > `0`.
+  - If a port is busy or browser-blocked (`FETCH_BAD_PORTS`), `dev-runner.ts` increments the offset until a free pair is found and logs the chosen values (`[dev-runner] mode=... serverPort=... webPort=... baseDir=...`).
+  - Ambient `T3CODE_PORT`, `T3CODE_HOST`, and `VITE_DEV_SERVER_URL` are ignored by `dev-runner.ts` (agent shells inherit them from the parent server); use `--port`, `--host`, `--dev-url`, or `T3CODE_PORT_OFFSET` instead.
+  - Never set `VITE_HTTP_URL` or `VITE_WS_URL` in browser dev: Vite proxies `/api` and `/ws` single-origin (`T3CODE_SINGLE_ORIGIN_DEV=1`).
+- Use `--dry-run` to inspect resolved ports and `baseDir` without launching anything. Stop every dev server you start.
+
+## Running old Papilot side by side
+
+`/Users/chen/papilot` is read-only reference material for agents (never edit or run it from agent sessions). When a maintainer compares old Papilot 0.15 side by side with `papilot-next`, run old Papilot with its own port and data directory (`PAPILOT_PORT` defaults to `7274`; `PAPILOT_DATA` defaults to `.papilot` in a source checkout or `~/.papilot` for the CLI):
+
+```sh
+# In /Users/chen/papilot (separate port and data directory):
+PAPILOT_PORT=7276 PAPILOT_DATA="$HOME/.papilot-side-by-side" PAPILOT_PUBLIC_ORIGIN= npm run dev
+```
+
+Old Papilot (`127.0.0.1:7276`) and `papilot-next` (`127.0.0.1:5733+offset` / `13773+offset`) share neither ports nor databases.
+
+## Checks per changed scope
+
+Avoid running repo-wide `pnpm test` or `vp check` locally unless requested; CI runs the full affected matrix.
+
+| Scope                          | Command                                                                                                                 | Notes                                                                                     |
+| ------------------------------ | ----------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| Any branch (default pre-push)  | `pnpm check:changed && node papilot/scripts/check-upstream-diff.ts`                                                     | Runs format, lint, knip, i18n, affected typechecks, adjacent tests, React Compiler, guard |
+| Specific test file(s)          | `pnpm exec vp test run <path/to/file.test.ts>`                                                                          | Fast iteration from repo root                                                             |
+| Single package typecheck       | `pnpm exec vp run --filter <pkg> typecheck`                                                                             | Uses `effect-tsgo tsrs --noEmit`                                                          |
+| Format & lint changed files    | `pnpm exec vp fmt --check <files> && pnpm exec vp lint <files>`                                                         | Pass `vp fmt <files>` to auto-format                                                      |
+| Relay (`infra/relay`)          | `pnpm --filter t3code-relay test && pnpm --filter t3code-relay typecheck`                                               | ~10 s (35 test files, 188 tests)                                                          |
+| Web unit tests & build         | `(cd apps/web && pnpm exec vp test run --project unit)` and `pnpm --filter @t3tools/web build`                          | Unit suite (~1 min) avoids Chromium; `--project browser` requires Playwright Chromium     |
+| Server tests                   | `pnpm test:cached -- --concurrency 2 apps/server`                                                                       | Or run individual `apps/server/**/*.test.ts` files directly                               |
+| Desktop packaging script tests | `TMPDIR=/tmp pnpm --filter @t3tools/scripts exec vp test run --config ../vite.config.ts build-desktop-artifact.test.ts` | Set `TMPDIR=/tmp` if your shell's `TMPDIR` contains a dot-directory (e.g. `.t3/`)         |
+| i18n & unused code             | `pnpm i18n:check && pnpm knip:check`                                                                                    | Run after changing copy, `gt.config.json`, or exports/dependencies                        |
+
+## Upstream merge procedure
+
+Never rebase `main` onto `upstream/main`. Always merge on a dedicated `sync/upstream-YYYYMMDD` branch (automated weekly by `.github/workflows/papilot-upstream-sync.yml`, or run manually):
+
+```sh
+git fetch origin
+git fetch upstream
+git checkout -b "sync/upstream-$(date -u +%Y%m%d)" origin/main
+git merge --no-ff upstream/main
+```
+
+1. **Resolve conflicts:** Conflicts should stay confined to seam files tracked in `papilot/UPSTREAM_PATCHES.md`. Keep seams generic and Papilot logic under `papilot/`.
+2. **Verify:**
+   ```sh
+   node papilot/scripts/check-upstream-diff.ts
+   pnpm check:changed
+   pnpm i18n:check
+   ```
+3. **Check for new upstream workflows:**
+   ```sh
+   git diff --name-only --diff-filter=A origin/main..upstream/main -- .github/workflows/
+   ```
+   GitHub enables newly added (or renamed) workflow files by default once merged to `main`. Disable any unwanted new upstream workflow right after merging:
+   ```sh
+   gh workflow disable "<new-workflow.yml>" -R PapilotAI/papilot-next
+   ```
+4. **Relay changes:** If `infra/relay/` changed in the sync, deploy the `staging` relay stage first via **Papilot Relay Deploy** before deploying `prod` (see `docs/papilot/relay.md`).
+5. **Merge via PR:** Push `sync/upstream-YYYYMMDD` to `origin`, wait for `Papilot CI` to pass, then merge to `main`.
+
+## CI policy
+
+`PapilotAI/papilot-next` is a private repository on the **GitHub Free** organization plan (**2,000 standard Linux minutes/month**; macOS runners consume ~10x as much allowance per clock minute).
+
+### Upstream workflows: zero edits, disabled in GitHub
+
+- All 30 upstream files under `.github/workflows/` stay **untouched** so upstream merges never conflict on CI files.
+- Most upstream workflows target T3's paid `blacksmith-*` runners, T3's private task cache, or T3 infrastructure/secrets. All unwanted upstream workflows are disabled via `gh workflow disable` in GitHub.
+- Only one upstream workflow stays enabled: `agent-context-budget.yml` (`ubuntu-24.04`, zero secrets, ~1 min/PR — guards `apps/server/src/provider/agentContextBudget.json` against prompt bloat).
+- **Disabled workflow guarantees & caveats:**
+  - Once disabled via `gh workflow disable`, GitHub ignores **all** triggers (`push`, `pull_request`, `pull_request_target`, `schedule`, `workflow_run`, `issues`, `issue_comment`, `workflow_dispatch`) for that workflow; pushes and PRs will not run it.
+  - Disable all unwanted upstream workflows immediately after enabling GitHub Actions on the repo (before pushing or opening PRs), and verify with `gh workflow list --all`.
+  - Newly added or renamed upstream workflow files default to **active** when merged into `main`; `papilot-upstream-sync.yml` lists them in every sync PR body so they can be disabled promptly.
+
+### Papilot workflows
+
+| Workflow                                      | Triggers                                       | Runner         | Purpose                                                                                                                                                                              |
+| --------------------------------------------- | ---------------------------------------------- | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `.github/workflows/papilot-ci.yml`            | `pull_request`, `push` (`main`), manual        | `ubuntu-24.04` | Change-gated CI: upstream-diff guard, `fmt`, `lint`, `knip`, `i18n`, `typecheck`, web build, package + `infra/relay` + web unit tests, cached server tests, opt-in web browser tests |
+| `.github/workflows/papilot-upstream-sync.yml` | Weekly Monday 06:17 UTC, manual                | `ubuntu-24.04` | Merges `pingdotgg/t3code` `main` into `sync/upstream-YYYYMMDD` (never pushes to `main`), opens PR with conflict list / clean summary and new upstream workflows                      |
+| `.github/workflows/papilot-relay-deploy.yml`  | Manual (`workflow_dispatch`, `staging`/`prod`) | `ubuntu-24.04` | Deploys `infra/relay` unchanged with Alchemy into Papilot's own accounts using `PAPILOT_RELAY_*` vars/secrets                                                                        |
+
+### Secrets and variables
+
+#### Upstream sync (repository secret)
+
+- `PAPILOT_SYNC_TOKEN` _(recommended)_: Fine-grained PAT or GitHub App token with `contents: write`, `pull-requests: write`, and `workflows: write`. Needed for two GitHub Actions constraints: (1) pushing sync commits whenever upstream edits `.github/workflows/*` (GitHub blocks `GITHUB_TOKEN` from touching workflow files), and (2) auto-triggering `Papilot CI` on the opened sync PR (PRs created with `GITHUB_TOKEN` suppress `pull_request` events). Falls back to `GITHUB_TOKEN` when unset.
+
+#### Relay deploy (`relay-staging` and `relay-prod` GitHub environments)
+
+Deploy `prod` once before creating `staging`: Alchemy's `prod` stage owns the retained Cloudflare DNS zones and PlanetScale database, and `staging` references them (`infra/relay/README.md`).
+
+| GitHub Actions Variable (`vars.*`)         | Mapped to `infra/relay` env        | Required                                               |
+| ------------------------------------------ | ---------------------------------- | ------------------------------------------------------ |
+| `PAPILOT_RELAY_CLOUDFLARE_ACCOUNT_ID`      | `CLOUDFLARE_ACCOUNT_ID`            | Yes                                                    |
+| `PAPILOT_RELAY_PLANETSCALE_ORGANIZATION`   | `PLANETSCALE_ORGANIZATION`         | Yes                                                    |
+| `PAPILOT_RELAY_AXIOM_ORG_ID`               | `AXIOM_ORG_ID`                     | Yes                                                    |
+| `PAPILOT_RELAY_API_ZONE_NAME`              | `RELAY_API_ZONE_NAME`              | Yes                                                    |
+| `PAPILOT_RELAY_TUNNEL_ZONE_NAME`           | `RELAY_TUNNEL_ZONE_NAME`           | Yes                                                    |
+| `PAPILOT_RELAY_DOMAIN`                     | `RELAY_DOMAIN`                     | Optional override                                      |
+| `PAPILOT_RELAY_TUNNEL_CLEANUP_MODE`        | `RELAY_TUNNEL_CLEANUP_MODE`        | Optional (`off`)                                       |
+| `PAPILOT_RELAY_LEGACY_TUNNEL_CLEANUP_MODE` | `RELAY_LEGACY_TUNNEL_CLEANUP_MODE` | Optional (`off`)                                       |
+| `PAPILOT_RELAY_ALERT_NOTIFIER_ID`          | `RELAY_ALERT_NOTIFIER_ID`          | Optional                                               |
+| `PAPILOT_RELAY_WARNING_NOTIFIER_ID`        | `RELAY_WARNING_NOTIFIER_ID`        | Optional                                               |
+| `PAPILOT_RELAY_CLERK_PUBLISHABLE_KEY`      | `CLERK_PUBLISHABLE_KEY`            | Yes                                                    |
+| `PAPILOT_RELAY_CLERK_JWT_AUDIENCE`         | `CLERK_JWT_AUDIENCE`               | Yes                                                    |
+| `PAPILOT_RELAY_APNS_ENABLED`               | `APNS_ENABLED`                     | Optional (`true`; set `false` until Apple creds exist) |
+| `PAPILOT_RELAY_APNS_ENVIRONMENT`           | `APNS_ENVIRONMENT`                 | When APNs enabled                                      |
+| `PAPILOT_RELAY_APNS_TEAM_ID`               | `APNS_TEAM_ID`                     | When APNs enabled                                      |
+| `PAPILOT_RELAY_APNS_KEY_ID`                | `APNS_KEY_ID`                      | When APNs enabled                                      |
+| `PAPILOT_RELAY_APNS_BUNDLE_ID`             | `APNS_BUNDLE_ID`                   | When APNs enabled (`ai.papilot.app`)                   |
+
+| GitHub Actions Secret (`secrets.*`)          | Mapped to `infra/relay` env    | Required           |
+| -------------------------------------------- | ------------------------------ | ------------------ |
+| `PAPILOT_RELAY_CLOUDFLARE_API_TOKEN`         | `CLOUDFLARE_API_TOKEN`         | Yes                |
+| `PAPILOT_RELAY_PLANETSCALE_API_TOKEN_ID`     | `PLANETSCALE_API_TOKEN_ID`     | Yes                |
+| `PAPILOT_RELAY_PLANETSCALE_API_TOKEN`        | `PLANETSCALE_API_TOKEN`        | Yes                |
+| `PAPILOT_RELAY_AXIOM_TOKEN`                  | `AXIOM_TOKEN`                  | Yes                |
+| `PAPILOT_RELAY_CLERK_SECRET_KEY`             | `CLERK_SECRET_KEY`             | Yes                |
+| `PAPILOT_RELAY_CLERK_WEBHOOK_SIGNING_SECRET` | `CLERK_WEBHOOK_SIGNING_SECRET` | Optional           |
+| `PAPILOT_RELAY_APNS_PRIVATE_KEY`             | `APNS_PRIVATE_KEY`             | When APNs enabled  |
+| `PAPILOT_RELAY_FCM_SERVICE_ACCOUNT`          | `FCM_SERVICE_ACCOUNT`          | Optional (Android) |
+
+`T3CHAT_LINK_SECRET` is intentionally omitted so T3 Chat account linking stays off.
