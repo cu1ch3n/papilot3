@@ -206,3 +206,9 @@ Deploy `prod` once before creating `staging`: Alchemy's `prod` stage owns the re
 | `PAPILOT_RELAY_FCM_SERVICE_ACCOUNT`          | `FCM_SERVICE_ACCOUNT`          | Optional (Android) |
 
 `T3CHAT_LINK_SECRET` is intentionally omitted so T3 Chat account linking stays off.
+
+## New Papilot packages
+
+Every package under `papilot/` declares `"license": "MIT"` in its `package.json` and ships a `LICENSE`
+file (MIT, "Papilot contributors"). The web build's third-party license manifest treats only
+`@t3tools/*` as first-party and fails on any bundled package without a distributable license.

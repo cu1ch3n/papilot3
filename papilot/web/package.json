@@ -1,6 +1,7 @@
 {
   "name": "@papilot/web",
   "private": true,
+  "license": "MIT",
   "type": "module",
   "exports": {
     ".": {
