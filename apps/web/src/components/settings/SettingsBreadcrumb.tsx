@@ -5,7 +5,8 @@ import {
   WorkspaceBreadcrumbItem,
   WorkspaceBreadcrumbSeparator,
 } from "../WorkspaceBreadcrumb";
-import { SETTINGS_SECTION_LABELS } from "./settingsSearch";
+import { PULL_REQUESTS_AND_ISSUES_FLAG_ID, useFeatureFlag } from "../../extensions/featureFlags";
+import { SETTINGS_SECTION_LABELS, settingsSectionLabel, type SettingsPath } from "./settingsSearch";
 
 const SETTINGS_LABEL = msg("Settings");
 
@@ -15,15 +16,22 @@ const SETTINGS_BREADCRUMB_LABELS: Readonly<Record<string, string>> = {
   "/settings/open-source-licenses": msg("Open source licenses"),
 };
 
-function settingsBreadcrumbLabel(pathname: string): string | null {
+function settingsBreadcrumbLabel(
+  pathname: string,
+  pullRequestsAndIssuesEnabled: boolean,
+): string | null {
   const normalizedPathname = pathname.replace(/\/+$/, "") || "/";
+  if (normalizedPathname in SETTINGS_SECTION_LABELS) {
+    return settingsSectionLabel(normalizedPathname as SettingsPath, pullRequestsAndIssuesEnabled);
+  }
   return SETTINGS_BREADCRUMB_LABELS[normalizedPathname] ?? null;
 }
 
 export function SettingsBreadcrumb({ pathname }: { pathname: string }) {
   const gt = useGT();
   const m = useMessages();
-  const sectionLabel = settingsBreadcrumbLabel(pathname);
+  const pullRequestsAndIssuesEnabled = useFeatureFlag(PULL_REQUESTS_AND_ISSUES_FLAG_ID);
+  const sectionLabel = settingsBreadcrumbLabel(pathname, pullRequestsAndIssuesEnabled);
 
   return (
     <WorkspaceBreadcrumb ariaLabel={gt`Settings breadcrumb`}>

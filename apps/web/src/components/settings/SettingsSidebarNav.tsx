@@ -57,11 +57,12 @@ import {
   searchSettings,
   revealSettingsSearchTarget,
   settingsNavGroups,
-  SETTINGS_NAV_LABELS,
-  SETTINGS_SECTION_LABELS,
+  settingsNavLabel,
+  settingsSectionLabel,
   type SettingsPath,
   type SettingsSearchItem,
 } from "./settingsSearch";
+import { PULL_REQUESTS_AND_ISSUES_FLAG_ID, useFeatureFlag } from "../../extensions/featureFlags";
 import {
   useAvailableSettingsSearchItems,
   useHasMcpGatewayEnvironment,
@@ -152,11 +153,12 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
   const [activeResultIndex, setActiveResultIndex] = useState(0);
   const [scrollActiveResult, setScrollActiveResult] = useState(true);
   const searchableItems = useAvailableSettingsSearchItems();
+  const pullRequestsAndIssuesEnabled = useFeatureFlag(PULL_REQUESTS_AND_ISSUES_FLAG_ID);
   const navGroups = settingsNavGroups(
     useHasSecretProvidersEnvironment(),
     useHasMcpGatewayEnvironment(),
   );
-  const results = searchSettings(query, searchableItems, m);
+  const results = searchSettings(query, searchableItems, m, pullRequestsAndIssuesEnabled);
   const isSearching = query.trim().length > 0;
   const hasResults = results.length > 0;
   const maxResultIndex = Math.max(results.length - 1, 0);
@@ -392,7 +394,7 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
                         }
                         description={
                           <span className="truncate text-2xs text-sidebar-muted-foreground/75">
-                            {m(SETTINGS_SECTION_LABELS[item.to])}
+                            {m(settingsSectionLabel(item.to, pullRequestsAndIssuesEnabled))}
                           </span>
                         }
                       />
@@ -452,7 +454,7 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
                                       !compactSearchOpen && "max-md:sr-only",
                                     )}
                                   >
-                                    {m(SETTINGS_NAV_LABELS[to])}
+                                    {m(settingsNavLabel(to, pullRequestsAndIssuesEnabled))}
                                   </span>
                                 </SidebarMenuButton>
                               </SidebarMenuItem>
