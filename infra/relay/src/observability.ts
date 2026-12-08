@@ -16,28 +16,23 @@ import * as Tracer from "effect/Tracer";
 import { relayResourceNameForStage } from "./deploymentConfig.ts";
 import { MobileMonitoring } from "./mobileTelemetry/monitoring.ts";
 import { RelayMonitoring } from "./monitoring.ts";
-
-const relayRecentSpansQuery = (dataset: string) =>
-  [
-    `['${dataset}']`,
-    `| where isnotnull(span_id) or isnotnull(trace_id)`,
-    `| extend requestMethod = column_ifexists('attributes.http.request.method', ''), path = column_ifexists('attributes.url.path', ''), endpoint = column_ifexists('attributes.http.route', ''), statusCode = column_ifexists('attributes.http.response.status_code', 0), customAttributes = column_ifexists('attributes.custom', dynamic({}))`,
-    `| extend userId = customAttributes['user']['id']`,
-    `| project _time, name, trace_id, span_id, duration, requestMethod, path, statusCode, endpoint, userId`,
-    `| order by _time desc`,
-    `| limit 200`,
-  ].join("\n");
+import { relayAxiomShareProdDatasetsConfig, relayRecentSpansQuery } from "./observabilityConfig.ts";
 
 export const RelayObservability = Effect.gen(function* () {
   const { stage } = yield* Alchemy.Stack;
-  const traces = yield* Axiom.Dataset("RelayTracesDataset", {
-    name: relayResourceNameForStage("t3-code-relay-traces", stage),
-    kind: "otel:traces:v1",
-    description: "T3 Code relay Worker HTTP request spans.",
-    // Spans carry user ids; this keeps them inside the 30 days we promise for deleting account data.
-    retentionDays: 28,
-    useRetentionPeriod: true,
-  });
+  const shareProdDatasets = yield* relayAxiomShareProdDatasetsConfig(stage).pipe(Effect.orDie);
+  const sharedDatasetStage = shareProdDatasets ? stage : undefined;
+
+  const traces = shareProdDatasets
+    ? yield* Axiom.Dataset.ref("RelayTracesDataset", { stage: "prod" })
+    : yield* Axiom.Dataset("RelayTracesDataset", {
+        name: relayResourceNameForStage("t3-code-relay-traces", stage),
+        kind: "otel:traces:v1",
+        description: "T3 Code relay Worker HTTP request spans.",
+        // Spans carry user ids; this keeps them inside the 30 days we promise for deleting account data.
+        retentionDays: 28,
+        useRetentionPeriod: true,
+      });
 
   const workerIngestToken = yield* Axiom.ApiToken("RelayWorkerAxiomIngestToken", {
     name: relayResourceNameForStage("t3-code-relay-otel-ingest", stage),
@@ -64,20 +59,24 @@ export const RelayObservability = Effect.gen(function* () {
   });
 
   // expo-observe data, forwarded by src/mobileTelemetry. Mobile spans share the traces dataset.
-  const mobileLogs = yield* Axiom.Dataset("MobileLogsDataset", {
-    name: relayResourceNameForStage("t3-code-mobile-logs", stage),
-    kind: "otel:logs:v1",
-    description: "T3 Code mobile app errors, crashes, and log events from expo-observe.",
-    retentionDays: 30,
-    useRetentionPeriod: true,
-  });
-  const mobileMetrics = yield* Axiom.Dataset("MobileMetricsDataset", {
-    name: relayResourceNameForStage("t3-code-mobile-metrics", stage),
-    kind: "otel:metrics:v1",
-    description: "T3 Code mobile app startup and update metrics from expo-observe.",
-    retentionDays: 30,
-    useRetentionPeriod: true,
-  });
+  const mobileLogs = shareProdDatasets
+    ? yield* Axiom.Dataset.ref("MobileLogsDataset", { stage: "prod" })
+    : yield* Axiom.Dataset("MobileLogsDataset", {
+        name: relayResourceNameForStage("t3-code-mobile-logs", stage),
+        kind: "otel:logs:v1",
+        description: "T3 Code mobile app errors, crashes, and log events from expo-observe.",
+        retentionDays: 30,
+        useRetentionPeriod: true,
+      });
+  const mobileMetrics = shareProdDatasets
+    ? yield* Axiom.Dataset.ref("MobileMetricsDataset", { stage: "prod" })
+    : yield* Axiom.Dataset("MobileMetricsDataset", {
+        name: relayResourceNameForStage("t3-code-mobile-metrics", stage),
+        kind: "otel:metrics:v1",
+        description: "T3 Code mobile app startup and update metrics from expo-observe.",
+        retentionDays: 30,
+        useRetentionPeriod: true,
+      });
   const mobileTelemetryIngestToken = yield* Axiom.ApiToken("MobileTelemetryAxiomIngestToken", {
     name: relayResourceNameForStage("t3-code-mobile-telemetry-ingest", stage),
     description: "Owned by Alchemy. Scoped ingest token the relay forwards mobile telemetry with.",
@@ -98,11 +97,13 @@ export const RelayObservability = Effect.gen(function* () {
     name: relayResourceNameForStage("t3-code-relay-recent-spans", stage),
     description: "Recent relay HTTP request spans.",
     datasets: [traces.name],
-    aplQuery: Output.map(traces.name, relayRecentSpansQuery),
+    aplQuery: Output.map(traces.name, (dataset) =>
+      relayRecentSpansQuery(dataset, sharedDatasetStage),
+    ),
   });
 
-  yield* RelayMonitoring(traces);
-  yield* MobileMonitoring(mobileLogs, traces);
+  yield* RelayMonitoring(traces, sharedDatasetStage);
+  yield* MobileMonitoring(mobileLogs, traces, sharedDatasetStage);
 
   return {
     traces,
@@ -113,6 +114,7 @@ export const RelayObservability = Effect.gen(function* () {
     mobileMetrics,
     mobileTelemetryIngestToken,
     mobileSourceMaps,
+    sharedDatasetStage,
   } as const;
 });
 
@@ -301,3 +303,5 @@ export const withSchemaErrorSpanAttributes = <A, E, R>(
   Effect.flatMap(Effect.tracer, (tracer) =>
     effect.pipe(Effect.withTracer(withSchemaErrorAttributes(tracer))),
   );
+
+export { withDeploymentEnvironmentSpanAttribute } from "./observabilityConfig.ts";

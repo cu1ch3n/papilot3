@@ -176,3 +176,25 @@ export function markJsFatalCrashes(payload: unknown): number {
   }
   return marked;
 }
+
+const OTLP_RESOURCE_COLLECTIONS = ["resourceSpans", "resourceLogs", "resourceMetrics"] as const;
+
+/** Stamps `deployment.environment` onto every OTLP resource block so shared datasets stay separable by stage. */
+export function stampDeploymentEnvironment(
+  payload: unknown,
+  deploymentEnvironment: string,
+): boolean {
+  let stamped = false;
+  for (const collectionKey of OTLP_RESOURCE_COLLECTIONS) {
+    for (const entry of arrayAt(payload, collectionKey) ?? []) {
+      if (!isRecord(entry)) continue;
+      const resource = isRecord(entry.resource) ? entry.resource : (entry.resource = {});
+      const attributes = Array.isArray(resource.attributes)
+        ? resource.attributes
+        : (resource.attributes = []);
+      setAttribute(attributes, "deployment.environment", deploymentEnvironment);
+      stamped = true;
+    }
+  }
+  return stamped;
+}

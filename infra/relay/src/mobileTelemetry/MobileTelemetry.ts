@@ -22,6 +22,7 @@ import {
   bundleSourceMapKey,
   collectJsExceptions,
   markJsFatalCrashes,
+  stampDeploymentEnvironment,
   type SourceMapMiss,
 } from "./otlpLogs.ts";
 import { decodeSourceMap, type CompactSourceMap } from "./sourceMap.ts";
@@ -61,6 +62,7 @@ export class MobileTelemetrySettings extends Context.Service<
   {
     readonly axiomToken: Redacted.Redacted<string>;
     readonly destinations: Readonly<Record<RelayMobileTelemetrySignal, AxiomDestination>>;
+    readonly deploymentEnvironment?: string;
   }
 >()("t3code-relay/mobileTelemetry/MobileTelemetry/MobileTelemetrySettings") {}
 
@@ -195,37 +197,50 @@ const make = Effect.gen(function* () {
   const sourceMaps = yield* SourceMaps;
   const httpClient = yield* HttpClient.HttpClient;
 
-  const symbolicateLogs = Effect.fn("relay.mobile_telemetry.symbolicate")(function* (
+  const prepareForwardBody = Effect.fn("relay.mobile_telemetry.symbolicate")(function* (
+    signal: RelayMobileTelemetrySignal,
     body: Uint8Array,
   ) {
+    const deploymentEnvironment = settings.deploymentEnvironment;
+    if (signal !== "logs" && deploymentEnvironment === undefined) return undefined;
     const payload = parseJson(new TextDecoder().decode(body));
-    const exceptions = collectJsExceptions(payload);
-    const jsFatalCrashes = markJsFatalCrashes(payload);
-    if (exceptions.length === 0 && jsFatalCrashes === 0) return undefined;
-    let symbolicated = 0;
-    let growthLeft = MAX_SYMBOLICATION_GROWTH;
-    const keys = new Set<string>();
-    for (const exception of exceptions) {
-      const key = bundleSourceMapKey(exception.identity);
-      if (key !== undefined && keys.size < MAX_SOURCE_MAPS_PER_REQUEST) keys.add(key);
-      const outcome = applySymbolication(
-        exception,
-        key === undefined
-          ? "no_bundle_id"
-          : keys.has(key)
-            ? yield* sourceMaps.find(key)
-            : "source_map_limit",
-        growthLeft,
-      );
-      growthLeft -= outcome.growth;
-      if (outcome.symbolicated) symbolicated += 1;
+    let modified = false;
+    if (signal === "logs") {
+      const exceptions = collectJsExceptions(payload);
+      const jsFatalCrashes = markJsFatalCrashes(payload);
+      if (exceptions.length > 0 || jsFatalCrashes > 0) {
+        let symbolicated = 0;
+        let growthLeft = MAX_SYMBOLICATION_GROWTH;
+        const keys = new Set<string>();
+        for (const exception of exceptions) {
+          const key = bundleSourceMapKey(exception.identity);
+          if (key !== undefined && keys.size < MAX_SOURCE_MAPS_PER_REQUEST) keys.add(key);
+          const outcome = applySymbolication(
+            exception,
+            key === undefined
+              ? "no_bundle_id"
+              : keys.has(key)
+                ? yield* sourceMaps.find(key)
+                : "source_map_limit",
+            growthLeft,
+          );
+          growthLeft -= outcome.growth;
+          if (outcome.symbolicated) symbolicated += 1;
+        }
+        yield* Effect.annotateCurrentSpan({
+          "relay.mobile_telemetry.exceptions": exceptions.length,
+          "relay.mobile_telemetry.symbolicated": symbolicated,
+          "relay.mobile_telemetry.js_fatal_crashes": jsFatalCrashes,
+        });
+        modified = true;
+      }
     }
-    yield* Effect.annotateCurrentSpan({
-      "relay.mobile_telemetry.exceptions": exceptions.length,
-      "relay.mobile_telemetry.symbolicated": symbolicated,
-      "relay.mobile_telemetry.js_fatal_crashes": jsFatalCrashes,
-    });
-    return new TextEncoder().encode(encodeJson(payload));
+    if (deploymentEnvironment !== undefined) {
+      if (stampDeploymentEnvironment(payload, deploymentEnvironment)) {
+        modified = true;
+      }
+    }
+    return modified ? new TextEncoder().encode(encodeJson(payload)) : undefined;
   });
 
   const forward = Effect.fn("relay.mobile_telemetry.forward")(function* (
@@ -283,17 +298,15 @@ const make = Effect.gen(function* () {
     }
     yield* Effect.annotateCurrentSpan({ "relay.mobile_telemetry.bytes": read.success.length });
 
-    // Forwarding matters more than symbolication: on any defect the payload goes through as sent.
+    // Forwarding matters more than symbolication or resource tagging: on any defect the payload goes through as sent.
     const body =
-      signal === "logs"
-        ? ((yield* symbolicateLogs(read.success).pipe(
-            Effect.catchCause((cause) =>
-              Effect.logWarning("Mobile stack symbolication failed", { cause }).pipe(
-                Effect.as(undefined),
-              ),
-            ),
-          )) ?? read.success)
-        : read.success;
+      (yield* prepareForwardBody(signal, read.success).pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("Mobile telemetry payload preparation failed", { cause }).pipe(
+            Effect.as(undefined),
+          ),
+        ),
+      )) ?? read.success;
 
     const upstream = yield* forward(settings.destinations[signal], body).pipe(Effect.result);
     if (Result.isFailure(upstream)) {

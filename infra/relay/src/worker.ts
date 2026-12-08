@@ -503,6 +503,9 @@ export const layer = Api.make(
                   logs: { url: yield* mobileLogsUrl, dataset: yield* mobileLogsDataset },
                   metrics: { url: yield* mobileMetricsUrl, dataset: yield* mobileMetricsDataset },
                 },
+                ...(observability.sharedDatasetStage === undefined
+                  ? {}
+                  : { deploymentEnvironment: observability.sharedDatasetStage }),
               });
             }),
           ),
@@ -547,7 +550,10 @@ export const layer = Api.make(
       (stream) =>
         Effect.flatMap(ApnsDeliveries.ApnsDeliveries, (deliveries) =>
           deliveries.processBatch(stream),
-        ).pipe(Effect.provide(layerRuntime)),
+        ).pipe(
+          Observability.withDeploymentEnvironmentSpanAttribute(observability.sharedDatasetStage),
+          Effect.provide(layerRuntime),
+        ),
     );
 
     yield* Cloudflare.Queues.consumeQueueMessages<unknown>(
@@ -563,6 +569,7 @@ export const layer = Api.make(
         stream.pipe(
           Stream.withSpan("relay.fcm_delivery_queue.process_batch"),
           Stream.runForEach(FcmDeliveryQueueConsumer.processMessage),
+          Observability.withDeploymentEnvironmentSpanAttribute(observability.sharedDatasetStage),
           Effect.provide(layerRuntime),
         ),
     );
@@ -634,6 +641,7 @@ export const layer = Api.make(
       ).pipe(
         Effect.withSpan("relay.cron.prune_expired_state"),
         Observability.withSchemaErrorSpanAttributes,
+        Observability.withDeploymentEnvironmentSpanAttribute(observability.sharedDatasetStage),
         Effect.provide(layerRuntime),
       ),
     );
@@ -656,6 +664,7 @@ export const layer = Api.make(
       Effect.map((httpEffect) =>
         traceRelayHttpRequestWith(httpEffect, Layer.empty).pipe(
           Observability.withSchemaErrorSpanAttributes,
+          Observability.withDeploymentEnvironmentSpanAttribute(observability.sharedDatasetStage),
         ),
       ),
     );

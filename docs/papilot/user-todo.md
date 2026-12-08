@@ -69,15 +69,15 @@ Tasks only the maintainer can do. Agents append to this list; the integrator kee
       branch and migrated (19 Drizzle migrations / 13 tables); all 12 non-Axiom `staging` resources
       (runtime role `p2eq7z23l2yl`, Hyperdrive `fa4a2a00eea04f91aabcd6a4a975a472`, R2 bucket, 4
       queues, 2 scoped API tokens) created with 0 extra PlanetScale clusters/branches.
-- [ ] **Decision / blocker — `staging` Axiom dataset cap (`maxDatasets: 3` on free `personal` tier):**
-      `alchemy deploy --stage staging` hit `BadRequest: dataset license limit exceeded` when creating
-      the 3 staging Axiom datasets because `prod` already uses all 3 datasets allowed on org
-      `papilot-zskz`. Choose one path before finishing `staging`: 1. **Share `prod` datasets ($0/mo, minimal env seam):** add an env-gated seam in
-      `infra/relay/src/observability.ts` (e.g. `RELAY_AXIOM_SHARE_PROD_DATASETS=true`, default
-      `false`) so non-prod stages reference `prod`'s 3 datasets via `Axiom.Dataset.ref(..., { stage: "prod" })`
-      while keeping staging's own scoped ingest tokens and view. 2. **Second free Axiom org ($0/mo, zero code changes):** create a separate free Axiom org for
-      staging and point `relay-staging`'s `PAPILOT_RELAY_AXIOM_ORG_ID` / `PAPILOT_RELAY_AXIOM_TOKEN`
-      at it. 3. **Upgrade Axiom org `papilot-zskz`** to a paid tier (raises dataset limit past 3).
+- [x] **`staging` relay deployed & verified (`https://relay-staging.papilot.ai`)** (done
+      2026-12-08): added env-gated `RELAY_AXIOM_SHARE_PROD_DATASETS=true` seam on `relay-staging` so
+      staging reuses `prod`'s 3 Axiom datasets (staying on Axiom's $0/mo free `personal` tier) with
+      per-stage scoped ingest tokens, `deployment.environment=staging` span/mobile-OTLP tagging, and
+      stage-filtered views/queries. Deployed Worker `t3coderelay-api-staging-wsj4mhk3774mnmpb` with
+      Hyperdrive `fa4a2a00eea04f91aabcd6a4a975a472` (`relay_staging` on the same `main` branch, 0
+      extra PlanetScale clusters/branches); verified `GET /health` (`200`), authenticated
+      `GET /v1/environments` with a disposable Clerk `papilot-relay` JWT (`200`), unsigned
+      `POST /v1/webhooks/clerk` (`401`), and live `staging` vs `prod` span separation in Axiom.
 - [ ] APNs key from the Apple Developer account for `ai.papilot.app`, and a Firebase project with an
       FCM service account for Android (currently `APNS_ENABLED=false`, no FCM).
 
