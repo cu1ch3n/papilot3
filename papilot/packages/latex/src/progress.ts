@@ -15,11 +15,16 @@ const PAGE = /\[-?\d+(?:\.-?\d+)*(?=[\]\s{<(])/g;
 export const MAX_PROGRESS_LINE_CHARS = 16 * 1024;
 const PARTIAL_TOKEN_TAIL_CHARS = 64;
 
+export interface ProgressFeed {
+  (chunk: Buffer): void;
+  readonly bufferedLength: () => number;
+}
+
 export function progressReader(
   report: (progress: RawBuildProgress) => void,
   total: number | null,
   maxLineChars: number = MAX_PROGRESS_LINE_CHARS,
-): (chunk: Buffer) => void {
+): ProgressFeed {
   const limit = Math.max(PARTIAL_TOKEN_TAIL_CHARS, maxLineChars);
   const state: RawBuildProgress = { step: "tex", pass: 0, pages: 0, total };
   let line = "";
@@ -49,7 +54,7 @@ export function progressReader(
     lineTruncated = true;
   };
   report({ ...state });
-  return (chunk: Buffer) => {
+  const feed = (chunk: Buffer) => {
     const before = JSON.stringify(state);
     const text = chunk.toString("latin1");
     let cursor = 0;
@@ -98,6 +103,9 @@ export function progressReader(
     }
     if (JSON.stringify(state) !== before) report({ ...state });
   };
+  return Object.assign(feed, {
+    bufferedLength: () => line.length,
+  });
 }
 
 export function writtenPages(logPath: string): number | null {

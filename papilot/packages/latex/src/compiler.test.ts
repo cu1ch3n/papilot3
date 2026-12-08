@@ -9,6 +9,7 @@ import {
   affectedTargets,
   auxiliaryDiagnostics,
   buildDate,
+  collectBuildDependencies,
   compileLatex,
   compilerDiagnostics,
   createBoundedTailBuffer,
@@ -136,13 +137,52 @@ describe("@papilot/latex compiler", () => {
       ["tex", 2, 2, null],
     ]);
 
-    // Item G: Unterminated lines in progressReader are capped while still recognizing split page tokens.
+    // Item G: Unterminated lines in progressReader stay bounded in memory while still recognizing split page tokens.
     const hugeUpdates: RawBuildProgress[] = [];
     const boundedFeed = progressReader((progress) => hugeUpdates.push(progress), null, 256);
     boundedFeed(Buffer.from("Run number 1 of rule 'pdflatex'\n"));
     boundedFeed(Buffer.from("x".repeat(100_000) + "[1]" + "y".repeat(100_000) + "["));
+    expect(boundedFeed.bufferedLength()).toBeLessThanOrEqual(256);
     boundedFeed(Buffer.from("2]" + "z".repeat(100_000)));
+    expect(boundedFeed.bufferedLength()).toBeLessThanOrEqual(256);
     expect(hugeUpdates.at(-1)?.pages).toBe(2);
+    boundedFeed(Buffer.from("\nOutput written on main.pdf (5 pages, 1024 bytes).\n"));
+    expect(boundedFeed.bufferedLength()).toBe(0);
+    expect(hugeUpdates.at(-1)?.total).toBe(5);
+  });
+
+  it("retains workspace recorder dependencies that were deleted before TeX exited while excluding outDir and external files", () => {
+    const temp = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-fls-deleted-"));
+    const workspace = NodePath.join(temp, "workspace");
+    const outDir = NodePath.join(temp, "out");
+    const outside = NodePath.join(temp, "outside");
+    NodeFS.mkdirSync(workspace, { recursive: true });
+    NodeFS.mkdirSync(outDir, { recursive: true });
+    NodeFS.mkdirSync(outside, { recursive: true });
+    try {
+      NodeFS.writeFileSync(NodePath.join(workspace, "main.tex"), "\\documentclass{article}\n");
+      const flsPath = NodePath.join(outDir, "main.fls");
+      NodeFS.writeFileSync(
+        flsPath,
+        [
+          `PWD ${workspace}`,
+          "INPUT ./main.tex",
+          "INPUT ./figures/deleted-plot.png",
+          `INPUT ${NodePath.join(outDir, "deleted.aux")}`,
+          `INPUT ${NodePath.join(outside, "deleted-external.png")}`,
+        ].join("\n") + "\n",
+      );
+      const deps = collectBuildDependencies({
+        flsPath,
+        fdbPath: NodePath.join(outDir, "main.fdb_latexmk"),
+        cwd: workspace,
+        workspaceRoot: workspace,
+        outDir,
+      });
+      expect(deps).toEqual(["figures/deleted-plot.png", "main.tex"]);
+    } finally {
+      NodeFS.rmSync(temp, { recursive: true, force: true });
+    }
   });
 
   it("refuses absolute or symlink-escaping latexmkrc and non-.tex root files, and blocks symlink escapes in relativeInside", () => {

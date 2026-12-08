@@ -286,25 +286,38 @@ function computeCompilerConfigHash(
     .slice(0, 24);
 }
 
+interface DependencyManifestBuild {
+  readonly manifest: DependencyDigest[];
+  readonly missingOrUnreadable: string[];
+}
+
 function buildDependencyManifest(
   workspaceRoot: string,
   files: ReadonlyArray<string>,
-): DependencyDigest[] {
+): DependencyManifestBuild {
   const unique = [...new Set(files)].sort();
   const manifest: DependencyDigest[] = [];
+  const missingOrUnreadable: string[] = [];
   for (const relative of unique) {
     const resolved = resolveCanonicalFileInside(workspaceRoot, relative);
-    if (!resolved) continue;
+    if (!resolved) {
+      missingOrUnreadable.push(relative);
+      continue;
+    }
     const sha256 = hashFileSha256(resolved.realPath);
-    if (sha256 === null) continue;
+    if (sha256 === null) {
+      missingOrUnreadable.push(resolved.relative);
+      continue;
+    }
     manifest.push({ path: resolved.relative, sha256 });
   }
-  return manifest;
+  return { manifest, missingOrUnreadable };
 }
 
 function isFileModifiedAfter(filePath: string, wallMs: number): boolean {
   try {
-    return NodeFS.statSync(filePath).mtimeMs > wallMs;
+    // Truncate sub-millisecond filesystem mtime precision to match integer Date/Clock ms.
+    return Math.floor(NodeFS.statSync(filePath).mtimeMs) > wallMs;
   } catch {
     return true;
   }
@@ -751,88 +764,96 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
     input: PaperProjectConfigureInput,
   ) {
     const project = yield* requireProject(input.projectId);
-    const existingRow = yield* getPaperRow(input.projectId);
-    const existing = existingRow ? rowToPaper(existingRow) : null;
     const inspected = yield* Effect.sync(() => inspectPaper(project.workspaceRoot));
-
-    const mainCandidate = input.main ?? existing?.main ?? inspected.main;
-    if (!mainCandidate) {
-      return yield* new PapilotRpcError({
-        code: "invalid_input",
-        message: "No LaTeX root document was specified or detected in this project.",
-      });
-    }
-    if (!/\.tex$/i.test(mainCandidate)) {
-      return yield* new PapilotRpcError({
-        code: "invalid_input",
-        message: `Root document '${mainCandidate}' must be a regular .tex file.`,
-      });
-    }
-    const resolved = resolveCanonicalFileInside(project.workspaceRoot, mainCandidate);
-    if (!resolved) {
-      return yield* new PapilotRpcError({
-        code: "invalid_input",
-        message: `Root document '${mainCandidate}' is missing, not a regular file, or escapes the workspace.`,
-      });
-    }
-
     const defaultCompiler = yield* settings.getCompiler();
-    const docDir = NodePath.posix.dirname(resolved.relative);
-    const derivedSourceDir = docDir === "." ? "" : docDir;
-    const detectedEngine = yield* Effect.sync(() =>
-      detectEngine(project.workspaceRoot, resolved.relative),
-    );
-    const detectedRc = yield* Effect.sync(() =>
-      findLatexmkrc(project.workspaceRoot, derivedSourceDir),
-    );
 
-    let validatedLatexmkrc: string | null;
-    let latexmkrcDisabled: boolean;
-    if (input.latexmkrc === null) {
-      validatedLatexmkrc = null;
-      latexmkrcDisabled = true;
-    } else if (input.latexmkrc !== undefined) {
-      const resolvedRc = resolveCanonicalFileInside(project.workspaceRoot, input.latexmkrc);
-      if (!resolvedRc) {
-        return yield* new PapilotRpcError({
-          code: "invalid_input",
-          message: `Invalid latexmkrc path '${input.latexmkrc}': must be a regular file inside the project workspace.`,
-        });
-      }
-      validatedLatexmkrc = resolvedRc.relative;
-      latexmkrcDisabled = false;
-    } else if (existingRow?.latexmkrc_disabled) {
-      // Preserve explicit user disablement across unrelated settings updates or document switches.
-      validatedLatexmkrc = null;
-      latexmkrcDisabled = true;
-    } else {
-      const candidateRc =
-        existing && !input.main ? existing.latexmkrc : (existing?.latexmkrc ?? detectedRc);
-      validatedLatexmkrc = candidateRc
-        ? (resolveCanonicalFileInside(project.workspaceRoot, candidateRc)?.relative ?? null)
-        : null;
-      latexmkrcDisabled = false;
-    }
+    const paper = yield* sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const existingRow = yield* getPaperRow(input.projectId);
+          const existing = existingRow ? rowToPaper(existingRow) : null;
 
-    const now = yield* Clock.currentTimeMillis;
+          const mainCandidate = input.main ?? existing?.main ?? inspected.main;
+          if (!mainCandidate) {
+            return yield* new PapilotRpcError({
+              code: "invalid_input",
+              message: "No LaTeX root document was specified or detected in this project.",
+            });
+          }
+          if (!/\.tex$/i.test(mainCandidate)) {
+            return yield* new PapilotRpcError({
+              code: "invalid_input",
+              message: `Root document '${mainCandidate}' must be a regular .tex file.`,
+            });
+          }
+          const resolved = resolveCanonicalFileInside(project.workspaceRoot, mainCandidate);
+          if (!resolved) {
+            return yield* new PapilotRpcError({
+              code: "invalid_input",
+              message: `Root document '${mainCandidate}' is missing, not a regular file, or escapes the workspace.`,
+            });
+          }
 
-    const paper = yield* upsertPaper(
-      {
-        projectId: input.projectId,
-        main: resolved.relative,
-        engine:
-          input.engine ?? (input.main ? detectedEngine : (existing?.engine ?? detectedEngine)),
-        compiler: input.compiler ?? existing?.compiler ?? defaultCompiler,
-        sourceDir:
-          input.sourceDir ??
-          (input.main ? derivedSourceDir : (existing?.sourceDir ?? derivedSourceDir)),
-        haltOnError: input.haltOnError ?? existing?.haltOnError ?? false,
-        latexmkrc: validatedLatexmkrc,
-        createdAt: existing?.createdAt ?? now,
-        updatedAt: now,
-      },
-      latexmkrcDisabled,
-    );
+          const docDir = NodePath.posix.dirname(resolved.relative);
+          const derivedSourceDir = docDir === "." ? "" : docDir;
+          const detectedEngine = yield* Effect.sync(() =>
+            detectEngine(project.workspaceRoot, resolved.relative),
+          );
+          const detectedRc = yield* Effect.sync(() =>
+            findLatexmkrc(project.workspaceRoot, derivedSourceDir),
+          );
+
+          let validatedLatexmkrc: string | null;
+          let latexmkrcDisabled: boolean;
+          if (input.latexmkrc === null) {
+            validatedLatexmkrc = null;
+            latexmkrcDisabled = true;
+          } else if (input.latexmkrc !== undefined) {
+            const resolvedRc = resolveCanonicalFileInside(project.workspaceRoot, input.latexmkrc);
+            if (!resolvedRc) {
+              return yield* new PapilotRpcError({
+                code: "invalid_input",
+                message: `Invalid latexmkrc path '${input.latexmkrc}': must be a regular file inside the project workspace.`,
+              });
+            }
+            validatedLatexmkrc = resolvedRc.relative;
+            latexmkrcDisabled = false;
+          } else if (existingRow?.latexmkrc_disabled) {
+            // Preserve explicit user disablement across unrelated settings updates or document switches.
+            validatedLatexmkrc = null;
+            latexmkrcDisabled = true;
+          } else {
+            const candidateRc =
+              existing && !input.main ? existing.latexmkrc : (existing?.latexmkrc ?? detectedRc);
+            validatedLatexmkrc = candidateRc
+              ? (resolveCanonicalFileInside(project.workspaceRoot, candidateRc)?.relative ?? null)
+              : null;
+            latexmkrcDisabled = false;
+          }
+
+          const now = yield* Clock.currentTimeMillis;
+
+          return yield* upsertPaper(
+            {
+              projectId: input.projectId,
+              main: resolved.relative,
+              engine:
+                input.engine ??
+                (input.main ? detectedEngine : (existing?.engine ?? detectedEngine)),
+              compiler: input.compiler ?? existing?.compiler ?? defaultCompiler,
+              sourceDir:
+                input.sourceDir ??
+                (input.main ? derivedSourceDir : (existing?.sourceDir ?? derivedSourceDir)),
+              haltOnError: input.haltOnError ?? existing?.haltOnError ?? false,
+              latexmkrc: validatedLatexmkrc,
+              createdAt: existing?.createdAt ?? now,
+              updatedAt: now,
+            },
+            latexmkrcDisabled,
+          );
+        }),
+      )
+      .pipe(Effect.mapError(mapSqlError("configure paper project")));
 
     yield* events.publish(input.projectId, { type: "paper_updated", paper });
     return paper;
@@ -867,23 +888,13 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
       return rows[0];
     }
     const paper = yield* getPaper(projectId);
-    if (paper) {
-      const rows = yield* sql<ManuscriptBuildRow>`
-          SELECT project_id, document, build_key, status, tree_hash, config_hash, deps_json,
-                 pdf_path, synctex_path, log_path, pages_json, problems_json, error, failure_id, built_at, updated_at
-          FROM manuscript_builds
-          WHERE project_id = ${projectId} AND document = ${paper.main}
-        `.pipe(Effect.mapError(mapSqlError("load manuscript build")));
-      if (rows[0]) return rows[0];
-    }
+    if (!paper) return undefined;
     const rows = yield* sql<ManuscriptBuildRow>`
         SELECT project_id, document, build_key, status, tree_hash, config_hash, deps_json,
                pdf_path, synctex_path, log_path, pages_json, problems_json, error, failure_id, built_at, updated_at
         FROM manuscript_builds
-        WHERE project_id = ${projectId}
-        ORDER BY updated_at DESC
-        LIMIT 1
-      `.pipe(Effect.mapError(mapSqlError("load latest manuscript build")));
+        WHERE project_id = ${projectId} AND document = ${paper.main}
+      `.pipe(Effect.mapError(mapSqlError("load manuscript build")));
     return rows[0];
   });
 
@@ -1209,15 +1220,21 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
     );
 
   const publishTerminalIfBuilding = Effect.fn("ManuscriptService.publishTerminalIfBuilding")(
-    function* (projectId: ProjectId, document: string) {
+    function* (projectId: ProjectId, fallbackDocument?: string) {
       if (!publishedBuilding.has(projectId)) return;
       publishedBuilding.delete(projectId);
-      const latestRow = yield* readBuildRow(projectId, document).pipe(
-        Effect.orElseSucceed(() => undefined),
-      );
+      const latestRow = yield* readBuildRow(projectId).pipe(Effect.orElseSucceed(() => undefined));
+      // If a newer compile started while reading SQLite, let that compile own the terminal event.
+      if (publishedBuilding.has(projectId) || (pendingCompiles.get(projectId)?.size ?? 0) > 0) {
+        return;
+      }
       const terminalBuild: ManuscriptBuild = latestRow
         ? rowToManuscriptBuild(latestRow)
-        : { status: "idle", current: false, document };
+        : {
+            status: "idle",
+            current: false,
+            ...(fallbackDocument ? { document: fallbackDocument } : {}),
+          };
       yield* events
         .publish(projectId, {
           type: "build_updated",
@@ -1278,9 +1295,6 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
         Effect.scoped(
           Effect.gen(function* () {
             if (isSupersededOrCancelled()) {
-              if (latestCompileSeq.get(input.projectId) === mySeq) {
-                yield* publishTerminalIfBuilding(input.projectId, paper.main);
-              }
               return yield* new PapilotRpcError({
                 code: "conflict",
                 message: "Compilation was superseded or cancelled.",
@@ -1290,9 +1304,6 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
             // Re-validate root document & latexmkrc canonically right before running the compiler.
             const validatedMain = resolveCanonicalFileInside(project.workspaceRoot, paper.main);
             if (!validatedMain || !/\.tex$/i.test(validatedMain.relative)) {
-              if (latestCompileSeq.get(input.projectId) === mySeq) {
-                yield* publishTerminalIfBuilding(input.projectId, paper.main);
-              }
               return yield* new PapilotRpcError({
                 code: "invalid_input",
                 message: `Root document '${paper.main}' is missing, not a regular .tex file, or outside the workspace.`,
@@ -1303,9 +1314,6 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
             if (paper.latexmkrc) {
               const resolvedRc = resolveCanonicalFileInside(project.workspaceRoot, paper.latexmkrc);
               if (!resolvedRc) {
-                if (latestCompileSeq.get(input.projectId) === mySeq) {
-                  yield* publishTerminalIfBuilding(input.projectId, paper.main);
-                }
                 return yield* new PapilotRpcError({
                   code: "invalid_input",
                   message: `Configured latexmkrc '${paper.latexmkrc}' is missing or resolves outside the project workspace.`,
@@ -1354,9 +1362,6 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
             }
 
             if (isSupersededOrCancelled()) {
-              if (latestCompileSeq.get(input.projectId) === mySeq) {
-                yield* publishTerminalIfBuilding(input.projectId, paper.main);
-              }
               return yield* new PapilotRpcError({
                 code: "conflict",
                 message: "Compilation was superseded or cancelled.",
@@ -1367,15 +1372,15 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
             const priorDepPaths = parseJsonArray<DependencyDigest>(
               existingRow?.deps_json ?? null,
             ).map((entry) => entry.path);
-            const preBuildManifest = buildDependencyManifest(project.workspaceRoot, [
+            const preBuild = buildDependencyManifest(project.workspaceRoot, [
               ...baseInputFiles,
               ...priorDepPaths,
             ]);
             const preBuildHashes = new Map(
-              preBuildManifest.map((entry) => [entry.path, entry.sha256] as const),
+              preBuild.manifest.map((entry) => [entry.path, entry.sha256] as const),
             );
             const buildStartWallMs = clock.currentTimeMillisUnsafe();
-            const initialTreeHash = hashDependencyManifest(preBuildManifest);
+            const initialTreeHash = hashDependencyManifest(preBuild.manifest);
             const buildKey = computeFreshBuildKey(paper, configHash, initialTreeHash);
 
             const startedAt = yield* Clock.currentTimeMillis;
@@ -1490,11 +1495,6 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
                     // Clean up partial artifacts from cancelled/interrupted builds as well.
                     yield* removeDirectoryWithRetry(outDir).pipe(Effect.ignore);
                     yield* pruneSupersededBuildDirs(input.projectId).pipe(Effect.ignore);
-
-                    // Publish a terminal build_updated state if cancelled/interrupted with no replacement queued.
-                    if (latestCompileSeq.get(input.projectId) === mySeq) {
-                      yield* publishTerminalIfBuilding(input.projectId, paper.main);
-                    }
                   }
                 }),
             );
@@ -1624,18 +1624,21 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
                   );
 
             const sortedProblems = sortProblems(locatedProblems);
-            const postBuildManifest = buildDependencyManifest(project.workspaceRoot, [
+            const postBuild = buildDependencyManifest(project.workspaceRoot, [
               ...baseInputFiles,
               ...compiled.dependencies,
             ]);
+            const postBuildManifest = postBuild.manifest;
 
-            // Detect edits or deletions that happened while TeX was running so a stale PDF is never marked current or cached.
-            let modifiedDuringBuild = false;
-            const postBuildPaths = new Set(postBuildManifest.map((entry) => entry.path));
-            for (const baseFile of baseInputFiles) {
-              if (preBuildHashes.has(baseFile) && !postBuildPaths.has(baseFile)) {
-                modifiedDuringBuild = true;
-                break;
+            // Detect edits, deletions, or unreadable recorded dependencies while TeX ran so a stale PDF is never marked current or cached.
+            let modifiedDuringBuild = postBuild.missingOrUnreadable.length > 0;
+            if (!modifiedDuringBuild) {
+              const postBuildPaths = new Set(postBuildManifest.map((entry) => entry.path));
+              for (const baseFile of baseInputFiles) {
+                if (preBuildHashes.has(baseFile) && !postBuildPaths.has(baseFile)) {
+                  modifiedDuringBuild = true;
+                  break;
+                }
               }
             }
             if (!modifiedDuringBuild) {
@@ -1705,8 +1708,8 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
             if (set && set.size === 0) {
               pendingCompiles.delete(input.projectId);
             }
+            // Whichever compile fiber finishes last owns publishing the terminal state if still building.
             if (
-              latestCompileSeq.get(input.projectId) === mySeq &&
               (pendingCompiles.get(input.projectId)?.size ?? 0) === 0 &&
               publishedBuilding.has(input.projectId)
             ) {

@@ -5,6 +5,7 @@ import { describe, expect, it } from "@effect/vitest";
 import {
   AnchorCaptureInput,
   AnchorResolveRequest,
+  Annotation,
   AnnotationCreateInput,
   MAX_SYNCTEX_LINE,
   MAX_SYNCTEX_PAGE,
@@ -115,67 +116,109 @@ describe("PapilotRpcGroup & ServerExtension registration", () => {
           ),
         ).toBe(true);
 
-        // Item D: Anchor capture, anchor spans, near page, and annotation creation enforce bounded integer schemas.
+        // Item D: Anchor capture, anchor spans, near page, and annotations accept valid base fixtures
+        // and reject ONLY when a numeric line/page field is out of bounds.
         const decodeCapture = Schema.decodeUnknownEffect(AnchorCaptureInput);
+        const validCapture = {
+          projectId: project.projectId,
+          page: 0,
+          rect: [0.1, 0.1, 0.2, 0.2] as const,
+          quote: "pelicans",
+        };
+        expect(Result.isSuccess(yield* decodeCapture(validCapture).pipe(Effect.result))).toBe(true);
+        expect(
+          Result.isFailure(yield* decodeCapture({ ...validCapture, page: -1 }).pipe(Effect.result)),
+        ).toBe(true);
         expect(
           Result.isFailure(
-            yield* decodeCapture({
-              projectId: project.projectId,
-              page: -1,
-              rect: [0.1, 0.1, 0.2, 0.2],
-            }).pipe(Effect.result),
+            yield* decodeCapture({ ...validCapture, page: 1.5 }).pipe(Effect.result),
           ),
         ).toBe(true);
         expect(
           Result.isFailure(
-            yield* decodeCapture({
-              projectId: project.projectId,
-              page: MAX_SYNCTEX_PAGE + 1,
-              rect: [0.1, 0.1, 0.2, 0.2],
-            }).pipe(Effect.result),
+            yield* decodeCapture({ ...validCapture, page: MAX_SYNCTEX_PAGE + 1 }).pipe(
+              Effect.result,
+            ),
           ),
         ).toBe(true);
 
         const decodeResolveReq = Schema.decodeUnknownEffect(AnchorResolveRequest);
+        const validResolveReq = {
+          id: "a1",
+          near: 0,
+          source: { file: "main.tex", revision: "r", lines: [1, 2] as const, quote: "pelicans" },
+        };
+        expect(Result.isSuccess(yield* decodeResolveReq(validResolveReq).pipe(Effect.result))).toBe(
+          true,
+        );
         expect(
           Result.isFailure(
-            yield* decodeResolveReq({
-              id: "a1",
-              near: -1,
-              source: { file: "main.tex", revision: "r", lines: [1, 2] },
-            }).pipe(Effect.result),
+            yield* decodeResolveReq({ ...validResolveReq, near: -1 }).pipe(Effect.result),
           ),
         ).toBe(true);
         expect(
           Result.isFailure(
             yield* decodeResolveReq({
-              id: "a1",
-              near: 0,
-              source: { file: "main.tex", revision: "r", lines: [1, MAX_SYNCTEX_LINE + 1] },
+              ...validResolveReq,
+              source: { ...validResolveReq.source, lines: [1, MAX_SYNCTEX_LINE + 1] },
             }).pipe(Effect.result),
           ),
         ).toBe(true);
 
         const decodeAnnCreate = Schema.decodeUnknownEffect(AnnotationCreateInput);
+        const validAnnCreate = {
+          projectId: project.projectId,
+          key: "k1",
+          kind: "text" as const,
+          page: 0,
+          rect: [0.1, 0.1, 0.2, 0.2] as const,
+          comment: "valid comment",
+          quote: "pelicans",
+          source: { file: "main.tex", lines: [1, 2] as const },
+        };
+        expect(Result.isSuccess(yield* decodeAnnCreate(validAnnCreate).pipe(Effect.result))).toBe(
+          true,
+        );
         expect(
           Result.isFailure(
-            yield* decodeAnnCreate({
-              projectId: project.projectId,
-              key: "k1",
-              page: MAX_SYNCTEX_PAGE + 1,
-              rect: [0.1, 0.1, 0.2, 0.2],
-              comment: "bad page",
-            }).pipe(Effect.result),
+            yield* decodeAnnCreate({ ...validAnnCreate, page: MAX_SYNCTEX_PAGE + 1 }).pipe(
+              Effect.result,
+            ),
           ),
         ).toBe(true);
         expect(
           Result.isFailure(
             yield* decodeAnnCreate({
-              projectId: project.projectId,
-              key: "k1",
-              page: 0,
-              rect: [0.1, 0.1, 0.2, 0.2],
-              comment: "bad lines",
+              ...validAnnCreate,
+              source: { file: "main.tex", lines: [0, 2] },
+            }).pipe(Effect.result),
+          ),
+        ).toBe(true);
+
+        const decodeAnn = Schema.decodeUnknownEffect(Annotation);
+        const validAnn = {
+          id: "ann-1",
+          projectId: project.projectId,
+          key: "k1",
+          kind: "text" as const,
+          page: 0,
+          rect: [0.1, 0.1, 0.2, 0.2] as const,
+          comment: "valid comment",
+          quote: "pelicans",
+          source: { file: "main.tex", lines: [1, 2] as const },
+          createdAt: 1,
+          updatedAt: 1,
+        };
+        expect(Result.isSuccess(yield* decodeAnn(validAnn).pipe(Effect.result))).toBe(true);
+        expect(
+          Result.isFailure(
+            yield* decodeAnn({ ...validAnn, page: MAX_SYNCTEX_PAGE + 1 }).pipe(Effect.result),
+          ),
+        ).toBe(true);
+        expect(
+          Result.isFailure(
+            yield* decodeAnn({
+              ...validAnn,
               source: { file: "main.tex", lines: [0, 2] },
             }).pipe(Effect.result),
           ),

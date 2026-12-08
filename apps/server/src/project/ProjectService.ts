@@ -913,7 +913,16 @@ export const make = Effect.gen(function* () {
         yield* clearProjectSettingsOverrides(projectId);
       }
       if (Option.isSome(projectLifecycleHooks)) {
-        yield* projectLifecycleHooks.value.notifyProjectDeleted(projectId);
+        yield* projectLifecycleHooks.value.notifyProjectDeleted(projectId).pipe(
+          Effect.mapError(
+            (cause) =>
+              new ProjectOperationError({
+                operation: "dispatch-project-command",
+                projectId,
+                cause,
+              }),
+          ),
+        );
       }
       yield* projectEnrichment.invalidate([existing.value.workspaceRoot]);
       return yield* readCommitted(projectId);

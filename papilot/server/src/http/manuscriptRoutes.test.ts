@@ -47,6 +47,14 @@ describe("manuscriptRoutes authenticated PDF & SyncTeX serving", () => {
       const seedBuild = Effect.gen(function* () {
         const sql = yield* PapilotSqlite;
         yield* sql`
+          INSERT INTO paper_projects (
+            project_id, main, engine, compiler, source_dir, halt_on_error, latexmkrc, created_at, updated_at
+          )
+          VALUES (
+            'proj-http', 'main.tex', 'pdflatex', 'latexmk', '', 0, NULL, 1000, 1000
+          )
+        `;
+        yield* sql`
           INSERT INTO manuscript_builds (
             project_id, document, build_key, status, pdf_path, synctex_path, pages_json, problems_json, built_at, updated_at
           )
@@ -132,6 +140,14 @@ describe("manuscriptRoutes authenticated PDF & SyncTeX serving", () => {
         // Unknown build -> 404
         const missing = yield* invoke("/api/papilot/projects/proj-http/builds/unknown/pdf");
         expect(missing.status).toBe(404);
+
+        // Switching active document to an unbuilt file makes `latest` return 404 (never serves previous doc).
+        const sql = yield* PapilotSqlite;
+        yield* sql`UPDATE paper_projects SET main = 'unbuilt.tex' WHERE project_id = 'proj-http'`;
+        const unbuiltLatest = yield* invoke("/api/papilot/projects/proj-http/builds/latest/pdf");
+        expect(unbuiltLatest.status).toBe(404);
+        const explicitOld = yield* invoke("/api/papilot/projects/proj-http/builds/build123/pdf");
+        expect(explicitOld.status).toBe(200);
 
         // Deleted project -> 404 even while build row/file remain on disk.
         workspace.projects.delete(project.projectId);

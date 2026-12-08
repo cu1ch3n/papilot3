@@ -1,13 +1,22 @@
 import type { AuthEnvironmentScope, ProjectId } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import type * as Option from "effect/Option";
+import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import type { HttpServerRequest, HttpServerResponse } from "effect/http";
 import type * as RpcGroup from "effect/rpc/RpcGroup";
+
+export class ServerExtensionHostError extends Schema.TaggedError<ServerExtensionHostError>()(
+  "ServerExtensionHostError",
+  {
+    message: Schema.String,
+    cause: Schema.optional(Schema.Defect()),
+  },
+) {}
 
 export interface ServerExtensionProject {
   readonly projectId: ProjectId;
@@ -17,7 +26,9 @@ export interface ServerExtensionProject {
 
 export interface ProjectLifecycleListener {
   readonly onProjectCreated?: (project: ServerExtensionProject) => Effect.Effect<void>;
-  readonly onProjectDeleted?: (projectId: ProjectId) => Effect.Effect<void>;
+  readonly onProjectDeleted?: (
+    projectId: ProjectId,
+  ) => Effect.Effect<void, ServerExtensionHostError>;
 }
 
 export class ProjectLifecycleHooks extends Context.Service<
@@ -27,7 +38,9 @@ export class ProjectLifecycleHooks extends Context.Service<
       listener: ProjectLifecycleListener,
     ) => Effect.Effect<void, never, Scope.Scope>;
     readonly notifyProjectCreated: (project: ServerExtensionProject) => Effect.Effect<void>;
-    readonly notifyProjectDeleted: (projectId: ProjectId) => Effect.Effect<void>;
+    readonly notifyProjectDeleted: (
+      projectId: ProjectId,
+    ) => Effect.Effect<void, ServerExtensionHostError>;
   }
 >()("@t3tools/shared/serverExtensions/ProjectLifecycleHooks") {}
 
@@ -68,21 +81,36 @@ const makeProjectLifecycleHooks = Effect.gen(function* () {
     projectId: ProjectId,
   ) {
     const current = yield* Ref.get(listeners);
-    yield* Effect.forEach(
-      current,
-      (listener) =>
-        listener.onProjectDeleted === undefined
-          ? Effect.void
-          : listener.onProjectDeleted(projectId).pipe(
-              Effect.catchCause((cause) =>
-                Effect.logWarning("Server extension onProjectDeleted hook failed", {
-                  projectId,
-                  cause,
-                }),
+    let firstFailure: ServerExtensionHostError | null = null;
+    for (const listener of current) {
+      if (listener.onProjectDeleted === undefined) continue;
+      const failure = yield* listener.onProjectDeleted(projectId).pipe(
+        Effect.as<ServerExtensionHostError | null>(null),
+        Effect.catchCause((cause) =>
+          Effect.logWarning("Server extension onProjectDeleted hook failed", {
+            projectId,
+            cause,
+          }).pipe(
+            Effect.as(
+              Option.getOrElse(
+                Cause.findErrorOption(cause),
+                () =>
+                  new ServerExtensionHostError({
+                    message: `Server extension onProjectDeleted hook failed for project '${projectId}'.`,
+                    cause: Cause.squash(cause),
+                  }),
               ),
             ),
-      { discard: true },
-    );
+          ),
+        ),
+      );
+      if (failure !== null && firstFailure === null) {
+        firstFailure = failure;
+      }
+    }
+    if (firstFailure !== null) {
+      return yield* firstFailure;
+    }
   });
 
   return ProjectLifecycleHooks.of({
@@ -101,14 +129,6 @@ export interface AuthenticatedHttpPrincipal {
   readonly sessionId: string;
   readonly scopes: ReadonlyArray<AuthEnvironmentScope>;
 }
-
-export class ServerExtensionHostError extends Schema.TaggedError<ServerExtensionHostError>()(
-  "ServerExtensionHostError",
-  {
-    message: Schema.String,
-    cause: Schema.optional(Schema.Defect()),
-  },
-) {}
 
 export class ServerExtensionHost extends Context.Service<
   ServerExtensionHost,

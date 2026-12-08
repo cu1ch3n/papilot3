@@ -3,15 +3,26 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import type { ProjectId } from "@t3tools/contracts";
 import * as ServerExtensions from "@t3tools/shared/serverExtensions";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import * as Result from "effect/Result";
 
+import * as PapilotSqliteModule from "../persistence/PapilotSqlite.ts";
 import { PapilotSqlite } from "../persistence/PapilotSqlite.ts";
-import { createTestWorkspace, makePapilotTestLayer, writeDisposablePaper } from "../testHelpers.ts";
-import { ManuscriptService } from "./ManuscriptService.ts";
+import {
+  createTestWorkspace,
+  makePapilotTestLayer,
+  makeTestHostLayer,
+  writeDisposablePaper,
+} from "../testHelpers.ts";
+import { layer as annotationServiceLayer } from "./AnnotationService.ts";
+import { layer as manuscriptEventsLayer } from "./ManuscriptEvents.ts";
+import { ManuscriptService, layer as manuscriptServiceLayer } from "./ManuscriptService.ts";
+import { layer as papilotSettingsLayer } from "./PapilotSettingsService.ts";
 
 describe("ManuscriptService documents & project lifecycle hook", () => {
   it.effect(
@@ -242,6 +253,61 @@ describe("ManuscriptService documents & project lifecycle hook", () => {
         ),
         Effect.ensuring(Effect.sync(() => workspace.cleanup())),
       );
+    },
+  );
+
+  it.live(
+    "serializes concurrent configurePaper edits (disabling latexmkrc + toggling haltOnError) on file-backed SQLite without losing updates",
+    () => {
+      const workspace = createTestWorkspace("papilot-config-disk-");
+      const paperDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "paper"), {
+        "main.tex": "\\documentclass{article}\n\\begin{document}\nHi.\n\\end{document}\n",
+        ".latexmkrc": "$pdf_mode = 1;\n",
+      });
+      const project = workspace.addProject("proj-cfg-disk", paperDir, "Concurrent Config Paper");
+      const dbPath = NodePath.join(workspace.stateDir, "papilot.sqlite");
+
+      const baseDeps = Layer.mergeAll(
+        makeTestHostLayer(workspace),
+        ServerExtensions.layerProjectLifecycleHooks,
+        PapilotSqliteModule.layerFromPath(dbPath),
+        manuscriptEventsLayer,
+      ).pipe(Layer.provide(NodeServices.layer));
+
+      const diskLayer = manuscriptServiceLayer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            baseDeps,
+            papilotSettingsLayer.pipe(Layer.provide(baseDeps)),
+            annotationServiceLayer.pipe(Layer.provide(baseDeps)),
+          ),
+        ),
+      );
+
+      return Effect.gen(function* () {
+        const manuscripts = yield* ManuscriptService;
+        const detected = yield* manuscripts.detectPaper(project.projectId);
+        expect(detected.paper?.latexmkrc).toBe(".latexmkrc");
+
+        // Item 3 (K): Concurrent latexmkrc: null and haltOnError: true on real reader/writer SQLite workers must retain BOTH.
+        for (let i = 0; i < 5; i++) {
+          yield* manuscripts.configurePaper({
+            projectId: project.projectId,
+            latexmkrc: ".latexmkrc",
+            haltOnError: false,
+          });
+          yield* Effect.all(
+            [
+              manuscripts.configurePaper({ projectId: project.projectId, latexmkrc: null }),
+              manuscripts.configurePaper({ projectId: project.projectId, haltOnError: true }),
+            ],
+            { concurrency: "unbounded" },
+          );
+          const after = yield* manuscripts.getPaper(project.projectId);
+          expect(after?.latexmkrc).toBeNull();
+          expect(after?.haltOnError).toBe(true);
+        }
+      }).pipe(Effect.provide(diskLayer), Effect.ensuring(Effect.sync(() => workspace.cleanup())));
     },
   );
 });

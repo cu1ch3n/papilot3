@@ -57,11 +57,18 @@ export const layerPapilotProjectHooks = Layer.effectDiscard(
         ),
       onProjectDeleted: (projectId) =>
         manuscripts.deletePaperForProject(projectId).pipe(
-          Effect.catchCause((cause) =>
+          Effect.tapError((cause) =>
             Effect.logWarning("Papilot failed to clean up deleted project state", {
               projectId,
               cause,
             }),
+          ),
+          Effect.mapError(
+            (cause) =>
+              new ServerExtensions.ServerExtensionHostError({
+                message: `Papilot failed to clean up deleted project '${projectId}': ${cause.message}`,
+                cause,
+              }),
           ),
         ),
     });

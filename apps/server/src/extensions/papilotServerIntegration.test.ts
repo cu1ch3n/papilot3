@@ -1,17 +1,23 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Disposable LaTeX fixture path for production auth & lifecycle tests.
+import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
-import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as PlatformNodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import { cliAssets } from "../../../../scripts/lib/cli-assets.ts";
 import {
+  AnnotationService,
+  layerPapilotProjectHooks,
   layerPapilotRpcHandlers,
   layerPapilotServices,
+  ManuscriptEvents,
+  ManuscriptService,
   PAPILOT_WS_METHODS,
   PapilotRpcGroup,
+  PapilotSettingsService,
   PapilotSqlite,
   registerPapilotServer,
 } from "@papilot/server";
@@ -28,6 +34,8 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ServerExtensions from "@t3tools/shared/serverExtensions";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Result from "effect/Result";
 import * as RpcTest from "effect/rpc/RpcTest";
 import * as Stream from "effect/Stream";
 import { HttpServerResponse } from "effect/http";
@@ -93,7 +101,7 @@ const layerProjectServiceWithHooks = ProjectService.layer.pipe(
       Layer.provideMerge(
         ServerConfig.layerTest(process.cwd(), { prefix: "papilot-project-hooks-" }),
       ),
-      Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+      Layer.provideMerge(Layer.mergeAll(NodeServices.layer, PlatformNodeCrypto.layer)),
     ),
   ),
 );
@@ -264,6 +272,142 @@ describe("Papilot production RPC authorization & ProjectService lifecycle integr
 
         expect(deletedIds).toEqual([projectId, projectId]);
       }).pipe(Effect.scoped, Effect.provide(layerProjectServiceWithHooks)),
+  );
+
+  it.effect(
+    "surfaces Papilot cleanup failures through the production layerPapilotProjectHooks onProjectDeleted hook and succeeds when ProjectService.delete is retried",
+    () => {
+      const stateDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-hook-delete-"));
+      const paperDir = NodePath.join(stateDir, "paper");
+      NodeFS.mkdirSync(paperDir, { recursive: true });
+      NodeFS.writeFileSync(
+        NodePath.join(paperDir, "main.tex"),
+        "\\documentclass{article}\n\\begin{document}\nHello.\n\\end{document}\n",
+      );
+
+      const projectId = ProjectId.make("project:papilot-hook-delete-fail");
+      const buildSeg = NodeCrypto.createHash("sha256").update(projectId).digest("hex").slice(0, 24);
+      const buildDir = NodePath.join(stateDir, "papilot", "builds", buildSeg);
+      NodeFS.mkdirSync(buildDir, { recursive: true });
+      NodeFS.writeFileSync(NodePath.join(buildDir, "stale.pdf"), "%PDF-1.4\n");
+
+      let failRemove = true;
+      let removeAttempts = 0;
+
+      const hostLayer = Layer.succeed(
+        ServerExtensions.ServerExtensionHost,
+        ServerExtensions.ServerExtensionHost.of({
+          stateDir,
+          getProject: (id) =>
+            Effect.succeed(
+              id === projectId
+                ? Option.some({ projectId, workspaceRoot: paperDir, title: "Hook Delete Paper" })
+                : Option.none(),
+            ),
+          listProjects: Effect.succeed([
+            { projectId, workspaceRoot: paperDir, title: "Hook Delete Paper" },
+          ]),
+          authenticateHttpRequest: () =>
+            Effect.fail(HttpServerResponse.text("Unused", { status: 500 })),
+        }),
+      );
+
+      const hooksLayer = ServerExtensions.layerProjectLifecycleHooks;
+      const basePapilotDeps = Layer.mergeAll(
+        hostLayer,
+        hooksLayer,
+        PapilotSqlite.layerMemory,
+        ManuscriptEvents.layer,
+      );
+      const manuscriptLayer = ManuscriptService.makeLayer({
+        removeDir: async (targetDir) => {
+          removeAttempts += 1;
+          if (failRemove) {
+            throw new Error("EBUSY: build directory locked");
+          }
+          await NodeFS.promises.rm(targetDir, { recursive: true, force: true });
+        },
+      }).pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            basePapilotDeps,
+            PapilotSettingsService.layer.pipe(Layer.provide(basePapilotDeps)),
+            AnnotationService.layer.pipe(Layer.provide(basePapilotDeps)),
+          ),
+        ),
+      );
+      const productionHooksLayer = layerPapilotProjectHooks.pipe(
+        Layer.provide(Layer.mergeAll(hooksLayer, manuscriptLayer)),
+      );
+      const fullLayer = Layer.mergeAll(
+        ProjectService.layer.pipe(
+          Layer.provideMerge(hooksLayer),
+          Layer.provide(
+            Layer.mergeAll(
+              RuntimeLayer.layerEventSink,
+              ProjectStore.layer,
+              ProjectionStore.layer,
+              IdAllocator.layer,
+              ThreadCommandExecutor.layer,
+            ).pipe(
+              Layer.provideMerge(
+                LegacyV1ThreadImporter.layer.pipe(Layer.provide(RuntimeLayer.layerEventSink)),
+              ),
+              Layer.provideMerge(ProjectEnrichmentService.layer),
+              Layer.provideMerge(layerWorkspacePaths),
+              Layer.provideMerge(layerMetadata),
+              Layer.provideMerge(SqlitePersistence.layerMemory),
+              Layer.provideMerge(ServerSettings.layerTest()),
+              Layer.provideMerge(
+                ServerConfig.layerTest(process.cwd(), { prefix: "papilot-hook-delete-fail-" }),
+              ),
+              Layer.provideMerge(Layer.mergeAll(NodeServices.layer, PlatformNodeCrypto.layer)),
+            ),
+          ),
+        ),
+        manuscriptLayer,
+        productionHooksLayer,
+      );
+
+      return Effect.gen(function* () {
+        const projects = yield* ProjectService.ProjectService;
+        const manuscripts = yield* ManuscriptService.ManuscriptService;
+
+        yield* projects.create({
+          commandId: CommandId.make("cmd:papilot-hook-delete-fail:create"),
+          projectId,
+          title: "Hook Delete Paper",
+          workspaceRoot: paperDir,
+        });
+        expect(yield* manuscripts.getPaper(projectId)).not.toBeNull();
+
+        const deleteInput = {
+          commandId: CommandId.make("cmd:papilot-hook-delete-fail:delete"),
+          projectId,
+        };
+        const firstDelete = yield* projects.delete(deleteInput).pipe(Effect.result);
+        expect(Result.isFailure(firstDelete)).toBe(true);
+        if (Result.isFailure(firstDelete)) {
+          expect(firstDelete.failure._tag).toBe("ProjectOperationError");
+        }
+        expect(removeAttempts).toBe(3);
+        expect(NodeFS.existsSync(buildDir)).toBe(true);
+
+        // Once the transient lock clears, retrying ProjectService.delete with the same commandId succeeds and removes the dir.
+        failRemove = false;
+        yield* projects.delete(deleteInput);
+        expect(NodeFS.existsSync(buildDir)).toBe(false);
+        expect(yield* manuscripts.getPaper(projectId)).toBeNull();
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(fullLayer),
+        Effect.ensuring(
+          Effect.sync(() => {
+            NodeFS.rmSync(stateDir, { recursive: true, force: true });
+          }),
+        ),
+      );
+    },
   );
 
   it("registers, stages, and ships synctex.wasm.LICENSE in SEA cliAssets alongside .mjs and .wasm runtime assets", () => {
