@@ -53,9 +53,20 @@ function StatefulChatPane(props: {
   );
 }
 
-function makeSingleRunPdfBytes(lineText: string): ArrayBuffer {
-  const escaped = lineText.replace(/([\\()])/g, "\\$1");
-  const stream = `BT /F1 18 Tf 72 720 Td (${escaped}) Tj ET\n`;
+function makeLinesPdfBytes(
+  lines: ReadonlyArray<{
+    readonly x: number;
+    readonly y: number;
+    readonly text: string;
+    readonly size?: number;
+  }>,
+): ArrayBuffer {
+  const stream = lines
+    .map(({ x, y, text, size = 18 }) => {
+      const escaped = text.replace(/([\\()])/g, "\\$1");
+      return `BT /F1 ${size} Tf ${x} ${y} Td (${escaped}) Tj ET\n`;
+    })
+    .join("");
   const parts = [
     "%PDF-1.4\n",
     "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
@@ -77,6 +88,10 @@ function makeSingleRunPdfBytes(lineText: string): ArrayBuffer {
   }
   const pdf = `${body}${xref}trailer\n<< /Size ${parts.length} /Root 1 0 R >>\nstartxref\n${xrefStart}\n%%EOF\n`;
   return new TextEncoder().encode(pdf).buffer;
+}
+
+function makeSingleRunPdfBytes(lineText: string): ArrayBuffer {
+  return makeLinesPdfBytes([{ x: 72, y: 720, text: lineText }]);
 }
 
 describe("PaperWorkspaceLayout", () => {
@@ -1354,28 +1369,41 @@ describe("PaperWorkspaceLayout", () => {
     const countEl = () => screen.container.querySelector("[data-pdf-find-count]") as HTMLElement;
     await expect.poll(() => countEl().textContent?.trim()).toBe("1 of 2");
 
+    await expect
+      .poll(() =>
+        screen.container.querySelector(
+          '[data-pdf-find-overlay] [data-pdf-find-current="true"][data-pdf-find-hit="0"]',
+        ),
+      )
+      .not.toBeNull();
     const hit0 = screen.container.querySelector(
-      '[data-pdf-find-overlay] [data-pdf-find-hit="0"]',
-    ) as HTMLElement | null;
-    const hit1 = screen.container.querySelector(
-      '[data-pdf-find-overlay] [data-pdf-find-hit="1"]',
-    ) as HTMLElement | null;
-    expect(hit0).not.toBeNull();
-    expect(hit1).not.toBeNull();
-    expect(hit0!.getAttribute("data-pdf-find-current")).toBe("true");
-    expect(hit1!.getAttribute("data-pdf-find-current")).toBeNull();
+      '[data-pdf-find-overlay] [data-pdf-find-current="true"][data-pdf-find-hit="0"]',
+    ) as HTMLElement;
+    const rect0 = hit0.getBoundingClientRect();
 
-    const rect0 = hit0!.getBoundingClientRect();
-    const rect1 = hit1!.getBoundingClientRect();
+    const findCanvas = screen.container.querySelector(
+      "[data-pdf-find-overlay] canvas[data-pdf-find-canvas]",
+    ) as HTMLCanvasElement | null;
+    expect(findCanvas).not.toBeNull();
+    await expect.poll(() => findCanvas?.getAttribute("data-pdf-find-hits")).toBe("2");
+
+    await userEvent.click(screen.getByRole("button", { name: "Next match" }));
+    await expect.poll(() => countEl().textContent?.trim()).toBe("2 of 2");
+    await expect
+      .poll(() =>
+        screen.container.querySelector(
+          '[data-pdf-find-overlay] [data-pdf-find-current="true"][data-pdf-find-hit="1"]',
+        ),
+      )
+      .not.toBeNull();
+    const hit1 = screen.container.querySelector(
+      '[data-pdf-find-overlay] [data-pdf-find-current="true"][data-pdf-find-hit="1"]',
+    ) as HTMLElement;
+    const rect1 = hit1.getBoundingClientRect();
     // Both highlights must be narrower than the full span and sit at distinct horizontal positions.
     expect(rect0.width).toBeLessThan(fullSpanRect.width * 0.4);
     expect(rect1.width).toBeLessThan(fullSpanRect.width * 0.4);
     expect(rect1.left).toBeGreaterThan(rect0.right + 10);
-
-    await userEvent.click(screen.getByRole("button", { name: "Next match" }));
-    await expect.poll(() => countEl().textContent?.trim()).toBe("2 of 2");
-    expect(hit0!.getAttribute("data-pdf-find-current")).toBeNull();
-    expect(hit1!.getAttribute("data-pdf-find-current")).toBe("true");
   });
 
   it("sets touch-action: none on the region overlay and completes a touch drag annotation without cancelling", async () => {
@@ -1617,5 +1645,402 @@ describe("PaperWorkspaceLayout", () => {
       .poll(() => Math.round(panelGroup.getBoundingClientRect().height))
       .toBeGreaterThan(Math.round(panelHeightBefore) + 60);
     expect(middlePane.getBoundingClientRect().height).toBeLessThan(middleHeightBefore - 60);
+  });
+
+  it("cancels region drag on two-finger touch pinch and zooms the PDF without opening a note draft", async () => {
+    await page.viewport(390, 844);
+    const storageKey = "papilot:test:panels:region-pinch-zoom";
+    window.localStorage.removeItem(storageKey);
+    const client = createFixtureManuscriptClient({ compileDelayMs: 0 });
+    const container = document.createElement("div");
+    container.style.width = "100vw";
+    container.style.height = "100vh";
+
+    await using screen = await render(
+      <PaperWorkspaceLayout
+        chat={<div data-testid="docked-chat">Chat</div>}
+        target={makeTarget()}
+        chatInstanceKey="thread-paper-1"
+        projectId={ProjectId.make("project-region-pinch")}
+        threadTitle="Region pinch zoom"
+        client={client}
+        storageKey={storageKey}
+      />,
+      { container },
+    );
+
+    await expect
+      .poll(() => screen.container.querySelector('[data-pdf-page="1"]'), { timeout: 10_000 })
+      .not.toBeNull();
+
+    await userEvent.click(screen.getByRole("button", { name: "Region" }));
+    const pageEl = screen.container.querySelector('[data-pdf-page="1"]') as HTMLElement;
+    const overlay = screen.container.querySelector(
+      '[data-pdf-page="1"] [data-pdf-capture-overlay]',
+    ) as HTMLElement;
+    const widthBefore = pageEl.getBoundingClientRect().width;
+    const box = overlay.getBoundingClientRect();
+    const cy = box.top + box.height * 0.3;
+
+    // First finger starts, second finger joins for a two-finger pinch-out gesture.
+    overlay.dispatchEvent(
+      new PointerEvent("pointerdown", {
+        pointerId: 10,
+        pointerType: "touch",
+        button: 0,
+        clientX: box.left + box.width * 0.4,
+        clientY: cy,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    overlay.dispatchEvent(
+      new PointerEvent("pointerdown", {
+        pointerId: 11,
+        pointerType: "touch",
+        button: 0,
+        clientX: box.left + box.width * 0.6,
+        clientY: cy,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    overlay.dispatchEvent(
+      new PointerEvent("pointermove", {
+        pointerId: 10,
+        pointerType: "touch",
+        button: 0,
+        clientX: box.left + box.width * 0.2,
+        clientY: cy,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    overlay.dispatchEvent(
+      new PointerEvent("pointermove", {
+        pointerId: 11,
+        pointerType: "touch",
+        button: 0,
+        clientX: box.left + box.width * 0.8,
+        clientY: cy,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    overlay.dispatchEvent(
+      new PointerEvent("pointerup", {
+        pointerId: 11,
+        pointerType: "touch",
+        button: 0,
+        clientX: box.left + box.width * 0.8,
+        clientY: cy,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    overlay.dispatchEvent(
+      new PointerEvent("pointerup", {
+        pointerId: 10,
+        pointerType: "touch",
+        button: 0,
+        clientX: box.left + box.width * 0.2,
+        clientY: cy,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+
+    // Zoom must increase and no annotation draft dialog may open.
+    await expect
+      .poll(() => Math.round(pageEl.getBoundingClientRect().width))
+      .toBeGreaterThan(Math.round(widthBefore) + 120);
+    expect(
+      screen.container.querySelector('[role="dialog"][aria-label="New annotation"]'),
+    ).toBeNull();
+    expect(screen.container.querySelector('[data-pdf-page="1"] .border-dashed')).toBeNull();
+    expect(client.listAnnotations("project-region-pinch").length).toBe(1);
+  });
+
+  it("scrolls horizontally to reveal an offscreen PDF Find hit when zoomed on a narrow viewport", async () => {
+    await page.viewport(720, 800);
+    const storageKey = "papilot:test:panels:find-horizontal-reveal";
+    window.localStorage.removeItem(storageKey);
+    const wideBytes = makeLinesPdfBytes([
+      { x: 40, y: 720, text: "leftstart", size: 16 },
+      { x: 470, y: 720, text: "rightedge", size: 16 },
+    ]);
+    const client = createFixtureManuscriptClient({
+      compileDelayMs: 0,
+      pdfBytes: async () => wideBytes.slice(0),
+    });
+    const container = document.createElement("div");
+    container.style.width = "100vw";
+    container.style.height = "100vh";
+
+    await using screen = await render(
+      <PaperWorkspaceLayout
+        chat={<div data-testid="docked-chat">Chat</div>}
+        target={makeTarget()}
+        chatInstanceKey="thread-paper-1"
+        projectId={ProjectId.make("project-find-horizontal")}
+        threadTitle="Horizontal Find reveal"
+        client={client}
+        storageKey={storageKey}
+      />,
+      { container },
+    );
+
+    await expect
+      .poll(
+        () =>
+          screen.container.querySelectorAll('[data-pdf-page="1"] [data-pdf-text-layer] span')
+            .length,
+        { timeout: 10_000 },
+      )
+      .toBeGreaterThan(0);
+
+    // Zoom in so the page overflows horizontally when narrowed to a phone width.
+    const zoomInBtn = screen.getByRole("button", { name: "Zoom in" });
+    await userEvent.click(zoomInBtn);
+    await userEvent.click(zoomInBtn);
+    await userEvent.click(zoomInBtn);
+    await page.viewport(390, 844);
+
+    const scrollHost = screen.container.querySelector("[data-pdf-scroll-host]") as HTMLElement;
+    await expect.poll(() => scrollHost.scrollWidth).toBeGreaterThan(scrollHost.clientWidth + 200);
+    scrollHost.scrollLeft = 0;
+
+    await userEvent.click(screen.getByRole("button", { name: "Find in PDF" }));
+    await userEvent.type(screen.getByRole("textbox", { name: "Search the PDF" }), "rightedge");
+    await expect
+      .poll(() => screen.container.querySelector("[data-pdf-find-count]")?.textContent?.trim())
+      .toBe("1 of 1");
+
+    await expect.poll(() => scrollHost.scrollLeft, { timeout: 5_000 }).toBeGreaterThan(150);
+    await expect
+      .poll(() => {
+        const active = screen.container.querySelector(
+          '[data-pdf-find-overlay] [data-pdf-find-current="true"]',
+        ) as HTMLElement | null;
+        if (!active) return false;
+        const hostRect = scrollHost.getBoundingClientRect();
+        const hitRect = active.getBoundingClientRect();
+        return hitRect.left >= hostRect.left && hitRect.right <= hostRect.right;
+      })
+      .toBe(true);
+  });
+
+  it("ignores IME composing Enter and Escape in the PDF Find input", async () => {
+    await page.viewport(1280, 800);
+    const storageKey = "papilot:test:panels:find-ime-guard";
+    window.localStorage.removeItem(storageKey);
+    const singleRunBytes = makeSingleRunPdfBytes("the proof uses the bound");
+    const client = createFixtureManuscriptClient({
+      compileDelayMs: 0,
+      pdfBytes: async () => singleRunBytes.slice(0),
+    });
+    const container = document.createElement("div");
+    container.style.width = "1280px";
+    container.style.height = "800px";
+
+    await using screen = await render(
+      <PaperWorkspaceLayout
+        chat={<div data-testid="docked-chat">Chat</div>}
+        target={makeTarget()}
+        chatInstanceKey="thread-paper-1"
+        projectId={ProjectId.make("project-find-ime")}
+        threadTitle="Find IME guard"
+        client={client}
+        storageKey={storageKey}
+      />,
+      { container },
+    );
+
+    await expect
+      .poll(
+        () =>
+          screen.container.querySelectorAll('[data-pdf-page="1"] [data-pdf-text-layer] span')
+            .length,
+        { timeout: 10_000 },
+      )
+      .toBeGreaterThan(0);
+
+    await userEvent.click(screen.getByRole("button", { name: "Find in PDF" }));
+    const findInput = screen.container.querySelector(
+      '[data-pdf-find-bar] input[aria-label="Search the PDF"]',
+    ) as HTMLInputElement;
+    await userEvent.type(findInput, "the");
+    const countEl = () => screen.container.querySelector("[data-pdf-find-count]") as HTMLElement;
+    await expect.poll(() => countEl().textContent?.trim()).toBe("1 of 2");
+
+    const composingEnter = new KeyboardEvent("keydown", {
+      key: "Enter",
+      isComposing: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    findInput.dispatchEvent(composingEnter);
+    expect(composingEnter.defaultPrevented).toBe(false);
+    expect(countEl().textContent?.trim()).toBe("1 of 2");
+
+    const imeKeyCodeEnter = new KeyboardEvent("keydown", {
+      key: "Enter",
+      keyCode: 229,
+      bubbles: true,
+      cancelable: true,
+    });
+    findInput.dispatchEvent(imeKeyCodeEnter);
+    expect(imeKeyCodeEnter.defaultPrevented).toBe(false);
+    expect(countEl().textContent?.trim()).toBe("1 of 2");
+
+    const composingEsc = new KeyboardEvent("keydown", {
+      key: "Escape",
+      isComposing: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    findInput.dispatchEvent(composingEsc);
+    expect(composingEsc.defaultPrevented).toBe(false);
+    expect(screen.container.querySelector("[data-pdf-find-bar]")).not.toBeNull();
+
+    // Non-composing Enter advances and Escape closes normally.
+    await userEvent.keyboard("{Enter}");
+    await expect.poll(() => countEl().textContent?.trim()).toBe("2 of 2");
+    await userEvent.keyboard("{Escape}");
+    await expect.poll(() => screen.container.querySelector("[data-pdf-find-bar]")).toBeNull();
+  });
+
+  it("matches ligature PDF Find queries end-to-end and highlights only the matched word", async () => {
+    await page.viewport(1280, 800);
+    const storageKey = "papilot:test:panels:find-ligature";
+    window.localStorage.removeItem(storageKey);
+    const pdfBytes = makeSingleRunPdfBytes("the office desk has papers");
+    const client = createFixtureManuscriptClient({
+      compileDelayMs: 0,
+      pdfBytes: async () => pdfBytes.slice(0),
+    });
+    const container = document.createElement("div");
+    container.style.width = "1280px";
+    container.style.height = "800px";
+
+    await using screen = await render(
+      <PaperWorkspaceLayout
+        chat={<div data-testid="docked-chat">Chat</div>}
+        target={makeTarget()}
+        chatInstanceKey="thread-paper-1"
+        projectId={ProjectId.make("project-find-ligature")}
+        threadTitle="Find ligature"
+        client={client}
+        storageKey={storageKey}
+      />,
+      { container },
+    );
+
+    await expect
+      .poll(
+        () =>
+          screen.container.querySelectorAll('[data-pdf-page="1"] [data-pdf-text-layer] span')
+            .length,
+        { timeout: 10_000 },
+      )
+      .toBeGreaterThan(0);
+
+    await userEvent.click(screen.getByRole("button", { name: "Find in PDF" }));
+    await userEvent.type(screen.getByRole("textbox", { name: "Search the PDF" }), "o\uFB03ce");
+    await expect
+      .poll(() => screen.container.querySelector("[data-pdf-find-count]")?.textContent?.trim())
+      .toBe("1 of 1");
+    await expect
+      .poll(() =>
+        screen.container.querySelector('[data-pdf-find-overlay] [data-pdf-find-current="true"]'),
+      )
+      .not.toBeNull();
+  });
+
+  it("renders thousands of dense Find matches on one canvas without DOM explosion or stepping jank", async () => {
+    await page.viewport(1280, 800);
+    const storageKey = "papilot:test:panels:find-dense-perf";
+    window.localStorage.removeItem(storageKey);
+    const line = "e ".repeat(50).trim();
+    const denseLines = Array.from({ length: 60 }, (_, idx) => ({
+      x: 36,
+      y: 760 - idx * 12,
+      text: line,
+      size: 10,
+    }));
+    const denseBytes = makeLinesPdfBytes(denseLines);
+    const client = createFixtureManuscriptClient({
+      compileDelayMs: 0,
+      pdfBytes: async () => denseBytes.slice(0),
+    });
+    const container = document.createElement("div");
+    container.style.width = "1280px";
+    container.style.height = "800px";
+
+    await using screen = await render(
+      <PaperWorkspaceLayout
+        chat={<div data-testid="docked-chat">Chat</div>}
+        target={makeTarget()}
+        chatInstanceKey="thread-paper-1"
+        projectId={ProjectId.make("project-find-dense")}
+        threadTitle="Dense Find perf"
+        client={client}
+        storageKey={storageKey}
+      />,
+      { container },
+    );
+
+    await expect
+      .poll(
+        () =>
+          screen.container.querySelectorAll('[data-pdf-page="1"] [data-pdf-text-layer] span')
+            .length,
+        { timeout: 10_000 },
+      )
+      .toBeGreaterThan(0);
+
+    await userEvent.click(screen.getByRole("button", { name: "Find in PDF" }));
+    await userEvent.type(screen.getByRole("textbox", { name: "Search the PDF" }), "e");
+
+    const countEl = () => screen.container.querySelector("[data-pdf-find-count]") as HTMLElement;
+    await expect.poll(() => countEl().textContent?.trim(), { timeout: 10_000 }).toBe("1 of 3000");
+
+    const overlay = screen.container.querySelector("[data-pdf-find-overlay]") as HTMLElement;
+    const findCanvas = overlay.querySelector("canvas[data-pdf-find-canvas]") as HTMLCanvasElement;
+    expect(findCanvas).not.toBeNull();
+    await expect.poll(() => findCanvas.getAttribute("data-pdf-find-hits")).toBe("3000");
+
+    // 3,000 matches must render via 1 canvas + active highlight element(s), never 3,000 DOM nodes.
+    expect(overlay.querySelectorAll("*").length).toBeLessThanOrEqual(8);
+
+    // Stepping Next match 5 times must not re-measure all 3,000 hits or blow up DOM node count.
+    const getClientRectsSpy = vi.spyOn(Range.prototype, "getClientRects");
+    try {
+      const nextBtn = screen.container.querySelector(
+        'button[aria-label="Next match"]',
+      ) as HTMLButtonElement;
+      for (let step = 2; step <= 6; step += 1) {
+        nextBtn.click();
+        await expect.poll(() => countEl().textContent?.trim()).toBe(`${step} of 3000`);
+      }
+      expect(getClientRectsSpy.mock.calls.length).toBeLessThanOrEqual(20);
+      expect(overlay.querySelectorAll("*").length).toBeLessThanOrEqual(8);
+
+      // Burst mutations inside the text layer must coalesce into one rAF rather than measuring synchronously.
+      getClientRectsSpy.mockClear();
+      const textLayer = screen.container.querySelector(
+        '[data-pdf-page="1"] [data-pdf-text-layer]',
+      ) as HTMLElement;
+      for (let burst = 0; burst < 5; burst += 1) {
+        const marker = document.createElement("span");
+        textLayer.appendChild(marker);
+        marker.remove();
+      }
+      // Flush microtasks (MutationObserver callback) without advancing rAF: 0 synchronous Range reads.
+      await Promise.resolve();
+      expect(getClientRectsSpy.mock.calls.length).toBe(0);
+    } finally {
+      getClientRectsSpy.mockRestore();
+    }
   });
 });

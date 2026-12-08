@@ -28,4 +28,23 @@ describe("pdfFindLogic", () => {
       [{ run: 4, start: 0, end: 4 }],
     ]);
   });
+
+  it("matches ligature queries and ligature PDF runs symmetrically with exact offsets", () => {
+    expect(countPdfFindOccurrences("The office chair is near the office.", "o\uFB03ce")).toBe(2);
+    expect(countPdfFindOccurrences("The o\uFB03ce chair is near the o\uFB03ce.", "office")).toBe(2);
+    expect(countPdfFindOccurrences("The o\uFB03ce chair", "o\uFB03ce")).toBe(1);
+
+    expect(findPdfPageMatchSlices(["the office desk"], "o\uFB03ce")).toEqual([
+      [{ run: 0, start: 4, end: 10 }],
+    ]);
+    expect(findPdfPageMatchSlices(["the o\uFB03ce desk"], "office")).toEqual([
+      [{ run: 0, start: 4, end: 8 }],
+    ]);
+    expect(findPdfPageMatchSlices(["the o\uFB03ce desk"], "fi")).toEqual([
+      [{ run: 0, start: 5, end: 6 }],
+    ]);
+    expect(findPdfPageMatchSlices(["cafe\u0301 menu"], "caf\u00e9")).toEqual([
+      [{ run: 0, start: 0, end: 5 }],
+    ]);
+  });
 });

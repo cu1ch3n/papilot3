@@ -1,5 +1,8 @@
+const COMBINING_MARK_RE = /\p{M}/u;
+
 function foldPdfFindCharacters(text: string): string {
   return text
+    .normalize("NFKC")
     .toLowerCase()
     .replace(/ς/g, "σ")
     .replace(/[\u2018-\u201b]/g, "'")
@@ -30,12 +33,21 @@ function buildNormalizedRunsText(runs: readonly string[]): {
   const chars: IndexedChar[] = [];
   for (let runIndex = 0; runIndex < runs.length; runIndex += 1) {
     const raw = runs[runIndex] ?? "";
+    const codePoints = Array.from(raw);
     let offset = 0;
-    for (const rawChar of raw) {
+    for (let i = 0; i < codePoints.length;) {
       const start = offset;
-      const end = offset + rawChar.length;
-      offset = end;
-      const folded = foldPdfFindCharacters(rawChar);
+      let cluster = codePoints[i]!;
+      offset += cluster.length;
+      i += 1;
+      while (i < codePoints.length && COMBINING_MARK_RE.test(codePoints[i]!)) {
+        const mark = codePoints[i]!;
+        cluster += mark;
+        offset += mark.length;
+        i += 1;
+      }
+      const end = offset;
+      const folded = foldPdfFindCharacters(cluster);
       for (const foldedChar of folded) {
         chars.push({ char: foldedChar, run: runIndex, start, end });
       }

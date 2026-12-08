@@ -36,7 +36,11 @@ import {
   visiblePdfPages,
 } from "~/components/files/pdfLayout";
 import "~/components/files/pdfViewer.css";
-import { countPdfFindOccurrences, findPdfPageMatchSlices } from "./pdfFindLogic";
+import {
+  countPdfFindOccurrences,
+  findPdfPageMatchSlices,
+  type PdfFindRunSlice,
+} from "./pdfFindLogic";
 import { Button } from "~/components/ui/button";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "~/components/ui/input-group";
 import {
@@ -150,6 +154,82 @@ function groupHighlightClass(group?: AnnotationColorGroup, active?: boolean): st
   }
 }
 
+const FIND_MATCH_FILL = "rgba(250, 204, 21, 0.42)";
+const FIND_MEASURE_BUDGET_MS = 6;
+const FIND_VIEWPORT_OVERSCAN_PX = 240;
+
+interface ActiveFindBox {
+  readonly id: string;
+  readonly rect: ManuscriptRect;
+}
+
+interface PageFindIndex {
+  readonly query: string;
+  readonly elements: ReadonlyArray<Element>;
+  readonly occurrences: ReadonlyArray<ReadonlyArray<PdfFindRunSlice>>;
+  readonly pageBox: DOMRect;
+}
+
+function measureSlicesOnPage(
+  elements: ReadonlyArray<Element>,
+  slices: ReadonlyArray<PdfFindRunSlice>,
+  pageBox: DOMRect,
+): ReadonlyArray<ManuscriptRect> {
+  const rects: ManuscriptRect[] = [];
+  for (const slice of slices) {
+    const element = elements[slice.run];
+    if (!element || element.tagName === "BR") continue;
+    const range = createElementTextRange(element, slice.start, slice.end);
+    if (!range) continue;
+    const clientRects = Array.from(range.getClientRects()).filter(
+      (r) => r.width > 0.5 && r.height > 0.5,
+    );
+    for (const rect of clientRects) {
+      rects.push([
+        clampUnit((rect.left - pageBox.left) / pageBox.width),
+        clampUnit((rect.top - pageBox.top) / pageBox.height),
+        clampUnit((rect.right - pageBox.left) / pageBox.width),
+        clampUnit((rect.bottom - pageBox.top) / pageBox.height),
+      ]);
+    }
+  }
+  return rects;
+}
+
+function paintFindCanvas(
+  canvas: HTMLCanvasElement,
+  pageWidth: number,
+  pageHeight: number,
+  measured: ReadonlyMap<number, ReadonlyArray<ManuscriptRect>>,
+  activeOccurrence: number | null,
+): number {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const pixelWidth = Math.max(1, Math.min(4096, Math.round(pageWidth * dpr)));
+  const pixelHeight = Math.max(1, Math.min(4096, Math.round(pageHeight * dpr)));
+  if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
+    canvas.width = pixelWidth;
+    canvas.height = pixelHeight;
+  }
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return 0;
+  ctx.clearRect(0, 0, pixelWidth, pixelHeight);
+  ctx.fillStyle = FIND_MATCH_FILL;
+  let drawn = 0;
+  for (const [occurrence, rects] of measured) {
+    if (occurrence === activeOccurrence) continue;
+    for (const [x0, y0, x1, y1] of rects) {
+      const rx = x0 * pixelWidth;
+      const ry = y0 * pixelHeight;
+      const rw = (x1 - x0) * pixelWidth;
+      const rh = (y1 - y0) * pixelHeight;
+      if (rw <= 0 || rh <= 0) continue;
+      ctx.fillRect(rx, ry, rw, rh);
+      drawn += 1;
+    }
+  }
+  return drawn;
+}
+
 function ManuscriptPdfPage(props: {
   readonly document: PDFDocumentProxy;
   readonly index: number;
@@ -157,6 +237,9 @@ function ManuscriptPdfPage(props: {
   readonly query: string;
   readonly activeMatchOccurrence: number | null;
   readonly onRevealMatchElement?: ((element: HTMLElement) => void) | undefined;
+  readonly onPinchStart?: ((distance: number, midX: number, midY: number) => void) | undefined;
+  readonly onPinchMove?: ((distance: number, midX: number, midY: number) => void) | undefined;
+  readonly onPinchEnd?: (() => void) | undefined;
   readonly tool: PdfTool;
   readonly scopeClient: unknown;
   readonly scopeProjectId: string | null;
@@ -181,23 +264,25 @@ function ManuscriptPdfPage(props: {
   const textRef = useRef<HTMLDivElement>(null);
   const pageBoxRef = useRef<HTMLDivElement>(null);
   const paintedRef = useRef<PDFDocumentProxy | null>(null);
-  const [findHitRects, setFindHitRects] = useState<
-    ReadonlyArray<{
-      readonly occurrence: number;
-      readonly boxes: ReadonlyArray<{ readonly id: string; readonly rect: ManuscriptRect }>;
-    }>
-  >([]);
+  const findOverlayRef = useRef<HTMLDivElement>(null);
+  const findCanvasRef = useRef<HTMLCanvasElement>(null);
+  const findIndexRef = useRef<PageFindIndex | null>(null);
+  const measuredHitsRef = useRef(new Map<number, ReadonlyArray<ManuscriptRect>>());
+  const [activeHitBoxes, setActiveHitBoxes] = useState<ReadonlyArray<ActiveFindBox>>([]);
   const [regionDraftState, setRegionDraftState] = useState<{
     readonly scopeClient: unknown;
     readonly scopeProjectId: string | null;
     readonly rect: ManuscriptRect;
   } | null>(null);
   const dragStartRef = useRef<{
+    readonly pointerId: number;
     readonly scopeClient: unknown;
     readonly scopeProjectId: string | null;
     readonly x: number;
     readonly y: number;
   } | null>(null);
+  const activePointersRef = useRef(new Map<number, { x: number; y: number }>());
+  const multiTouchActiveRef = useRef(false);
 
   const {
     document: pdf,
@@ -209,7 +294,14 @@ function ManuscriptPdfPage(props: {
     onSize,
     scopeClient,
     scopeProjectId,
+    tool,
   } = props;
+  useEffect(() => {
+    if (tool === "region") return;
+    activePointersRef.current.clear();
+    multiTouchActiveRef.current = false;
+    dragStartRef.current = null;
+  }, [tool]);
   const regionDraft =
     regionDraftState !== null &&
     regionDraftState.scopeClient === scopeClient &&
@@ -288,18 +380,143 @@ function ManuscriptPdfPage(props: {
     };
   }, [pdf, index, width, onSize]);
 
-  const findOverlayRef = useRef<HTMLDivElement>(null);
   const onRevealMatchElementRef = useRef(onRevealMatchElement);
+  const activeMatchOccurrenceRef = useRef(activeMatchOccurrence);
   useLayoutEffect(() => {
     onRevealMatchElementRef.current = onRevealMatchElement;
+    activeMatchOccurrenceRef.current = activeMatchOccurrence;
   });
 
   useEffect(() => {
     const node = textRef.current;
     if (!node) return;
     const trimmed = query.trim();
-    if (!trimmed) return;
-    const computeHits = () => {
+    if (!trimmed) {
+      findIndexRef.current = null;
+      measuredHitsRef.current.clear();
+      const canvas = findCanvasRef.current;
+      if (canvas) {
+        canvas.getContext("2d")?.clearRect(0, 0, canvas.width, canvas.height);
+        canvas.dataset.pdfFindHits = "0";
+      }
+      return;
+    }
+
+    let cancelled = false;
+    let rebuildRafId: number | null = null;
+    let scrollRafId: number | null = null;
+    let sliceRafId: number | null = null;
+
+    const cancelSlice = () => {
+      if (sliceRafId !== null) {
+        cancelAnimationFrame(sliceRafId);
+        sliceRafId = null;
+      }
+    };
+
+    const paintCurrent = (indexState: PageFindIndex) => {
+      const canvas = findCanvasRef.current;
+      if (!canvas) return;
+      paintFindCanvas(
+        canvas,
+        indexState.pageBox.width,
+        indexState.pageBox.height,
+        measuredHitsRef.current,
+        activeMatchOccurrenceRef.current,
+      );
+      canvas.dataset.pdfFindHits = String(indexState.occurrences.length);
+    };
+
+    const syncActiveHit = (indexState: PageFindIndex) => {
+      const activeOcc = activeMatchOccurrenceRef.current;
+      if (activeOcc === null || activeOcc < 0 || activeOcc >= indexState.occurrences.length) {
+        setActiveHitBoxes([]);
+        return;
+      }
+      let rects = measuredHitsRef.current.get(activeOcc);
+      if (!rects) {
+        rects = measureSlicesOnPage(
+          indexState.elements,
+          indexState.occurrences[activeOcc]!,
+          indexState.pageBox,
+        );
+        measuredHitsRef.current.set(activeOcc, rects);
+      }
+      setActiveHitBoxes(
+        rects.map((rect, part) => ({
+          id: `${trimmed}:${activeOcc}:${part}:${rect[0].toFixed(4)}:${rect[1].toFixed(4)}`,
+          rect,
+        })),
+      );
+    };
+
+    const computeVisibleRuns = (indexState: PageFindIndex): ReadonlySet<number> => {
+      const scrollHost = pageBoxRef.current?.closest("[data-pdf-scroll-host]");
+      const viewRect = scrollHost?.getBoundingClientRect();
+      const referencedRuns = new Set<number>();
+      for (let i = 0; i < indexState.occurrences.length; i += 1) {
+        if (measuredHitsRef.current.has(i)) continue;
+        for (const slice of indexState.occurrences[i]!) {
+          referencedRuns.add(slice.run);
+        }
+      }
+      if (!viewRect || viewRect.width <= 0 || viewRect.height <= 0) {
+        return referencedRuns;
+      }
+      const top = viewRect.top - FIND_VIEWPORT_OVERSCAN_PX;
+      const bottom = viewRect.bottom + FIND_VIEWPORT_OVERSCAN_PX;
+      const left = viewRect.left - FIND_VIEWPORT_OVERSCAN_PX;
+      const right = viewRect.right + FIND_VIEWPORT_OVERSCAN_PX;
+      const visibleRuns = new Set<number>();
+      for (const run of referencedRuns) {
+        const element = indexState.elements[run];
+        if (!element || element.tagName === "BR") continue;
+        const rect = element.getBoundingClientRect();
+        if (rect.bottom >= top && rect.top <= bottom && rect.right >= left && rect.left <= right) {
+          visibleRuns.add(run);
+        }
+      }
+      return visibleRuns;
+    };
+
+    const measureVisibleSlice = (
+      indexState: PageFindIndex,
+      startIdx: number,
+      visibleRuns: ReadonlySet<number>,
+    ) => {
+      if (cancelled || findIndexRef.current !== indexState) return;
+      const frameStart = performance.now();
+      for (let i = startIdx; i < indexState.occurrences.length; i += 1) {
+        if (measuredHitsRef.current.has(i)) continue;
+        const slices = indexState.occurrences[i]!;
+        let inViewport = i === activeMatchOccurrenceRef.current;
+        if (!inViewport) {
+          for (const slice of slices) {
+            if (visibleRuns.has(slice.run)) {
+              inViewport = true;
+              break;
+            }
+          }
+        }
+        if (!inViewport) continue;
+        const rects = measureSlicesOnPage(indexState.elements, slices, indexState.pageBox);
+        measuredHitsRef.current.set(i, rects);
+        if (performance.now() - frameStart >= FIND_MEASURE_BUDGET_MS) {
+          paintCurrent(indexState);
+          sliceRafId = requestAnimationFrame(() => {
+            sliceRafId = null;
+            measureVisibleSlice(indexState, i + 1, visibleRuns);
+          });
+          return;
+        }
+      }
+      paintCurrent(indexState);
+    };
+
+    const rebuildIndexAndMeasure = () => {
+      rebuildRafId = null;
+      if (cancelled) return;
+      cancelSlice();
       const pageEl = pageBoxRef.current;
       if (!pageEl) return;
       const pageBox = pageEl.getBoundingClientRect();
@@ -309,66 +526,110 @@ function ManuscriptPdfPage(props: {
         elements.map((element) => (element.tagName === "BR" ? "\n" : (element.textContent ?? ""))),
         trimmed,
       );
-      const nextHits: Array<{
-        readonly occurrence: number;
-        readonly boxes: ReadonlyArray<{ readonly id: string; readonly rect: ManuscriptRect }>;
-      }> = [];
-      occurrences.forEach((slices, occurrence) => {
-        const boxes: Array<{ readonly id: string; readonly rect: ManuscriptRect }> = [];
-        for (const slice of slices) {
-          const element = elements[slice.run];
-          if (!element || element.tagName === "BR") continue;
-          const range = createElementTextRange(element, slice.start, slice.end);
-          if (!range) continue;
-          const clientRects = Array.from(range.getClientRects()).filter(
-            (r) => r.width > 0.5 && r.height > 0.5,
-          );
-          clientRects.forEach((rect, part) => {
-            boxes.push({
-              id: `${occurrence}:${slice.run}:${slice.start}:${part}`,
-              rect: [
-                clampUnit((rect.left - pageBox.left) / pageBox.width),
-                clampUnit((rect.top - pageBox.top) / pageBox.height),
-                clampUnit((rect.right - pageBox.left) / pageBox.width),
-                clampUnit((rect.bottom - pageBox.top) / pageBox.height),
-              ],
-            });
-          });
-        }
-        if (boxes.length > 0) {
-          nextHits.push({ occurrence, boxes });
-        }
-      });
-      setFindHitRects(nextHits);
+      measuredHitsRef.current.clear();
+      const indexState: PageFindIndex = { query: trimmed, elements, occurrences, pageBox };
+      findIndexRef.current = indexState;
+      syncActiveHit(indexState);
+      if (occurrences.length === 0) {
+        paintCurrent(indexState);
+        return;
+      }
+      const visibleRuns = computeVisibleRuns(indexState);
+      measureVisibleSlice(indexState, 0, visibleRuns);
     };
-    computeHits();
-    const mutationObserver = new MutationObserver(computeHits);
+
+    const scheduleRebuild = () => {
+      if (cancelled || rebuildRafId !== null) return;
+      rebuildRafId = requestAnimationFrame(rebuildIndexAndMeasure);
+    };
+
+    const scheduleScrollMeasure = () => {
+      if (cancelled || scrollRafId !== null || rebuildRafId !== null) return;
+      scrollRafId = requestAnimationFrame(() => {
+        scrollRafId = null;
+        if (cancelled) return;
+        const indexState = findIndexRef.current;
+        if (!indexState || indexState.occurrences.length === 0) return;
+        const visibleRuns = computeVisibleRuns(indexState);
+        if (visibleRuns.size === 0) return;
+        cancelSlice();
+        measureVisibleSlice(indexState, 0, visibleRuns);
+      });
+    };
+
+    scheduleRebuild();
+    const mutationObserver = new MutationObserver(scheduleRebuild);
     mutationObserver.observe(node, { childList: true, subtree: true });
     const pageEl = pageBoxRef.current;
-    const resizeObserver = pageEl ? new ResizeObserver(computeHits) : null;
+    const resizeObserver = pageEl ? new ResizeObserver(scheduleRebuild) : null;
     if (pageEl && resizeObserver) {
       resizeObserver.observe(pageEl);
     }
+    const scrollHost = pageEl?.closest("[data-pdf-scroll-host]");
+    scrollHost?.addEventListener("scroll", scheduleScrollMeasure, { passive: true });
     return () => {
+      cancelled = true;
+      if (rebuildRafId !== null) cancelAnimationFrame(rebuildRafId);
+      if (scrollRafId !== null) cancelAnimationFrame(scrollRafId);
+      cancelSlice();
       mutationObserver.disconnect();
       resizeObserver?.disconnect();
+      scrollHost?.removeEventListener("scroll", scheduleScrollMeasure);
     };
   }, [query]);
 
-  const activeHitBoxCount =
-    activeMatchOccurrence === null
-      ? 0
-      : (findHitRects.find((hit) => hit.occurrence === activeMatchOccurrence)?.boxes.length ?? 0);
+  useEffect(() => {
+    const trimmed = query.trim();
+    const indexState = findIndexRef.current;
+    if (!trimmed || !indexState || indexState.query !== trimmed) {
+      return;
+    }
+    if (
+      activeMatchOccurrence === null ||
+      activeMatchOccurrence < 0 ||
+      activeMatchOccurrence >= indexState.occurrences.length
+    ) {
+      setActiveHitBoxes([]);
+    } else {
+      let rects = measuredHitsRef.current.get(activeMatchOccurrence);
+      if (!rects) {
+        rects = measureSlicesOnPage(
+          indexState.elements,
+          indexState.occurrences[activeMatchOccurrence]!,
+          indexState.pageBox,
+        );
+        measuredHitsRef.current.set(activeMatchOccurrence, rects);
+      }
+      setActiveHitBoxes(
+        rects.map((rect, part) => ({
+          id: `${trimmed}:${activeMatchOccurrence}:${part}:${rect[0].toFixed(4)}:${rect[1].toFixed(4)}`,
+          rect,
+        })),
+      );
+    }
+    const canvas = findCanvasRef.current;
+    if (canvas) {
+      paintFindCanvas(
+        canvas,
+        indexState.pageBox.width,
+        indexState.pageBox.height,
+        measuredHitsRef.current,
+        activeMatchOccurrence,
+      );
+    }
+  }, [activeMatchOccurrence, query]);
+
+  const activeHitKey = query.trim() ? (activeHitBoxes[0]?.id ?? "") : "";
 
   useEffect(() => {
-    if (activeMatchOccurrence === null || activeHitBoxCount === 0) return;
+    if (activeMatchOccurrence === null || !activeHitKey) return;
     const overlay = findOverlayRef.current;
     if (!overlay) return;
     const activeEl = overlay.querySelector<HTMLElement>('[data-pdf-find-current="true"]');
     if (activeEl) {
       onRevealMatchElementRef.current?.(activeEl);
     }
-  }, [activeMatchOccurrence, activeHitBoxCount]);
+  }, [activeMatchOccurrence, activeHitKey]);
 
   const handleMouseUp = () => {
     if (props.tool !== "note" && props.tool !== "delete" && props.tool !== "magic") {
@@ -408,7 +669,7 @@ function ManuscriptPdfPage(props: {
   };
 
   const handleOverlayPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
-    if (event.button !== 0 || !pageBoxRef.current) return;
+    if ((event.pointerType === "mouse" && event.button !== 0) || !pageBoxRef.current) return;
     const box = pageBoxRef.current.getBoundingClientRect();
     if (box.width <= 0 || box.height <= 0) return;
     const x = clampUnit((event.clientX - box.left) / box.width);
@@ -431,7 +692,33 @@ function ManuscriptPdfPage(props: {
     }
     if (props.tool === "region") {
       event.preventDefault();
-      dragStartRef.current = { scopeClient, scopeProjectId, x, y };
+      activePointersRef.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
+      if (activePointersRef.current.size >= 2) {
+        const priorDrag = dragStartRef.current;
+        dragStartRef.current = null;
+        setRegionDraftState(null);
+        if (priorDrag && event.currentTarget.hasPointerCapture(priorDrag.pointerId)) {
+          try {
+            event.currentTarget.releasePointerCapture(priorDrag.pointerId);
+          } catch {
+            // Synthetic pointer events may not support capture.
+          }
+        }
+        multiTouchActiveRef.current = true;
+        if (activePointersRef.current.size === 2) {
+          const [p1, p2] = Array.from(activePointersRef.current.values());
+          if (p1 && p2) {
+            props.onPinchStart?.(
+              Math.hypot(p2.x - p1.x, p2.y - p1.y),
+              (p1.x + p2.x) / 2,
+              (p1.y + p2.y) / 2,
+            );
+          }
+        }
+        return;
+      }
+      if (multiTouchActiveRef.current) return;
+      dragStartRef.current = { pointerId: event.pointerId, scopeClient, scopeProjectId, x, y };
       setRegionDraftState({ scopeClient, scopeProjectId, rect: [x, y, x, y] });
       try {
         event.currentTarget.setPointerCapture(event.pointerId);
@@ -442,8 +729,23 @@ function ManuscriptPdfPage(props: {
   };
 
   const handleOverlayPointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (activePointersRef.current.has(event.pointerId)) {
+      activePointersRef.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
+      if (activePointersRef.current.size >= 2) {
+        const [p1, p2] = Array.from(activePointersRef.current.values());
+        if (p1 && p2) {
+          props.onPinchMove?.(
+            Math.hypot(p2.x - p1.x, p2.y - p1.y),
+            (p1.x + p2.x) / 2,
+            (p1.y + p2.y) / 2,
+          );
+        }
+        return;
+      }
+    }
+    if (multiTouchActiveRef.current) return;
     const start = dragStartRef.current;
-    if (!start || !pageBoxRef.current) return;
+    if (!start || start.pointerId !== event.pointerId || !pageBoxRef.current) return;
     if (start.scopeClient !== scopeClient || start.scopeProjectId !== scopeProjectId) {
       dragStartRef.current = null;
       setRegionDraftState(null);
@@ -466,14 +768,31 @@ function ManuscriptPdfPage(props: {
   };
 
   const handleOverlayPointerUp = (event: ReactPointerEvent<HTMLDivElement>) => {
+    activePointersRef.current.delete(event.pointerId);
+    if (activePointersRef.current.size < 2) {
+      props.onPinchEnd?.();
+    }
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      try {
+        event.currentTarget.releasePointerCapture(event.pointerId);
+      } catch {
+        // Synthetic pointer events may not support capture.
+      }
+    }
+    if (multiTouchActiveRef.current) {
+      dragStartRef.current = null;
+      setRegionDraftState(null);
+      if (activePointersRef.current.size === 0) {
+        multiTouchActiveRef.current = false;
+      }
+      return;
+    }
     const start = dragStartRef.current;
+    if (!start || start.pointerId !== event.pointerId) return;
     dragStartRef.current = null;
     const current = regionDraft;
     setRegionDraftState(null);
-    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-      event.currentTarget.releasePointerCapture(event.pointerId);
-    }
-    if (!start || !current) return;
+    if (!current) return;
     if (start.scopeClient !== scopeClient || start.scopeProjectId !== scopeProjectId) return;
     if (current[2] - current[0] < 0.015 || current[3] - current[1] < 0.015) return;
     props.onCreateDraft({
@@ -483,6 +802,20 @@ function ManuscriptPdfPage(props: {
       quote: "",
       kind: "region",
     });
+  };
+
+  const handleOverlayPointerCancel = (event: ReactPointerEvent<HTMLDivElement>) => {
+    activePointersRef.current.delete(event.pointerId);
+    if (activePointersRef.current.size < 2) {
+      props.onPinchEnd?.();
+    }
+    if (activePointersRef.current.size === 0) {
+      multiTouchActiveRef.current = false;
+    }
+    if (dragStartRef.current?.pointerId === event.pointerId || multiTouchActiveRef.current) {
+      dragStartRef.current = null;
+      setRegionDraftState(null);
+    }
   };
 
   return (
@@ -512,21 +845,20 @@ function ManuscriptPdfPage(props: {
         aria-hidden="true"
         className="pointer-events-none absolute inset-0 z-[5]"
       >
-        {(query.trim() ? findHitRects : []).map((hit) => {
-          const isCurrent = activeMatchOccurrence === hit.occurrence;
-          return hit.boxes.map((box) => (
-            <div
-              key={box.id}
-              data-pdf-find-hit={hit.occurrence}
-              data-pdf-find-current={isCurrent ? "true" : undefined}
-              style={rectToPercentStyle(box.rect)}
-              className={cn(
-                "absolute rounded-[2px]",
-                isCurrent ? "pdf-find-match-current" : "pdf-find-match",
-              )}
-            />
-          ));
-        })}
+        <canvas
+          ref={findCanvasRef}
+          data-pdf-find-canvas
+          className="pointer-events-none absolute inset-0 h-full w-full"
+        />
+        {(query.trim() && activeMatchOccurrence !== null ? activeHitBoxes : []).map((box) => (
+          <div
+            key={box.id}
+            data-pdf-find-hit={activeMatchOccurrence ?? undefined}
+            data-pdf-find-current="true"
+            style={rectToPercentStyle(box.rect)}
+            className="absolute rounded-[2px] pdf-find-match-current"
+          />
+        ))}
       </div>
 
       {props.tool === "region" || props.tool === "point" ? (
@@ -539,10 +871,7 @@ function ManuscriptPdfPage(props: {
           onPointerDown={handleOverlayPointerDown}
           onPointerMove={handleOverlayPointerMove}
           onPointerUp={handleOverlayPointerUp}
-          onPointerCancel={() => {
-            dragStartRef.current = null;
-            setRegionDraftState(null);
-          }}
+          onPointerCancel={handleOverlayPointerCancel}
         />
       ) : null}
 
@@ -777,6 +1106,12 @@ export function ManuscriptPdfViewer(props: {
     readonly y: number;
     readonly left: number;
     readonly top: number;
+  } | null>(null);
+  const pinchStateRef = useRef<{
+    readonly initialDistance: number;
+    readonly initialScale: number;
+    lastMidX: number;
+    lastMidY: number;
   } | null>(null);
 
   const effectiveTool: PdfTool = spaceHand ? "hand" : tool;
@@ -1053,11 +1388,28 @@ export function ManuscriptPdfViewer(props: {
     const hostRect = host.getBoundingClientRect();
     const elRect = element.getBoundingClientRect();
     if (elRect.height === 0 && elRect.width === 0) return;
-    const visibleTop = hostRect.top + 56;
-    const visibleBottom = hostRect.bottom - 56;
-    if (elRect.top >= visibleTop && elRect.bottom <= visibleBottom) return;
+    const marginY = Math.min(56, hostRect.height * 0.2);
+    const marginX = Math.min(32, hostRect.width * 0.15);
+    const needsVertical =
+      elRect.top < hostRect.top + marginY || elRect.bottom > hostRect.bottom - marginY;
+    const needsHorizontal =
+      elRect.left < hostRect.left + marginX || elRect.right > hostRect.right - marginX;
+    if (!needsVertical && !needsHorizontal) return;
+    const nextTop = needsVertical
+      ? Math.max(0, host.scrollTop + elRect.top - hostRect.top - host.clientHeight / 3)
+      : host.scrollTop;
+    const nextLeft = needsHorizontal
+      ? Math.max(
+          0,
+          host.scrollLeft +
+            elRect.left -
+            hostRect.left -
+            Math.max(marginX, (host.clientWidth - elRect.width) / 2),
+        )
+      : host.scrollLeft;
     host.scrollTo({
-      top: Math.max(0, host.scrollTop + elRect.top - hostRect.top - host.clientHeight / 3),
+      top: nextTop,
+      left: nextLeft,
       behavior: "smooth",
     });
   };
@@ -1177,6 +1529,48 @@ export function ManuscriptPdfViewer(props: {
     setPanning(false);
   };
 
+  const handlePinchStart = (distance: number, midX: number, midY: number) => {
+    pinchStateRef.current = {
+      initialDistance: distance,
+      initialScale: scale,
+      lastMidX: midX,
+      lastMidY: midY,
+    };
+  };
+
+  const handlePinchMove = (distance: number, midX: number, midY: number) => {
+    const pinch = pinchStateRef.current;
+    if (!pinch) return;
+    if (distance > 0 && pinch.initialDistance >= 10) {
+      const nextScale =
+        Math.round(
+          Math.max(
+            PDF_MIN_ZOOM,
+            Math.min(PDF_MAX_ZOOM, pinch.initialScale * (distance / pinch.initialDistance)),
+          ) * 100,
+        ) / 100;
+      setZoomMode(String(nextScale));
+    }
+    const host = scrollRef.current;
+    if (host) {
+      const dx = pinch.lastMidX - midX;
+      const dy = pinch.lastMidY - midY;
+      if (dx !== 0 || dy !== 0) {
+        host.scrollTo({
+          left: Math.max(0, host.scrollLeft + dx),
+          top: Math.max(0, host.scrollTop + dy),
+          behavior: "instant",
+        });
+      }
+    }
+    pinch.lastMidX = midX;
+    pinch.lastMidY = midY;
+  };
+
+  const handlePinchEnd = () => {
+    pinchStateRef.current = null;
+  };
+
   const zoomLabel = (value: string): string => {
     if (value === "page-width") return gt`Fit width`;
     if (value === "page-fit") return gt`Fit page`;
@@ -1258,6 +1652,14 @@ export function ManuscriptPdfViewer(props: {
                   setMatchIndex(0);
                 }}
                 onKeyDown={(event) => {
+                  if (
+                    event.defaultPrevented ||
+                    event.nativeEvent.isComposing ||
+                    event.keyCode === 229 ||
+                    event.nativeEvent.keyCode === 229
+                  ) {
+                    return;
+                  }
                   if (event.key === "Enter") {
                     event.preventDefault();
                     stepMatch(event.shiftKey ? -1 : 1);
@@ -1354,6 +1756,9 @@ export function ManuscriptPdfViewer(props: {
                     findOpen && activeMatch?.pageIndex === index ? activeMatch.pageOccurrence : null
                   }
                   onRevealMatchElement={scrollMatchElementIntoView}
+                  onPinchStart={handlePinchStart}
+                  onPinchMove={handlePinchMove}
+                  onPinchEnd={handlePinchEnd}
                   tool={effectiveTool}
                   scopeClient={scopeClient}
                   scopeProjectId={scopeProjectId}
