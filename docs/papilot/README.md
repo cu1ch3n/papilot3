@@ -15,6 +15,8 @@ This repository is a private, unofficial fork of the MIT-licensed T3 Code source
 - **Product scope.** Keep terminals and worktrees. Pull requests and issues are hidden by default and
   can be turned back on in Settings.
 - **Platforms.** Web, desktop (Electron) and mobile (`apps/mobile`) all ship.
+- **Remote access.** Papilot runs its own relay (upstream's `infra/relay`, deployed unchanged to our
+  Cloudflare account) instead of T3 Connect. See `docs/papilot/relay.md`.
 - **Branding.** Follow `TRADEMARK.md`: nothing we distribute may use the T3 Code name, logos,
   icons or domains, and distributed builds say they are an unofficial fork of the T3 Code source.
 
@@ -68,6 +70,7 @@ The T3 core is a dependency we update often, not code we own. Every rule below e
 | `docs/papilot/architecture.md` | Target architecture: packages, services, contracts, persistence, surfaces     |
 | `docs/papilot/development.md`  | Toolchain, local dev isolation, checks, CI                                    |
 | `docs/papilot/user-todo.md`    | Tasks only the maintainer can do (accounts, signing, decisions)               |
+| `docs/papilot/relay.md`        | Self-hosted relay for remote access and push notifications                    |
 
 ## Working rules for agents
 

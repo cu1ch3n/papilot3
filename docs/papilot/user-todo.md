@@ -25,6 +25,24 @@ Tasks only the maintainer can do. Agents append to this list; the integrator kee
 - [ ] Windows code signing certificate (reuse the old Papilot one if it exists).
 - [ ] Add the signing and store secrets to the repository's GitHub Actions secrets when CI is ready.
 
+## Self-hosted relay (see `docs/papilot/relay.md`)
+
+- [ ] Decide the identity provider for Papilot Connect: Clerk now (recommended, no relay code
+      changes), or Papilot Cloud accounts (needs federation or an identity seam).
+- [ ] Choose domains: relay API zone (e.g. `relay.papilot.ai`) and tunnel zone for environment
+      hostnames (can be a separate domain), both on the Papilot Cloudflare account.
+- [ ] Cloudflare: confirm the account (`cf --profile papilot`) has Workers Paid, Durable Objects,
+      Queues, Hyperdrive and Email Sending, and create an API token for Alchemy deploys.
+- [ ] PlanetScale: create an organization and a Postgres database for the relay (paid).
+- [ ] Clerk: create the instance, CLI OAuth application with device authorization grant, JWT
+      template `papilot-relay`, redirect schemes `papilot://` and `papilot-dev://`, and the
+      `user.deleted` webhook.
+- [ ] APNs key from the Apple Developer account for `ai.papilot.app`, and a Firebase project with an
+      FCM service account for Android.
+- [ ] Axiom account for relay traces and monitors (optional but recommended).
+- [ ] Store all relay secrets in GitHub Actions secrets (or Alchemy's secret store) for `staging` and
+      `prod`.
+
 ## CI
 
 - [ ] Enable GitHub Actions on `PapilotAI/papilot-next` after the trimmed workflows land (the CI agent
@@ -59,8 +77,6 @@ proposed default unless the maintainer changes it.
 
 ## Product decisions
 
-- [ ] Remote access and push notifications: T3 Connect and its relay are T3's hosted services and are
-      disabled in the fork. Decide whether Papilot needs its own relay or relies on LAN/Tailscale.
 - [ ] Cutover plan for existing Papilot users: data migration from the old data directory, and
       moving the desktop update channel (app ID `ai.papilot.desktop`) to the new app.
 - [ ] Provide a vector (SVG) Papilot logo if the branding agent cannot find one.
