@@ -12,16 +12,17 @@ against the merge base with `upstream/main`.
 
 ## Workspace and extension wiring
 
-| File                                  | Seam                                                 | Why                                                                                    |
-| ------------------------------------- | ---------------------------------------------------- | -------------------------------------------------------------------------------------- |
-| `pnpm-workspace.yaml`                 | Workspace glob (`papilot/*`)                         | Include `@papilot/*` packages in pnpm workspace resolution, typecheck, lint, and tests |
-| `pnpm-lock.yaml`                      | Workspace lockfile                                   | Record workspace links for `@papilot/web` and `@papilot/server`                        |
-| `package.json`                        | Root scripts (`check:upstream-diff`, `check:parity`) | Expose the upstream-diff guard and the parity coverage checker as repo scripts         |
-| `apps/web/package.json`               | `@papilot/web` workspace dependency                  | Allow the web app entry point to import Papilot's web registrations                    |
-| `apps/web/src/main.tsx`               | Extension entry import                               | Load `@papilot/web` registrations before app boot                                      |
-| `apps/web/src/i18n/initializeI18n.ts` | Extension translation loader merge                   | Merge registered extension locale catalogs into `gt-react`'s `loadTranslations`        |
-| `apps/server/package.json`            | `@papilot/server` workspace dependency               | Allow the server CLI entry point to import Papilot's server registrations              |
-| `apps/server/src/binCli.ts`           | Extension entry import                               | Load `@papilot/server` registrations before server commands start                      |
+| File                                  | Seam                                                 | Why                                                                                            |
+| ------------------------------------- | ---------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| `pnpm-workspace.yaml`                 | Workspace glob (`papilot/*`)                         | Include `@papilot/*` packages in pnpm workspace resolution, typecheck, lint, and tests         |
+| `pnpm-lock.yaml`                      | Workspace lockfile                                   | Record workspace links for `@papilot/web` and `@papilot/server`                                |
+| `package.json`                        | Root scripts (`check:upstream-diff`, `check:parity`) | Expose the upstream-diff guard and the parity coverage checker as repo scripts                 |
+| `apps/web/package.json`               | `@papilot/web` workspace dependency                  | Allow the web app entry point to import Papilot's web registrations                            |
+| `apps/web/src/main.tsx`               | Extension entry import                               | Load `@papilot/web` registrations before app boot                                              |
+| `apps/web/src/index.css`              | Extension Tailwind `@source` directive               | Scan `papilot/web/src` inside the single Tailwind v4 utility layer without cascade duplication |
+| `apps/web/src/i18n/initializeI18n.ts` | Extension translation loader merge                   | Merge registered extension locale catalogs into `gt-react`'s `loadTranslations`                |
+| `apps/server/package.json`            | `@papilot/server` workspace dependency               | Allow the server CLI entry point to import Papilot's server registrations                      |
+| `apps/server/src/binCli.ts`           | Extension entry import                               | Load `@papilot/server` registrations before server commands start                              |
 
 ## Generic feature-flag seam
 
@@ -197,3 +198,13 @@ against the merge base with `upstream/main`.
 | `apps/server/src/environment/ServerEnvironment.ts`                                  | Capability gate for npm release lookup       | Expose `npmReleaseLookup` only when `getAppBranding().urls.npmPackageName !== null`                                                                               |
 | `packages/shared/src/cliRelease.ts`                                                 | Branded CLI release repository               | Read `desktopReleaseRepository` from `getAppBranding()` for release download and index URLs                                                                       |
 | `packages/shared/src/providerAuthReturnUrl.ts`                                      | Branded OAuth return URL schemes and origin  | Allow registered `urlScheme`/`devUrlScheme` and optional `defaultHostedAppUrl` instead of hardcoded T3 origins                                                    |
+
+## Thread layout extension seam (Seam W9)
+
+| File                                           | Seam                                       | Why                                                                                                                    |
+| ---------------------------------------------- | ------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------- |
+| `apps/web/src/extensions/threadLayout.ts`      | Generic `ThreadLayoutResolver` registry    | Let extensions claim a thread and render `<Layout chat={<ChatView docked />} />` without upstream Papilot logic        |
+| `apps/web/src/extensions/threadLayout.test.ts` | Unit tests for `threadLayout` seam         | Verify thread-layout registration, precedence, notifications, unregister, and empty default                            |
+| `apps/web/src/components/ThreadRouteView.tsx`  | Seam W9 `useThreadLayout` integration      | Wrap `ChatView` with the claiming extension's layout and pass `docked`, falling back to bare `ChatView` when unclaimed |
+| `apps/web/src/components/ChatView.tsx`         | `docked?: boolean` layout prop (Seam W9)   | Let `ChatView` fill a docked panel container with a compact inline header instead of claiming the full viewport        |
+| `vite.config.ts`                               | Register `papilot/web` test project config | Route `papilot/web` unit and Playwright browser tests to `papilot/web/vite.config.ts`                                  |

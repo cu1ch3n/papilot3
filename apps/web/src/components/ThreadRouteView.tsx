@@ -10,6 +10,7 @@ import { useEffect, useState } from "react";
 
 import ChatView from "./ChatView";
 import { BackgroundThreadContext, HiddenThreadContext } from "./chat/backgroundThread";
+import { useThreadLayout } from "../extensions/threadLayout";
 import { Button } from "./ui/button";
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle } from "./ui/empty";
 import { SidebarInset } from "./ui/sidebar";
@@ -185,7 +186,26 @@ export function ThreadRouteView({
     }
   }, [background, bootstrapComplete, navigate, navigating, renderState, target]);
 
+  const activeProjectId =
+    target.kind === "draft"
+      ? (draftSession?.projectId ?? draftRedirectShell?.projectId ?? null)
+      : (serverThreadShell?.projectId ??
+        draftThread?.projectId ??
+        unlistedThread?.projectId ??
+        null);
+  const activeThreadTitle =
+    target.kind === "draft"
+      ? (draftRedirectShell?.title ?? null)
+      : (serverThreadShell?.title ?? unlistedThread?.title ?? null);
+  const renderExtensionLayout = useThreadLayout({
+    target,
+    projectId: activeProjectId,
+    threadTitle: activeThreadTitle,
+  });
+  const docked = renderExtensionLayout !== null;
+
   let view: React.ReactNode = null;
+  let chatView: React.ReactNode = null;
   let redirect: React.ReactNode = null;
   if (target.kind === "draft") {
     if (
@@ -197,7 +217,7 @@ export function ThreadRouteView({
       // A draft whose thread is already live and hidden (mid-promotion): never mount it.
       redirect = <Navigate to="/" replace />;
     } else if (draftSession) {
-      view = (
+      chatView = (
         <ChatView
           key={target.draftId}
           draftId={target.draftId}
@@ -205,6 +225,7 @@ export function ThreadRouteView({
           threadId={draftSession.threadId}
           routeKind="draft"
           forceExpandedMobileComposer
+          {...(docked ? { docked: true } : {})}
         />
       );
     } else if (draftRedirect && hiddenKeys.has(threadKey(draftRedirect))) {
@@ -221,12 +242,13 @@ export function ThreadRouteView({
       );
     } else if (draftRedirect) {
       // Same slot and key as the server route renders, so the swap keeps this instance.
-      view = (
+      chatView = (
         <ChatView
           key={target.draftId}
           environmentId={draftRedirect.environmentId}
           threadId={draftRedirect.threadId}
           routeKind="server"
+          {...(docked ? { docked: true } : {})}
         />
       );
       redirect = (
@@ -249,14 +271,27 @@ export function ThreadRouteView({
     // Before the shell bootstraps, a listed visible thread can still look off-shell.
     if (bootstrapComplete && unlistedThread !== null) redirect = <Navigate to="/" replace />;
   } else if (renderState === "ready" || (renderState === "loading" && serverThreadShell !== null)) {
-    view = (
+    chatView = (
       <ChatView
         key={nextHandoffKey?.key}
         environmentId={target.threadRef.environmentId}
         threadId={target.threadRef.threadId}
         routeKind="server"
+        {...(docked ? { docked: true } : {})}
       />
     );
+  }
+
+  if (chatView !== null) {
+    view =
+      renderExtensionLayout === null
+        ? chatView
+        : renderExtensionLayout({
+            chat: chatView,
+            target,
+            projectId: activeProjectId,
+            threadTitle: activeThreadTitle,
+          });
   }
 
   return (
