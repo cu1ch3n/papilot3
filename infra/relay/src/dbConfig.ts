@@ -9,33 +9,41 @@ export type RelayDatabaseMode = "shared-database" | "stage-branch";
 export const DEFAULT_PLANETSCALE_CLUSTER_SIZE = "PS_320";
 export const DEFAULT_PLANETSCALE_REPLICAS = 2;
 export const DEFAULT_PLANETSCALE_REGION = "us-west";
+export const DEFAULT_PLANETSCALE_DEDICATED_PGBOUNCER = "relay";
 export const DEFAULT_WORKER_PLACEMENT_REGION = "aws:us-west-2";
 export const DEFAULT_HYPERDRIVE_ORIGIN_CONNECTION_LIMIT = 200;
-// Small PlanetScale Postgres tiers (PS_5 / PS_DEV, 512 MiB RAM) default to max_connections = 25,
-// and Cloudflare Workers Free caps Hyperdrive originConnectionLimit at 20 (min 5).
-export const SMALL_TIER_HYPERDRIVE_ORIGIN_CONNECTION_LIMIT = 10;
+export const CLOUDFLARE_HYPERDRIVE_MIN_CONNECTION_LIMIT = 5;
+
+const POSTGRES_IDENTIFIER_PATTERN = /^[a-z_][a-z0-9_]{0,62}$/i;
+const RESERVED_NON_PROD_DATABASES = new Set(["postgres", "template0", "template1"]);
 
 export function relayDatabaseMode(stage: string): RelayDatabaseMode {
   return stage === "prod" ? "shared-database" : "stage-branch";
 }
 
-export function isSmallPlanetscaleClusterSize(clusterSize: string): boolean {
-  const normalized = clusterSize.trim().toUpperCase().replaceAll("-", "_");
-  return (
-    normalized === "PS_5" ||
-    normalized.startsWith("PS_5_") ||
-    normalized === "PS_DEV" ||
-    normalized.startsWith("PS_DEV_")
-  );
-}
-
-export function defaultHyperdriveOriginConnectionLimit(
-  mode: RelayDatabaseMode,
-  clusterSize: string,
-): number {
-  return mode === "stage-branch" || isSmallPlanetscaleClusterSize(clusterSize)
-    ? SMALL_TIER_HYPERDRIVE_ORIGIN_CONNECTION_LIMIT
-    : DEFAULT_HYPERDRIVE_ORIGIN_CONNECTION_LIMIT;
+export function assertValidLogicalDatabaseName(
+  stage: string,
+  databaseName: string,
+): Effect.Effect<string, Config.ConfigError> {
+  if (!POSTGRES_IDENTIFIER_PATTERN.test(databaseName)) {
+    return Effect.fail(
+      new Config.ConfigError(
+        new ConfigProvider.SourceError({
+          message: `RELAY_PLANETSCALE_LOGICAL_DATABASE must be a valid PostgreSQL identifier (got ${JSON.stringify(databaseName)}).`,
+        }),
+      ),
+    );
+  }
+  if (stage !== "prod" && RESERVED_NON_PROD_DATABASES.has(databaseName.toLowerCase())) {
+    return Effect.fail(
+      new Config.ConfigError(
+        new ConfigProvider.SourceError({
+          message: `RELAY_PLANETSCALE_LOGICAL_DATABASE cannot target ${JSON.stringify(databaseName)} on non-prod stage ${JSON.stringify(stage)}; use a dedicated logical database such as "relay_staging".`,
+        }),
+      ),
+    );
+  }
+  return Effect.succeed(databaseName);
 }
 
 const optionalTrimmedStringConfig = (name: string) =>
@@ -54,10 +62,27 @@ const decodeNonNegativeInt = Schema.decodeUnknownEffect(
 );
 
 const decodeHyperdriveConnectionLimit = Schema.decodeUnknownEffect(
-  Schema.NumberFromString.pipe(Schema.check(Schema.isInt(), Schema.isGreaterThanOrEqualTo(5))),
+  Schema.NumberFromString.pipe(
+    Schema.check(
+      Schema.isInt(),
+      Schema.isGreaterThanOrEqualTo(CLOUDFLARE_HYPERDRIVE_MIN_CONNECTION_LIMIT),
+    ),
+  ),
 );
 
 const decodeBooleanLiteral = Schema.decodeUnknownEffect(Schema.Literals(["true", "false"]));
+
+const optionalBooleanConfig = Effect.fn("optionalBooleanConfig")(function* (
+  name: string,
+  defaultValue: boolean,
+) {
+  const raw = yield* optionalTrimmedStringConfig(name);
+  if (Option.isNone(raw)) return defaultValue;
+  return yield* decodeBooleanLiteral(raw.value.toLowerCase()).pipe(
+    Effect.map((value) => value === "true"),
+    Effect.mapError((error) => new Config.ConfigError(error)),
+  );
+});
 
 export const relayWorkerPlacementRegionConfig = optionalTrimmedStringConfig(
   "RELAY_WORKER_PLACEMENT_REGION",
@@ -72,6 +97,7 @@ export interface RelayDatabaseConfig {
   readonly originConnectionLimit: number;
   readonly createStageBranch: boolean;
   readonly logicalDatabase: string | undefined;
+  readonly isolateLogicalDatabases: boolean;
 }
 
 export const relayDatabaseConfig = (
@@ -93,9 +119,17 @@ export const relayDatabaseConfig = (
       yield* optionalTrimmedStringConfig("RELAY_PLANETSCALE_REGION"),
       () => DEFAULT_PLANETSCALE_REGION,
     );
-    const dedicatedPgbouncer = Option.getOrUndefined(
-      yield* optionalTrimmedStringConfig("RELAY_PLANETSCALE_DEDICATED_PGBOUNCER"),
+    const dedicatedPgbouncerRaw = yield* optionalTrimmedStringConfig(
+      "RELAY_PLANETSCALE_DEDICATED_PGBOUNCER",
     );
+    // Unset preserves upstream's `|relay` dedicated bouncer on prod; `"none"` opts into the default local bouncer.
+    const dedicatedPgbouncer = Option.isNone(dedicatedPgbouncerRaw)
+      ? mode === "shared-database"
+        ? DEFAULT_PLANETSCALE_DEDICATED_PGBOUNCER
+        : undefined
+      : dedicatedPgbouncerRaw.value.toLowerCase() === "none"
+        ? undefined
+        : dedicatedPgbouncerRaw.value;
     const originConnectionLimitRaw = yield* optionalTrimmedStringConfig(
       "RELAY_HYPERDRIVE_ORIGIN_CONNECTION_LIMIT",
     );
@@ -103,17 +137,20 @@ export const relayDatabaseConfig = (
       ? yield* decodeHyperdriveConnectionLimit(originConnectionLimitRaw.value).pipe(
           Effect.mapError((error) => new Config.ConfigError(error)),
         )
-      : defaultHyperdriveOriginConnectionLimit(mode, clusterSize);
-    const stageBranchRaw = yield* optionalTrimmedStringConfig("RELAY_PLANETSCALE_STAGE_BRANCH");
-    const createStageBranch = Option.isSome(stageBranchRaw)
-      ? yield* decodeBooleanLiteral(stageBranchRaw.value.toLowerCase()).pipe(
-          Effect.map((value) => value === "true"),
-          Effect.mapError((error) => new Config.ConfigError(error)),
-        )
-      : true;
-    const logicalDatabase = Option.getOrUndefined(
+      : DEFAULT_HYPERDRIVE_ORIGIN_CONNECTION_LIMIT;
+    const createStageBranch = yield* optionalBooleanConfig("RELAY_PLANETSCALE_STAGE_BRANCH", true);
+    const isolateLogicalDatabasesFlag = yield* optionalBooleanConfig(
+      "RELAY_PLANETSCALE_ISOLATE_LOGICAL_DATABASES",
+      false,
+    );
+    const logicalDatabaseRaw = Option.getOrUndefined(
       yield* optionalTrimmedStringConfig("RELAY_PLANETSCALE_LOGICAL_DATABASE"),
     );
+    const logicalDatabase =
+      logicalDatabaseRaw === undefined
+        ? undefined
+        : yield* assertValidLogicalDatabaseName(stage, logicalDatabaseRaw);
+
     if (mode === "stage-branch" && !createStageBranch && logicalDatabase === undefined) {
       return yield* Effect.fail(
         new Config.ConfigError(
@@ -134,5 +171,7 @@ export const relayDatabaseConfig = (
       originConnectionLimit,
       createStageBranch,
       logicalDatabase,
+      isolateLogicalDatabases:
+        isolateLogicalDatabasesFlag || (mode === "stage-branch" && !createStageBranch),
     };
   });

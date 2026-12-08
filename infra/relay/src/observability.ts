@@ -16,14 +16,15 @@ import * as Tracer from "effect/Tracer";
 import { relayResourceNameForStage } from "./deploymentConfig.ts";
 import { MobileMonitoring } from "./mobileTelemetry/monitoring.ts";
 import { RelayMonitoring } from "./monitoring.ts";
-import { relayAxiomShareProdDatasetsConfig, relayRecentSpansQuery } from "./observabilityConfig.ts";
+import { relayAxiomDatasetSharingConfig, relayRecentSpansQuery } from "./observabilityConfig.ts";
 
 export const RelayObservability = Effect.gen(function* () {
   const { stage } = yield* Alchemy.Stack;
-  const shareProdDatasets = yield* relayAxiomShareProdDatasetsConfig(stage).pipe(Effect.orDie);
-  const sharedDatasetStage = shareProdDatasets ? stage : undefined;
+  const { useProdDatasetRefs, sharedDatasetStage } = yield* relayAxiomDatasetSharingConfig(
+    stage,
+  ).pipe(Effect.orDie);
 
-  const traces = shareProdDatasets
+  const traces = useProdDatasetRefs
     ? yield* Axiom.Dataset.ref("RelayTracesDataset", { stage: "prod" })
     : yield* Axiom.Dataset("RelayTracesDataset", {
         name: relayResourceNameForStage("t3-code-relay-traces", stage),
@@ -59,7 +60,7 @@ export const RelayObservability = Effect.gen(function* () {
   });
 
   // expo-observe data, forwarded by src/mobileTelemetry. Mobile spans share the traces dataset.
-  const mobileLogs = shareProdDatasets
+  const mobileLogs = useProdDatasetRefs
     ? yield* Axiom.Dataset.ref("MobileLogsDataset", { stage: "prod" })
     : yield* Axiom.Dataset("MobileLogsDataset", {
         name: relayResourceNameForStage("t3-code-mobile-logs", stage),
@@ -68,7 +69,7 @@ export const RelayObservability = Effect.gen(function* () {
         retentionDays: 30,
         useRetentionPeriod: true,
       });
-  const mobileMetrics = shareProdDatasets
+  const mobileMetrics = useProdDatasetRefs
     ? yield* Axiom.Dataset.ref("MobileMetricsDataset", { stage: "prod" })
     : yield* Axiom.Dataset("MobileMetricsDataset", {
         name: relayResourceNameForStage("t3-code-mobile-metrics", stage),

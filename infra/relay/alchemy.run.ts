@@ -10,6 +10,7 @@ import * as Planetscale from "@alchemy.run/planetscale";
 
 import { PublishClientConfig, tokenDigest } from "./src/clientConfig.ts";
 import * as RelayDb from "./src/db.ts";
+import { PostgresLogicalDatabaseProvider } from "./src/logicalDatabaseProvider.ts";
 import { MobileSourceMapsUploadCredentials, RelayObservability } from "./src/observability.ts";
 import { isPreviewStage } from "./src/previewStages.ts";
 import { PreviewTunnelSweep, PreviewTunnelSweepProvider } from "./src/previewTunnelSweep.ts";
@@ -24,6 +25,7 @@ export default Alchemy.Stack(
       Cloudflare.providers(),
       Drizzle.providers(),
       Planetscale.providers(),
+      PostgresLogicalDatabaseProvider(),
       PreviewTunnelSweepProvider(),
     ),
     state: Cloudflare.state(),

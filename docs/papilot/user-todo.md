@@ -69,15 +69,15 @@ Tasks only the maintainer can do. Agents append to this list; the integrator kee
       branch and migrated (19 Drizzle migrations / 13 tables); all 12 non-Axiom `staging` resources
       (runtime role `p2eq7z23l2yl`, Hyperdrive `fa4a2a00eea04f91aabcd6a4a975a472`, R2 bucket, 4
       queues, 2 scoped API tokens) created with 0 extra PlanetScale clusters/branches.
-- [x] **`staging` relay deployed & verified (`https://relay-staging.papilot.ai`)** (done
-      2026-12-08): added env-gated `RELAY_AXIOM_SHARE_PROD_DATASETS=true` seam on `relay-staging` so
-      staging reuses `prod`'s 3 Axiom datasets (staying on Axiom's $0/mo free `personal` tier) with
-      per-stage scoped ingest tokens, `deployment.environment=staging` span/mobile-OTLP tagging, and
-      stage-filtered views/queries. Deployed Worker `t3coderelay-api-staging-wsj4mhk3774mnmpb` with
-      Hyperdrive `fa4a2a00eea04f91aabcd6a4a975a472` (`relay_staging` on the same `main` branch, 0
-      extra PlanetScale clusters/branches); verified `GET /health` (`200`), authenticated
-      `GET /v1/environments` with a disposable Clerk `papilot-relay` JWT (`200`), unsigned
-      `POST /v1/webhooks/clerk` (`401`), and live `staging` vs `prod` span separation in Axiom.
+- [x] **`staging` relay deployed & verified (`https://relay-staging.papilot.ai`) + post-review hardening** (done
+      2026-12-08): added env-gated `RELAY_AXIOM_SHARE_PROD_DATASETS=true` on both `prod` and
+      `staging` (prod owns the 3 Axiom datasets and filters its own views/monitors/dashboards to
+      exclude staging; untaggable mobile payloads are dropped with `400`), enforced Postgres
+      `CONNECT` isolation (`PUBLIC` revoked on `postgres` and `relay_staging`; each stage role
+      limited to its own DB; verified rejected connect on `postgres`), wired schema-version-gated
+      branchless `relay_staging` migrations, tightened Hyperdrive budget (`prod 10 + staging 5 = 15`
+      of 22 usable slots), restored exact merge-base upstream defaults when seams are unset, and
+      added fail-closed workflow config + `alchemy plan` billed-resource guards.
 - [ ] APNs key from the Apple Developer account for `ai.papilot.app`, and a Firebase project with an
       FCM service account for Android (currently `APNS_ENABLED=false`, no FCM).
 

@@ -8,10 +8,10 @@ import { managedEndpointCleanupConcurrencyConfig } from "./Config.ts";
 import {
   DEFAULT_HYPERDRIVE_ORIGIN_CONNECTION_LIMIT,
   DEFAULT_PLANETSCALE_CLUSTER_SIZE,
+  DEFAULT_PLANETSCALE_DEDICATED_PGBOUNCER,
   DEFAULT_PLANETSCALE_REGION,
   DEFAULT_PLANETSCALE_REPLICAS,
   DEFAULT_WORKER_PLACEMENT_REGION,
-  SMALL_TIER_HYPERDRIVE_ORIGIN_CONNECTION_LIMIT,
   relayDatabaseConfig,
   relayWorkerPlacementRegionConfig,
 } from "./dbConfig.ts";
@@ -25,10 +25,21 @@ const runConfigWithEnv = <A>(config: Config.Config<A>, env: Record<string, strin
   runWithEnv(config.parse(ConfigProvider.fromUnknown(env)), env);
 
 describe("relayDatabaseConfig", () => {
-  it("preserves upstream PlanetScale and Hyperdrive defaults for prod when env vars are unset", async () => {
-    const config = await runWithEnv(relayDatabaseConfig("prod"), {});
-    expect(config).toEqual({
+  it("preserves exact merge-base upstream defaults for prod and staging when env vars are unset", async () => {
+    expect(await runWithEnv(relayDatabaseConfig("prod"), {})).toEqual({
       mode: "shared-database",
+      clusterSize: DEFAULT_PLANETSCALE_CLUSTER_SIZE,
+      replicas: DEFAULT_PLANETSCALE_REPLICAS,
+      region: DEFAULT_PLANETSCALE_REGION,
+      dedicatedPgbouncer: DEFAULT_PLANETSCALE_DEDICATED_PGBOUNCER,
+      originConnectionLimit: DEFAULT_HYPERDRIVE_ORIGIN_CONNECTION_LIMIT,
+      createStageBranch: true,
+      logicalDatabase: undefined,
+      isolateLogicalDatabases: false,
+    });
+
+    expect(await runWithEnv(relayDatabaseConfig("staging"), {})).toEqual({
+      mode: "stage-branch",
       clusterSize: DEFAULT_PLANETSCALE_CLUSTER_SIZE,
       replicas: DEFAULT_PLANETSCALE_REPLICAS,
       region: DEFAULT_PLANETSCALE_REGION,
@@ -36,51 +47,61 @@ describe("relayDatabaseConfig", () => {
       originConnectionLimit: DEFAULT_HYPERDRIVE_ORIGIN_CONNECTION_LIMIT,
       createStageBranch: true,
       logicalDatabase: undefined,
+      isolateLogicalDatabases: false,
     });
   });
 
-  it("reads small single-node PS_5 config and lowers Hyperdrive originConnectionLimit automatically", async () => {
-    const config = await runWithEnv(relayDatabaseConfig("prod"), {
-      RELAY_PLANETSCALE_CLUSTER_SIZE: "PS_5",
-      RELAY_PLANETSCALE_REPLICAS: "0",
-      RELAY_PLANETSCALE_REGION: "ap-northeast",
-      RELAY_PLANETSCALE_DEDICATED_PGBOUNCER: "",
-    });
-    expect(config).toEqual({
+  it("supports explicit Papilot PS_5 prod and branchless staging settings", async () => {
+    expect(
+      await runWithEnv(relayDatabaseConfig("prod"), {
+        RELAY_PLANETSCALE_CLUSTER_SIZE: "PS_5",
+        RELAY_PLANETSCALE_REPLICAS: "0",
+        RELAY_PLANETSCALE_REGION: "ap-northeast",
+        RELAY_PLANETSCALE_DEDICATED_PGBOUNCER: "none",
+        RELAY_HYPERDRIVE_ORIGIN_CONNECTION_LIMIT: "10",
+        RELAY_PLANETSCALE_ISOLATE_LOGICAL_DATABASES: "true",
+      }),
+    ).toEqual({
       mode: "shared-database",
       clusterSize: "PS_5",
       replicas: 0,
       region: "ap-northeast",
       dedicatedPgbouncer: undefined,
-      originConnectionLimit: SMALL_TIER_HYPERDRIVE_ORIGIN_CONNECTION_LIMIT,
+      originConnectionLimit: 10,
       createStageBranch: true,
       logicalDatabase: undefined,
+      isolateLogicalDatabases: true,
+    });
+
+    expect(
+      await runWithEnv(relayDatabaseConfig("staging"), {
+        RELAY_PLANETSCALE_STAGE_BRANCH: "false",
+        RELAY_PLANETSCALE_LOGICAL_DATABASE: "relay_staging",
+        RELAY_PLANETSCALE_DEDICATED_PGBOUNCER: "none",
+        RELAY_HYPERDRIVE_ORIGIN_CONNECTION_LIMIT: "5",
+      }),
+    ).toEqual({
+      mode: "stage-branch",
+      clusterSize: DEFAULT_PLANETSCALE_CLUSTER_SIZE,
+      replicas: DEFAULT_PLANETSCALE_REPLICAS,
+      region: DEFAULT_PLANETSCALE_REGION,
+      dedicatedPgbouncer: undefined,
+      originConnectionLimit: 5,
+      createStageBranch: false,
+      logicalDatabase: "relay_staging",
+      isolateLogicalDatabases: true,
     });
   });
 
-  it("supports an explicit dedicated PgBouncer name and Hyperdrive connection limit", async () => {
-    const config = await runWithEnv(relayDatabaseConfig("prod"), {
-      RELAY_PLANETSCALE_DEDICATED_PGBOUNCER: "relay",
-      RELAY_HYPERDRIVE_ORIGIN_CONNECTION_LIMIT: "15",
-    });
-    expect(config.dedicatedPgbouncer).toBe("relay");
-    expect(config.originConnectionLimit).toBe(15);
-  });
-
-  it("uses the safe small-tier Hyperdrive limit for stage-branch stages by default", async () => {
-    const config = await runWithEnv(relayDatabaseConfig("staging"), {});
-    expect(config.mode).toBe("stage-branch");
-    expect(config.createStageBranch).toBe(true);
-    expect(config.originConnectionLimit).toBe(SMALL_TIER_HYPERDRIVE_ORIGIN_CONNECTION_LIMIT);
-  });
-
-  it("allows disabling the staging branch only when an isolated logical database is named", async () => {
-    const config = await runWithEnv(relayDatabaseConfig("staging"), {
-      RELAY_PLANETSCALE_STAGE_BRANCH: "false",
-      RELAY_PLANETSCALE_LOGICAL_DATABASE: "relay_staging",
-    });
-    expect(config.createStageBranch).toBe(false);
-    expect(config.logicalDatabase).toBe("relay_staging");
+  it("rejects targeting postgres or template/invalid DB names on non-prod stages", async () => {
+    for (const invalidDb of ["postgres", "POSTGRES", "template0", "template1", "bad-name; drop"]) {
+      await expect(
+        runWithEnv(relayDatabaseConfig("staging"), {
+          RELAY_PLANETSCALE_STAGE_BRANCH: "false",
+          RELAY_PLANETSCALE_LOGICAL_DATABASE: invalidDb,
+        }),
+      ).rejects.toThrow();
+    }
 
     await expect(
       runWithEnv(relayDatabaseConfig("staging"), {
@@ -89,19 +110,23 @@ describe("relayDatabaseConfig", () => {
     ).rejects.toThrow();
   });
 
-  it("treats blank env vars as unset (GitHub Actions vars behavior)", async () => {
+  it("treats blank env vars as unset (preserving upstream defaults)", async () => {
     const config = await runWithEnv(relayDatabaseConfig("prod"), {
       RELAY_PLANETSCALE_CLUSTER_SIZE: "   ",
       RELAY_PLANETSCALE_REPLICAS: "",
       RELAY_PLANETSCALE_REGION: "",
+      RELAY_PLANETSCALE_DEDICATED_PGBOUNCER: "",
       RELAY_HYPERDRIVE_ORIGIN_CONNECTION_LIMIT: "",
       RELAY_PLANETSCALE_STAGE_BRANCH: "",
+      RELAY_PLANETSCALE_ISOLATE_LOGICAL_DATABASES: "",
     });
     expect(config.clusterSize).toBe(DEFAULT_PLANETSCALE_CLUSTER_SIZE);
     expect(config.replicas).toBe(DEFAULT_PLANETSCALE_REPLICAS);
     expect(config.region).toBe(DEFAULT_PLANETSCALE_REGION);
+    expect(config.dedicatedPgbouncer).toBe(DEFAULT_PLANETSCALE_DEDICATED_PGBOUNCER);
     expect(config.originConnectionLimit).toBe(DEFAULT_HYPERDRIVE_ORIGIN_CONNECTION_LIMIT);
     expect(config.createStageBranch).toBe(true);
+    expect(config.isolateLogicalDatabases).toBe(false);
   });
 
   it("rejects invalid replica counts and Hyperdrive limits below Cloudflare's minimum of 5", async () => {
@@ -109,7 +134,7 @@ describe("relayDatabaseConfig", () => {
       runWithEnv(relayDatabaseConfig("prod"), { RELAY_PLANETSCALE_REPLICAS: "-1" }),
     ).rejects.toThrow();
     await expect(
-      runWithEnv(relayDatabaseConfig("prod"), { RELAY_HYPERDRIVE_ORIGIN_CONNECTION_LIMIT: "4" }),
+      runWithEnv(relayDatabaseConfig("staging"), { RELAY_HYPERDRIVE_ORIGIN_CONNECTION_LIMIT: "4" }),
     ).rejects.toThrow();
   });
 

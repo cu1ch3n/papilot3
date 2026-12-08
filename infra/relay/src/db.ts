@@ -11,6 +11,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
 import { relayDatabaseConfig } from "./dbConfig.ts";
+import { PostgresLogicalDatabase } from "./logicalDatabase.ts";
 
 export class RelayDb extends Context.Service<
   RelayDb,
@@ -71,30 +72,62 @@ export const PlanetscaleDatabase = Effect.gen(function* () {
     inheritedRoles: ["pg_read_all_data", "pg_write_all_data"],
   });
 
-  return { branch, database, runtimeRole };
+  const logicalDatabase =
+    dbConfig.mode === "stage-branch" && !dbConfig.createStageBranch
+      ? yield* PostgresLogicalDatabase("RelayPostgresLogicalDatabase", {
+          stage,
+          database: database.name,
+          branch: "main",
+          logicalDatabase: dbConfig.logicalDatabase!,
+          runtimeRoleUsername: Output.map(runtimeRole.pooledOrigin, (origin) => origin.user),
+          migrationsDir: schema.out,
+          migrationsTable: "relay_migrations",
+        })
+      : dbConfig.mode === "shared-database" && dbConfig.isolateLogicalDatabases
+        ? yield* PostgresLogicalDatabase("RelayPostgresLogicalDatabase", {
+            stage,
+            database: database.name,
+            branch: "main",
+            logicalDatabase: dbConfig.logicalDatabase ?? "postgres",
+            runtimeRoleUsername: Output.map(runtimeRole.pooledOrigin, (origin) => origin.user),
+          })
+        : undefined;
+
+  return { branch, database, runtimeRole, logicalDatabase };
 });
 
 export const RelayHyperdrive = Effect.gen(function* () {
   const { stage } = yield* Alchemy.Stack;
   const dbConfig = yield* relayDatabaseConfig(stage).pipe(Effect.orDie);
-  const { runtimeRole } = yield* PlanetscaleDatabase;
+  const { runtimeRole, logicalDatabase } = yield* PlanetscaleDatabase;
   const useDedicatedPgbouncer =
     dbConfig.mode === "shared-database" && dbConfig.dedicatedPgbouncer !== undefined;
   return yield* Cloudflare.Hyperdrive.Connection("RelayHyperdrive", {
-    // Through PgBouncer on port 6432: when RELAY_PLANETSCALE_DEDICATED_PGBOUNCER is set,
-    // PlanetScale routes `user|bouncer` to that dedicated bouncer; unset uses the default bouncer.
+    // Through PgBouncer on port 6432: defaults to `user|relay` on prod (upstream behavior);
+    // set RELAY_PLANETSCALE_DEDICATED_PGBOUNCER=none to use the built-in local PgBouncer.
     origin:
-      useDedicatedPgbouncer || dbConfig.logicalDatabase !== undefined
-        ? Output.map(runtimeRole.pooledOrigin, (origin) => ({
-            ...origin,
-            ...(useDedicatedPgbouncer
-              ? { user: `${origin.user}|${dbConfig.dedicatedPgbouncer}` }
-              : {}),
-            ...(dbConfig.logicalDatabase !== undefined
-              ? { database: dbConfig.logicalDatabase }
-              : {}),
-          }))
-        : runtimeRole.pooledOrigin,
+      logicalDatabase !== undefined
+        ? Output.map(
+            Output.all(runtimeRole.pooledOrigin, logicalDatabase.databaseName),
+            ([origin, databaseName]) => ({
+              ...origin,
+              ...(useDedicatedPgbouncer
+                ? { user: `${origin.user}|${dbConfig.dedicatedPgbouncer}` }
+                : {}),
+              database: databaseName,
+            }),
+          )
+        : useDedicatedPgbouncer || dbConfig.logicalDatabase !== undefined
+          ? Output.map(runtimeRole.pooledOrigin, (origin) => ({
+              ...origin,
+              ...(useDedicatedPgbouncer
+                ? { user: `${origin.user}|${dbConfig.dedicatedPgbouncer}` }
+                : {}),
+              ...(dbConfig.logicalDatabase !== undefined
+                ? { database: dbConfig.logicalDatabase }
+                : {}),
+            }))
+          : runtimeRole.pooledOrigin,
     caching: {
       disabled: true,
     },

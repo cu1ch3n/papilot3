@@ -265,6 +265,22 @@ describe("MobileTelemetry", () => {
       }),
   );
 
+  it.effect(
+    "drops untaggable payloads instead of forwarding them untagged when deploymentEnvironment is set",
+    () =>
+      Effect.gen(function* () {
+        const harness = makeHarness({ deploymentEnvironment: "staging" });
+        expect((yield* harness.send(ingest("traces", "not-valid-json"))).status).toBe(400);
+        expect((yield* harness.send(ingest("logs", encodeJson({ unexpected: true })))).status).toBe(
+          400,
+        );
+        expect(
+          (yield* harness.send(ingest("metrics", encodeJson({ resourceMetrics: ["bad"] })))).status,
+        ).toBe(400);
+        expect(harness.sent).toEqual([]);
+      }),
+  );
+
   it.effect("answers 413 for a body over the cap without forwarding it", () =>
     Effect.gen(function* () {
       const harness = makeHarness();
