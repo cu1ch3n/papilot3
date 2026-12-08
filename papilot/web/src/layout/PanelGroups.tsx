@@ -304,12 +304,24 @@ export function PanelGroups(props: {
   readonly label: string;
   readonly show?: string | undefined;
   readonly forceShow?: boolean | undefined;
+  readonly singlePane?: "middle" | "panel" | undefined;
   readonly className?: string | undefined;
   readonly onResize?: (() => void) | undefined;
 }) {
   const gt = useGT();
-  const { panels, tabs, enabled, middle, lead, label, show, forceShow, className, onResize } =
-    props;
+  const {
+    panels,
+    tabs,
+    enabled,
+    middle,
+    lead,
+    label,
+    show,
+    forceShow,
+    singlePane,
+    className,
+    onResize,
+  } = props;
   const { layout, update, filled, place } = panels;
   const uid = useId().replace(/:/g, "");
   const byId = new Map(tabs.map((tab) => [tab.id, tab]));
@@ -1341,6 +1353,8 @@ export function PanelGroups(props: {
       className={cn(
         "papilot-panel-layout relative grid min-h-0 min-w-0 flex-1",
         !enabled && "is-single",
+        !enabled && singlePane === "middle" && "show-middle",
+        !enabled && singlePane === "panel" && "show-panel",
         className,
       )}
     >
@@ -1361,7 +1375,7 @@ export function PanelGroups(props: {
         ref={middleBoxRef}
         className="papilot-panel-middle flex min-h-0 min-w-0 flex-col"
         style={enabled ? { gridColumn: leftWidth > 0 ? 2 : 1 } : undefined}
-        inert={covered}
+        inert={covered || (!enabled && singlePane === "panel")}
       >
         {middle}
       </div>
@@ -1396,9 +1410,10 @@ export function PanelGroups(props: {
           key="single"
           data-group="single"
           data-dock="bottom"
-          hidden={hidden}
+          hidden={hidden || singlePane === "middle"}
+          inert={hidden || singlePane === "middle"}
           aria-label={byId.get(singleEntry.selected)?.label ?? label}
-          className="papilot-panel-group relative flex min-h-0 min-w-0 flex-1 flex-col bg-background"
+          className="papilot-panel-group relative flex min-h-0 min-w-0 flex-col bg-background"
         >
           {renderStrip(singleEntry, { movable: false, menu: false })}
           <div
@@ -1416,7 +1431,7 @@ export function PanelGroups(props: {
       {enabled && !hidden && !covered && rightWidth > 0 ? (
         <Fragment key="resize-right">{sideResizer("right", rightWidth)}</Fragment>
       ) : null}
-      {!hidden && !covered && bottomHeight > 0 ? (
+      {!hidden && !covered && bottomHeight > 0 && (enabled || singlePane === undefined) ? (
         <Fragment key="resize-bottom">{sideResizer("bottom", bottomHeight)}</Fragment>
       ) : null}
 

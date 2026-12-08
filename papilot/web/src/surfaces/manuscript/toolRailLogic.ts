@@ -324,6 +324,28 @@ export function popScopedRedo(
   return { entry, next: writeScopedHistory(store, client, projectId, next) };
 }
 
+export function updateScopedHistoryAnnotation(
+  store: ScopedAnnotationHistoryStore,
+  client: ManuscriptClient,
+  projectId: string | null,
+  updated: ManuscriptAnnotation,
+): ScopedAnnotationHistoryStore {
+  const current = readScopedHistory(store, client, projectId);
+  let changed = false;
+  const mapEntries = (
+    entries: ReadonlyArray<AnnotationHistoryEntry>,
+  ): ReadonlyArray<AnnotationHistoryEntry> =>
+    entries.map((entry) => {
+      if (entry.annotation.id !== updated.id) return entry;
+      changed = true;
+      return { ...entry, annotation: updated };
+    });
+  const past = mapEntries(current.past);
+  const future = mapEntries(current.future);
+  if (!changed) return store;
+  return writeScopedHistory(store, client, projectId, { past, future });
+}
+
 export class ScopedOperationQueue {
   private readonly tails = new WeakMap<object, Map<string, Promise<void>>>();
 

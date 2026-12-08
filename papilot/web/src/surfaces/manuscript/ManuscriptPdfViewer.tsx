@@ -27,8 +27,6 @@ import {
   currentPdfPage,
   PDF_MAX_ZOOM,
   PDF_MIN_ZOOM,
-  pdfFindIncludes,
-  pdfFindMatchRuns,
   pdfPageOffsets,
   pdfPageScrollTop,
   pdfPageText,
@@ -38,6 +36,7 @@ import {
   visiblePdfPages,
 } from "~/components/files/pdfLayout";
 import "~/components/files/pdfViewer.css";
+import { countPdfFindOccurrences, findPdfPageMatchRunGroups } from "./pdfFindLogic";
 import { Button } from "~/components/ui/button";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "~/components/ui/input-group";
 import {
@@ -125,6 +124,8 @@ function ManuscriptPdfPage(props: {
   readonly index: number;
   readonly width: number;
   readonly query: string;
+  readonly activeMatchOccurrence: number | null;
+  readonly onRevealMatchElement?: ((element: HTMLElement) => void) | undefined;
   readonly tool: PdfTool;
   readonly scopeClient: unknown;
   readonly scopeProjectId: string | null;
@@ -161,7 +162,17 @@ function ManuscriptPdfPage(props: {
     readonly y: number;
   } | null>(null);
 
-  const { document: pdf, index, width, query, onSize, scopeClient, scopeProjectId } = props;
+  const {
+    document: pdf,
+    index,
+    width,
+    query,
+    activeMatchOccurrence,
+    onRevealMatchElement,
+    onSize,
+    scopeClient,
+    scopeProjectId,
+  } = props;
   const regionDraft =
     regionDraftState !== null &&
     regionDraftState.scopeClient === scopeClient &&
@@ -240,24 +251,45 @@ function ManuscriptPdfPage(props: {
     };
   }, [pdf, index, width, onSize]);
 
+  const onRevealMatchElementRef = useRef(onRevealMatchElement);
+  useLayoutEffect(() => {
+    onRevealMatchElementRef.current = onRevealMatchElement;
+  });
+
   useEffect(() => {
     const node = textRef.current;
     if (!node) return;
+    let revealedElement: HTMLElement | null = null;
     const mark = () => {
       const elements = Array.from(node.querySelectorAll('span[role="presentation"], br'));
-      const hits = pdfFindMatchRuns(
+      const groups = findPdfPageMatchRunGroups(
         elements.map((element) => (element.tagName === "BR" ? "\n" : (element.textContent ?? ""))),
         query,
       );
-      elements.forEach((element, idx) =>
-        element.classList.toggle("pdf-find-match", Boolean(hits[idx])),
-      );
+      const matchedRuns = new Set<number>();
+      for (const group of groups) {
+        for (const runIndex of group) matchedRuns.add(runIndex);
+      }
+      const activeGroup =
+        activeMatchOccurrence !== null ? (groups[activeMatchOccurrence] ?? null) : null;
+      const activeRuns = new Set<number>(activeGroup ?? []);
+      elements.forEach((element, idx) => {
+        element.classList.toggle("pdf-find-match", matchedRuns.has(idx));
+        element.classList.toggle("pdf-find-match-current", activeRuns.has(idx));
+      });
+      if (activeGroup !== null && activeGroup.length > 0) {
+        const firstActive = elements[activeGroup[0]!];
+        if (firstActive instanceof HTMLElement && firstActive !== revealedElement) {
+          revealedElement = firstActive;
+          onRevealMatchElementRef.current?.(firstActive);
+        }
+      }
     };
     mark();
     const observer = new MutationObserver(mark);
     observer.observe(node, { childList: true, subtree: true });
     return () => observer.disconnect();
-  }, [query]);
+  }, [query, activeMatchOccurrence]);
 
   const handleMouseUp = () => {
     if (props.tool !== "note" && props.tool !== "delete" && props.tool !== "magic") {
@@ -591,7 +623,10 @@ export function ManuscriptPdfViewer(props: {
   const [searchResult, setSearchResult] = useState<{
     readonly doc: PDFDocumentProxy;
     readonly query: string;
-    readonly pages: ReadonlyArray<number>;
+    readonly matches: ReadonlyArray<{
+      readonly pageIndex: number;
+      readonly pageOccurrence: number;
+    }>;
   } | null>(null);
   const [matchIndex, setMatchIndex] = useState(0);
   const [flash, setFlash] = useState<{
@@ -821,19 +856,22 @@ export function ManuscriptPdfViewer(props: {
   }, [activePageNumber]);
 
   const trimmedQuery = query.trim();
-  const matchPages =
+  const matches =
     pdf !== null &&
     trimmedQuery.length > 0 &&
     searchResult?.doc === pdf &&
     searchResult.query === trimmedQuery
-      ? searchResult.pages
+      ? searchResult.matches
       : [];
+  const clampedMatchIndex =
+    matches.length > 0 ? Math.max(0, Math.min(matchIndex, matches.length - 1)) : 0;
+  const activeMatch = matches.length > 0 ? (matches[clampedMatchIndex] ?? null) : null;
 
   useEffect(() => {
     if (!pdf || !trimmedQuery) return;
     let cancelled = false;
     void (async () => {
-      const hits: number[] = [];
+      const found: Array<{ readonly pageIndex: number; readonly pageOccurrence: number }> = [];
       for (let i = 0; i < pdf.numPages; i += 1) {
         if (cancelled) return;
         const page = await pdf.getPage(i + 1);
@@ -841,16 +879,17 @@ export function ManuscriptPdfViewer(props: {
         const text = pdfPageText(
           content.items as ReadonlyArray<{ str: string; hasEOL: boolean } | { type: string }>,
         );
-        if (pdfFindIncludes(text, trimmedQuery)) {
-          hits.push(i);
+        const count = countPdfFindOccurrences(text, trimmedQuery);
+        for (let occurrence = 0; occurrence < count; occurrence += 1) {
+          found.push({ pageIndex: i, pageOccurrence: occurrence });
         }
       }
       if (!cancelled) {
-        setSearchResult({ doc: pdf, query: trimmedQuery, pages: hits });
+        setSearchResult({ doc: pdf, query: trimmedQuery, matches: found });
         setMatchIndex(0);
-        if (hits[0] !== undefined && scrollRef.current) {
+        if (found[0] !== undefined && scrollRef.current) {
           scrollRef.current.scrollTo({
-            top: pdfPageScrollTop(offsetsRef.current, hits[0]),
+            top: pdfPageScrollTop(offsetsRef.current, found[0].pageIndex),
             behavior: "smooth",
           });
         }
@@ -903,13 +942,31 @@ export function ManuscriptPdfViewer(props: {
     },
   }));
 
+  const scrollMatchElementIntoView = (element: HTMLElement) => {
+    const host = scrollRef.current;
+    if (!host) return;
+    const hostRect = host.getBoundingClientRect();
+    const elRect = element.getBoundingClientRect();
+    if (elRect.height === 0 && elRect.width === 0) return;
+    const visibleTop = hostRect.top + 56;
+    const visibleBottom = hostRect.bottom - 56;
+    if (elRect.top >= visibleTop && elRect.bottom <= visibleBottom) return;
+    host.scrollTo({
+      top: Math.max(0, host.scrollTop + elRect.top - hostRect.top - host.clientHeight / 3),
+      behavior: "smooth",
+    });
+  };
+
   const stepMatch = (direction: 1 | -1) => {
-    if (matchPages.length === 0) return;
-    const nextIdx = (matchIndex + direction + matchPages.length) % matchPages.length;
+    if (matches.length === 0) return;
+    const nextIdx = (clampedMatchIndex + direction + matches.length) % matches.length;
     setMatchIndex(nextIdx);
-    const targetPage = matchPages[nextIdx];
-    if (targetPage !== undefined) {
-      goToPage(targetPage + 1);
+    const target = matches[nextIdx];
+    if (target !== undefined) {
+      const pageEl = scrollRef.current?.querySelector(`[data-pdf-page="${target.pageIndex + 1}"]`);
+      if (!pageEl) {
+        goToPage(target.pageIndex + 1);
+      }
     }
   };
 
@@ -1108,11 +1165,12 @@ export function ManuscriptPdfViewer(props: {
             </InputGroup>
             <span
               aria-live="polite"
+              data-pdf-find-count
               className="min-w-14 px-1 text-center text-xs tabular-nums text-muted-foreground"
             >
               {query.trim()
-                ? matchPages.length > 0
-                  ? gt`${{ current: String(matchIndex + 1) }} of ${{ total: String(matchPages.length) }}`
+                ? matches.length > 0
+                  ? gt`${{ current: String(clampedMatchIndex + 1) }} of ${{ total: String(matches.length) }}`
                   : gt`No matches`
                 : ""}
             </span>
@@ -1121,7 +1179,7 @@ export function ManuscriptPdfViewer(props: {
               variant="ghost"
               size="icon-xs"
               aria-label={gt`Previous match`}
-              disabled={matchPages.length === 0}
+              disabled={matches.length === 0}
               onClick={() => stepMatch(-1)}
             >
               <ChevronUpIcon className="size-3.5" />
@@ -1131,7 +1189,7 @@ export function ManuscriptPdfViewer(props: {
               variant="ghost"
               size="icon-xs"
               aria-label={gt`Next match`}
-              disabled={matchPages.length === 0}
+              disabled={matches.length === 0}
               onClick={() => stepMatch(1)}
             >
               <ChevronDownIcon className="size-3.5" />
@@ -1187,6 +1245,10 @@ export function ManuscriptPdfViewer(props: {
                   index={index}
                   width={width}
                   query={findOpen ? query : ""}
+                  activeMatchOccurrence={
+                    findOpen && activeMatch?.pageIndex === index ? activeMatch.pageOccurrence : null
+                  }
+                  onRevealMatchElement={scrollMatchElementIntoView}
                   tool={effectiveTool}
                   scopeClient={scopeClient}
                   scopeProjectId={scopeProjectId}

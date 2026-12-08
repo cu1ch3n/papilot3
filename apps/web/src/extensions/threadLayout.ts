@@ -25,15 +25,43 @@ interface RegisteredThreadLayout {
   readonly resolver: ThreadLayoutResolver;
 }
 
+interface ThreadLayoutRegistrySnapshot {
+  readonly version: number;
+  readonly layouts: ReadonlyArray<RegisteredThreadLayout>;
+}
+
 let registeredLayouts: ReadonlyArray<RegisteredThreadLayout> = [];
-let registryVersion = 0;
+let registrySnapshot: ThreadLayoutRegistrySnapshot = {
+  version: 0,
+  layouts: registeredLayouts,
+};
 const listeners = new Set<() => void>();
 
 function emitChange(): void {
-  registryVersion += 1;
+  registrySnapshot = {
+    version: registrySnapshot.version + 1,
+    layouts: registeredLayouts,
+  };
   for (const listener of listeners) {
     listener();
   }
+}
+
+function getRegistrySnapshot(): ThreadLayoutRegistrySnapshot {
+  return registrySnapshot;
+}
+
+function resolveThreadLayoutFromSnapshot(
+  snapshot: ThreadLayoutRegistrySnapshot,
+  context: ThreadLayoutContext,
+): ThreadLayoutRenderer | null {
+  for (const entry of snapshot.layouts) {
+    const layout = entry.resolver(context);
+    if (layout !== null) {
+      return layout;
+    }
+  }
+  return null;
 }
 
 export function registerThreadLayout(id: string, resolver: ThreadLayoutResolver): () => void {
@@ -60,22 +88,16 @@ export function subscribeThreadLayouts(listener: () => void): () => void {
 }
 
 export function resolveThreadLayout(context: ThreadLayoutContext): ThreadLayoutRenderer | null {
-  for (const entry of registeredLayouts) {
-    const layout = entry.resolver(context);
-    if (layout !== null) {
-      return layout;
-    }
-  }
-  return null;
+  return resolveThreadLayoutFromSnapshot(registrySnapshot, context);
 }
 
 export function useThreadLayout(context: ThreadLayoutContext): ThreadLayoutRenderer | null {
-  useSyncExternalStore(
+  const snapshot = useSyncExternalStore(
     subscribeThreadLayouts,
-    () => registryVersion,
-    () => registryVersion,
+    getRegistrySnapshot,
+    getRegistrySnapshot,
   );
-  return resolveThreadLayout(context);
+  return resolveThreadLayoutFromSnapshot(snapshot, context);
 }
 
 export function resetThreadLayoutsForTests(): void {

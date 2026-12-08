@@ -1,10 +1,14 @@
 import "../../testStyles.css";
 
 import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
-import { useEffect, useRef, useState } from "react";
-import { describe, expect, it } from "vite-plus/test";
+import { use, useEffect, useRef, useState } from "react";
+import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 import { BackgroundThreadContext } from "~/components/chat/backgroundThread";
+import {
+  pasteTextToFocusComposer,
+  shouldTypeToFocusComposer,
+} from "~/components/chat/composerFocusRedirect";
 import { DraftId } from "~/composerDraftStore";
 import { render } from "../../../../../apps/web/test/render";
 import { createFixtureManuscriptClient } from "../../client/fixtureManuscriptClient";
@@ -917,5 +921,406 @@ describe("PaperWorkspaceLayout", () => {
     await expect.poll(() => baseClient.listAnnotations("project-flaky-1").length).toBe(2);
     await expect.element(undoBtn).toBeEnabled();
     await expect.element(redoBtn).toBeDisabled();
+  });
+
+  it("gates mounted chat typing and paste behind BackgroundThreadContext when dock is hidden or another tab is active", async () => {
+    await page.viewport(1280, 800);
+    const storageKey = "papilot:test:panels:hidden-chat-input";
+    window.localStorage.removeItem(storageKey);
+    const client = createFixtureManuscriptClient({ compileDelayMs: 0 });
+    const container = document.createElement("div");
+    container.style.width = "1280px";
+    container.style.height = "800px";
+    const received: string[] = [];
+
+    function BackgroundAwareChatStub() {
+      const backgroundThread = use(BackgroundThreadContext);
+
+      useEffect(() => {
+        if (backgroundThread) return;
+        const onKeyDown = (event: KeyboardEvent) => {
+          if (shouldTypeToFocusComposer(event)) {
+            received.push(`key:${event.key}`);
+            event.preventDefault();
+            event.stopPropagation();
+          }
+        };
+        const onPaste = (event: ClipboardEvent) => {
+          const text = pasteTextToFocusComposer(event);
+          if (text !== null) {
+            received.push(`paste:${text}`);
+            event.preventDefault();
+            event.stopPropagation();
+          }
+        };
+        window.addEventListener("keydown", onKeyDown, true);
+        window.addEventListener("paste", onPaste, true);
+        return () => {
+          window.removeEventListener("keydown", onKeyDown, true);
+          window.removeEventListener("paste", onPaste, true);
+        };
+      }, [backgroundThread]);
+
+      return (
+        <div
+          data-testid="docked-chat"
+          data-background-thread={String(backgroundThread)}
+          data-chat-docked="true"
+        >
+          Docked chat
+        </div>
+      );
+    }
+
+    await using screen = await render(
+      <PaperWorkspaceLayout
+        chat={<BackgroundAwareChatStub />}
+        target={makeTarget()}
+        chatInstanceKey="thread-paper-1"
+        projectId={ProjectId.make("project-hidden-chat")}
+        threadTitle="Hidden chat input guard"
+        client={client}
+        storageKey={storageKey}
+      />,
+      { container },
+    );
+
+    const chatEl = () =>
+      document.querySelector('[data-testid="docked-chat"]') as HTMLElement | null;
+    await expect.poll(() => chatEl()?.dataset.backgroundThread).toBe("false");
+
+    // Hide the dock: BackgroundThreadContext must become true and drop stray typing + paste.
+    await userEvent.click(
+      screen.container.querySelector('button[aria-label^="Panel position:"]') as HTMLElement,
+    );
+    await userEvent.click(page.getByRole("menuitem", { name: "Hide panels" }));
+    await expect.poll(() => chatEl()?.dataset.backgroundThread).toBe("true");
+
+    if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+    await userEvent.keyboard("a");
+    const hiddenPaste = new DataTransfer();
+    hiddenPaste.setData("text/plain", "secret-when-hidden");
+    window.dispatchEvent(
+      new ClipboardEvent("paste", { clipboardData: hiddenPaste, bubbles: true, cancelable: true }),
+    );
+    expect(received).toEqual([]);
+
+    // Show panels and switch to the New task tab: chat stays mounted but hidden -> still gated.
+    await userEvent.click(screen.getByRole("button", { name: "Show panels" }));
+    await expect.poll(() => chatEl()?.dataset.backgroundThread).toBe("false");
+    await userEvent.click(screen.getByRole("tab", { name: "New task" }));
+    await expect.poll(() => chatEl()?.dataset.backgroundThread).toBe("true");
+
+    await userEvent.keyboard("b");
+    const tabHiddenPaste = new DataTransfer();
+    tabHiddenPaste.setData("text/plain", "secret-other-tab");
+    window.dispatchEvent(
+      new ClipboardEvent("paste", {
+        clipboardData: tabHiddenPaste,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    expect(received).toEqual([]);
+
+    // Switch back to the Chat tab: input and paste work again.
+    await userEvent.click(screen.getByRole("tab", { name: "Hidden chat input guard" }));
+    await expect.poll(() => chatEl()?.dataset.backgroundThread).toBe("false");
+    if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+    await userEvent.keyboard("c");
+    const visiblePaste = new DataTransfer();
+    visiblePaste.setData("text/plain", "visible-paste");
+    window.dispatchEvent(
+      new ClipboardEvent("paste", { clipboardData: visiblePaste, bubbles: true, cancelable: true }),
+    );
+    expect(received).toEqual(["key:c", "paste:visible-paste"]);
+  });
+
+  it("clears and reloads PDF bytes when switching clients with the same projectId and buildKey", async () => {
+    await page.viewport(1280, 800);
+    const storageKey = "papilot:test:panels:client-switch-pdf";
+    window.localStorage.removeItem(storageKey);
+
+    const clientA = createFixtureManuscriptClient({ compileDelayMs: 0 });
+    const realBytes = await clientA.loadPdfBytes("project-same", "fixture-v1");
+
+    let resolveClientB!: (bytes: ArrayBuffer) => void;
+    const clientBPdfPromise = new Promise<ArrayBuffer>((resolve) => {
+      resolveClientB = resolve;
+    });
+    const clientB = createFixtureManuscriptClient({
+      compileDelayMs: 0,
+      pdfBytes: () => clientBPdfPromise,
+    });
+
+    const container = document.createElement("div");
+    container.style.width = "1280px";
+    container.style.height = "800px";
+
+    const renderWithClient = (activeClient: ManuscriptClient) => (
+      <PaperWorkspaceLayout
+        chat={<div data-testid="docked-chat">Chat</div>}
+        target={makeTarget()}
+        chatInstanceKey="thread-paper-1"
+        projectId={ProjectId.make("project-same")}
+        threadTitle="Client switch PDF test"
+        client={activeClient}
+        storageKey={storageKey}
+      />
+    );
+
+    await using screen = await render(renderWithClient(clientA), { container });
+    await expect
+      .poll(() => screen.container.querySelector('[data-pdf-page="1"]'), { timeout: 10_000 })
+      .not.toBeNull();
+
+    // Switch to clientB (same projectId & buildKey): clientA's PDF must disappear immediately
+    // and Export PDF must NOT export clientA's stale bytes while clientB is loading.
+    const createObjectUrlSpy = vi.spyOn(URL, "createObjectURL");
+    try {
+      await screen.rerender(renderWithClient(clientB));
+      await expect.element(screen.getByText("Opening the PDF…")).toBeVisible();
+      expect(screen.container.querySelector('[data-pdf-page="1"]')).toBeNull();
+
+      await userEvent.click(screen.getByRole("button", { name: "Export PDF" }));
+      expect(createObjectUrlSpy).not.toHaveBeenCalled();
+
+      // Once clientB resolves, clientB's PDF renders and becomes exportable.
+      resolveClientB(realBytes.slice(0));
+      await expect
+        .poll(() => screen.container.querySelector('[data-pdf-page="1"]'), { timeout: 10_000 })
+        .not.toBeNull();
+    } finally {
+      createObjectUrlSpy.mockRestore();
+    }
+  });
+
+  it("preserves edits made to a created note across undo and redo", async () => {
+    await page.viewport(1280, 800);
+    const storageKey = "papilot:test:panels:redo-edited-note";
+    window.localStorage.removeItem(storageKey);
+    const client = createFixtureManuscriptClient({ compileDelayMs: 0 });
+    const container = document.createElement("div");
+    container.style.width = "1280px";
+    container.style.height = "800px";
+
+    await using screen = await render(
+      <PaperWorkspaceLayout
+        chat={<div data-testid="docked-chat">Chat</div>}
+        target={makeTarget()}
+        chatInstanceKey="thread-paper-1"
+        projectId={ProjectId.make("project-edit-redo")}
+        threadTitle="Edit then undo/redo"
+        client={client}
+        storageKey={storageKey}
+      />,
+      { container },
+    );
+
+    await expect
+      .poll(() => screen.container.querySelector('[data-pdf-page="1"]'), { timeout: 10_000 })
+      .not.toBeNull();
+
+    // 1. Create a new note with initial text.
+    await userEvent.click(screen.getByRole("button", { name: "Sticky note" }));
+    const overlay = screen.container.querySelector(
+      '[data-pdf-page="1"] [data-pdf-capture-overlay]',
+    ) as HTMLElement;
+    const box = overlay.getBoundingClientRect();
+    overlay.dispatchEvent(
+      new PointerEvent("pointerdown", {
+        button: 0,
+        clientX: box.left + box.width * 0.5,
+        clientY: box.top + box.height * 0.5,
+        bubbles: true,
+      }),
+    );
+    await userEvent.type(
+      screen.getByRole("textbox", { name: "Note instruction" }),
+      "Original note",
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Add note" }));
+    await expect.poll(() => client.listAnnotations("project-edit-redo").length).toBe(2);
+    const createdNote = client.listAnnotations("project-edit-redo")[1]!;
+
+    // 2. Edit the created note.
+    await userEvent.click(screen.getByRole("button", { name: "Select" }));
+    await expect
+      .poll(() => screen.container.querySelector(`[data-annotation-tag="${createdNote.id}"]`))
+      .not.toBeNull();
+    await userEvent.click(
+      screen.container.querySelector(`[data-annotation-tag="${createdNote.id}"]`) as HTMLElement,
+    );
+    const editBox = screen.getByRole("textbox", { name: "Edit note instruction" });
+    await userEvent.clear(editBox);
+    await userEvent.type(editBox, "Edited note text");
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    await expect
+      .poll(
+        () =>
+          client.listAnnotations("project-edit-redo").find((item) => item.id === createdNote.id)
+            ?.comment,
+      )
+      .toBe("Edited note text");
+
+    // 3. Undo (deletes note), then Redo: must restore the edited comment, NOT the original.
+    await userEvent.click(screen.getByRole("button", { name: "Undo" }));
+    await expect.poll(() => client.listAnnotations("project-edit-redo").length).toBe(1);
+
+    await userEvent.click(screen.getByRole("button", { name: "Redo" }));
+    await expect.poll(() => client.listAnnotations("project-edit-redo").length).toBe(2);
+    const restored = client
+      .listAnnotations("project-edit-redo")
+      .find((item) => item.id === createdNote.id);
+    expect(restored?.comment).toBe("Edited note text");
+  });
+
+  it("restores PDF shortcut ownership after maximizing a panel and narrowing below 768px", async () => {
+    await page.viewport(1280, 800);
+    const storageKey = "papilot:test:panels:narrow-after-fill";
+    window.localStorage.removeItem(storageKey);
+    const client = createFixtureManuscriptClient({ compileDelayMs: 0 });
+    const container = document.createElement("div");
+    container.style.width = "100vw";
+    container.style.height = "100vh";
+
+    await using screen = await render(
+      <PaperWorkspaceLayout
+        chat={<div data-testid="docked-chat">Chat</div>}
+        target={makeTarget()}
+        chatInstanceKey="thread-paper-1"
+        projectId={ProjectId.make("project-narrow-fill")}
+        threadTitle="Narrow after fill"
+        client={client}
+        storageKey={storageKey}
+      />,
+      { container },
+    );
+
+    // Fill the window on desktop: PDF is covered and relinquishes active surface shortcuts.
+    await userEvent.click(
+      screen.container.querySelector('button[aria-label^="Panel position:"]') as HTMLElement,
+    );
+    await userEvent.click(page.getByRole("menuitem", { name: "Fill the window" }));
+    const manuscript = () =>
+      screen.container.querySelector("[data-papilot-manuscript-workspace]") as HTMLElement;
+    await expect
+      .poll(() => manuscript().getAttribute("data-active-surface-keyshortcuts"))
+      .toBeNull();
+
+    // Narrow below 768px (720x800 intermediate split): PDF is visible again and must own shortcuts.
+    await page.viewport(720, 800);
+    await expect
+      .poll(() => manuscript().getAttribute("data-active-surface-keyshortcuts"))
+      .not.toBeNull();
+
+    if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+    await userEvent.keyboard("q");
+    await expect
+      .element(screen.getByRole("button", { name: "Magic pen" }))
+      .toHaveAttribute("aria-pressed", "true");
+  });
+
+  it("counts and steps through every PDF Find occurrence rather than once per page", async () => {
+    await page.viewport(1280, 800);
+    const storageKey = "papilot:test:panels:find-occurrences";
+    window.localStorage.removeItem(storageKey);
+    const client = createFixtureManuscriptClient({ compileDelayMs: 0 });
+    const container = document.createElement("div");
+    container.style.width = "1280px";
+    container.style.height = "800px";
+
+    await using screen = await render(
+      <PaperWorkspaceLayout
+        chat={<div data-testid="docked-chat">Chat</div>}
+        target={makeTarget()}
+        chatInstanceKey="thread-paper-1"
+        projectId={ProjectId.make("project-find-occ")}
+        threadTitle="PDF find occurrences"
+        client={client}
+        storageKey={storageKey}
+      />,
+      { container },
+    );
+
+    await expect
+      .poll(
+        () =>
+          screen.container.querySelectorAll('[data-pdf-page="1"] [data-pdf-text-layer] span')
+            .length,
+        { timeout: 10_000 },
+      )
+      .toBeGreaterThan(0);
+
+    await userEvent.click(screen.getByRole("button", { name: "Find in PDF" }));
+    const findInput = screen.getByRole("textbox", { name: "Search the PDF" });
+    await userEvent.type(findInput, "the");
+
+    const countEl = () => screen.container.querySelector("[data-pdf-find-count]") as HTMLElement;
+    // The 2-page fixture PDF has many more than 2 occurrences of "the".
+    await expect
+      .poll(() => {
+        const match = /^1 of (\d+)$/.exec(countEl().textContent?.trim() ?? "");
+        return match ? Number(match[1]) : 0;
+      })
+      .toBeGreaterThan(2);
+
+    const firstActiveSpan = screen.container.querySelector(".pdf-find-match-current");
+    expect(firstActiveSpan).not.toBeNull();
+
+    await userEvent.click(screen.getByRole("button", { name: "Next match" }));
+    await expect.poll(() => countEl().textContent?.trim().startsWith("2 of ")).toBe(true);
+    const secondActiveSpan = screen.container.querySelector(".pdf-find-match-current");
+    expect(secondActiveSpan).not.toBeNull();
+    expect(secondActiveSpan).not.toBe(firstActiveSpan);
+  });
+
+  it("hides the resize separator on phone viewports and resizes the intermediate split when dragged", async () => {
+    const storageKey = "papilot:test:panels:phone-and-split-resize";
+    window.localStorage.removeItem(storageKey);
+    const client = createFixtureManuscriptClient({ compileDelayMs: 0 });
+    const container = document.createElement("div");
+    container.style.width = "100vw";
+    container.style.height = "100vh";
+
+    // 1. Phone viewport (<= 680px): no resize separator may intercept taps on either surface.
+    await page.viewport(390, 844);
+    await using screen = await render(
+      <PaperWorkspaceLayout
+        chat={<div data-testid="docked-chat">Chat</div>}
+        target={makeTarget()}
+        chatInstanceKey="thread-paper-1"
+        projectId={ProjectId.make("project-resize-mobile")}
+        threadTitle="Phone & split resize"
+        client={client}
+        storageKey={storageKey}
+      />,
+      { container },
+    );
+
+    expect(screen.container.querySelector('[role="separator"]')).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Chat" }));
+    expect(screen.container.querySelector('[role="separator"]')).toBeNull();
+
+    // 2. Intermediate split (681–767px): bottom separator appears and actually resizes the panes.
+    await page.viewport(720, 800);
+    await expect.poll(() => screen.container.querySelector('[role="separator"]')).not.toBeNull();
+
+    const panelGroup = screen.container.querySelector(
+      '.papilot-panel-group[data-group="single"]',
+    ) as HTMLElement;
+    const middlePane = screen.container.querySelector(".papilot-panel-middle") as HTMLElement;
+    const separator = screen.container.querySelector('[role="separator"]') as HTMLElement;
+
+    const panelHeightBefore = panelGroup.getBoundingClientRect().height;
+    const middleHeightBefore = middlePane.getBoundingClientRect().height;
+
+    separator.focus();
+    await userEvent.keyboard("{ArrowUp}{ArrowUp}{ArrowUp}");
+
+    await expect
+      .poll(() => Math.round(panelGroup.getBoundingClientRect().height))
+      .toBeGreaterThan(Math.round(panelHeightBefore) + 40);
+    expect(middlePane.getBoundingClientRect().height).toBeLessThan(middleHeightBefore - 40);
   });
 });

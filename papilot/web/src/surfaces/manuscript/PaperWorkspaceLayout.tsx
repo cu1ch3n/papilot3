@@ -37,6 +37,7 @@ import {
 } from "../../client/manuscriptClient";
 import {
   chatTab,
+  frontTab,
   groupOf,
   HISTORY,
   LIBRARY,
@@ -65,6 +66,7 @@ import {
   readScopedHistory,
   resolveToolShortcut,
   ScopedOperationQueue,
+  updateScopedHistoryAnnotation,
   type PdfTool,
   type ScopedAnnotationHistoryStore,
 } from "./toolRailLogic";
@@ -133,7 +135,11 @@ export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
   const [findOpen, setFindOpen] = useState(false);
   const [problemsOpen, setProblemsOpen] = useState(false);
   const [currentPage, setCurrentPage] = useState(1);
-  const [outline, setOutline] = useState<ReadonlyArray<OutlineItem>>([]);
+  const [outlineState, setOutlineState] = useState<{
+    readonly client: ManuscriptClient;
+    readonly projectId: string | null;
+    readonly items: ReadonlyArray<OutlineItem>;
+  } | null>(null);
   const [pendingDestination, setPendingDestination] = useState<PdfJumpDestination | null>(null);
   const [flashTarget, setFlashTarget] = useState<{
     readonly page: number;
@@ -141,6 +147,7 @@ export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
   } | null>(null);
   const nextDestinationIdRef = useRef(1);
   const [pdfFetch, setPdfFetch] = useState<{
+    readonly client: ManuscriptClient;
     readonly key: string;
     readonly bytes: ArrayBuffer | null;
     readonly error: string | null;
@@ -156,9 +163,15 @@ export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
     () => client.listAnnotations(projectId),
   );
   const pdfFetchKey = `${projectId ?? ""}:${buildState.buildKey ?? ""}`;
-  const pdfLoading = pdfFetch?.key !== pdfFetchKey;
-  const pdfBytes = pdfFetch?.key === pdfFetchKey ? pdfFetch.bytes : null;
-  const pdfLoadError = pdfFetch?.key === pdfFetchKey ? pdfFetch.error : null;
+  const pdfMatchesClient =
+    pdfFetch !== null && pdfFetch.client === client && pdfFetch.key === pdfFetchKey;
+  const pdfLoading = !pdfMatchesClient;
+  const pdfBytes = pdfMatchesClient ? pdfFetch.bytes : null;
+  const pdfLoadError = pdfMatchesClient ? pdfFetch.error : null;
+  const outline =
+    outlineState !== null && outlineState.client === client && outlineState.projectId === projectId
+      ? outlineState.items
+      : [];
 
   const [historyStore, setHistoryStore] =
     useState<ScopedAnnotationHistoryStore>(EMPTY_SCOPED_HISTORY);
@@ -175,11 +188,39 @@ export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
     () => typeof window !== "undefined" && window.matchMedia("(max-width: 680px)").matches,
   );
   const [mobileSurface, setMobileSurface] = useState<"pdf" | "chat">("pdf");
+  const pdfCovered =
+    isDesktopDock &&
+    !panels.hidden &&
+    panels.filled !== null &&
+    panels.layout.groups.some((entry) => entry.id === panels.filled);
   const pdfSurfaceVisible =
+    !backgroundThread && mode === "pdf" && !pdfCovered && (!isPhone || mobileSurface === "pdf");
+  const knownTabIds = new Set<string>([
+    NEW_TASK,
+    currentChatTabId,
+    ...(sourceTabOpen ? [SOURCE] : []),
+    ...(libraryTabOpen ? [LIBRARY] : []),
+    ...(historyTabOpen ? [HISTORY] : []),
+  ]);
+  const chatGroup = panels.layout.groups.find((entry) => entry.tabs.includes(currentChatTabId));
+  const chatSelectedInDesktop =
+    chatGroup !== undefined &&
+    frontTab(chatGroup, (tab) => knownTabIds.has(tab)) === currentChatTabId &&
+    (!pdfCovered || panels.filled === chatGroup.id);
+  const firstGroup = panels.layout.groups[0];
+  const singleSelectedTab = knownTabIds.has(panels.active)
+    ? panels.active
+    : firstGroup !== undefined
+      ? (frontTab(firstGroup, (tab) => knownTabIds.has(tab)) ?? NEW_TASK)
+      : NEW_TASK;
+  const chatSelectedInSingle = singleSelectedTab === currentChatTabId;
+  const chatVisible =
     !backgroundThread &&
-    mode === "pdf" &&
-    panels.filled === null &&
-    (!isPhone || mobileSurface === "pdf");
+    (isDesktopDock
+      ? !panels.hidden && chatSelectedInDesktop
+      : isPhone
+        ? mobileSurface === "chat" && chatSelectedInSingle
+        : !panels.hidden && chatSelectedInSingle);
   if (backgroundThread && spaceHand) {
     setSpaceHand(false);
   }
@@ -217,7 +258,9 @@ export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
   useEffect(() => {
     let alive = true;
     void client.getOutline(projectId).then((items) => {
-      if (alive && items.length > 0) setOutline(items);
+      if (alive && items.length > 0) {
+        setOutlineState({ client, projectId, items });
+      }
     });
     return () => {
       alive = false;
@@ -230,11 +273,12 @@ export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
       .loadPdfBytes(projectId, buildState.buildKey)
       .then((bytes) => {
         if (cancelled) return;
-        setPdfFetch({ key: pdfFetchKey, bytes, error: null });
+        setPdfFetch({ client, key: pdfFetchKey, bytes, error: null });
       })
       .catch((cause: unknown) => {
         if (cancelled) return;
         setPdfFetch({
+          client,
           key: pdfFetchKey,
           bytes: null,
           error: cause instanceof Error ? cause.message : String(cause),
@@ -284,7 +328,12 @@ export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
     const originClient = client;
     const originProjectId = projectId;
     return enqueueScoped(originClient, originProjectId, async () => {
-      await originClient.updateAnnotation(originProjectId, id, { comment });
+      const updated = await originClient.updateAnnotation(originProjectId, id, { comment });
+      if (updated !== null) {
+        applyHistoryUpdate((current) =>
+          updateScopedHistoryAnnotation(current, originClient, originProjectId, updated),
+        );
+      }
     });
   };
 
@@ -309,6 +358,12 @@ export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
     void enqueueScoped(originClient, originProjectId, async () => {
       const { entry } = popScopedUndo(historyStoreRef.current, originClient, originProjectId);
       if (!entry) return;
+      const latestSnapshot =
+        entry.kind === "create"
+          ? (originClient
+              .listAnnotations(originProjectId)
+              .find((item) => item.id === entry.annotation.id) ?? entry.annotation)
+          : entry.annotation;
       let confirmed = false;
       try {
         if (entry.kind === "create") {
@@ -321,7 +376,13 @@ export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
         confirmed = false;
       }
       if (!confirmed) return;
-      applyHistoryUpdate((current) => popScopedUndo(current, originClient, originProjectId).next);
+      applyHistoryUpdate((current) => {
+        const synced =
+          latestSnapshot !== entry.annotation
+            ? updateScopedHistoryAnnotation(current, originClient, originProjectId, latestSnapshot)
+            : current;
+        return popScopedUndo(synced, originClient, originProjectId).next;
+      });
     });
   };
 
@@ -617,7 +678,11 @@ export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
       tooltip: threadTitle?.trim() || gt`Chat`,
       icon: <MessageSquareIcon className="size-3.5" />,
       keep: true,
-      content: <div className="flex min-h-0 flex-1 flex-col">{chat}</div>,
+      content: (
+        <BackgroundThreadContext value={backgroundThread || !chatVisible}>
+          <div className="flex min-h-0 flex-1 flex-col">{chat}</div>
+        </BackgroundThreadContext>
+      ),
     },
     ...(sourceTabOpen
       ? [
@@ -828,7 +893,9 @@ export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
           onCreateAnnotation={handleCreateAnnotation}
           onUpdateAnnotation={handleUpdateAnnotation}
           onDeleteAnnotation={handleDeleteAnnotation}
-          onOutlineLoaded={setOutline}
+          onOutlineLoaded={(items) => {
+            setOutlineState({ client, projectId, items });
+          }}
           onPageChange={setCurrentPage}
           onOpenProblems={() => setProblemsOpen(true)}
           findOpen={findOpen}
@@ -911,7 +978,7 @@ export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
         middle={mainArea}
         label={gt`Workspace panels`}
         forceShow={isPhone && mobileSurface === "chat"}
-        className={isPhone ? (mobileSurface === "pdf" ? "show-middle" : "show-panel") : undefined}
+        singlePane={isPhone ? (mobileSurface === "pdf" ? "middle" : "panel") : undefined}
         lead={
           <Button type="button" variant="ghost" size="xs" onClick={() => panels.setFilled(null)}>
             <FileTextIcon className="size-3.5" />

@@ -13,6 +13,7 @@ import {
   pushScopedHistory,
   readScopedHistory,
   resolveToolShortcut,
+  updateScopedHistoryAnnotation,
   type ShortcutKeyEventLike,
 } from "./toolRailLogic";
 import { createFixtureManuscriptClient } from "../../client/fixtureManuscriptClient";
@@ -182,5 +183,13 @@ describe("toolRailLogic", () => {
     expect(redoB.entry?.annotation.id).toBe("note-b");
     expect(PDF_TOOL_ARIA_KEYSHORTCUTS.split(/\s+/)).toContain("Q");
     expect(PDF_TOOL_ARIA_KEYSHORTCUTS.split(/\s+/)).toContain("Space");
+
+    // Updating a note snapshot refreshes past/future entries for that scope only.
+    const editedB: ManuscriptAnnotation = { ...noteB, comment: "Updated comment" };
+    const updatedStore = updateScopedHistoryAnnotation(redoB.next, clientA, "project-B", editedB);
+    const undoneEdited = popScopedUndo(updatedStore, clientA, "project-B");
+    expect(undoneEdited.entry?.annotation.comment).toBe("Updated comment");
+    const redoneEdited = popScopedRedo(undoneEdited.next, clientA, "project-B");
+    expect(redoneEdited.entry?.annotation.comment).toBe("Updated comment");
   });
 });

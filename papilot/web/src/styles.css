@@ -240,14 +240,27 @@
   flex-direction: column;
 }
 
-.papilot-panel-layout.is-single > .papilot-panel-middle,
+.papilot-panel-layout.is-single > .papilot-panel-middle {
+  flex: 1 1 0%;
+}
+
 .papilot-panel-layout.is-single > .papilot-panel-group {
+  flex: 0 0 var(--papilot-bottom-height, 45%);
+}
+
+.papilot-panel-layout.is-single.show-panel > .papilot-panel-group {
   flex: 1 1 0%;
 }
 
 .papilot-panel-layout.is-single.show-middle > .papilot-panel-group,
 .papilot-panel-layout.is-single.show-panel > .papilot-panel-middle {
   display: none;
+}
+
+[data-pdf-text-layer] .pdf-find-match-current {
+  background: color-mix(in srgb, var(--primary) 42%, #f59e0b);
+  outline: 1.5px solid var(--primary);
+  border-radius: 2px;
 }
 
 /* Manuscript container queries & floating PDF tool rail */
