@@ -1,0 +1,295 @@
+name: Papilot CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      run_browser_tests:
+        description: Also run apps/web Playwright browser tests (~8-12 min on ubuntu-24.04).
+        type: boolean
+        default: false
+      run_server_tests:
+        description: Force apps/server test suite even if unchanged.
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: papilot-ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  changes:
+    name: Changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      typecheck: ${{ steps.detect.outputs.typecheck }}
+      build: ${{ steps.detect.outputs.build }}
+      test: ${{ steps.detect.outputs.test }}
+      test_packages: ${{ steps.detect.outputs.test_packages }}
+      test_web: ${{ steps.detect.outputs.test_web }}
+      test_server: ${{ steps.detect.outputs.test_server }}
+    steps:
+      - name: Checkout manifests
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 2
+          sparse-checkout: |
+            /pnpm-workspace.yaml
+            /.github/scripts/ci-changes.cjs
+            /.github/actions/ci-changes/
+            /*/package.json
+            /*/*/package.json
+            /papilot/*/package.json
+            /papilot/*/*/package.json
+            /apps/mobile-nitro/Modules/*/package.json
+            !/.repos/
+          sparse-checkout-cone-mode: false
+
+      - name: Detect affected jobs
+        id: detect
+        uses: ./.github/actions/ci-changes
+
+  quality:
+    name: Guard, Lint, Typecheck & Build
+    needs: changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          # Full history lets the upstream-diff guard find the merge-base with upstream/main.
+          fetch-depth: 0
+          sparse-checkout: |
+            /*
+            !/.repos/
+            !/apps/mobile/modules/t3-terminal/Vendor/**/*.a
+          sparse-checkout-cone-mode: false
+
+      - name: Fetch upstream/main for diff guard
+        run: |
+          git fetch --no-tags https://github.com/pingdotgg/t3code.git \
+            +refs/heads/main:refs/remotes/upstream/main
+
+      - name: Setup Vite+ and dependencies
+        uses: ./.github/actions/setup-ci-deps
+
+      - name: Check upstream diff ledger
+        run: node papilot/scripts/check-upstream-diff.ts
+
+      - name: Restore Vite+ task cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: node_modules/.vite/task-cache
+          key: vp-task-cache-quality-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-${{ github.sha }}
+          restore-keys: |
+            vp-task-cache-quality-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-
+
+      - name: Check formatting
+        run: vp fmt --check
+
+      - name: Lint
+        run: vp lint --report-unused-disable-directives
+
+      - name: Check unused code (knip)
+        run: vp run knip:check
+
+      - name: Check i18n catalogs
+        run: vp run i18n:check
+
+      - name: Typecheck
+        if: needs.changes.outputs.typecheck != 'false'
+        run: vp run typecheck
+
+      - name: Build web client
+        if: needs.changes.outputs.build != 'false'
+        run: vp run --filter @t3tools/web build
+
+      - name: Save Vite+ task cache
+        if: github.event_name == 'push'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: node_modules/.vite/task-cache
+          key: vp-task-cache-quality-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-${{ github.sha }}
+
+  test:
+    name: Test Packages, Relay & Web Unit
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.outputs.test != 'false' || needs.changes.outputs.test_web != 'false') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          sparse-checkout: |
+            /*
+            !/.repos/
+            !/apps/mobile/modules/t3-terminal/Vendor/**/*.a
+          sparse-checkout-cone-mode: false
+
+      - name: Setup Vite+ and dependencies
+        uses: ./.github/actions/setup-ci-deps
+        with:
+          save-pnpm-store: "false"
+
+      # Runs affected workspace package tests (including t3code-relay and papilot/* packages).
+      # Excludes apps/server (own cached job), apps/web (unit project below), apps/desktop
+      # (needs Electron binary + libsecret), and evals.
+      - name: Test packages and relay
+        if: needs.changes.outputs.test != 'false'
+        env:
+          TEST_PACKAGES: ${{ needs.changes.outputs.test_packages }}
+          TMPDIR: /tmp
+        run: |
+          set -o pipefail
+          filters=(
+            --filter '!t3'
+            --filter '!@t3tools/monorepo'
+            --filter '!@t3tools/web'
+            --filter '!@t3tools/desktop'
+            --filter '!@t3tools/evals'
+          )
+          if [[ -n "$TEST_PACKAGES" ]]; then
+            filters=()
+            for pkg in $TEST_PACKAGES; do
+              case "$pkg" in
+                t3|@t3tools/monorepo|@t3tools/web|@t3tools/desktop|@t3tools/evals) continue ;;
+                *) filters+=(--filter "$pkg") ;;
+              esac
+            done
+          fi
+          if [[ ${#filters[@]} -eq 0 ]]; then
+            echo "No non-excluded packages selected."
+            exit 0
+          fi
+          vp run --parallel --concurrency-limit 2 "${filters[@]}" test
+
+      - name: Test web unit suite
+        if: needs.changes.outputs.test_web != 'false'
+        working-directory: apps/web
+        run: vp test run --passWithNoTests --project unit
+
+  # Server tests (550 files, serial per file) run only when apps/server or its workspace deps
+  # change, or when explicitly requested. Caching node_modules/.vite/task-cache and .vitest-cache
+  # keeps warm runs to a few minutes instead of ~20+ minutes on a 2-vCPU GitHub Free runner.
+  test_server:
+    name: Test Server (Cached)
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.outputs.test_server != 'false' || inputs.run_server_tests == true) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          sparse-checkout: |
+            /*
+            !/.repos/
+            !/apps/mobile/modules/t3-terminal/Vendor/**/*.a
+          sparse-checkout-cone-mode: false
+
+      - name: Setup Vite+ and dependencies
+        uses: ./.github/actions/setup-ci-deps
+        with:
+          save-pnpm-store: "false"
+
+      - name: Resolve Playwright version
+        id: playwright_version
+        run: echo "version=$(node -p "require('./apps/server/node_modules/playwright-core/package.json').version")" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Chromium
+        id: chromium_cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-shell-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright_version.outputs.version }}
+
+      - name: Install Chromium for server browser integration tests
+        if: steps.chromium_cache.outputs.cache-hit != 'true'
+        run: node apps/server/node_modules/playwright-core/cli.js install --only-shell chromium
+
+      - name: Install missing Chromium system dependencies
+        run: |
+          browser=$(find "$HOME/.cache/ms-playwright" -name chrome-headless-shell -type f -print -quit)
+          test -n "$browser"
+          if ldd "$browser" | grep '=> not found'; then
+            node apps/server/node_modules/playwright-core/cli.js install-deps chromium
+          fi
+
+      - name: Restore server test caches
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            node_modules/.vite/task-cache
+            node_modules/.vitest-cache
+          key: server-tests-cache-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-${{ github.sha }}
+          restore-keys: |
+            server-tests-cache-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-
+
+      - name: Run cached server tests
+        run: vp run test:cached -- --concurrency 2 apps/server
+
+      - name: Save server test caches
+        if: github.event_name == 'push'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            node_modules/.vite/task-cache
+            node_modules/.vitest-cache
+          key: server-tests-cache-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-${{ github.sha }}
+
+  # Opt-in Playwright Chromium suite for apps/web (219 files) to stay within GitHub Free minutes.
+  test_web_browser:
+    name: Test Web Browser
+    if: ${{ !cancelled() && inputs.run_browser_tests == true }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          sparse-checkout: |
+            /*
+            !/.repos/
+            !/apps/mobile/modules/t3-terminal/Vendor/**/*.a
+          sparse-checkout-cone-mode: false
+
+      - name: Setup Vite+ and dependencies
+        uses: ./.github/actions/setup-ci-deps
+        with:
+          save-pnpm-store: "false"
+
+      - name: Resolve Playwright version
+        id: playwright_version
+        run: echo "version=$(node -p "require('./apps/web/node_modules/playwright/package.json').version")" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Chromium
+        id: chromium_cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-shell-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright_version.outputs.version }}
+
+      - name: Install Chromium
+        if: steps.chromium_cache.outputs.cache-hit != 'true'
+        run: node apps/web/node_modules/playwright/cli.js install --only-shell chromium
+
+      - name: Install missing Chromium system dependencies
+        run: |
+          browser=$(find "$HOME/.cache/ms-playwright" -name chrome-headless-shell -type f -print -quit)
+          test -n "$browser"
+          if ldd "$browser" | grep '=> not found'; then
+            node apps/web/node_modules/playwright/cli.js install-deps chromium
+          fi
+
+      - name: Test web browser suite
+        working-directory: apps/web
+        run: vp test run --passWithNoTests --project browser
