@@ -42,12 +42,43 @@ export interface ClassifiedAgentError {
   readonly code?: string | undefined;
 }
 
-const SAFE_ERROR_CODE = /^E[A-Z0-9_]{1,24}$|^ABORT_ERR$|^ERR_[A-Z0-9_]{1,32}$/;
+const KNOWN_ERROR_CODES: ReadonlySet<string> = new Set([
+  "ABORT_ERR",
+  "EAI_AGAIN",
+  "ECONNABORTED",
+  "ECONNREFUSED",
+  "ECONNRESET",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "ENOTFOUND",
+  "EPIPE",
+  "ETIMEDOUT",
+  "UND_ERR_BODY_TIMEOUT",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_SOCKET",
+]);
 
-/**
- * Classify an agent error into a bounded category/status/code without ever
- * returning raw error text (which may contain credentials or headers).
- */
+const TIMEOUT_ERROR_CODES: ReadonlySet<string> = new Set([
+  "ETIMEDOUT",
+  "UND_ERR_BODY_TIMEOUT",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT",
+]);
+
+const NETWORK_ERROR_CODES: ReadonlySet<string> = new Set([
+  "EAI_AGAIN",
+  "ECONNABORTED",
+  "ECONNREFUSED",
+  "ECONNRESET",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "ENOTFOUND",
+  "EPIPE",
+  "UND_ERR_SOCKET",
+]);
+
+// Classify using only status codes, known system codes, and Error type — never echo raw strings.
 export function classifyAgentError(error: unknown): ClassifiedAgentError {
   const record =
     error && typeof error === "object" ? (error as Record<string, unknown>) : undefined;
@@ -60,9 +91,8 @@ export function classifyAgentError(error: unknown): ClassifiedAgentError {
       ? rawStatus
       : undefined;
   const rawCode = typeof record?.code === "string" ? record.code : undefined;
-  const code = rawCode && SAFE_ERROR_CODE.test(rawCode) ? rawCode : undefined;
+  const code = rawCode && KNOWN_ERROR_CODES.has(rawCode) ? rawCode : undefined;
   const name = error instanceof Error ? error.name : "";
-  const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
 
   let category: AgentErrorCategory;
   if (name === "AbortError" || code === "ABORT_ERR") {
@@ -70,30 +100,17 @@ export function classifyAgentError(error: unknown): ClassifiedAgentError {
   } else if (
     statusCode === 408 ||
     statusCode === 504 ||
-    code === "ETIMEDOUT" ||
-    /\btime(?:d\s*)?out\b/i.test(message)
+    name === "TimeoutError" ||
+    (code !== undefined && TIMEOUT_ERROR_CODES.has(code))
   ) {
     category = "timeout";
-  } else if (
-    statusCode === 401 ||
-    statusCode === 403 ||
-    /\b(?:unauthori[sz]ed|forbidden|auth(?:entication|orization)?|api[\s_-]?key|bearer|token|sign\s*in)\b/i.test(
-      message,
-    )
-  ) {
+  } else if (statusCode === 401 || statusCode === 403) {
     category = "auth";
-  } else if (
-    statusCode === 429 ||
-    /\b(?:rate[\s_-]?limit|too many requests|quota)\b/i.test(message)
-  ) {
+  } else if (statusCode === 429) {
     category = "rate_limit";
-  } else if (
-    (code &&
-      /^(?:ECONN|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|EPIPE|ECONNRESET)/.test(code)) ||
-    /\b(?:network|fetch failed|socket|econnrefused|enotfound)\b/i.test(message)
-  ) {
+  } else if (code !== undefined && NETWORK_ERROR_CODES.has(code)) {
     category = "network";
-  } else if (error instanceof SyntaxError || /\b(?:json|parse|schema)\b/i.test(message)) {
+  } else if (error instanceof SyntaxError) {
     category = "invalid_response";
   } else if ((statusCode !== undefined && statusCode >= 400) || error instanceof Error) {
     category = "provider_error";
@@ -106,6 +123,30 @@ export function classifyAgentError(error: unknown): ClassifiedAgentError {
     ...(statusCode !== undefined ? { statusCode } : {}),
     ...(code !== undefined ? { code } : {}),
   };
+}
+
+/** Return a sanitized, user-facing message for a classified agent error (never raw provider text). */
+export function formatAgentError(classified: ClassifiedAgentError): string {
+  switch (classified.category) {
+    case "aborted":
+      return "Citation check stopped.";
+    case "timeout":
+      return "The agent request timed out. Try again.";
+    case "auth":
+      return "Sign in to an agent or check your credentials to check citations.";
+    case "rate_limit":
+      return "The agent rate limit was reached. Try again later.";
+    case "network":
+      return "Could not reach the agent service. Check your connection and try again.";
+    case "invalid_response":
+      return "The agent returned an unreadable response. Try again.";
+    case "provider_error":
+      return classified.statusCode !== undefined
+        ? `The agent failed (HTTP ${classified.statusCode}). Try again.`
+        : "The agent failed to check citations. Try again.";
+    case "unknown":
+      return "Citation check failed. Try again.";
+  }
 }
 
 export interface CitationSource {
@@ -318,11 +359,11 @@ export class QuickCitationChecks {
     const done = this.check({ state, stop }, source, report)
       .catch((error) => {
         if (!stop.signal.aborted) {
-          const message = error instanceof Error ? error.message : String(error);
-          state.error = message;
+          const classified = classifyAgentError(error);
+          state.error = formatAgentError(classified);
           this.logger.warn("Quick citation check failed", {
             key,
-            ...classifyAgentError(error),
+            ...classified,
           });
         }
       })

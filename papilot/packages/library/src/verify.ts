@@ -985,9 +985,9 @@ export class ReferenceChecker {
     this.saved = Object.fromEntries(kept);
     try {
       this.store.write({ version: VERSION, checks: this.saved });
-    } catch (error) {
+    } catch {
       this.logger.warn("Failed to persist reference check cache", {
-        reason: error instanceof Error ? error.name : "persistence_error",
+        reason: "persistence_error",
       });
     }
   }
@@ -1023,7 +1023,7 @@ export class ReferenceChecker {
 
   private run(key: string, input: CheckInput): void {
     const task = (async () => {
-      if (this.active >= this.concurrency) {
+      while (this.active >= this.concurrency) {
         await new Promise<void>((resolve) => this.waiting.push(resolve));
       }
       this.active++;
@@ -1054,7 +1054,6 @@ export class ReferenceChecker {
         this.failed.set(key, check);
       } finally {
         this.active--;
-        this.waiting.shift()?.();
         this.running.delete(key);
         this.emitChange({
           id: input.id,
@@ -1062,6 +1061,9 @@ export class ReferenceChecker {
           check,
           pending: this.running.size,
         });
+        if (this.active < this.concurrency) {
+          this.waiting.shift()?.();
+        }
       }
     })();
     this.running.set(key, task);

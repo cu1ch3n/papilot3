@@ -291,6 +291,7 @@ export interface ZoteroLocation {
 
 export type ZoteroLocal = (
   | { state: "missing" }
+  | { state: "busy"; dataDir: string }
   | { state: "unreadable"; dataDir: string }
   | { state: "ready"; dataDir: string; items: number; withPdf: number; citationKeys: number }
 ) & { chosen: string | null };

@@ -56,7 +56,7 @@ import {
   type Get,
   type SyncProblem,
 } from "./zotero-web.ts";
-import { createNodeZoteroReader } from "./zotero.ts";
+import { createNodeZoteroReader, isZoteroBusyError } from "./zotero.ts";
 
 export type Fetch = FetchLike;
 export type Lookup = DnsLookup;
@@ -225,6 +225,20 @@ export interface LibraryOptions {
   onChange?: ((event: LibraryChangeEvent) => void) | undefined;
 }
 
+const KNOWN_JOB_ERROR_NAMES: ReadonlySet<string> = new Set([
+  "Error",
+  "TypeError",
+  "RangeError",
+  "SyntaxError",
+  "AbortError",
+  "TimeoutError",
+  "ZoteroBusyError",
+]);
+
+function safeJobErrorReason(error: unknown): string {
+  return error instanceof Error && KNOWN_JOB_ERROR_NAMES.has(error.name) ? error.name : "job_error";
+}
+
 export class Library {
   readonly dir: string;
   private readonly pdfTextExtractor: PdfTextExtractor;
@@ -239,10 +253,13 @@ export class Library {
   private readonly zoteroReader: ZoteroReader;
   private readonly logger: Logger;
 
-  private readonly lanes: Record<LibraryLane, { queue: Job[]; active: string | null }> = {
-    local: { queue: [], active: null },
-    online: { queue: [], active: null },
-    account: { queue: [], active: null },
+  private readonly lanes: Record<
+    LibraryLane,
+    { queue: Job[]; active: string | null; pumping: boolean }
+  > = {
+    local: { queue: [], active: null, pumping: false },
+    online: { queue: [], active: null, pumping: false },
+    account: { queue: [], active: null, pumping: false },
   };
   private readonly queued = new Set<string>();
   private readonly idleWaiters: (() => void)[] = [];
@@ -250,6 +267,7 @@ export class Library {
   private readonly last = new Map<string, number>();
   private zotero?: ZoteroIndex;
   private local?: LocalZotero;
+  private localBusy = false;
   private readonly texts = new Map<string, Promise<PdfSnapshot | null>>();
   private readonly declined = new Map<string, number>();
   private accountValue?: ZoteroAccount | null;
@@ -392,7 +410,9 @@ export class Library {
   }
 
   private isBusy(): boolean {
-    return Object.values(this.lanes).some((lane) => lane.active !== null || lane.queue.length > 0);
+    return Object.values(this.lanes).some(
+      (lane) => lane.pumping || lane.active !== null || lane.queue.length > 0,
+    );
   }
 
   private notifyIdle(): void {
@@ -405,33 +425,44 @@ export class Library {
     if (this.stopped || this.queued.has(id)) return;
     this.queued.add(id);
     this.lanes[lane].queue.push({ id, run, fail });
-    if (!this.lanes[lane].active) void this.pump(lane);
+    if (!this.lanes[lane].pumping) void this.pump(lane);
   }
 
   private async pump(lane: LibraryLane): Promise<void> {
-    const { queue } = this.lanes[lane];
-    while (!this.stopped && queue.length) {
-      const job = queue.shift();
-      if (!job) break;
-      this.lanes[lane].active = job.id;
-      let ok = true;
-      try {
-        await job.run();
-      } catch (error) {
-        ok = false;
-        this.logger.warn("Library background job failed", {
-          lane,
-          jobId: job.id,
-          reason: error instanceof Error ? error.name : "job_error",
-        });
-        if (!this.stopped) job.fail();
-      } finally {
-        this.queued.delete(job.id);
-        this.lanes[lane].active = null;
+    const state = this.lanes[lane];
+    if (state.pumping) return;
+    state.pumping = true;
+    try {
+      while (!this.stopped && state.queue.length) {
+        const job = state.queue.shift();
+        if (!job) break;
+        state.active = job.id;
+        let ok = true;
+        try {
+          await job.run();
+        } catch (error) {
+          ok = false;
+          this.logger.warn("Library background job failed", {
+            lane,
+            jobId: job.id,
+            reason: safeJobErrorReason(error),
+          });
+          if (!this.stopped) job.fail();
+        } finally {
+          this.queued.delete(job.id);
+          state.active = null;
+        }
         if (!this.stopped) {
           this.emitChange({ lane, jobId: job.id, ok, pending: this.queued.size });
         }
       }
+    } finally {
+      state.pumping = false;
+      state.active = null;
+    }
+    if (!this.stopped && state.queue.length) {
+      void this.pump(lane);
+      return;
     }
     this.notifyIdle();
   }
@@ -612,7 +643,10 @@ export class Library {
   }
 
   private localZotero(location = this.zoteroLocation()): LocalZotero | null {
-    if (!location) return null;
+    if (!location) {
+      this.localBusy = false;
+      return null;
+    }
     const stamp =
       ["zotero.sqlite", "zotero.sqlite-wal", "better-bibtex.sqlite", "better-bibtex.sqlite-wal"]
         .map((name) => {
@@ -626,13 +660,22 @@ export class Library {
         .join("|") +
       "|" +
       location.dataDir;
-    if (this.local?.stamp === stamp) return this.local;
+    if (this.local?.stamp === stamp) {
+      this.localBusy = false;
+      return this.local;
+    }
     let all: ZoteroItem[];
     try {
       all = this.zoteroReader.read(location);
-    } catch {
+    } catch (error) {
+      if (isZoteroBusyError(error)) {
+        this.localBusy = true;
+        return null;
+      }
+      this.localBusy = false;
       return this.local ?? null;
     }
+    this.localBusy = false;
     const items = all.filter((item) => item.pdfs.length);
     this.local = {
       stamp,
@@ -1076,7 +1119,7 @@ export class Library {
         }
         continue;
       }
-      if (firstSync && known.ids.length) {
+      if ((firstSync || (options.zotero && this.localBusy)) && known.ids.length) {
         pending++;
         entries[input.id] = { pdf: null, find: "waiting", landing: null };
         continue;
@@ -1364,9 +1407,11 @@ export class Library {
         chosen,
         ...(!location
           ? { state: "missing" as const }
-          : local?.dataDir === location.dataDir
-            ? { state: "ready" as const, dataDir: local.dataDir, ...local.counts }
-            : { state: "unreadable" as const, dataDir: location.dataDir }),
+          : this.localBusy
+            ? { state: "busy" as const, dataDir: location.dataDir }
+            : local?.dataDir === location.dataDir
+              ? { state: "ready" as const, dataDir: local.dataDir, ...local.counts }
+              : { state: "unreadable" as const, dataDir: location.dataDir }),
       },
       account: account
         ? {

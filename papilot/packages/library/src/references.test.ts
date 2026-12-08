@@ -4,6 +4,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { describe, expect, it } from "vite-plus/test";
 import { Library } from "./library.ts";
+import { nodeFileSystem } from "./node.ts";
 import { PaperReferences } from "./references.ts";
 import { buildTestOutline, createFakeClock } from "./test-helpers.ts";
 import { ReferenceChecker } from "./verify.ts";
@@ -179,6 +180,66 @@ describe("PaperReferences", () => {
       const second = await references.libraryReport(root, { online: false, zotero: false });
       expect(second.missing.map((cite) => cite.key)).toEqual([]);
       expect(second.entries.find((entry) => entry.key === "knuth")?.cited).toEqual([]);
+    } finally {
+      library.stop();
+      NodeFS.rmSync(root, { recursive: true, force: true });
+      NodeFS.rmSync(outside, { recursive: true, force: true });
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("opens resolved files with O_NOFOLLOW on a single fd so a leaf symlink swap after realpathSync is rejected", async () => {
+    const root = createPaperFixture();
+    const outside = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-outside-race-"));
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-references-race-"));
+    const stateDir = NodePath.join(root, ".papilot-state");
+    const clock = createFakeClock();
+    const baseFs = nodeFileSystem();
+    const secretFile = NodePath.join(outside, "secret.tex");
+    NodeFS.writeFileSync(secretFile, String.raw`Swapped \cite{leakedByRace}.`);
+
+    const bodyPath = NodeFS.realpathSync(NodePath.join(root, "sections", "body.tex"));
+    let swapped = false;
+    // Simulate an attacker replacing the leaf file with an external symlink immediately after realpathSync.
+    const racingFs = {
+      ...baseFs,
+      realpathSync(filePath: string) {
+        const resolved = baseFs.realpathSync(filePath);
+        if (!swapped && resolved === bodyPath) {
+          swapped = true;
+          NodeFS.rmSync(bodyPath);
+          NodeFS.symlinkSync(secretFile, bodyPath);
+        }
+        return resolved;
+      },
+    };
+
+    const library = new Library(dir, {
+      pdfTextExtractor: {
+        extract: async () => {
+          throw new Error("unused");
+        },
+      },
+      findZotero: () => null,
+      clock,
+    });
+    const checker = new ReferenceChecker(null, { clock });
+    const references = new PaperReferences({
+      projectReader: {
+        resolveMainDocument: () => "main.tex",
+        resolveStateDir: () => stateDir,
+        buildOutline: buildTestOutline,
+      },
+      checker,
+      library,
+      clock,
+      fs: racingFs,
+    });
+    try {
+      const report = await references.libraryReport(root, { online: false, zotero: false });
+      expect(swapped).toBe(true);
+      expect(baseFs.readNoFollowSync(bodyPath)).toBeNull();
+      expect(report.missing.map((cite) => cite.key)).not.toContain("leakedByRace");
     } finally {
       library.stop();
       NodeFS.rmSync(root, { recursive: true, force: true });

@@ -123,6 +123,8 @@ export class PaperReferences {
     }
   }
 
+  // Node lacks openat2: realpathSync + O_NOFOLLOW + single-fd fstat/read closes leaf swaps;
+  // an intermediate-directory swap between realpathSync and open still requires local write access.
   private reader(base: string, seen: Map<string, string>) {
     return (file: string) => {
       const target = NodePath.resolve(base, file);
@@ -132,26 +134,21 @@ export class PaperReferences {
         seen.set(target, "");
         return null;
       }
-      try {
-        const stat = this.fs.statSync(real);
-        seen.set(target, stat.isFile ? `${real}:${stat.size}:${stat.mtimeMs}` : "");
-        return stat.isFile ? this.fs.readFileSync(real, "utf8") : null;
-      } catch {
+      const opened = this.fs.readNoFollowSync(real);
+      if (!opened) {
         seen.set(target, "");
         return null;
       }
+      seen.set(target, `${real}:${opened.stat.size}:${opened.stat.mtimeMs}`);
+      return opened.content;
     };
   }
 
   private stamp(base: string, target: string): string {
     const real = this.resolveContained(base, target);
     if (!real) return "";
-    try {
-      const stat = this.fs.statSync(real);
-      return stat.isFile ? `${real}:${stat.size}:${stat.mtimeMs}` : "";
-    } catch {
-      return "";
-    }
+    const stat = this.fs.statNoFollowSync(real);
+    return stat?.isFile ? `${real}:${stat.size}:${stat.mtimeMs}` : "";
   }
 
   private async report(root: string): Promise<ParsedPaper> {

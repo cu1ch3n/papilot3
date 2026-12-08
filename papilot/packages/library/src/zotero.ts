@@ -83,6 +83,23 @@ export function findZotero(
 
 const SNAPSHOT_ATTEMPTS = 4;
 
+export interface ZoteroBusyError extends Error {
+  readonly code: "ZOTERO_BUSY";
+}
+
+export function zoteroBusyError(file: string): ZoteroBusyError {
+  return Object.assign(new Error(`Zotero database is busy: ${NodePath.basename(file)}`), {
+    name: "ZoteroBusyError",
+    code: "ZOTERO_BUSY" as const,
+  });
+}
+
+export function isZoteroBusyError(error: unknown): error is ZoteroBusyError {
+  return Boolean(
+    error && typeof error === "object" && (error as { code?: unknown }).code === "ZOTERO_BUSY",
+  );
+}
+
 function fileStamp(file: string, fs: FileSystem): { size: number; mtimeMs: number } | null {
   try {
     const stat = fs.statSync(file);
@@ -154,7 +171,10 @@ function withZoteroDatabase<T>(
         break;
       }
     }
-    const db = copied ? new NodeSqlite.DatabaseSync(tempMain) : openImmutable(file);
+    if (!copied) {
+      throw zoteroBusyError(file);
+    }
+    const db = new NodeSqlite.DatabaseSync(tempMain);
     try {
       return run(db);
     } finally {
@@ -293,7 +313,8 @@ export function readZotero(
             keys.get(`${row.libraryID}/${row.itemKey}`)?.citationKeys.push(row.citationKey);
           }
         });
-      } catch {
+      } catch (error) {
+        if (isZoteroBusyError(error)) throw error;
         // Better BibTeX schemas older than v6 store keys differently.
       }
     }

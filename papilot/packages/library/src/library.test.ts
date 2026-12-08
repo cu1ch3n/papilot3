@@ -1,22 +1,27 @@
-// @effect-diagnostics nodeBuiltinImport:off -- Uses disposable temp directories, loopback HTTP server, and SQLite fixtures, never a real Zotero profile or external network.
+// @effect-diagnostics nodeBuiltinImport:off globalFetch:off -- Uses disposable temp directories, loopback HTTP/TCP servers, zlib, and SQLite fixtures, never a real Zotero profile or external network.
 import * as NodeFS from "node:fs";
 import * as NodeHttp from "node:http";
+import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
+import * as NodeZlib from "node:zlib";
 import { describe, expect, it } from "vite-plus/test";
 import { QuickCitationChecks } from "./citation-check.ts";
-import type {
-  DnsLookup,
-  FetchLike,
-  FileSystem,
-  PdfTextExtractor,
-  PinnedRequestInit,
+import {
+  asPinnedFetch,
+  type DnsLookup,
+  type FetchLike,
+  type FileSystem,
+  type PdfTextExtractor,
+  type PinnedFetch,
+  type PinnedRequestInit,
 } from "./deps.ts";
 import {
   identify,
   Library,
   matchPdf,
+  publicAddress,
   publicUrl,
   type LibraryChangeEvent,
   type LibraryInput,
@@ -26,7 +31,7 @@ import { PaperReferences, searchLibraryPdfs } from "./references.ts";
 import { buildTestOutline, createFakeClock } from "./test-helpers.ts";
 import type { PdfSnapshot } from "./types.ts";
 import { ReferenceChecker } from "./verify.ts";
-import { createNodeZoteroReader, findZotero, readZotero } from "./zotero.ts";
+import { createNodeZoteroReader, findZotero, isZoteroBusyError, readZotero } from "./zotero.ts";
 
 // Stand-in PDF: header followed by one text line per line and form feed between pages.
 const pdf = (...pages: string[]) => Buffer.from(`%PDF-1.4\n${pages.join("\n\f\n")}`);
@@ -234,7 +239,7 @@ function zoteroApi(key: string) {
     },
   };
   const state = { revoked: false, backoff: "", failAt: null as number | null, edition: 1 };
-  const fakeFetch: FetchLike = async (url, init) => {
+  const fakeFetch: FetchLike = asPinnedFetch(async (url, init) => {
     const sent = (init?.headers as Record<string, string> | undefined)?.["Zotero-API-Key"];
     asked.push({ url, key: sent });
     const address = new URL(url);
@@ -302,7 +307,7 @@ function zoteroApi(key: string) {
       return reply(pdf("Gradual Typing for All, Again"), "application/pdf");
     }
     return reply("Not found", "text/plain", 404);
-  };
+  });
   return { asked, libraries, state, fetch: fakeFetch };
 }
 
@@ -419,9 +424,9 @@ describe("Library, Zotero, SSRF guard, and citations", () => {
       lookup,
       clock: createFakeClock(),
       findZotero: () => location,
-      fetch: async () => {
+      fetch: asPinnedFetch(async () => {
         throw new Error("offline");
-      },
+      }),
     });
     try {
       const inputs = [
@@ -779,12 +784,12 @@ describe("Library, Zotero, SSRF guard, and citations", () => {
     const { data, base } = createDisposableZotero(home);
     const location = { dataDir: data, base };
     let downloads = 0;
-    const fakeFetch: FetchLike = async () => {
+    const fakeFetch: FetchLike = asPinnedFetch(async () => {
       downloads++;
       return new Response(NodeFS.readFileSync(NodePath.join(base, "gradual.pdf")), {
         headers: { "content-type": "application/pdf" },
       });
-    };
+    });
     const library = new Library(dir, {
       pdfTextExtractor: createTestExtractor(),
       lookup,
@@ -824,7 +829,7 @@ describe("Library, Zotero, SSRF guard, and citations", () => {
     const asked: string[] = [];
     const reply = (body: BodyInit, type: string, status = 200) =>
       new Response(body, { status, headers: { "content-type": type } });
-    const fakeFetch: FetchLike = async (url) => {
+    const fakeFetch: FetchLike = asPinnedFetch(async (url) => {
       asked.push(url);
       if (url === "https://export.arxiv.org/pdf/2203.01835") {
         return reply(pdf("Gradual Typing for All, Again"), "application/pdf");
@@ -931,7 +936,7 @@ describe("Library, Zotero, SSRF guard, and citations", () => {
         );
       }
       return reply("<html>Are you a robot?</html>", "text/html", 403);
-    };
+    });
     const library = new Library(dir, {
       pdfTextExtractor: createTestExtractor(),
       lookup,
@@ -1112,7 +1117,7 @@ describe("Library, Zotero, SSRF guard, and citations", () => {
     let offline = true;
     const reply = (body: BodyInit, type: string, status = 200) =>
       new Response(body, { status, headers: { "content-type": type } });
-    const fakeFetch: FetchLike = async (url) => {
+    const fakeFetch: FetchLike = asPinnedFetch(async (url) => {
       asked.push(url);
       if (offline) throw new TypeError("fetch failed");
       if (url.startsWith("https://api.openalex.org/works/doi:10.1000%2Fbusy")) {
@@ -1156,7 +1161,7 @@ describe("Library, Zotero, SSRF guard, and citations", () => {
         return reply(pdf("Gradual Typing for All, Again"), "application/pdf");
       }
       return reply("missing", "text/plain", 404);
-    };
+    });
     const library = new Library(dir, {
       pdfTextExtractor: createTestExtractor(),
       lookup,
@@ -1218,10 +1223,12 @@ describe("Library, Zotero, SSRF guard, and citations", () => {
     const library = new Library(dir, {
       pdfTextExtractor: createTestExtractor(),
       lookup,
-      fetch: async () =>
-        new Response(pdf("Gradual Typing for All, Again"), {
-          headers: { "content-type": "application/pdf" },
-        }),
+      fetch: asPinnedFetch(
+        async () =>
+          new Response(pdf("Gradual Typing for All, Again"), {
+            headers: { "content-type": "application/pdf" },
+          }),
+      ),
       findZotero: () => null,
       clock: createFakeClock(),
       fs: failingFs,
@@ -1246,7 +1253,7 @@ describe("Library, Zotero, SSRF guard, and citations", () => {
     const asked: string[] = [];
     const reply = (body: BodyInit, type: string, status = 200) =>
       new Response(body, { status, headers: { "content-type": type } });
-    const fakeFetch: FetchLike = async (url) => {
+    const fakeFetch: FetchLike = asPinnedFetch(async (url) => {
       asked.push(url);
       if (url === "https://people.example/girard.pdf") {
         return reply(pdf("Linear Logic", "Jean-Yves Girard"), "application/pdf");
@@ -1264,7 +1271,7 @@ describe("Library, Zotero, SSRF guard, and citations", () => {
         return reply("<html><body>Download</body></html>", "text/html");
       }
       return reply("missing", "text/plain", 404);
-    };
+    });
     const library = new Library(dir, {
       pdfTextExtractor: createTestExtractor(),
       lookup,
@@ -1330,7 +1337,7 @@ describe("Library, Zotero, SSRF guard, and citations", () => {
     });
     const reply = (body: BodyInit) =>
       new Response(body, { headers: { "content-type": "application/pdf" } });
-    const fakeFetch: FetchLike = async (url) => {
+    const fakeFetch: FetchLike = asPinnedFetch(async (url) => {
       if (url === "https://people.example/zhao.pdf") {
         return reply(
           NodeFS.readFileSync(NodePath.join(data, "storage", "ATT00001", "Zhao 2019.pdf")),
@@ -1345,7 +1352,7 @@ describe("Library, Zotero, SSRF guard, and citations", () => {
         return reply(pdf("Gradual Typing for All, Again", "arXiv version"));
       }
       return new Response("missing", { status: 404 });
-    };
+    });
     const library = new Library(dir, {
       pdfTextExtractor: createTestExtractor(),
       lookup,
@@ -1669,12 +1676,12 @@ describe("Library, Zotero, SSRF guard, and citations", () => {
         return [{ address: "127.0.0.1", family: 4 }];
       }
       if (host === "cdn.example") {
-        return [{ address: seenCount === 1 ? "198.51.100.7" : "10.0.0.1", family: 4 }];
+        return [{ address: seenCount === 1 ? "93.184.216.34" : "10.0.0.1", family: 4 }];
       }
       return [{ address: seenCount === 1 ? "93.184.215.14" : "127.0.0.1", family: 4 }];
     };
-    const seenCalls: { url: string; init: PinnedRequestInit | undefined }[] = [];
-    const fakeFetch: FetchLike = async (url, init) => {
+    const seenCalls: { url: string; init: PinnedRequestInit }[] = [];
+    const fakeFetch: FetchLike = asPinnedFetch(async (url, init) => {
       seenCalls.push({ url, init });
       if (url === "https://rebind.example/start.pdf") {
         return new Response(null, {
@@ -1694,7 +1701,7 @@ describe("Library, Zotero, SSRF guard, and citations", () => {
         });
       }
       return new Response("Not found", { status: 404 });
-    };
+    });
     const library = new Library(dir, {
       pdfTextExtractor: createTestExtractor(),
       fetch: fakeFetch,
@@ -1709,13 +1716,11 @@ describe("Library, Zotero, SSRF guard, and citations", () => {
       expect(lookupCounts.get("rebind.example")).toBe(1);
       expect(lookupCounts.get("cdn.example")).toBe(1);
       expect(seenCalls[0]?.url).toBe("https://rebind.example/start.pdf");
-      expect(seenCalls[0]?.init?.redirect).toBe("manual");
-      expect(seenCalls[0]?.init?.pinnedAddresses).toEqual([
-        { address: "93.184.215.14", family: 4 },
-      ]);
+      expect(seenCalls[0]?.init.redirect).toBe("manual");
+      expect(seenCalls[0]?.init.pinnedAddresses).toEqual([{ address: "93.184.215.14", family: 4 }]);
       expect(seenCalls[1]?.url).toBe("https://cdn.example/final.pdf");
-      expect(seenCalls[1]?.init?.redirect).toBe("manual");
-      expect(seenCalls[1]?.init?.pinnedAddresses).toEqual([{ address: "198.51.100.7", family: 4 }]);
+      expect(seenCalls[1]?.init.redirect).toBe("manual");
+      expect(seenCalls[1]?.init.pinnedAddresses).toEqual([{ address: "93.184.216.34", family: 4 }]);
 
       // Redirect to a host resolving to loopback is rejected before fetch is ever invoked on it.
       const second = entry("blocked", { title: "Other Work", doi: "10.1000/other" });
@@ -1885,7 +1890,7 @@ describe("Library, Zotero, SSRF guard, and citations", () => {
     const onlineStarted = new Promise<void>((resolve) => {
       notifyOnlineStarted = resolve;
     });
-    const gatedFetch: FetchLike = async (url) => {
+    const gatedFetch: FetchLike = asPinnedFetch(async (url) => {
       if (url === "https://export.arxiv.org/pdf/1706.03762") {
         notifyOnlineStarted();
         await new Promise<void>((resolve) => {
@@ -1896,7 +1901,7 @@ describe("Library, Zotero, SSRF guard, and citations", () => {
         });
       }
       return new Response("Not found", { status: 404 });
-    };
+    });
 
     const constructorEvents: LibraryChangeEvent[] = [];
     const subscribedEvents: LibraryChangeEvent[] = [];
@@ -1957,6 +1962,384 @@ describe("Library, Zotero, SSRF guard, and citations", () => {
     } finally {
       library.stop();
       NodeFS.rmSync(home, { recursive: true, force: true });
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not reuse keep-alive sockets across same-origin requests with different pin sets and rejects plain fetch at the type level", async () => {
+    let connections = 0;
+    const serverV4 = NodeHttp.createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "text/plain", connection: "keep-alive" });
+      res.end("from-v4");
+    });
+    serverV4.on("connection", () => {
+      connections++;
+    });
+    await new Promise<void>((resolve) => {
+      serverV4.listen(0, "127.0.0.1", resolve);
+    });
+    const addr = serverV4.address();
+    if (!addr || typeof addr === "string") throw new Error("Expected TCP address");
+
+    let serverV6: NodeHttp.Server | null = null;
+    try {
+      const candidateV6 = NodeHttp.createServer((_req, res) => {
+        res.writeHead(200, { "content-type": "text/plain", connection: "keep-alive" });
+        res.end("from-v6");
+      });
+      await new Promise<void>((resolve, reject) => {
+        candidateV6.once("error", reject);
+        candidateV6.listen(addr.port, "::1", () => {
+          candidateV6.off("error", reject);
+          resolve();
+        });
+      });
+      serverV6 = candidateV6;
+    } catch {
+      serverV6 = null;
+    }
+
+    try {
+      const pinnedFetch = createPinnedNodeFetch();
+      const originUrl = `http://same-origin.invalid:${addr.port}/ping`;
+
+      // Type-level check: plain globalThis.fetch must not be assignable to PinnedFetch.
+      const checkPinnedType = (transport: PinnedFetch) => transport;
+      // @ts-expect-error -- plain fetch ignores pinnedAddresses and must not satisfy PinnedFetch.
+      const _rejected = () => checkPinnedType(globalThis.fetch);
+      expect(typeof _rejected).toBe("function");
+
+      const first = await pinnedFetch(originUrl, {
+        redirect: "manual",
+        pinnedAddresses: [{ address: "127.0.0.1", family: 4 }],
+      });
+      expect(await first.text()).toBe("from-v4");
+      expect(connections).toBe(1);
+
+      const second = await pinnedFetch(originUrl, {
+        redirect: "manual",
+        pinnedAddresses: [{ address: "127.0.0.1", family: 4 }],
+      });
+      expect(await second.text()).toBe("from-v4");
+      // Each pinned request uses agent: false, opening a fresh socket instead of reusing keep-alive.
+      expect(connections).toBe(2);
+
+      // Same origin with a different pin set (::1) must never reuse the 127.0.0.1 socket.
+      if (serverV6) {
+        const third = await pinnedFetch(originUrl, {
+          redirect: "manual",
+          pinnedAddresses: [{ address: "::1", family: 6 }],
+        });
+        expect(await third.text()).toBe("from-v6");
+        expect(connections).toBe(2);
+      } else {
+        await expect(
+          pinnedFetch(originUrl, {
+            redirect: "manual",
+            pinnedAddresses: [{ address: "::1", family: 6 }],
+          }),
+        ).rejects.toThrow();
+        expect(connections).toBe(2);
+      }
+    } finally {
+      await new Promise<void>((resolve) => {
+        serverV4.close(() => resolve());
+      });
+      if (serverV6) {
+        await new Promise<void>((resolve) => {
+          serverV6.close(() => resolve());
+        });
+      }
+    }
+  });
+
+  it("rejects the promise instead of crashing when response metadata fails Web Response conversion", async () => {
+    const server = NodeNet.createServer((socket) => {
+      socket.once("data", () => {
+        // Node's HTTP parser accepts status 999, while Web Fetch's new Response() throws RangeError.
+        socket.end("HTTP/1.1 999 InvalidStatus\r\nContent-Length: 0\r\n\r\n");
+      });
+    });
+    await new Promise<void>((resolve) => {
+      server.listen(0, "127.0.0.1", resolve);
+    });
+    try {
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("Expected TCP address");
+      const pinnedFetch = createPinnedNodeFetch();
+      await expect(
+        pinnedFetch(`http://bad-status.invalid:${address.port}/`, {
+          redirect: "manual",
+          pinnedAddresses: [{ address: "127.0.0.1", family: 4 }],
+        }),
+      ).rejects.toThrow(RangeError);
+    } finally {
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      });
+    }
+  });
+
+  it("decompresses gzip, deflate, and brotli response bodies in createPinnedNodeFetch", async () => {
+    const payload = JSON.stringify({ title: "Compressed Paper", year: 2026 });
+    let seenAcceptEncoding: string | undefined;
+    const server = NodeHttp.createServer((req, res) => {
+      seenAcceptEncoding = req.headers["accept-encoding"];
+      if (req.url === "/gzip") {
+        res.writeHead(200, { "content-type": "application/json", "content-encoding": "gzip" });
+        res.end(NodeZlib.gzipSync(payload));
+        return;
+      }
+      if (req.url === "/deflate") {
+        res.writeHead(200, { "content-type": "application/json", "content-encoding": "deflate" });
+        res.end(NodeZlib.deflateSync(payload));
+        return;
+      }
+      if (req.url === "/br") {
+        res.writeHead(200, { "content-type": "application/json", "content-encoding": "br" });
+        res.end(NodeZlib.brotliCompressSync(payload));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => {
+      server.listen(0, "127.0.0.1", resolve);
+    });
+    try {
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("Expected TCP address");
+      const pinnedFetch = createPinnedNodeFetch();
+      for (const encoding of ["gzip", "deflate", "br"]) {
+        const response = await pinnedFetch(
+          `http://compressed.invalid:${address.port}/${encoding}`,
+          {
+            redirect: "manual",
+            pinnedAddresses: [{ address: "127.0.0.1", family: 4 }],
+          },
+        );
+        expect(response.status).toBe(200);
+        expect(response.headers.get("content-encoding")).toBeNull();
+        expect(await response.text()).toBe(payload);
+      }
+      expect(seenAcceptEncoding).toContain("gzip");
+      expect(seenAcceptEncoding).toContain("br");
+    } finally {
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      });
+    }
+  });
+
+  it("rejects all IANA non-global IPv4 and IPv6 ranges including multicast and deprecated site-local", () => {
+    for (const valid of [
+      "93.184.215.14",
+      "1.1.1.1",
+      "151.101.1.69",
+      "2606:2800:220:1:248:1893:25c8:1946",
+      "2001:4860:4860::8888",
+      "2606:4700:4700::1111",
+    ]) {
+      expect(publicAddress(valid), valid).toBe(true);
+    }
+    for (const blocked of [
+      // IPv4 non-global ranges
+      "0.0.0.0",
+      "10.0.0.1",
+      "100.64.0.1",
+      "127.0.0.1",
+      "169.254.169.254",
+      "172.16.0.1",
+      "192.0.0.1",
+      "192.0.2.1",
+      "192.88.99.1",
+      "192.168.1.1",
+      "198.18.0.1",
+      "198.51.100.7",
+      "203.0.113.5",
+      "224.0.0.1",
+      "240.0.0.1",
+      "255.255.255.255",
+      // IPv6 non-global ranges
+      "::",
+      "::1",
+      "::7f00:1",
+      "::ffff:127.0.0.1",
+      "::ffff:93.184.215.14",
+      "::ffff:0:93.184.215.14",
+      "64:ff9b::93.184.215.14",
+      "64:ff9b:1::1",
+      "100::1",
+      "2001::1",
+      "2001:2::1",
+      "2001:10::1",
+      "2001:20::1",
+      "2001:db8::1",
+      "2002:7f00:1::1",
+      "3fff::1",
+      "5f00::1",
+      "fc00::1",
+      "fd12:3456::1",
+      "fe80::1",
+      "fe80::1%lo0",
+      "febf::1",
+      "fec0::1",
+      "feff::1",
+      "ff00::1",
+      "ff02::1",
+      "ff0e::1",
+    ]) {
+      expect(publicAddress(blocked), blocked).toBe(false);
+    }
+    expect(publicUrl("http://[ff02::1]/x")).toBe(false);
+    expect(publicUrl("http://[fec0::1]/x")).toBe(false);
+    expect(publicUrl("http://[2001:db8::1]/x")).toBe(false);
+    expect(publicUrl("https://[2606:2800:220:1:248:1893:25c8:1946]/paper.pdf")).toBe(true);
+  });
+
+  it("surfaces a retryable busy state instead of silently falling back to stale data when Zotero WAL keeps changing", () => {
+    const home = temporary("zotero-busy");
+    const dir = temporary("library-busy");
+    const { data, base } = createDisposableZotero(home);
+    const zoteroDbPath = NodePath.join(data, "zotero.sqlite");
+    const liveZotero = new NodeSqlite.DatabaseSync(zoteroDbPath);
+    liveZotero.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;");
+    liveZotero.exec(`INSERT INTO itemDataValues VALUES (99, 'Committed in WAL');`);
+
+    const baseFs = nodeFileSystem();
+    let churnWal = true;
+    let tick = 1;
+    // Simulate a writer mutating the WAL on every snapshot attempt so before/after stamps never match.
+    const churningFs: FileSystem = {
+      ...baseFs,
+      statSync(filePath) {
+        const stat = baseFs.statSync(filePath);
+        if (churnWal && filePath.endsWith("zotero.sqlite-wal")) {
+          return { ...stat, mtimeMs: stat.mtimeMs + tick++ };
+        }
+        return stat;
+      },
+    };
+    const location = { dataDir: data, base };
+    const library = new Library(dir, {
+      pdfTextExtractor: createTestExtractor(),
+      lookup,
+      clock: createFakeClock(),
+      fs: churningFs,
+      zotero: {
+        find: () => location,
+        read: (loc) => readZotero(loc, churningFs),
+      },
+    });
+    try {
+      let caught: unknown;
+      try {
+        readZotero(location, churningFs);
+      } catch (error) {
+        caught = error;
+      }
+      expect(isZoteroBusyError(caught)).toBe(true);
+
+      // Library surfaces "busy" and keeps entries waiting instead of returning stale immutable data.
+      expect(library.zoteroStatus().local).toEqual({
+        chosen: null,
+        state: "busy",
+        dataDir: data,
+      });
+      const work = entry("zhaoMechanical2019", {
+        title: "A mechanical formalization of higher-ranked polymorphic type inference",
+      });
+      const busyStatus = library.status([work], { online: false, zotero: true });
+      expect(busyStatus.pending).toBe(1);
+      expect(busyStatus.entries[work.id]?.find).toBe("waiting");
+
+      // Once WAL commits settle, the next call retries and succeeds cleanly.
+      churnWal = false;
+      expect(library.zoteroStatus().local).toMatchObject({
+        chosen: null,
+        state: "ready",
+        dataDir: data,
+        items: 3,
+      });
+    } finally {
+      library.stop();
+      liveZotero.close();
+      NodeFS.rmSync(home, { recursive: true, force: true });
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps a single pump per lane when an onChange subscriber re-entrantly enqueues work", async () => {
+    const dir = temporary("library-reentrant");
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const fetched: string[] = [];
+    const fakeFetch: FetchLike = asPinnedFetch(async (url) => {
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      fetched.push(url);
+      try {
+        await Promise.resolve();
+        if (url === "https://export.arxiv.org/pdf/1706.03762") {
+          return new Response(pdf("Attention Is All You Need"), {
+            headers: { "content-type": "application/pdf" },
+          });
+        }
+        if (url === "https://export.arxiv.org/pdf/2203.01835") {
+          return new Response(pdf("Gradual Typing for All, Again"), {
+            headers: { "content-type": "application/pdf" },
+          });
+        }
+        if (url === "https://export.arxiv.org/pdf/2104.04692") {
+          return new Response(pdf("Third Reentrant Work"), {
+            headers: { "content-type": "application/pdf" },
+          });
+        }
+        return new Response("Not found", { status: 404 });
+      } finally {
+        inFlight--;
+      }
+    });
+
+    const first = entry("first", { title: "Attention Is All You Need", eprint: "1706.03762" });
+    const second = entry("second", {
+      title: "Gradual Typing for All, Again",
+      eprint: "2203.01835",
+    });
+    const third = entry("third", { title: "Third Reentrant Work", eprint: "2104.04692" });
+
+    const library = new Library(dir, {
+      pdfTextExtractor: createTestExtractor(),
+      fetch: fakeFetch,
+      lookup,
+      findZotero: () => null,
+      clock: createFakeClock(),
+    });
+    const completed: LibraryChangeEvent[] = [];
+    let enqueuedThird = false;
+    library.onChange((event) => {
+      completed.push(event);
+      if (!enqueuedThird && event.lane === "online") {
+        enqueuedThird = true;
+        // Re-entrantly enqueue onto the same online lane while the first pump is still active.
+        library.status([third], { online: true, zotero: false });
+      }
+    });
+
+    try {
+      library.status([first, second], { online: true, zotero: false });
+      await library.idle();
+
+      expect(maxInFlight).toBe(1);
+      expect(completed.map((event) => event.jobId)).toEqual([
+        "find:arxiv:1706.03762",
+        "find:arxiv:2203.01835",
+        "find:arxiv:2104.04692",
+      ]);
+      expect(completed.at(-1)?.pending).toBe(0);
+      expect(fetched).toHaveLength(3);
+    } finally {
+      library.stop();
       NodeFS.rmSync(dir, { recursive: true, force: true });
     }
   });

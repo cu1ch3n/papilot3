@@ -21,6 +21,7 @@ export * from "./citations.ts";
 export * from "./citation-support.ts";
 export {
   classifyAgentError,
+  formatAgentError,
   parseResults,
   passagesFor,
   QuickCitationChecks,

@@ -3,7 +3,7 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { describe, expect, it } from "vite-plus/test";
-import type { DnsLookup, PinnedRequestInit } from "./deps.ts";
+import { asPinnedFetch, type DnsLookup, type PinnedRequestInit } from "./deps.ts";
 import { createFakeClock } from "./test-helpers.ts";
 import {
   arxivOf,
@@ -79,15 +79,15 @@ const fakeLookup: DnsLookup = async (host) => [
   host === "localtest.me"
     ? { address: "::1", family: 6 }
     : host === "data.crossref.org"
-      ? { address: "198.51.100.42", family: 4 }
+      ? { address: "93.184.216.34", family: 4 }
       : { address: "93.184.215.14", family: 4 },
 ];
 
 function server(routes: [RegExp, Reply][], lookup: DnsLookup = fakeLookup) {
   const seen: string[] = [];
-  const calls: { url: string; init: PinnedRequestInit | undefined }[] = [];
+  const calls: { url: string; init: PinnedRequestInit }[] = [];
   const clock = createFakeClock();
-  const fetcher: Fetch = async (url, init) => {
+  const fetcher: Fetch = asPinnedFetch(async (url, init) => {
     seen.push(url);
     calls.push({ url, init });
     const reply = routes.find(([pattern]) => pattern.test(decodeURIComponent(url)))?.[1] ?? {
@@ -106,7 +106,7 @@ function server(routes: [RegExp, Reply][], lookup: DnsLookup = fakeLookup) {
         ...reply.headers,
       },
     });
-  };
+  });
   return {
     fetcher,
     lookup,
@@ -464,8 +464,8 @@ describe("Checking an entry", () => {
     );
     expect(doiCall?.init?.redirect).toBe("manual");
     expect(doiCall?.init?.pinnedAddresses).toEqual([{ address: "93.184.215.14", family: 4 }]);
-    expect(hopCall?.init?.redirect).toBe("manual");
-    expect(hopCall?.init?.pinnedAddresses).toEqual([{ address: "198.51.100.42", family: 4 }]);
+    expect(hopCall?.init.redirect).toBe("manual");
+    expect(hopCall?.init.pinnedAddresses).toEqual([{ address: "93.184.216.34", family: 4 }]);
   });
 });
 
@@ -599,7 +599,7 @@ describe("The checker", () => {
     const firstStarted = waitStart("first");
     const secondStarted = waitStart("second");
 
-    const fetcher: Fetch = async (url) => {
+    const fetcher: Fetch = asPinnedFetch(async (url) => {
       if (url.includes("10.1002/spe.4380111102")) {
         started.get("first")?.();
         await new Promise<void>((resolve) => {
@@ -619,7 +619,7 @@ describe("The checker", () => {
         });
       }
       return new Response("Not found", { status: 404, headers: { "content-type": "text/plain" } });
-    };
+    });
 
     const constructorEvents: ReferenceCheckChangeEvent[] = [];
     const subscribedEvents: ReferenceCheckChangeEvent[] = [];
@@ -674,6 +674,84 @@ describe("The checker", () => {
         ["refs.bib#second", "verified", 1],
         ["refs.bib#first", "verified", 0],
       ],
+    );
+  });
+
+  it("keeps concurrency bounded when an onChange subscriber re-entrantly enqueues work", async () => {
+    const clock = createFakeClock();
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const fetcher: Fetch = asPinnedFetch(async (url) => {
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      try {
+        await Promise.resolve();
+        if (url.includes("10.1002/spe.4380111102")) {
+          return new Response(JSON.stringify(KNUTH_CSL), {
+            headers: { "content-type": "application/json" },
+          });
+        }
+        if (url.includes("10.1007/BF01840446")) {
+          return new Response(JSON.stringify(MYERS_CSL), {
+            headers: { "content-type": "application/json" },
+          });
+        }
+        if (url.includes("id_list=1706.03762")) {
+          return new Response(ATTENTION_ATOM, {
+            headers: { "content-type": "application/atom+xml" },
+          });
+        }
+        return new Response("Not found", { status: 404 });
+      } finally {
+        inFlight--;
+      }
+    });
+
+    const first = entry({ ...knuth, doi: "10.1002/spe.4380111102" }, "refs.bib#first");
+    const second = entry(
+      {
+        author: "Ashish Vaswani and Noam Shazeer and Niki Parmar",
+        title: "Attention Is All You Need",
+        year: "2017",
+        eprint: "1706.03762",
+        archiveprefix: "arXiv",
+      },
+      "refs.bib#second",
+    );
+    const third = entry(
+      {
+        author: "Eugene W. Myers",
+        title: "AnO(ND) difference algorithm and its variations",
+        year: "1986",
+        doi: "10.1007/BF01840446",
+      },
+      "refs.bib#third",
+    );
+
+    const events: string[] = [];
+    const checker = new ReferenceChecker(null, {
+      fetch: fetcher,
+      lookup: fakeLookup,
+      pace: NO_PACE,
+      clock,
+      concurrency: 1,
+    });
+    let queuedThird = false;
+    checker.onChange((event) => {
+      events.push(event.id);
+      if (!queuedThird) {
+        queuedThird = true;
+        checker.lookup([third], true);
+      }
+    });
+
+    checker.lookup([first, second], true);
+    await checker.idle();
+
+    expect(maxInFlight).toBe(1);
+    expect(events).toHaveLength(3);
+    expect(new Set(events)).toEqual(
+      new Set(["refs.bib#first", "refs.bib#second", "refs.bib#third"]),
     );
   });
 });

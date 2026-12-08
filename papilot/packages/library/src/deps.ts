@@ -13,12 +13,25 @@ export interface ResolvedAddress {
 }
 
 export interface PinnedRequestInit extends RequestInit {
-  readonly pinnedAddresses?: ReadonlyArray<ResolvedAddress> | undefined;
+  readonly pinnedAddresses: ReadonlyArray<ResolvedAddress>;
 }
 
-export type FetchLike = (url: string, init?: PinnedRequestInit) => Promise<Response>;
+/**
+ * HTTP transport that honors `init.pinnedAddresses` without re-resolving DNS.
+ * Branded so plain `globalThis.fetch` cannot be passed by accident.
+ */
+export type PinnedFetch = {
+  (url: string, init: PinnedRequestInit): Promise<Response>;
+  readonly pinnedTransport: true;
+};
 
-export type PinnedFetch = FetchLike;
+export type FetchLike = PinnedFetch;
+
+export function asPinnedFetch(
+  fn: (url: string, init: PinnedRequestInit) => Promise<Response>,
+): PinnedFetch {
+  return Object.assign(fn, { pinnedTransport: true as const });
+}
 
 export type DnsLookup = (host: string) => Promise<ReadonlyArray<ResolvedAddress>>;
 
@@ -46,6 +59,8 @@ export interface FileSystem {
   statSync(filePath: string): FileStat;
   stat(filePath: string): Promise<FileStat>;
   realpathSync(filePath: string): string;
+  readNoFollowSync(filePath: string): { readonly content: string; readonly stat: FileStat } | null;
+  statNoFollowSync(filePath: string): FileStat | null;
   readFileSync(filePath: string, encoding: "utf8"): string;
   readFile(filePath: string, encoding: "utf8"): Promise<string>;
   readdirSync(dirPath: string): ReadonlyArray<DirEntry>;

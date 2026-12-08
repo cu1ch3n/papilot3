@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off globalDate:off globalFetch:off globalTimers:off cryptoRandomUUID:off -- Default Node.js runtime adapters for the dependency-injected library.
+// @effect-diagnostics nodeBuiltinImport:off globalDate:off globalTimers:off cryptoRandomUUID:off -- Default Node.js runtime adapters for the dependency-injected library.
 import * as NodeCrypto from "node:crypto";
 import * as NodeDns from "node:dns";
 import * as NodeFS from "node:fs";
@@ -10,19 +10,22 @@ import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeStream from "node:stream";
 import * as NodeStreamPromises from "node:stream/promises";
-import type {
-  Clock,
-  DnsLookup,
-  FetchLike,
-  FileHashRecord,
-  FileSystem,
-  JsonStore,
-  LibraryStore,
-  Logger,
-  MissRecord,
-  PinnedRequestInit,
-  ResolvedAddress,
-  StoredPdfRecord,
+import * as NodeZlib from "node:zlib";
+import {
+  asPinnedFetch,
+  type Clock,
+  type DnsLookup,
+  type FetchLike,
+  type FileHashRecord,
+  type FileSystem,
+  type JsonStore,
+  type LibraryStore,
+  type Logger,
+  type MissRecord,
+  type PinnedFetch,
+  type PinnedRequestInit,
+  type ResolvedAddress,
+  type StoredPdfRecord,
 } from "./deps.ts";
 
 export const noopLogger: Logger = {
@@ -86,28 +89,70 @@ function createPinnedLookup(pinned: ReadonlyArray<ResolvedAddress>) {
   };
 }
 
+function decodeBodyStream(res: NodeHttp.IncomingMessage, headers: Headers): NodeStream.Readable {
+  const rawEncoding = headers.get("content-encoding");
+  if (!rawEncoding) return res;
+  const encodings = rawEncoding
+    .split(",")
+    .map((part) => part.trim().toLowerCase())
+    .filter((part) => part.length > 0 && part !== "identity");
+  if (!encodings.length) return res;
+  const decoders: NodeStream.Transform[] = [];
+  for (const encoding of encodings.reverse()) {
+    if (encoding === "gzip" || encoding === "x-gzip") {
+      decoders.push(NodeZlib.createGunzip());
+    } else if (encoding === "deflate") {
+      decoders.push(NodeZlib.createInflate());
+    } else if (encoding === "br") {
+      decoders.push(NodeZlib.createBrotliDecompress());
+    } else if (encoding === "zstd" && typeof NodeZlib.createZstdDecompress === "function") {
+      decoders.push(NodeZlib.createZstdDecompress());
+    } else {
+      // Leave unrecognized encodings untouched rather than corrupting the stream.
+      return res;
+    }
+  }
+  headers.delete("content-encoding");
+  headers.delete("content-length");
+  const last = decoders[decoders.length - 1];
+  if (!last) return res;
+  NodeStream.pipeline([res, ...decoders], (error) => {
+    if (error && !last.destroyed) last.destroy(error);
+  });
+  return last;
+}
+
 /**
- * Node HTTP(S) transport that binds each TCP connection directly to the already-validated
- * `pinnedAddresses` (preventing DNS rebinding) while keeping original hostname SNI and TLS
- * certificate verification intact.
+ * Node HTTP(S) transport that binds each TCP socket directly to `init.pinnedAddresses`
+ * with `agent: false` (no shared keep-alive pool reuse across pin sets) while preserving
+ * Host headers, TLS SNI/certificate verification, and content-encoding decompression.
  */
-export function createPinnedNodeFetch(): FetchLike {
-  return (urlString: string, init?: PinnedRequestInit): Promise<Response> => {
+export function createPinnedNodeFetch(): PinnedFetch {
+  return asPinnedFetch((urlString: string, init: PinnedRequestInit): Promise<Response> => {
     const pinned = init?.pinnedAddresses;
     if (!pinned?.length) {
-      return fetch(urlString, init);
+      return Promise.reject(new TypeError("Pinned addresses are required for pinned transport."));
     }
     return new Promise<Response>((resolve, reject) => {
-      const parsed = new URL(urlString);
+      let parsed: URL;
+      try {
+        parsed = new URL(urlString);
+      } catch (error) {
+        reject(error);
+        return;
+      }
       const isHttps = parsed.protocol === "https:";
       if (!isHttps && parsed.protocol !== "http:") {
         reject(new TypeError(`Unsupported protocol: ${parsed.protocol}`));
         return;
       }
       const rawHost = parsed.hostname.replace(/^\[|\]$/g, "");
-      const headers = normalizeHeaders(init?.headers);
+      const headers = normalizeHeaders(init.headers);
       if (!Object.keys(headers).some((key) => key.toLowerCase() === "host")) {
         headers.Host = parsed.host;
+      }
+      if (!Object.keys(headers).some((key) => key.toLowerCase() === "accept-encoding")) {
+        headers["Accept-Encoding"] = "gzip, deflate, br";
       }
       const lookup = createPinnedLookup(pinned);
       const requestOptions: NodeHttp.RequestOptions = {
@@ -115,35 +160,43 @@ export function createPinnedNodeFetch(): FetchLike {
         hostname: rawHost,
         port: parsed.port || undefined,
         path: `${parsed.pathname}${parsed.search}`,
-        method: init?.method ?? "GET",
+        method: init.method ?? "GET",
         headers,
         lookup,
-        ...(init?.signal ? { signal: init.signal } : {}),
+        // Disable shared keep-alive pooling so same-origin requests with different pins never share a socket.
+        agent: false,
+        ...(init.signal ? { signal: init.signal } : {}),
       };
 
       let settled = false;
       const onResponse = (res: NodeHttp.IncomingMessage) => {
         if (settled) return;
         settled = true;
-        const responseHeaders = new Headers();
-        for (let i = 0; i + 1 < res.rawHeaders.length; i += 2) {
-          const name = res.rawHeaders[i];
-          const value = res.rawHeaders[i + 1];
-          if (name !== undefined && value !== undefined) responseHeaders.append(name, value);
-        }
-        const status = res.statusCode ?? 500;
-        const body =
-          NULL_BODY_STATUSES.has(status) || (init?.method ?? "GET").toUpperCase() === "HEAD"
-            ? null
-            : (NodeStream.Readable.toWeb(res) as ReadableStream<Uint8Array>);
-        if (body === null) res.resume();
-        resolve(
-          new Response(body, {
+        try {
+          const responseHeaders = new Headers();
+          for (let i = 0; i + 1 < res.rawHeaders.length; i += 2) {
+            const name = res.rawHeaders[i];
+            const value = res.rawHeaders[i + 1];
+            if (name !== undefined && value !== undefined) responseHeaders.append(name, value);
+          }
+          const status = res.statusCode ?? 500;
+          const isNullBody =
+            NULL_BODY_STATUSES.has(status) || (init.method ?? "GET").toUpperCase() === "HEAD";
+          const readable = isNullBody ? null : decodeBodyStream(res, responseHeaders);
+          const body = readable
+            ? (NodeStream.Readable.toWeb(readable) as ReadableStream<Uint8Array>)
+            : null;
+          if (body === null) res.resume();
+          const response = new Response(body, {
             status,
             statusText: res.statusMessage ?? "",
             headers: responseHeaders,
-          }),
-        );
+          });
+          resolve(response);
+        } catch (error) {
+          res.destroy();
+          reject(error);
+        }
       };
 
       const req = isHttps
@@ -164,7 +217,7 @@ export function createPinnedNodeFetch(): FetchLike {
 
       req.end();
     });
-  };
+  });
 }
 
 export const nodeFetch: FetchLike = createPinnedNodeFetch();
@@ -208,6 +261,36 @@ export function nodeFileSystem(): FileSystem {
       return { size: stat.size, mtimeMs: stat.mtimeMs, isFile: stat.isFile() };
     },
     realpathSync: (filePath) => NodeFS.realpathSync(filePath),
+    readNoFollowSync: (filePath) => {
+      const flags = NodeFS.constants.O_RDONLY | (NodeFS.constants.O_NOFOLLOW ?? 0);
+      let fd: number | undefined;
+      try {
+        fd = NodeFS.openSync(filePath, flags);
+        const stat = NodeFS.fstatSync(fd);
+        if (!stat.isFile()) return null;
+        return {
+          content: NodeFS.readFileSync(fd, "utf8"),
+          stat: { size: stat.size, mtimeMs: stat.mtimeMs, isFile: true },
+        };
+      } catch {
+        return null;
+      } finally {
+        if (fd !== undefined) NodeFS.closeSync(fd);
+      }
+    },
+    statNoFollowSync: (filePath) => {
+      const flags = NodeFS.constants.O_RDONLY | (NodeFS.constants.O_NOFOLLOW ?? 0);
+      let fd: number | undefined;
+      try {
+        fd = NodeFS.openSync(filePath, flags);
+        const stat = NodeFS.fstatSync(fd);
+        return { size: stat.size, mtimeMs: stat.mtimeMs, isFile: stat.isFile() };
+      } catch {
+        return null;
+      } finally {
+        if (fd !== undefined) NodeFS.closeSync(fd);
+      }
+    },
     readFileSync: (filePath, encoding) => NodeFS.readFileSync(filePath, encoding),
     readFile: (filePath, encoding) => NodeFS.promises.readFile(filePath, encoding),
     readdirSync: (dirPath) =>

@@ -243,13 +243,14 @@ describe("Quick citation checks", () => {
       const failing = new QuickCitationChecks(
         () => library,
         async () => {
-          throw new Error("Sign in to an agent, such as Codex, to check citations.");
+          throw Object.assign(new Error("Unauthorized: Bearer raw-token"), { status: 401 });
         },
         { clock },
       );
       failing.start(dir, source);
       await failing.idle(dir);
       expect(failing.state(dir)?.error).toMatch(/Sign in to an agent/);
+      expect(failing.state(dir)?.error).not.toContain("raw-token");
     } finally {
       NodeFS.rmSync(dir, { recursive: true, force: true });
     }
@@ -373,13 +374,14 @@ describe("Quick citation checks", () => {
     );
   });
 
-  it("logs classified agent errors without leaking raw error text or credentials", async () => {
+  it("logs classified agent errors and publishes sanitized state without leaking raw text, codes, or credentials", async () => {
     const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "quick-check-log-"));
     const checks = new CitationChecks(NodePath.join(dir, "checks.json"));
     const clock = createFakeClock();
     const sentinel = "SENTINEL_SECRET_TOKEN_999";
     const logged: { level: string; message: string; meta: Record<string, unknown> | undefined }[] =
       [];
+    const states: CitationCheckState[] = [];
     const logger: Logger = {
       debug: (message, meta) => logged.push({ level: "debug", message, meta }),
       info: (message, meta) => logged.push({ level: "info", message, meta }),
@@ -389,11 +391,12 @@ describe("Quick citation checks", () => {
     const source = {
       citations: async () => ({ sentences: sentences(checks.all()), entries }),
       checks: async () => checks,
+      onState: (state: CitationCheckState) => states.push(state),
     };
     try {
       const authError = Object.assign(
         new Error(`Upstream rejected Authorization: Bearer ${sentinel}`),
-        { status: 401 },
+        { status: 401, code: `ERR_${sentinel}` },
       );
       const failingAuth = new QuickCitationChecks(
         () => library,
@@ -430,8 +433,13 @@ describe("Quick citation checks", () => {
           meta: { key: "timeout-run", category: "timeout", code: "ETIMEDOUT" },
         },
       ]);
+      expect(failingAuth.state("auth-run")?.error).toMatch(/Sign in to an agent/);
+      expect(failingTimeout.state("timeout-run")?.error).toMatch(/timed out/i);
       expect(JSON.stringify(logged)).not.toContain(sentinel);
-      expect(classifyAgentError(Object.assign(new Error(sentinel), { code: sentinel }))).toEqual({
+      expect(JSON.stringify(states)).not.toContain(sentinel);
+      expect(
+        classifyAgentError(Object.assign(new Error(sentinel), { code: `ERR_${sentinel}` })),
+      ).toEqual({
         category: "provider_error",
       });
     } finally {
