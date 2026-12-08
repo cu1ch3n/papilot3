@@ -124,6 +124,15 @@ function rectToPercentStyle(rect: ManuscriptRect): CSSProperties {
   };
 }
 
+function findRectToStyle(rect: ManuscriptRect): CSSProperties {
+  return {
+    left: `${rect[0] * 100}%`,
+    top: `${rect[1] * 100}%`,
+    width: `max(2px, ${(rect[2] - rect[0]) * 100}%)`,
+    height: `max(2px, ${(rect[3] - rect[1]) * 100}%)`,
+  };
+}
+
 function groupBadgeClass(group?: AnnotationColorGroup): string {
   switch (group) {
     case "green":
@@ -325,15 +334,6 @@ function ManuscriptPdfPage(props: {
   readonly activeMatchOccurrence: number | null;
   readonly onRevealMatchElement?: ((element: HTMLElement) => void) | undefined;
   readonly regionDraft: ManuscriptRect | null;
-  readonly onRegionPointerDown?:
-    | ((pageIndex: number, pageEl: HTMLElement, event: ReactPointerEvent<HTMLDivElement>) => void)
-    | undefined;
-  readonly onRegionPointerMove?: ((event: ReactPointerEvent<HTMLDivElement>) => void) | undefined;
-  readonly onRegionPointerUp?: ((event: ReactPointerEvent<HTMLDivElement>) => void) | undefined;
-  readonly onRegionPointerCancel?: ((event: ReactPointerEvent<HTMLDivElement>) => void) | undefined;
-  readonly onRegionLostPointerCapture?:
-    | ((event: ReactPointerEvent<HTMLDivElement>) => void)
-    | undefined;
   readonly tool: PdfTool;
   readonly annotations: ReadonlyArray<{
     readonly annotation: ManuscriptAnnotation;
@@ -360,7 +360,11 @@ function ManuscriptPdfPage(props: {
   const findCanvasRef = useRef<HTMLCanvasElement>(null);
   const findIndexRef = useRef<PageFindIndex | null>(null);
   const measuredHitsRef = useRef(new Map<number, ReadonlyArray<ManuscriptRect>>());
-  const [activeHitBoxes, setActiveHitBoxes] = useState<ReadonlyArray<ActiveFindBox>>([]);
+  const [activeHitState, setActiveHitState] = useState<{
+    readonly query: string;
+    readonly occurrence: number;
+    readonly boxes: ReadonlyArray<ActiveFindBox>;
+  } | null>(null);
 
   const {
     document: pdf,
@@ -479,7 +483,7 @@ function ManuscriptPdfPage(props: {
     const syncActiveHit = (indexState: PageFindIndex, pageBox: DOMRect) => {
       const activeOcc = activeMatchOccurrenceRef.current;
       if (activeOcc === null || activeOcc < 0 || activeOcc >= indexState.occurrences.length) {
-        setActiveHitBoxes([]);
+        setActiveHitState(null);
         return;
       }
       let rects = measuredHitsRef.current.get(activeOcc);
@@ -502,12 +506,14 @@ function ManuscriptPdfPage(props: {
           );
         }
       }
-      setActiveHitBoxes(
-        rects.map((rect, part) => ({
+      setActiveHitState({
+        query: trimmed,
+        occurrence: activeOcc,
+        boxes: rects.map((rect, part) => ({
           id: `${trimmed}:${activeOcc}:${part}:${rect[0].toFixed(4)}:${rect[1].toFixed(4)}`,
           rect,
         })),
-      );
+      });
     };
 
     const computeVisibleRuns = (indexState: PageFindIndex): ReadonlySet<number> => {
@@ -626,7 +632,7 @@ function ManuscriptPdfPage(props: {
       findIndexRef.current = indexState;
       const canvas = findCanvasRef.current;
       if (occurrences.length === 0) {
-        setActiveHitBoxes([]);
+        setActiveHitState(null);
         if (canvas) {
           releaseFindCanvas(canvas);
         }
@@ -745,7 +751,7 @@ function ManuscriptPdfPage(props: {
       activeMatchOccurrence < 0 ||
       activeMatchOccurrence >= indexState.occurrences.length
     ) {
-      setActiveHitBoxes([]);
+      setActiveHitState(null);
       return;
     }
     let rects = measuredHitsRef.current.get(activeMatchOccurrence);
@@ -771,25 +777,42 @@ function ManuscriptPdfPage(props: {
         );
       }
     }
-    setActiveHitBoxes(
-      rects.map((rect, part) => ({
+    setActiveHitState({
+      query: trimmed,
+      occurrence: activeMatchOccurrence,
+      boxes: rects.map((rect, part) => ({
         id: `${trimmed}:${activeMatchOccurrence}:${part}:${rect[0].toFixed(4)}:${rect[1].toFixed(4)}`,
         rect,
       })),
-    );
+    });
   }, [activeMatchOccurrence, query]);
 
-  const activeHitKey = query.trim() ? (activeHitBoxes[0]?.id ?? "") : "";
+  const trimmedPageQuery = query.trim();
+  const visibleActiveHitBoxes =
+    trimmedPageQuery &&
+    activeMatchOccurrence !== null &&
+    activeHitState?.query === trimmedPageQuery &&
+    activeHitState.occurrence === activeMatchOccurrence
+      ? activeHitState.boxes
+      : [];
 
   useEffect(() => {
-    if (activeMatchOccurrence === null || !activeHitKey) return;
+    if (
+      activeMatchOccurrence === null ||
+      !activeHitState ||
+      activeHitState.query !== trimmedPageQuery ||
+      activeHitState.occurrence !== activeMatchOccurrence ||
+      activeHitState.boxes.length === 0
+    ) {
+      return;
+    }
     const overlay = findOverlayRef.current;
     if (!overlay) return;
     const activeEl = overlay.querySelector<HTMLElement>('[data-pdf-find-current="true"]');
     if (activeEl) {
       onRevealMatchElementRef.current?.(activeEl);
     }
-  }, [activeMatchOccurrence, activeHitKey]);
+  }, [activeMatchOccurrence, activeHitState, trimmedPageQuery]);
 
   const handleMouseUp = () => {
     if (props.tool !== "note" && props.tool !== "delete" && props.tool !== "magic") {
@@ -830,53 +853,24 @@ function ManuscriptPdfPage(props: {
 
   const handleOverlayPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
     if ((event.pointerType === "mouse" && event.button !== 0) || !pageBoxRef.current) return;
-    if (props.tool === "point") {
-      const box = pageBoxRef.current.getBoundingClientRect();
-      if (box.width <= 0 || box.height <= 0) return;
-      const x = clampUnit((event.clientX - box.left) / box.width);
-      const y = clampUnit((event.clientY - box.top) / box.height);
-      event.preventDefault();
-      props.onCreateDraft({
-        page: index,
-        rect: [
-          Math.max(0, x - 0.01),
-          Math.max(0, y - 0.01),
-          Math.min(1, x + 0.01),
-          Math.min(1, y + 0.01),
-        ],
-        rects: [],
-        quote: "",
-        kind: "point",
-      });
-      return;
-    }
-    if (props.tool === "region") {
-      props.onRegionPointerDown?.(index, pageBoxRef.current, event);
-    }
-  };
-
-  const handleOverlayPointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
-    if (props.tool === "region") {
-      props.onRegionPointerMove?.(event);
-    }
-  };
-
-  const handleOverlayPointerUp = (event: ReactPointerEvent<HTMLDivElement>) => {
-    if (props.tool === "region") {
-      props.onRegionPointerUp?.(event);
-    }
-  };
-
-  const handleOverlayPointerCancel = (event: ReactPointerEvent<HTMLDivElement>) => {
-    if (props.tool === "region") {
-      props.onRegionPointerCancel?.(event);
-    }
-  };
-
-  const handleOverlayLostPointerCapture = (event: ReactPointerEvent<HTMLDivElement>) => {
-    if (props.tool === "region") {
-      props.onRegionLostPointerCapture?.(event);
-    }
+    if (props.tool !== "point") return;
+    const box = pageBoxRef.current.getBoundingClientRect();
+    if (box.width <= 0 || box.height <= 0) return;
+    const x = clampUnit((event.clientX - box.left) / box.width);
+    const y = clampUnit((event.clientY - box.top) / box.height);
+    event.preventDefault();
+    props.onCreateDraft({
+      page: index,
+      rect: [
+        Math.max(0, x - 0.01),
+        Math.max(0, y - 0.01),
+        Math.min(1, x + 0.01),
+        Math.min(1, y + 0.01),
+      ],
+      rects: [],
+      quote: "",
+      kind: "point",
+    });
   };
 
   return (
@@ -914,12 +908,12 @@ function ManuscriptPdfPage(props: {
           data-pdf-find-canvas
           className="pointer-events-none absolute inset-0 h-full w-full"
         />
-        {(query.trim() && activeMatchOccurrence !== null ? activeHitBoxes : []).map((box) => (
+        {visibleActiveHitBoxes.map((box) => (
           <div
             key={box.id}
             data-pdf-find-hit={activeMatchOccurrence ?? undefined}
             data-pdf-find-current="true"
-            style={rectToPercentStyle(box.rect)}
+            style={findRectToStyle(box.rect)}
             className="absolute z-[1] rounded-[2px] pdf-find-match-current"
           />
         ))}
@@ -932,11 +926,7 @@ function ManuscriptPdfPage(props: {
             "absolute inset-0 z-10 cursor-crosshair",
             props.tool === "region" && "touch-none",
           )}
-          onPointerDown={handleOverlayPointerDown}
-          onPointerMove={handleOverlayPointerMove}
-          onPointerUp={handleOverlayPointerUp}
-          onPointerCancel={handleOverlayPointerCancel}
-          onLostPointerCapture={handleOverlayLostPointerCapture}
+          onPointerDown={props.tool === "point" ? handleOverlayPointerDown : undefined}
         />
       ) : null}
 
@@ -1195,11 +1185,13 @@ export function ManuscriptPdfViewer(props: {
   }
   const regionDraftRectRef = useRef<ManuscriptRect | null>(null);
   const activeRegionPointersRef = useRef(
-    new Map<number, { x: number; y: number; captureTarget: Element | null }>(),
+    new Map<number, { x: number; y: number; readonly pointerType: string }>(),
   );
+  const releasingRegionPointersRef = useRef(new Set<number>());
   const regionMultiTouchRef = useRef(false);
   const regionDragRef = useRef<{
     readonly pointerId: number;
+    readonly pointerType: string;
     readonly pageIndex: number;
     readonly pageEl: HTMLElement;
     readonly scopeClient: unknown;
@@ -1369,6 +1361,40 @@ export function ManuscriptPdfViewer(props: {
   useLayoutEffect(() => {
     onDestinationAppliedRef.current = onDestinationApplied;
   });
+  const pendingScrollSettleRef = useRef<{
+    raf1: number | null;
+    raf2: number | null;
+  }>({ raf1: null, raf2: null });
+  useEffect(() => {
+    const host = scrollRef.current;
+    if (!host) return;
+    let settleTimer: ReturnType<typeof setTimeout> | null = null;
+    const syncScroll = () => {
+      setScrollTop(host.scrollTop);
+    };
+    const handleScroll = () => {
+      syncScroll();
+      if (settleTimer !== null) clearTimeout(settleTimer);
+      settleTimer = setTimeout(syncScroll, 150);
+    };
+    host.addEventListener("scroll", handleScroll, { passive: true });
+    host.addEventListener("scrollend", syncScroll, { passive: true });
+    return () => {
+      const pending = pendingScrollSettleRef.current;
+      if (pending.raf1 !== null) {
+        cancelAnimationFrame(pending.raf1);
+        pending.raf1 = null;
+      }
+      if (pending.raf2 !== null) {
+        cancelAnimationFrame(pending.raf2);
+        pending.raf2 = null;
+      }
+      if (settleTimer !== null) clearTimeout(settleTimer);
+      host.removeEventListener("scroll", handleScroll);
+      host.removeEventListener("scrollend", syncScroll);
+    };
+  }, []);
+
   const appliedDestinationIdRef = useRef<number | null>(null);
   useLayoutEffect(() => {
     const host = scrollRef.current;
@@ -1376,8 +1402,34 @@ export function ManuscriptPdfViewer(props: {
     if (appliedDestinationIdRef.current === pendingDestination.id) return;
     appliedDestinationIdRef.current = pendingDestination.id;
     const clamped = Math.max(1, Math.min(pageCount, pendingDestination.page));
-    host.scrollTop = pdfPageScrollTop(offsets, clamped - 1);
+    const targetTop = pdfPageScrollTop(offsets, clamped - 1);
+    host.scrollTop = targetTop;
     onDestinationAppliedRef.current?.(pendingDestination.id);
+    // WebKit can clamp scrollTop before first-paint overflow layout settles or suppress
+    // the scroll event on initial layout writes, so settle across two animation frames.
+    const pending = pendingScrollSettleRef.current;
+    if (pending.raf1 !== null) {
+      cancelAnimationFrame(pending.raf1);
+      pending.raf1 = null;
+    }
+    if (pending.raf2 !== null) {
+      cancelAnimationFrame(pending.raf2);
+      pending.raf2 = null;
+    }
+    pending.raf1 = requestAnimationFrame(() => {
+      pending.raf1 = null;
+      if (Math.abs(host.scrollTop - targetTop) > 1) {
+        host.scrollTop = targetTop;
+      }
+      setScrollTop(host.scrollTop);
+      pending.raf2 = requestAnimationFrame(() => {
+        pending.raf2 = null;
+        if (Math.abs(host.scrollTop - targetTop) > 1) {
+          host.scrollTop = targetTop;
+        }
+        setScrollTop(host.scrollTop);
+      });
+    });
   }, [pdf, pageCount, offsets, pendingDestination]);
 
   const onPageChangeRef = useRef(onPageChange);
@@ -1422,10 +1474,15 @@ export function ManuscriptPdfViewer(props: {
         setSearchResult({ doc: pdf, query: trimmedQuery, matches: found });
         setMatchIndex(0);
         if (found[0] !== undefined && scrollRef.current) {
-          scrollRef.current.scrollTo({
-            top: pdfPageScrollTop(offsetsRef.current, found[0].pageIndex),
-            behavior: "smooth",
-          });
+          const firstPageEl = scrollRef.current.querySelector(
+            `[data-pdf-page="${found[0].pageIndex + 1}"]`,
+          );
+          if (!firstPageEl) {
+            scrollRef.current.scrollTo({
+              top: pdfPageScrollTop(offsetsRef.current, found[0].pageIndex),
+              behavior: "smooth",
+            });
+          }
         }
       }
     })();
@@ -1627,14 +1684,16 @@ export function ManuscriptPdfViewer(props: {
     setPanning(false);
   };
 
-  const releaseCaptureQuietly = (target: Element | null | undefined, pointerId: number) => {
-    if (!target) return;
+  const releaseRegionCaptureQuietly = (pointerId: number) => {
+    const host = scrollRef.current;
+    if (!host) return;
     try {
-      if (target.hasPointerCapture(pointerId)) {
-        target.releasePointerCapture(pointerId);
+      if (host.hasPointerCapture(pointerId)) {
+        releasingRegionPointersRef.current.add(pointerId);
+        host.releasePointerCapture(pointerId);
       }
     } catch {
-      // Synthetic pointer events may not support capture.
+      releasingRegionPointersRef.current.delete(pointerId);
     }
   };
 
@@ -1644,9 +1703,22 @@ export function ManuscriptPdfViewer(props: {
     setRegionDraftState(null);
   };
 
+  const hasActivePenPointer = (): boolean => {
+    if (regionDragRef.current?.pointerType === "pen") return true;
+    for (const entry of activeRegionPointersRef.current.values()) {
+      if (entry.pointerType === "pen") return true;
+    }
+    return false;
+  };
+
+  const activeTouchPointers = () =>
+    Array.from(activeRegionPointersRef.current.values()).filter(
+      (entry) => entry.pointerType === "touch",
+    );
+
   const resetAllRegionGestures = () => {
-    for (const [pointerId, entry] of activeRegionPointersRef.current) {
-      releaseCaptureQuietly(entry.captureTarget, pointerId);
+    for (const pointerId of activeRegionPointersRef.current.keys()) {
+      releaseRegionCaptureQuietly(pointerId);
     }
     activeRegionPointersRef.current.clear();
     regionMultiTouchRef.current = false;
@@ -1656,22 +1728,26 @@ export function ManuscriptPdfViewer(props: {
 
   const endRegionPointer = (
     pointerId: number,
-    options: { readonly commit: boolean; readonly target?: Element | null },
+    options: { readonly commit: boolean; readonly releaseCapture?: boolean },
   ) => {
     const entry = activeRegionPointersRef.current.get(pointerId);
+    const drag = regionDragRef.current;
+    if (!entry && (!drag || drag.pointerId !== pointerId)) return;
     activeRegionPointersRef.current.delete(pointerId);
-    releaseCaptureQuietly(options.target ?? entry?.captureTarget, pointerId);
-    if (activeRegionPointersRef.current.size < 2) {
+    if (options.releaseCapture !== false) {
+      releaseRegionCaptureQuietly(pointerId);
+    }
+    const remainingTouches = activeTouchPointers();
+    if (remainingTouches.length < 2) {
       pinchStateRef.current = null;
     }
-    if (regionMultiTouchRef.current) {
+    if (regionMultiTouchRef.current && entry?.pointerType === "touch") {
       clearRegionDraft();
-      if (activeRegionPointersRef.current.size === 0) {
+      if (remainingTouches.length === 0) {
         regionMultiTouchRef.current = false;
       }
       return;
     }
-    const drag = regionDragRef.current;
     if (!drag || drag.pointerId !== pointerId) return;
     const current = regionDraftRectRef.current;
     clearRegionDraft();
@@ -1687,46 +1763,70 @@ export function ManuscriptPdfViewer(props: {
     });
   };
 
-  const handleRegionPointerDown = (
-    pageIndex: number,
-    pageEl: HTMLElement,
-    event: ReactPointerEvent<HTMLDivElement>,
-  ) => {
-    const box = pageEl.getBoundingClientRect();
-    if (box.width <= 0 || box.height <= 0) return;
-    event.preventDefault();
+  const handleRegionPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (event.pointerType === "mouse" && event.button !== 0) return;
+    const target = event.target instanceof Element ? event.target : null;
+    if (
+      target?.closest(
+        'button, input, textarea, select, a, [role="dialog"], [data-pdf-find-bar], [data-build-error-overlay], [data-build-progress-overlay], [contenteditable]',
+      )
+    ) {
+      return;
+    }
+    // Palm rejection: ignore touch contacts while a stylus/pen drag is active.
+    if (event.pointerType === "touch" && hasActivePenPointer()) return;
+
+    releasingRegionPointersRef.current.delete(event.pointerId);
     activeRegionPointersRef.current.set(event.pointerId, {
       x: event.clientX,
       y: event.clientY,
-      captureTarget: event.currentTarget,
+      pointerType: event.pointerType,
     });
-    if (activeRegionPointersRef.current.size >= 2) {
-      const priorDrag = regionDragRef.current;
-      clearRegionDraft();
-      if (priorDrag) {
-        const priorEntry = activeRegionPointersRef.current.get(priorDrag.pointerId);
-        releaseCaptureQuietly(priorEntry?.captureTarget, priorDrag.pointerId);
-      }
-      regionMultiTouchRef.current = true;
-      if (activeRegionPointersRef.current.size === 2) {
-        const [p1, p2] = Array.from(activeRegionPointersRef.current.values());
-        if (p1 && p2) {
-          pinchStateRef.current = {
-            initialDistance: Math.hypot(p2.x - p1.x, p2.y - p1.y),
-            initialScale: scale,
-            lastMidX: (p1.x + p2.x) / 2,
-            lastMidY: (p1.y + p2.y) / 2,
-          };
-        }
-      }
-      return;
+    // Capture every active gesture contact on the viewer scroll host without releasing
+    // prior captures on pinch entry, so multi-spread pinches never trigger lostpointercapture.
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      // Synthetic pointer events may not support capture.
     }
-    if (regionMultiTouchRef.current) return;
+
+    if (event.pointerType === "touch") {
+      const touches = activeTouchPointers();
+      if (touches.length >= 2) {
+        event.preventDefault();
+        clearRegionDraft();
+        regionMultiTouchRef.current = true;
+        if (touches.length === 2) {
+          const [p1, p2] = touches;
+          if (p1 && p2) {
+            pinchStateRef.current = {
+              initialDistance: Math.hypot(p2.x - p1.x, p2.y - p1.y),
+              initialScale: scale,
+              lastMidX: (p1.x + p2.x) / 2,
+              lastMidY: (p1.y + p2.y) / 2,
+            };
+          }
+        }
+        return;
+      }
+      if (regionMultiTouchRef.current) return;
+    }
+
+    if (regionDragRef.current) return;
+    const pageEl = target?.closest<HTMLElement>("[data-pdf-page]") ?? null;
+    if (!pageEl) return;
+    const pageNumber = Number.parseInt(pageEl.dataset.pdfPage ?? "", 10);
+    if (!Number.isFinite(pageNumber) || pageNumber < 1) return;
+    const pageIndex = pageNumber - 1;
+    const box = pageEl.getBoundingClientRect();
+    if (box.width <= 0 || box.height <= 0) return;
+    event.preventDefault();
     const x = clampUnit((event.clientX - box.left) / box.width);
     const y = clampUnit((event.clientY - box.top) / box.height);
     const initialRect: ManuscriptRect = [x, y, x, y];
     regionDragRef.current = {
       pointerId: event.pointerId,
+      pointerType: event.pointerType,
       pageIndex,
       pageEl,
       scopeClient,
@@ -1736,54 +1836,53 @@ export function ManuscriptPdfViewer(props: {
     };
     regionDraftRectRef.current = initialRect;
     setRegionDraftState({ scopeClient, scopeProjectId, pageIndex, rect: initialRect });
-    try {
-      event.currentTarget.setPointerCapture(event.pointerId);
-    } catch {
-      // Synthetic pointer events may not support capture.
-    }
   };
 
   const handleRegionPointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (event.pointerType === "touch" && hasActivePenPointer()) return;
     const tracked = activeRegionPointersRef.current.get(event.pointerId);
     if (tracked) {
       tracked.x = event.clientX;
       tracked.y = event.clientY;
-      if (activeRegionPointersRef.current.size >= 2) {
-        const [p1, p2] = Array.from(activeRegionPointersRef.current.values());
-        const pinch = pinchStateRef.current;
-        if (p1 && p2 && pinch) {
-          const distance = Math.hypot(p2.x - p1.x, p2.y - p1.y);
-          const midX = (p1.x + p2.x) / 2;
-          const midY = (p1.y + p2.y) / 2;
-          if (distance > 0 && pinch.initialDistance >= 10) {
-            const nextScale =
-              Math.round(
-                Math.max(
-                  PDF_MIN_ZOOM,
-                  Math.min(PDF_MAX_ZOOM, pinch.initialScale * (distance / pinch.initialDistance)),
-                ) * 100,
-              ) / 100;
-            setZoomMode(String(nextScale));
-          }
-          const host = scrollRef.current;
-          if (host) {
-            const dx = pinch.lastMidX - midX;
-            const dy = pinch.lastMidY - midY;
-            if (dx !== 0 || dy !== 0) {
-              host.scrollTo({
-                left: Math.max(0, host.scrollLeft + dx),
-                top: Math.max(0, host.scrollTop + dy),
-                behavior: "instant",
-              });
+      if (tracked.pointerType === "touch") {
+        const touches = activeTouchPointers();
+        if (touches.length >= 2) {
+          const [p1, p2] = touches;
+          const pinch = pinchStateRef.current;
+          if (p1 && p2 && pinch) {
+            const distance = Math.hypot(p2.x - p1.x, p2.y - p1.y);
+            const midX = (p1.x + p2.x) / 2;
+            const midY = (p1.y + p2.y) / 2;
+            if (distance > 0 && pinch.initialDistance >= 10) {
+              const nextScale =
+                Math.round(
+                  Math.max(
+                    PDF_MIN_ZOOM,
+                    Math.min(PDF_MAX_ZOOM, pinch.initialScale * (distance / pinch.initialDistance)),
+                  ) * 100,
+                ) / 100;
+              setZoomMode(String(nextScale));
             }
+            const host = scrollRef.current;
+            if (host) {
+              const dx = pinch.lastMidX - midX;
+              const dy = pinch.lastMidY - midY;
+              if (dx !== 0 || dy !== 0) {
+                host.scrollTo({
+                  left: Math.max(0, host.scrollLeft + dx),
+                  top: Math.max(0, host.scrollTop + dy),
+                  behavior: "instant",
+                });
+              }
+            }
+            pinch.lastMidX = midX;
+            pinch.lastMidY = midY;
           }
-          pinch.lastMidX = midX;
-          pinch.lastMidY = midY;
+          return;
         }
-        return;
       }
     }
-    if (regionMultiTouchRef.current) return;
+    if (regionMultiTouchRef.current && event.pointerType === "touch") return;
     const drag = regionDragRef.current;
     if (!drag || drag.pointerId !== event.pointerId) return;
     if (drag.scopeClient !== scopeClient || drag.scopeProjectId !== scopeProjectId) {
@@ -1810,15 +1909,53 @@ export function ManuscriptPdfViewer(props: {
   };
 
   const handleRegionPointerUp = (event: ReactPointerEvent<HTMLDivElement>) => {
-    endRegionPointer(event.pointerId, { commit: true, target: event.currentTarget });
+    if (event.pointerType === "touch" && hasActivePenPointer()) return;
+    endRegionPointer(event.pointerId, { commit: true });
   };
 
   const handleRegionPointerCancel = (event: ReactPointerEvent<HTMLDivElement>) => {
-    endRegionPointer(event.pointerId, { commit: false, target: event.currentTarget });
+    if (event.pointerType === "touch" && hasActivePenPointer()) return;
+    endRegionPointer(event.pointerId, { commit: false });
   };
 
   const handleRegionLostPointerCapture = (event: ReactPointerEvent<HTMLDivElement>) => {
-    endRegionPointer(event.pointerId, { commit: false, target: event.currentTarget });
+    if (releasingRegionPointersRef.current.delete(event.pointerId)) return;
+    endRegionPointer(event.pointerId, { commit: false, releaseCapture: false });
+  };
+
+  const handleScrollHostPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
+    handlePanDown(event);
+    if (effectiveTool === "region") {
+      handleRegionPointerDown(event);
+    }
+  };
+
+  const handleScrollHostPointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
+    handlePanMove(event);
+    if (effectiveTool === "region") {
+      handleRegionPointerMove(event);
+    }
+  };
+
+  const handleScrollHostPointerUp = (event: ReactPointerEvent<HTMLDivElement>) => {
+    handlePanUp(event);
+    if (effectiveTool === "region") {
+      handleRegionPointerUp(event);
+    }
+  };
+
+  const handleScrollHostPointerCancel = (event: ReactPointerEvent<HTMLDivElement>) => {
+    handlePanUp(event);
+    if (effectiveTool === "region") {
+      handleRegionPointerCancel(event);
+    }
+  };
+
+  const handleScrollHostLostPointerCapture = (event: ReactPointerEvent<HTMLDivElement>) => {
+    handlePanUp(event);
+    if (effectiveTool === "region") {
+      handleRegionLostPointerCapture(event);
+    }
   };
 
   const gestureCleanupRef = useRef({ endRegionPointer, resetAllRegionGestures });
@@ -1883,15 +2020,15 @@ export function ManuscriptPdfViewer(props: {
         ref={scrollRef}
         data-pdf-scroll-host
         tabIndex={0}
-        onScroll={(event) => setScrollTop(event.currentTarget.scrollTop)}
-        onPointerDown={handlePanDown}
-        onPointerMove={handlePanMove}
-        onPointerUp={handlePanUp}
-        onPointerCancel={handlePanUp}
-        onLostPointerCapture={handlePanUp}
+        onPointerDown={handleScrollHostPointerDown}
+        onPointerMove={handleScrollHostPointerMove}
+        onPointerUp={handleScrollHostPointerUp}
+        onPointerCancel={handleScrollHostPointerCancel}
+        onLostPointerCapture={handleScrollHostLostPointerCapture}
         className={cn(
           "scrollbar-gutter-both relative min-h-0 min-w-0 flex-1 overflow-auto outline-none",
           effectiveTool === "hand" && (panning ? "cursor-grabbing" : "cursor-grab"),
+          effectiveTool === "region" && "touch-none",
         )}
       >
         {buildState.status === "building" && buildState.progress ? (
@@ -2055,11 +2192,6 @@ export function ManuscriptPdfViewer(props: {
                       ? activeRegionDraft.rect
                       : null
                   }
-                  onRegionPointerDown={handleRegionPointerDown}
-                  onRegionPointerMove={handleRegionPointerMove}
-                  onRegionPointerUp={handleRegionPointerUp}
-                  onRegionPointerCancel={handleRegionPointerCancel}
-                  onRegionLostPointerCapture={handleRegionLostPointerCapture}
                   tool={effectiveTool}
                   annotations={numberedByPage.get(index) ?? []}
                   activeAnnotationId={activeEditState?.annotationId ?? null}

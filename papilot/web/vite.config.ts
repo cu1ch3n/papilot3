@@ -28,6 +28,11 @@ const unitTestProject = {
 
 const browserName = process.env.PAPILOT_BROWSER === "webkit" ? "webkit" : "chromium";
 
+type CdpTouchSession = {
+  send: (method: string, params?: Record<string, unknown>) => Promise<unknown>;
+};
+const cdpTouchSessions = new WeakMap<object, Promise<CdpTouchSession>>();
+
 const browserTestProject = {
   extends: true,
   optimizeDeps: {
@@ -55,6 +60,38 @@ const browserTestProject = {
         },
         pointerUp: async ({ page }) => {
           await page.mouse.up();
+        },
+        supportsCdpTouch: async () => browserName === "chromium",
+        dispatchTouch: async (
+          { page, context, frame },
+          type: "touchStart" | "touchMove" | "touchEnd" | "touchCancel",
+          touchPoints: ReadonlyArray<{
+            readonly id: number;
+            readonly x: number;
+            readonly y: number;
+          }>,
+        ) => {
+          if (browserName !== "chromium") return false;
+          let sessionPromise = cdpTouchSessions.get(page);
+          if (!sessionPromise) {
+            sessionPromise = context.newCDPSession(page) as Promise<CdpTouchSession>;
+            cdpTouchSessions.set(page, sessionPromise);
+          }
+          const cdp = await sessionPromise;
+          const activeFrame = await frame();
+          const frameEl = await activeFrame.frameElement();
+          const box = await frameEl.boundingBox();
+          const offsetX = box?.x ?? 0;
+          const offsetY = box?.y ?? 0;
+          await cdp.send("Input.dispatchTouchEvent", {
+            type,
+            touchPoints: touchPoints.map((pt) => ({
+              id: pt.id,
+              x: Math.round(offsetX + pt.x),
+              y: Math.round(offsetY + pt.y),
+            })),
+          });
+          return true;
         },
       },
     },

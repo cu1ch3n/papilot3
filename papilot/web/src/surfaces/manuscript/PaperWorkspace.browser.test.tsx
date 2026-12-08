@@ -3,7 +3,17 @@ import "../../testStyles.css";
 import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
 import { use, useEffect, useRef, useState } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
-import { page, userEvent } from "vite-plus/test/browser";
+import { commands, page, userEvent } from "vite-plus/test/browser";
+
+declare module "vite-plus/test/browser" {
+  interface BrowserCommands {
+    supportsCdpTouch: () => Promise<boolean>;
+    dispatchTouch: (
+      type: "touchStart" | "touchMove" | "touchEnd" | "touchCancel",
+      touchPoints: ReadonlyArray<{ readonly id: number; readonly x: number; readonly y: number }>,
+    ) => Promise<boolean>;
+  }
+}
 import { BackgroundThreadContext } from "~/components/chat/backgroundThread";
 import {
   pasteTextToFocusComposer,
@@ -568,12 +578,15 @@ describe("PaperWorkspaceLayout", () => {
     await userEvent.click(page.getByRole("menuitem", { name: /2 A note has a precise address/i }));
 
     await expect
-      .poll(() => {
-        const input = screen.container.querySelector(
-          'input[aria-label="Page number"]',
-        ) as HTMLInputElement | null;
-        return input?.value;
-      })
+      .poll(
+        () => {
+          const input = screen.container.querySelector(
+            'input[aria-label="Page number"]',
+          ) as HTMLInputElement | null;
+          return input?.value;
+        },
+        { timeout: 10_000 },
+      )
       .toBe("2");
     const scrollHost = screen.container.querySelector("[data-pdf-scroll-host]") as HTMLElement;
     expect(scrollHost.scrollTop).toBeGreaterThan(200);
@@ -588,12 +601,15 @@ describe("PaperWorkspaceLayout", () => {
     await userEvent.click(problemsTrigger);
     await userEvent.click(page.getByRole("button", { name: /Overfull \\hbox/i }));
     await expect
-      .poll(() => {
-        const input = screen.container.querySelector(
-          'input[aria-label="Page number"]',
-        ) as HTMLInputElement | null;
-        return input?.value;
-      })
+      .poll(
+        () => {
+          const input = screen.container.querySelector(
+            'input[aria-label="Page number"]',
+          ) as HTMLInputElement | null;
+          return input?.value;
+        },
+        { timeout: 10_000 },
+      )
       .toBe("2");
   });
 
@@ -2339,20 +2355,12 @@ describe("PaperWorkspaceLayout", () => {
       .poll(() => screen.container.querySelector('[data-pdf-page="1"] .border-dashed'))
       .not.toBeNull();
 
+    // Trigger ONLY lostpointercapture (no bubbling pointerup) so removing the
+    // lostpointercapture handler leaves the Region draft stuck and fails this test.
     overlay.dispatchEvent(
       new PointerEvent("lostpointercapture", {
         pointerId: 1,
         pointerType: "mouse",
-        bubbles: true,
-      }),
-    );
-    document.body.dispatchEvent(
-      new PointerEvent("pointerup", {
-        pointerId: 1,
-        pointerType: "mouse",
-        button: 0,
-        clientX: 0,
-        clientY: 0,
         bubbles: true,
       }),
     );
@@ -2605,50 +2613,68 @@ describe("PaperWorkspaceLayout", () => {
     container.style.width = "1280px";
     container.style.height = "800px";
 
-    await using screen = await render(
-      <PaperWorkspaceLayout
-        chat={<div data-testid="docked-chat">Chat</div>}
-        target={makeTarget()}
-        chatInstanceKey="thread-paper-1"
-        projectId={ProjectId.make("project-text-layer-pos")}
-        threadTitle="Text layer positioning"
-        client={client}
-        storageKey={storageKey}
-      />,
-      { container },
+    const lazyPdfCssTags = Array.from(
+      document.querySelectorAll<HTMLStyleElement>('style[data-vite-dev-id*="pdfViewer.css"]'),
     );
+    expect(lazyPdfCssTags.length).toBeGreaterThan(0);
+    for (const styleTag of lazyPdfCssTags) {
+      styleTag.disabled = true;
+    }
 
-    await expect
-      .poll(
-        () =>
-          screen.container.querySelectorAll('[data-pdf-page="1"] [data-pdf-text-layer] span')
-            .length,
-        { timeout: 10_000 },
-      )
-      .toBeGreaterThan(0);
+    try {
+      await using screen = await render(
+        <PaperWorkspaceLayout
+          chat={<div data-testid="docked-chat">Chat</div>}
+          target={makeTarget()}
+          chatInstanceKey="thread-paper-1"
+          projectId={ProjectId.make("project-text-layer-pos")}
+          threadTitle="Text layer positioning"
+          client={client}
+          storageKey={storageKey}
+        />,
+        { container },
+      );
 
-    const pageEl = screen.container.querySelector('[data-pdf-page="1"]') as HTMLElement;
-    const textLayer = screen.container.querySelector(
-      '[data-pdf-page="1"] [data-pdf-text-layer]',
-    ) as HTMLElement;
-    expect(window.getComputedStyle(textLayer).position).toBe("absolute");
+      await expect
+        .poll(
+          () =>
+            screen.container.querySelectorAll('[data-pdf-page="1"] [data-pdf-text-layer] span')
+              .length,
+          { timeout: 10_000 },
+        )
+        .toBeGreaterThan(0);
 
-    await userEvent.click(screen.getByRole("button", { name: "Find in PDF" }));
-    await userEvent.type(screen.getByRole("textbox", { name: "Search the PDF" }), "the");
-    await expect
-      .poll(() =>
-        screen.container.querySelector('[data-pdf-find-overlay] [data-pdf-find-current="true"]'),
-      )
-      .not.toBeNull();
+      const pageEl = screen.container.querySelector('[data-pdf-page="1"]') as HTMLElement;
+      const textLayer = screen.container.querySelector(
+        '[data-pdf-page="1"] [data-pdf-text-layer]',
+      ) as HTMLElement;
+      const firstSpan = textLayer.querySelector("span") as HTMLElement;
+      // Even without the lazy pdfViewer.css chunk, eager styles.css + utility classes must
+      // keep [data-pdf-text-layer] and its spans absolutely positioned over the page canvas.
+      expect(window.getComputedStyle(textLayer).position).toBe("absolute");
+      expect(window.getComputedStyle(firstSpan).position).toBe("absolute");
 
-    const pageRect = pageEl.getBoundingClientRect();
-    const firstHitRect = screen.container
-      .querySelector('[data-pdf-find-overlay] [data-pdf-find-current="true"]')!
-      .getBoundingClientRect();
-    // The first "the" is in the page title ("Write on the page...") in the top 35% of page 1.
-    const relativeY = (firstHitRect.top - pageRect.top) / pageRect.height;
-    expect(relativeY).toBeGreaterThan(0.05);
-    expect(relativeY).toBeLessThan(0.35);
+      await userEvent.click(screen.getByRole("button", { name: "Find in PDF" }));
+      await userEvent.type(screen.getByRole("textbox", { name: "Search the PDF" }), "the");
+      await expect
+        .poll(() =>
+          screen.container.querySelector('[data-pdf-find-overlay] [data-pdf-find-current="true"]'),
+        )
+        .not.toBeNull();
+
+      const pageRect = pageEl.getBoundingClientRect();
+      const firstHitRect = screen.container
+        .querySelector('[data-pdf-find-overlay] [data-pdf-find-current="true"]')!
+        .getBoundingClientRect();
+      // The first "the" is in the page title ("Write on the page...") in the top 35% of page 1.
+      const relativeY = (firstHitRect.top - pageRect.top) / pageRect.height;
+      expect(relativeY).toBeGreaterThan(0.05);
+      expect(relativeY).toBeLessThan(0.35);
+    } finally {
+      for (const styleTag of lazyPdfCssTags) {
+        styleTag.disabled = false;
+      }
+    }
   });
 
   it("culls offscreen Find spans until scrolled into view", async () => {
@@ -2827,5 +2853,526 @@ describe("PaperWorkspaceLayout", () => {
       getClientRectsSpy.mockRestore();
       perfNowSpy.mockRestore();
     }
+  });
+
+  it("cancels Region drag and zooms when a second finger lands in the inter-page gutter", async () => {
+    await page.viewport(390, 844);
+    const storageKey = "papilot:test:panels:region-gutter-pinch";
+    window.localStorage.removeItem(storageKey);
+    const client = createFixtureManuscriptClient({ compileDelayMs: 0 });
+    const container = document.createElement("div");
+    container.style.width = "100vw";
+    container.style.height = "100vh";
+
+    await using screen = await render(
+      <PaperWorkspaceLayout
+        chat={<div data-testid="docked-chat">Chat</div>}
+        target={makeTarget()}
+        chatInstanceKey="thread-paper-1"
+        projectId={ProjectId.make("project-gutter-pinch")}
+        threadTitle="Gutter second-finger pinch"
+        client={client}
+        storageKey={storageKey}
+      />,
+      { container },
+    );
+
+    await expect
+      .poll(() => screen.container.querySelector('[data-pdf-page="1"] canvas'), { timeout: 10_000 })
+      .not.toBeNull();
+
+    await userEvent.click(screen.getByRole("button", { name: "Region" }));
+    const scrollHost = screen.container.querySelector("[data-pdf-scroll-host]") as HTMLElement;
+    const page1 = screen.container.querySelector('[data-pdf-page="1"]') as HTMLElement;
+    const initialPage1Height = page1.getBoundingClientRect().height;
+    scrollHost.scrollTop = Math.max(0, initialPage1Height - 220);
+    scrollHost.dispatchEvent(new Event("scroll"));
+
+    await expect
+      .poll(() => screen.container.querySelector('[data-pdf-page="2"] [data-pdf-capture-overlay]'))
+      .not.toBeNull();
+
+    const overlay1 = screen.container.querySelector(
+      '[data-pdf-page="1"] [data-pdf-capture-overlay]',
+    ) as HTMLElement;
+    const page2 = screen.container.querySelector('[data-pdf-page="2"]') as HTMLElement;
+    const widthBefore = page1.getBoundingClientRect().width;
+    const box1 = page1.getBoundingClientRect();
+    const box2 = page2.getBoundingClientRect();
+    expect(box2.top).toBeGreaterThan(box1.bottom);
+    const gutterY = (box1.bottom + box2.top) / 2;
+    const midX = box1.left + box1.width * 0.5;
+
+    // Finger 1 starts dragging on page 1.
+    overlay1.dispatchEvent(
+      new PointerEvent("pointerdown", {
+        pointerId: 41,
+        pointerType: "touch",
+        button: 0,
+        clientX: midX - 20,
+        clientY: box1.bottom - 60,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    overlay1.dispatchEvent(
+      new PointerEvent("pointermove", {
+        pointerId: 41,
+        pointerType: "touch",
+        button: 0,
+        clientX: midX + 40,
+        clientY: box1.bottom - 20,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    await expect
+      .poll(() => screen.container.querySelector('[data-pdf-page="1"] .border-dashed'))
+      .not.toBeNull();
+
+    // Finger 2 lands in the inter-page gutter directly on the scroll host (no page overlay).
+    scrollHost.dispatchEvent(
+      new PointerEvent("pointerdown", {
+        pointerId: 42,
+        pointerType: "touch",
+        button: 0,
+        clientX: midX,
+        clientY: gutterY,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+
+    // Spread both fingers apart.
+    scrollHost.dispatchEvent(
+      new PointerEvent("pointermove", {
+        pointerId: 41,
+        pointerType: "touch",
+        button: 0,
+        clientX: midX - 30,
+        clientY: box1.bottom - 140,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    scrollHost.dispatchEvent(
+      new PointerEvent("pointermove", {
+        pointerId: 42,
+        pointerType: "touch",
+        button: 0,
+        clientX: midX + 30,
+        clientY: gutterY + 90,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    scrollHost.dispatchEvent(
+      new PointerEvent("pointerup", {
+        pointerId: 41,
+        pointerType: "touch",
+        button: 0,
+        clientX: midX - 30,
+        clientY: box1.bottom - 140,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    scrollHost.dispatchEvent(
+      new PointerEvent("pointerup", {
+        pointerId: 42,
+        pointerType: "touch",
+        button: 0,
+        clientX: midX + 30,
+        clientY: gutterY + 90,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+
+    await expect
+      .poll(() => screen.container.querySelector('[data-pdf-page="1"] .border-dashed'))
+      .toBeNull();
+    expect(
+      screen.container.querySelector('[role="dialog"][aria-label="New annotation"]'),
+    ).toBeNull();
+    await expect.poll(() => page1.getBoundingClientRect().width).toBeGreaterThan(widthBefore + 80);
+  });
+
+  it("keeps zooming across three consecutive spreads during a real browser-generated cross-page pinch", async () => {
+    await page.viewport(390, 844);
+    const storageKey = "papilot:test:panels:region-cdp-3-spread-pinch";
+    window.localStorage.removeItem(storageKey);
+    const client = createFixtureManuscriptClient({ compileDelayMs: 0 });
+    const container = document.createElement("div");
+    container.style.width = "100vw";
+    container.style.height = "100vh";
+
+    await using screen = await render(
+      <PaperWorkspaceLayout
+        chat={<div data-testid="docked-chat">Chat</div>}
+        target={makeTarget()}
+        chatInstanceKey="thread-paper-1"
+        projectId={ProjectId.make("project-cdp-pinch")}
+        threadTitle="Real multi-spread cross-page pinch"
+        client={client}
+        storageKey={storageKey}
+      />,
+      { container },
+    );
+
+    await expect
+      .poll(() => screen.container.querySelector('[data-pdf-page="1"] canvas'), { timeout: 10_000 })
+      .not.toBeNull();
+
+    await userEvent.click(screen.getByRole("button", { name: "Region" }));
+    const scrollHost = screen.container.querySelector("[data-pdf-scroll-host]") as HTMLElement;
+    const page1 = screen.container.querySelector('[data-pdf-page="1"]') as HTMLElement;
+    const initialPage1Height = page1.getBoundingClientRect().height;
+    scrollHost.scrollTop = Math.max(0, initialPage1Height - 260);
+    scrollHost.dispatchEvent(new Event("scroll"));
+
+    await expect
+      .poll(() => screen.container.querySelector('[data-pdf-page="2"] [data-pdf-capture-overlay]'))
+      .not.toBeNull();
+
+    const page2 = screen.container.querySelector('[data-pdf-page="2"]') as HTMLElement;
+    const box1 = page1.getBoundingClientRect();
+    const box2 = page2.getBoundingClientRect();
+    const cx = box1.left + box1.width * 0.5;
+    const y1Start = box1.bottom - 50;
+    const y2Start = box2.top + 50;
+    const width0 = page1.getBoundingClientRect().width;
+
+    const useCdp = await commands.supportsCdpTouch();
+    if (useCdp) {
+      // Real CDP touch events exercise Chromium's genuine pointer capture & lostpointercapture
+      // lifecycle (unlike synthetic PointerEvent dispatch).
+      await commands.dispatchTouch("touchStart", [{ id: 1, x: cx, y: y1Start }]);
+      await commands.dispatchTouch("touchMove", [{ id: 1, x: cx + 25, y: y1Start + 10 }]);
+      await expect
+        .poll(() => screen.container.querySelector('[data-pdf-page="1"] .border-dashed'))
+        .not.toBeNull();
+
+      // Second finger lands on page 2, entering pinch mode.
+      await commands.dispatchTouch("touchStart", [
+        { id: 1, x: cx + 25, y: y1Start + 10 },
+        { id: 2, x: cx, y: y2Start },
+      ]);
+
+      // Spread 1
+      await commands.dispatchTouch("touchMove", [
+        { id: 1, x: cx + 25, y: y1Start - 25 },
+        { id: 2, x: cx, y: y2Start + 35 },
+      ]);
+      await expect.poll(() => page1.getBoundingClientRect().width).toBeGreaterThan(width0 + 30);
+      const width1 = page1.getBoundingClientRect().width;
+
+      // Spread 2
+      await commands.dispatchTouch("touchMove", [
+        { id: 1, x: cx + 25, y: y1Start - 65 },
+        { id: 2, x: cx, y: y2Start + 75 },
+      ]);
+      await expect.poll(() => page1.getBoundingClientRect().width).toBeGreaterThan(width1 + 30);
+      const width2 = page1.getBoundingClientRect().width;
+
+      // Spread 3
+      await commands.dispatchTouch("touchMove", [
+        { id: 1, x: cx + 25, y: y1Start - 105 },
+        { id: 2, x: cx, y: y2Start + 115 },
+      ]);
+      await expect.poll(() => page1.getBoundingClientRect().width).toBeGreaterThan(width2 + 30);
+
+      await commands.dispatchTouch("touchEnd", [{ id: 2, x: cx, y: y2Start + 115 }]);
+      await commands.dispatchTouch("touchEnd", []);
+    } else {
+      scrollHost.dispatchEvent(
+        new PointerEvent("pointerdown", {
+          pointerId: 61,
+          pointerType: "touch",
+          button: 0,
+          clientX: cx,
+          clientY: y1Start,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      scrollHost.dispatchEvent(
+        new PointerEvent("pointerdown", {
+          pointerId: 62,
+          pointerType: "touch",
+          button: 0,
+          clientX: cx,
+          clientY: y2Start,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      let prevWidth = width0;
+      for (const delta of [30, 70, 110]) {
+        scrollHost.dispatchEvent(
+          new PointerEvent("pointermove", {
+            pointerId: 61,
+            pointerType: "touch",
+            button: 0,
+            clientX: cx,
+            clientY: y1Start - delta,
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+        scrollHost.dispatchEvent(
+          new PointerEvent("pointermove", {
+            pointerId: 62,
+            pointerType: "touch",
+            button: 0,
+            clientX: cx,
+            clientY: y2Start + delta,
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+        const expectedMin = prevWidth + 30;
+        await expect.poll(() => page1.getBoundingClientRect().width).toBeGreaterThan(expectedMin);
+        prevWidth = page1.getBoundingClientRect().width;
+      }
+      scrollHost.dispatchEvent(
+        new PointerEvent("pointerup", {
+          pointerId: 61,
+          pointerType: "touch",
+          button: 0,
+          clientX: cx,
+          clientY: y1Start - 110,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      scrollHost.dispatchEvent(
+        new PointerEvent("pointerup", {
+          pointerId: 62,
+          pointerType: "touch",
+          button: 0,
+          clientX: cx,
+          clientY: y2Start + 110,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    }
+
+    expect(
+      screen.container.querySelector('[role="dialog"][aria-label="New annotation"]'),
+    ).toBeNull();
+  });
+
+  it("ignores touch palm contact while a pen Region drag is in progress", async () => {
+    await page.viewport(1280, 800);
+    const storageKey = "papilot:test:panels:region-pen-palm-rejection";
+    window.localStorage.removeItem(storageKey);
+    const client = createFixtureManuscriptClient({ compileDelayMs: 0 });
+    const container = document.createElement("div");
+    container.style.width = "1280px";
+    container.style.height = "800px";
+
+    await using screen = await render(
+      <PaperWorkspaceLayout
+        chat={<div data-testid="docked-chat">Chat</div>}
+        target={makeTarget()}
+        chatInstanceKey="thread-paper-1"
+        projectId={ProjectId.make("project-pen-palm")}
+        threadTitle="Pen palm rejection"
+        client={client}
+        storageKey={storageKey}
+      />,
+      { container },
+    );
+
+    await expect
+      .poll(() => screen.container.querySelector('[data-pdf-page="1"] canvas'), { timeout: 10_000 })
+      .not.toBeNull();
+
+    await userEvent.click(screen.getByRole("button", { name: "Region" }));
+    const page1 = screen.container.querySelector('[data-pdf-page="1"]') as HTMLElement;
+    const overlay = screen.container.querySelector(
+      '[data-pdf-page="1"] [data-pdf-capture-overlay]',
+    ) as HTMLElement;
+    const widthBefore = page1.getBoundingClientRect().width;
+    const box = overlay.getBoundingClientRect();
+
+    // Start a stylus/pen drag on page 1.
+    overlay.dispatchEvent(
+      new PointerEvent("pointerdown", {
+        pointerId: 71,
+        pointerType: "pen",
+        button: 0,
+        clientX: box.left + box.width * 0.2,
+        clientY: box.top + box.height * 0.2,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    overlay.dispatchEvent(
+      new PointerEvent("pointermove", {
+        pointerId: 71,
+        pointerType: "pen",
+        button: 0,
+        clientX: box.left + box.width * 0.45,
+        clientY: box.top + box.height * 0.35,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    await expect
+      .poll(() => screen.container.querySelector('[data-pdf-page="1"] .border-dashed'))
+      .not.toBeNull();
+
+    // Resting palm (touch) lands, moves away from the pen, and lifts while pen stays down.
+    overlay.dispatchEvent(
+      new PointerEvent("pointerdown", {
+        pointerId: 72,
+        pointerType: "touch",
+        button: 0,
+        clientX: box.left + box.width * 0.7,
+        clientY: box.top + box.height * 0.65,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    overlay.dispatchEvent(
+      new PointerEvent("pointermove", {
+        pointerId: 72,
+        pointerType: "touch",
+        button: 0,
+        clientX: box.left + box.width * 0.9,
+        clientY: box.top + box.height * 0.85,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    overlay.dispatchEvent(
+      new PointerEvent("pointerup", {
+        pointerId: 72,
+        pointerType: "touch",
+        button: 0,
+        clientX: box.left + box.width * 0.9,
+        clientY: box.top + box.height * 0.85,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+
+    // Palm contact must NOT zoom and must NOT cancel the active pen region draft.
+    expect(Math.abs(page1.getBoundingClientRect().width - widthBefore)).toBeLessThan(2);
+    expect(screen.container.querySelector('[data-pdf-page="1"] .border-dashed')).not.toBeNull();
+
+    // Finishing the pen drag must open the New annotation dialog with no zoom.
+    overlay.dispatchEvent(
+      new PointerEvent("pointermove", {
+        pointerId: 71,
+        pointerType: "pen",
+        button: 0,
+        clientX: box.left + box.width * 0.6,
+        clientY: box.top + box.height * 0.45,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    overlay.dispatchEvent(
+      new PointerEvent("pointerup", {
+        pointerId: 71,
+        pointerType: "pen",
+        button: 0,
+        clientX: box.left + box.width * 0.6,
+        clientY: box.top + box.height * 0.45,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+
+    expect(Math.abs(page1.getBoundingClientRect().width - widthBefore)).toBeLessThan(2);
+    await expect
+      .poll(() => screen.container.querySelector('[role="dialog"][aria-label="New annotation"]'))
+      .not.toBeNull();
+  });
+
+  it("sizes active Find highlights tightly to narrow glyphs instead of the annotation minimum width", async () => {
+    await page.viewport(1280, 800);
+    const storageKey = "papilot:test:panels:find-narrow-glyph-width";
+    window.localStorage.removeItem(storageKey);
+    const pdfBytes = makeLinesPdfBytes([{ x: 48, y: 720, text: "iii bound", size: 10 }]);
+    const client = createFixtureManuscriptClient({
+      compileDelayMs: 0,
+      pdfBytes: async () => pdfBytes.slice(0),
+    });
+    const container = document.createElement("div");
+    container.style.width = "1280px";
+    container.style.height = "800px";
+
+    await using screen = await render(
+      <PaperWorkspaceLayout
+        chat={<div data-testid="docked-chat">Chat</div>}
+        target={makeTarget()}
+        chatInstanceKey="thread-paper-1"
+        projectId={ProjectId.make("project-narrow-glyph")}
+        threadTitle="Narrow glyph Find width"
+        client={client}
+        storageKey={storageKey}
+      />,
+      { container },
+    );
+
+    await expect
+      .poll(
+        () =>
+          screen.container.querySelectorAll('[data-pdf-page="1"] [data-pdf-text-layer] span')
+            .length,
+        { timeout: 10_000 },
+      )
+      .toBeGreaterThan(0);
+
+    // Zoom to 300% so 0.8% of page width (~14.7px) is far wider than a single "i" (~6.7px).
+    const pageEl = screen.container.querySelector('[data-pdf-page="1"]') as HTMLElement;
+    const textLayerEl = screen.container.querySelector(
+      '[data-pdf-page="1"] [data-pdf-text-layer]',
+    ) as HTMLElement;
+    const zoomInBtn = screen.getByRole("button", { name: "Zoom in" });
+    for (let i = 0; i < 6; i += 1) {
+      await userEvent.click(zoomInBtn);
+    }
+    await expect.poll(() => pageEl.getBoundingClientRect().width).toBeGreaterThan(1500);
+    // Wait for the debounced PDF.js TextLayer re-render at 300% zoom.
+    await expect
+      .poll(() => Number(textLayerEl.style.getPropertyValue("--total-scale-factor")), {
+        timeout: 10_000,
+      })
+      .toBeGreaterThan(2.5);
+
+    await userEvent.click(screen.getByRole("button", { name: "Find in PDF" }));
+    await userEvent.fill(screen.getByRole("textbox", { name: "Search the PDF" }), "i");
+    await expect
+      .poll(() => screen.container.querySelector("[data-pdf-find-count]")?.textContent?.trim())
+      .toBe("1 of 3");
+    await expect
+      .poll(() =>
+        screen.container.querySelector('[data-pdf-find-overlay] [data-pdf-find-current="true"]'),
+      )
+      .not.toBeNull();
+
+    const firstSpan = Array.from(textLayerEl.querySelectorAll("span")).find((el) =>
+      el.textContent?.includes("i"),
+    ) as HTMLElement;
+    const textNode = firstSpan.firstChild as Text;
+    const range = document.createRange();
+    range.setStart(textNode, 0);
+    range.setEnd(textNode, 1);
+    const glyphRect = range.getBoundingClientRect();
+    const pageRect = pageEl.getBoundingClientRect();
+    const activeHitRect = screen.container
+      .querySelector('[data-pdf-find-overlay] [data-pdf-find-current="true"]')!
+      .getBoundingClientRect();
+
+    expect(glyphRect.width).toBeGreaterThan(1);
+    // Must match the glyph rect (<= 2px tolerance), not the 0.8% page-width annotation minimum.
+    expect(activeHitRect.width).toBeLessThanOrEqual(glyphRect.width + 2);
+    expect(activeHitRect.width).toBeLessThan(pageRect.width * 0.006);
   });
 });
