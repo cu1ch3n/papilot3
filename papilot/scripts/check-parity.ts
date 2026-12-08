@@ -799,6 +799,7 @@ export function isValidDisposition(value: string): boolean {
     clean.startsWith("drop? (") ||
     clean.startsWith("drop? —") ||
     clean.startsWith("drop? -") ||
+    clean.startsWith("dropped (") ||
     /^replaced-by-T3\s*\([^)]+\)/.test(clean)
   );
 }
@@ -867,7 +868,7 @@ export function parseParityDocument(markdown: string): ParityDocument {
       schemaErrors.push(`Row ${id}: missing Disposition column in section "${sectionHeading}"`);
     } else if (!isValidDisposition(disposition)) {
       schemaErrors.push(
-        `Row ${id}: invalid Disposition "${disposition}" (expected port, replaced-by-T3 (...), or drop?)`,
+        `Row ${id}: invalid Disposition "${disposition}" (expected port, replaced-by-T3 (...), drop?, or dropped (...))`,
       );
     }
 

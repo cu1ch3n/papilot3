@@ -216,6 +216,8 @@ describe("isValidDisposition", () => {
     expect(isValidDisposition("`port`")).toBe(true);
     expect(isValidDisposition("port")).toBe(true);
     expect(isValidDisposition("`drop?` — Not needed.")).toBe(true);
+    expect(isValidDisposition("`dropped (maintainer, 2026-12-08)` — Not needed.")).toBe(true);
+    expect(isValidDisposition("dropped")).toBe(false);
     expect(isValidDisposition("`replaced-by-T3 (CommandPalette.tsx)` — Note.")).toBe(true);
 
     expect(isValidDisposition("`new`")).toBe(false);
