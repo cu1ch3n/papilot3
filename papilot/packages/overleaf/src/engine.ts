@@ -1,0 +1,1968 @@
+// @effect-diagnostics nodeBuiltinImport:off cryptoRandomUUID:off extendsNativeError:off globalDate:off -- Core Overleaf sync engine with injected filesystem, clock, persistence, transport, and logger.
+import * as NodeCrypto from "node:crypto";
+import * as NodeEvents from "node:events";
+import * as NodePath from "node:path";
+import { carry, type Span } from "./authors.ts";
+import {
+  blobHash,
+  decode,
+  ignored,
+  lineEnding,
+  linked,
+  localOnly,
+  move,
+  normalize,
+  present,
+  read,
+  remove,
+  sameFile,
+  scan,
+  stat,
+  unsafeName,
+  write,
+  type LocalFile,
+} from "./files.ts";
+import { AccessError, ConnectionError, NotFoundError, OverleafHttp, SignInError } from "./http.ts";
+import { merge3, restore, type Conflict } from "./merge.ts";
+import {
+  applyHistory,
+  applyText,
+  historyOp,
+  sanitizeHistoryOp,
+  sanitizeTextOp,
+  textOp,
+  trackedText,
+  transformHistoryX,
+  transformTextX,
+  visibleText,
+  type RawEditOperation,
+  type StringFileRaw,
+  type TextOp,
+  type TrackedText,
+} from "./ot.ts";
+import {
+  OverleafSocket,
+  type OverleafFolder,
+  type OverleafUser,
+  type ProjectJoin,
+} from "./socket.ts";
+import {
+  nodeFileSystem,
+  noopLogger,
+  systemClock,
+  type Base,
+  type Link,
+  type OverleafClock,
+  type OverleafComparison,
+  type OverleafCursor,
+  type OverleafFileSystem,
+  type OverleafHttpTransport,
+  type OverleafLogger,
+  type OverleafPersistence,
+  type OverleafPerson,
+  type OverleafSync,
+  type OverleafSyncState,
+  type OverleafTimerHandle,
+  type OverleafWebSocketFactory,
+  type SourceAuthor,
+  type StoredAuthors,
+  type StoredConflict,
+} from "./types.ts";
+
+type DocType = "sharejs-text-ot" | "history-ot";
+type Op = TextOp | RawEditOperation[];
+interface Update {
+  doc: string;
+  op?: Op;
+  v: number;
+  meta?: { source?: string; user_id?: string; type?: string };
+  dup?: boolean;
+}
+
+interface Doc {
+  id: string;
+  path: string;
+  type: DocType;
+  server: string | TrackedText;
+  version: number;
+  inflight: Op | null;
+  sentAt: number;
+  retried: boolean;
+  origins: string[];
+  queue: Map<number, Update>;
+  gap?: OverleafTimerHandle | undefined;
+  local: string | null;
+  agreed: string;
+  dirty: boolean;
+  // Pre-update base kept when a coauthor's edit could not be written to disk yet.
+  behind: string | null;
+  emptied: number;
+  eol: "\n" | "\r\n";
+  authors: { text: string; spans: Span[] };
+}
+
+interface Visitor {
+  id: string;
+  name: string;
+  doc?: string | undefined;
+  line?: number | undefined;
+  column?: number | undefined;
+  seen: number;
+}
+
+interface Entity {
+  kind: "doc" | "file" | "folder";
+  path: string;
+  hash?: string | undefined;
+  agreed?: string | undefined;
+}
+
+type Choice = "overleaf" | "local";
+
+const SCAN_EVERY = 1000;
+const BASE_EVERY = 5000;
+const NOTIFY_EVERY = 400;
+const GAP_PATIENCE = 10_000;
+// Matches Overleaf's editor: resend unacked edit after 5s, reconnect after 45s.
+const RESEND_AFTER = 5000;
+const GIVE_UP_AFTER = 45_000;
+
+const visible = (doc: { type: DocType }, snapshot: string | TrackedText) =>
+  doc.type === "history-ot" ? visibleText(snapshot as TrackedText) : (snapshot as string);
+
+function apply(type: DocType, snapshot: string | TrackedText, op: Op) {
+  if (type === "history-ot") {
+    return (op as RawEditOperation[]).reduce(
+      (text, item) => applyHistory(text, item),
+      snapshot as TrackedText,
+    );
+  }
+  return applyText(snapshot as string, op as TextOp);
+}
+
+function transformX(type: DocType, client: Op, server: Op): [Op, Op] {
+  if (type === "sharejs-text-ot") return transformTextX(client as TextOp, server as TextOp);
+  const left = [...(client as RawEditOperation[])];
+  const right = [...(server as RawEditOperation[])];
+  for (let i = 0; i < left.length; i++) {
+    for (let j = 0; j < right.length; j++) {
+      const [nextLeft, nextRight] = transformHistoryX(left[i]!, right[j]!);
+      left[i] = nextLeft;
+      right[j] = nextRight;
+    }
+  }
+  return [left, right];
+}
+
+function editFor(
+  type: DocType,
+  snapshot: string | TrackedText,
+  text: string,
+  tracking?: { userId: string; ts: string },
+): Op | null {
+  if (type === "history-ot") {
+    const op = historyOp(snapshot as TrackedText, text, tracking);
+    return op ? [op] : null;
+  }
+  const op = textOp(snapshot as string, text);
+  return op.length ? op : null;
+}
+
+const decodeLine = (line: string) => Buffer.from(line, "latin1").toString("utf8");
+const fullName = (user: {
+  first_name?: string | undefined;
+  last_name?: string | undefined;
+  name?: string | undefined;
+  email?: string | undefined;
+}) =>
+  (user.name || [user.first_name, user.last_name].filter(Boolean).join(" ")).trim() ||
+  user.email ||
+  "";
+
+const ANONYMOUS = "anonymous-user";
+
+async function limit<T, R>(items: T[], work: (item: T) => Promise<R>, width = 6): Promise<R[]> {
+  const results: R[] = new Array(items.length);
+  let next = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(width, items.length) }, async () => {
+      while (next < items.length) {
+        const index = next++;
+        results[index] = await work(items[index]!);
+      }
+    }),
+  );
+  return results;
+}
+
+class StoppedError extends Error {
+  constructor() {
+    super("Syncing stopped.");
+    this.name = "StoppedError";
+  }
+}
+
+class FolderError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "FolderError";
+  }
+}
+
+class GitBusyError extends Error {
+  constructor() {
+    super("Wait for the current Git operation before sending more instructions.");
+    this.name = "GitBusyError";
+  }
+}
+
+const connectionLevel = (error: unknown) =>
+  error instanceof ConnectionError ||
+  error instanceof SignInError ||
+  error instanceof AccessError ||
+  error instanceof StoppedError ||
+  error instanceof FolderError ||
+  error instanceof GitBusyError ||
+  (error instanceof Error && error.name === "AbortError");
+
+export interface SyncHooks {
+  /** Files of the paper changed on disk. */
+  changed(): void;
+  /** Whether VCS is in the middle of a merge or rebase in the folder. */
+  busy(): boolean;
+  /** Which of these new files VCS ignores; they stay local. */
+  ignored(files: string[]): Promise<Set<string>>;
+  status(): void;
+  /** Someone's cursor moved on Overleaf. */
+  presence?: (() => void) | undefined;
+}
+
+export interface PaperSyncDeps {
+  fs?: OverleafFileSystem | undefined;
+  clock?: OverleafClock | undefined;
+  logger?: OverleafLogger | undefined;
+  httpTransport?: OverleafHttpTransport | undefined;
+  webSocketFactory?: OverleafWebSocketFactory | undefined;
+  proxyForUrl?: ((url: string) => string) | undefined;
+}
+
+export class PaperSync extends NodeEvents.EventEmitter {
+  readonly link: Link;
+  readonly root: string;
+  private readonly store: OverleafPersistence;
+  private readonly hooks: SyncHooks;
+  private readonly fs: OverleafFileSystem;
+  private readonly clock: OverleafClock;
+  private readonly logger: OverleafLogger;
+  private readonly deps: PaperSyncDeps;
+  private http: OverleafHttp | null = null;
+  private socket: OverleafSocket | null = null;
+  private abort: AbortController | null = null;
+  private docs = new Map<string, Doc>();
+  private entities = new Map<string, Entity>();
+  private folders = new Map<string, string>();
+  private rootFolder = "";
+  private seen = new Map<string, LocalFile>();
+  private links = new Set<string>();
+  private missing = new Map<string, number>();
+  private publicIds: string[] = [];
+  private queue: Promise<unknown> = Promise.resolve();
+  private stopped = false;
+  private wake: (() => void) | null = null;
+  private timers: OverleafTimerHandle[] = [];
+  private notifyTimer: OverleafTimerHandle | undefined;
+  private baseDirty = false;
+  private users = new Map<string, Visitor>();
+  private people = new Map<string, string>();
+  private authorsDirty = false;
+  private storedAuthors: StoredAuthors | undefined;
+  private userId = "";
+  private saved: StoredConflict[] | undefined;
+  state: OverleafSyncState = "connecting";
+  message: string | undefined;
+  readOnly = false;
+  tracking = false;
+  private rootDoc: string | undefined;
+  private compiler: string | undefined;
+  syncedAt: number | null = null;
+  skipped = new Set<string>();
+  name: string;
+
+  constructor(
+    link: Link,
+    root: string,
+    store: OverleafPersistence,
+    hooks: SyncHooks,
+    deps: PaperSyncDeps = {},
+  ) {
+    super();
+    this.link = link;
+    this.root = root;
+    this.store = store;
+    this.hooks = hooks;
+    this.deps = deps;
+    this.fs = deps.fs ?? nodeFileSystem;
+    this.clock = deps.clock ?? systemClock;
+    this.logger = deps.logger ?? noopLogger;
+    this.name = link.name;
+  }
+
+  private explain(error: unknown) {
+    if (connectionLevel(error) || (error as { statusCode?: number })?.statusCode === 422) {
+      return (error as Error).message;
+    }
+    this.logger.warn("Overleaf sync:", error);
+    return undefined;
+  }
+
+  private pause(ms: number) {
+    return new Promise<void>((resolve) => {
+      this.clock.setTimeout(resolve, ms);
+    });
+  }
+
+  status(projectId: string): OverleafSync {
+    let pending = 0;
+    for (const doc of this.docs.values()) if (doc.inflight || doc.dirty) pending++;
+    const conflicts = this.conflicts().map(({ id, path: file, kind, at, ours, theirs }) => ({
+      id,
+      path: file,
+      kind,
+      at,
+      ...(kind === "text" ? { ours: ours.slice(0, 2000), theirs: theirs.slice(0, 2000) } : {}),
+    }));
+    const state = this.state === "synced" && pending ? "syncing" : this.state;
+    return {
+      projectId,
+      origin: this.link.origin,
+      overleafId: this.link.overleafId,
+      name: this.name,
+      url: `${this.link.origin}/project/${this.link.overleafId}`,
+      state,
+      ...(this.message ? { message: this.message } : {}),
+      readOnly: this.readOnly,
+      tracking: this.tracking,
+      pending,
+      syncedAt: this.syncedAt,
+      collaborators: this.present(),
+      cursors: this.cursors(),
+      conflicts,
+      skipped: [...this.skipped].sort(),
+    };
+  }
+
+  private person(client: string, visitor: Visitor): OverleafPerson {
+    const file = visitor.doc ? this.entities.get(visitor.doc)?.path : undefined;
+    return {
+      id: visitor.id && visitor.id !== ANONYMOUS ? visitor.id : client,
+      name: visitor.name || this.people.get(visitor.id) || "",
+      ...(visitor.id === this.userId ? { you: true } : {}),
+      ...(file ? { file } : {}),
+    };
+  }
+
+  private present(): OverleafPerson[] {
+    const accounts = new Map<string, { person: OverleafPerson; seen: number }>();
+    for (const [client, visitor] of this.users) {
+      const person = this.person(client, visitor);
+      const known = accounts.get(person.id);
+      if (!known || visitor.seen >= known.seen) {
+        accounts.set(person.id, { person, seen: visitor.seen });
+      }
+    }
+    return [...accounts.values()]
+      .map((entry) => entry.person)
+      .sort(
+        (a, b) => Number(Boolean(a.you)) - Number(Boolean(b.you)) || a.name.localeCompare(b.name),
+      );
+  }
+
+  /** Where each connection's cursor is, in files that sync. */
+  cursors(): OverleafCursor[] {
+    const cursors: OverleafCursor[] = [];
+    for (const [client, visitor] of this.users) {
+      const person = this.person(client, visitor);
+      if (person.file && visitor.line !== undefined) {
+        cursors.push({
+          ...person,
+          file: person.file,
+          client,
+          line: visitor.line,
+          column: visitor.column ?? 0,
+        });
+      }
+    }
+    return cursors;
+  }
+
+  private visit(client: string, visitor: Visitor | null) {
+    const before = this.users.get(client);
+    const was = before && JSON.stringify(this.person(client, before));
+    if (visitor) {
+      this.users.set(client, visitor);
+      if (
+        visitor.name &&
+        visitor.id &&
+        visitor.id !== ANONYMOUS &&
+        this.people.get(visitor.id) !== visitor.name
+      ) {
+        this.people.set(visitor.id, visitor.name);
+        this.authorsDirty = true;
+      }
+    } else if (!this.users.delete(client)) {
+      return;
+    }
+    if (was !== (visitor ? JSON.stringify(this.person(client, visitor)) : undefined)) {
+      this.hooks.status();
+    }
+    this.hooks.presence?.();
+  }
+
+  private attribute(doc: Doc, text: string, user?: string) {
+    if (doc.authors.text === text) return;
+    const spans = carry(doc.authors.text, text, doc.authors.spans, user, this.clock.now());
+    if (spans.length || doc.authors.spans.length) this.authorsDirty = true;
+    doc.authors = { text, spans };
+  }
+
+  /** Who wrote what in a file as it reads now. */
+  authors(file: string, text: string): SourceAuthor[] {
+    const doc = [...this.docs.values()].find((item) => item.path === file);
+    if (!doc?.authors.spans.length) return [];
+    return carry(
+      doc.authors.text,
+      normalize(text),
+      doc.authors.spans,
+      undefined,
+      this.clock.now(),
+    ).map((span) => ({
+      from: span.from,
+      to: span.to,
+      id: span.user,
+      name: this.people.get(span.user) || "",
+      ...(span.user === this.userId ? { you: true } : {}),
+      at: span.at,
+    }));
+  }
+
+  private restoreAuthors(doc: Doc) {
+    this.storedAuthors ??= this.store.authors(this.link.id) ?? { people: {}, docs: {} };
+    for (const [id, name] of Object.entries(this.storedAuthors.people)) {
+      if (!this.people.has(id)) this.people.set(id, name);
+    }
+    const stored = this.storedAuthors.docs[doc.id];
+    const text = stored && this.store.baseText(this.link.id, stored.hash);
+    if (stored && text !== undefined && Array.isArray(stored.spans)) {
+      doc.authors = {
+        text,
+        spans: stored.spans
+          .filter(
+            (span) =>
+              Array.isArray(span) &&
+              Number.isInteger(span[0]) &&
+              Number.isInteger(span[1]) &&
+              span[0] < span[1] &&
+              span[1] <= text.length &&
+              typeof span[2] === "string",
+          )
+          .map(([from, to, user, at]) => ({ from, to, user, at: Number(at) || 0 })),
+      };
+    }
+  }
+
+  private set(state: OverleafSyncState, message?: string) {
+    if (this.state === state && this.message === message) return;
+    this.state = state;
+    this.message = message;
+    this.hooks.status();
+  }
+
+  private work<T>(task: () => Promise<T> | T): Promise<T> {
+    const run = this.queue
+      .catch(() => undefined)
+      .then(() => {
+        this.check();
+        return task();
+      });
+    this.queue = run.catch(() => undefined);
+    return run;
+  }
+
+  private check() {
+    if (this.stopped) throw new StoppedError();
+    if (!present(this.root, this.fs)) {
+      throw new FolderError("The paper folder is missing. Syncing resumes when it is back.");
+    }
+    if (this.hooks.busy()) throw new GitBusyError();
+  }
+
+  private notify() {
+    this.notifyTimer ??= this.clock.setTimeout(() => {
+      this.notifyTimer = undefined;
+      this.hooks.changed();
+    }, NOTIFY_EVERY);
+  }
+
+  /** Keeps the folder in sync until stopped, reconnecting after failures. */
+  start() {
+    void this.run();
+    return this;
+  }
+
+  /** Wakes a sync waiting for a sign-in or a retry. */
+  retry() {
+    this.wake?.();
+  }
+
+  async stop() {
+    this.stopped = true;
+    this.wake?.();
+    this.socket?.close();
+    this.abort?.abort();
+    this.clock.clearTimeout(this.notifyTimer);
+    for (const doc of this.docs.values()) this.clock.clearTimeout(doc.gap);
+    await this.queue.catch(() => undefined);
+    try {
+      this.saveBase(true);
+    } catch {
+      // Next sync merges from the older base.
+    }
+  }
+
+  private sleep(ms: number) {
+    return new Promise<void>((resolve) => {
+      const done = () => {
+        this.clock.clearTimeout(timer);
+        resolve();
+      };
+      const timer = this.clock.setTimeout(done, ms);
+      this.wake = () => {
+        this.wake = null;
+        done();
+      };
+    });
+  }
+
+  private async run() {
+    let delay = 1000;
+    while (!this.stopped) {
+      try {
+        if (!present(this.root, this.fs)) {
+          throw new FolderError("The paper folder is missing. Syncing resumes when it is back.");
+        }
+        if (this.hooks.busy()) {
+          this.set("paused");
+          await this.sleep(2000);
+          continue;
+        }
+        const started = this.clock.now();
+        await this.connect();
+        const closed = await this.socket!.done;
+        if (this.stopped) break;
+        if (closed instanceof GitBusyError) {
+          this.set("paused");
+          await this.sleep(2000);
+          continue;
+        }
+        if (closed instanceof FolderError) {
+          this.set("paused", closed.message);
+          await this.sleep(5000);
+          continue;
+        }
+        if (this.state !== "paused") this.set("offline", this.explain(closed) ?? this.message);
+        if (this.clock.now() - started < 30_000) {
+          await this.sleep(delay);
+          delay = Math.min(delay * 2, 60_000);
+        } else {
+          delay = 1000;
+        }
+      } catch (error) {
+        this.socket?.close();
+        if (this.stopped || error instanceof StoppedError) break;
+        if (error instanceof GitBusyError) {
+          this.set("paused");
+          await this.sleep(2000);
+          continue;
+        }
+        if (error instanceof SignInError) {
+          this.set("signed-out", error.message);
+          await this.sleep(10 * 60_000);
+          continue;
+        }
+        if (error instanceof AccessError) {
+          this.set("no-access", error.message);
+          await this.sleep(5 * 60_000);
+          continue;
+        }
+        if (error instanceof FolderError) {
+          this.set("paused", error.message);
+          await this.sleep(5000);
+          continue;
+        }
+        this.set("offline", this.explain(error));
+        await this.sleep(delay);
+        delay = Math.min(delay * 2, 60_000);
+      } finally {
+        this.abort?.abort();
+        for (const timer of this.timers) this.clock.clearInterval(timer);
+        this.timers = [];
+        if (this.users.size) {
+          this.users.clear();
+          this.hooks.status();
+          this.hooks.presence?.();
+        }
+      }
+    }
+  }
+
+  private session() {
+    const account = this.store.account(this.link.origin);
+    if (!account) throw new SignInError("Sign in to Overleaf to keep this paper in sync.");
+    this.userId = account.userId;
+    this.abort = new AbortController();
+    return new OverleafHttp(
+      this.link.origin,
+      account.cookies,
+      () => this.store.updateCookies(account),
+      this.abort.signal,
+      {
+        transport: this.deps.httpTransport,
+        clock: this.clock,
+        proxyForUrl: this.deps.proxyForUrl,
+      },
+    );
+  }
+
+  private async open(): Promise<ProjectJoin> {
+    this.check();
+    this.set("connecting");
+    this.http = this.session();
+    const meta = await this.http.page(`/project/${this.link.overleafId}`);
+    this.check();
+    const socket = (this.socket = new OverleafSocket(
+      this.http,
+      this.link.overleafId,
+      typeof meta.wsUrl === "string" && meta.wsUrl ? meta.wsUrl : "/socket.io",
+      {
+        webSocketFactory: this.deps.webSocketFactory,
+        clock: this.clock,
+      },
+    ));
+    const abort = this.abort!;
+    void socket.done.then(() => abort.abort());
+    socket.on("event", (name: string, args: unknown[]) => {
+      void this.work(() => this.event(name, args)).catch((error) => this.fail(error));
+    });
+    const join = await socket.connect();
+    this.check();
+    return join;
+  }
+
+  private async connect() {
+    const join = await this.open();
+    await this.work(() => this.reconcile(join, this.link.choice));
+    if (this.link.choice) {
+      delete this.link.choice;
+      this.store.saveLink(this.link);
+    }
+    let ticking = false;
+    this.timers.push(
+      this.clock.setInterval(() => {
+        if (ticking) return;
+        ticking = true;
+        void this.work(() => this.tick())
+          .catch((error) => this.fail(error))
+          .finally(() => {
+            ticking = false;
+          });
+      }, SCAN_EVERY),
+    );
+    this.timers.push(
+      this.clock.setInterval(() => {
+        void this.work(() => this.saveBase()).catch((error) => this.fail(error));
+      }, BASE_EVERY),
+    );
+    void this.socket!.call("clientTracking.getConnectedUsers")
+      .then(([users]) => {
+        type Connected = OverleafUser & {
+          client_id: string;
+          user_id: string;
+          cursorData?: { doc_id?: string; row?: number; column?: number };
+        };
+        for (const user of (users as Connected[]) || []) {
+          if (user?.client_id && user.client_id !== this.socket?.publicId) {
+            this.visit(user.client_id, {
+              id: user.user_id,
+              name: fullName(user),
+              doc: user.cursorData?.doc_id,
+              line: user.cursorData?.row,
+              column: user.cursorData?.column,
+              seen: this.clock.now(),
+            });
+          }
+        }
+      })
+      .catch(() => undefined);
+  }
+
+  private fail(error: unknown) {
+    if (this.stopped || error instanceof StoppedError) return;
+    this.message = this.explain(error);
+    this.socket?.close(error instanceof Error ? error : undefined);
+  }
+
+  /** Downloads the project once into an empty folder for import. */
+  async fetchAll() {
+    const join = await this.open();
+    try {
+      await this.work(() => this.reconcile(join, "overleaf"));
+      await this.work(() => this.saveBase(true));
+    } finally {
+      this.socket?.close();
+    }
+    return { main: this.rootDoc, compiler: this.compiler };
+  }
+
+  /** Computes what linking would change without modifying local or remote files. */
+  async compare(): Promise<OverleafComparison> {
+    const join = await this.open();
+    try {
+      const tree = this.flatten(join.project.rootFolder[0]!);
+      const local = scan(this.root, this.fs);
+      const result: OverleafComparison = {
+        name: join.project.name,
+        same: 0,
+        overleaf: [],
+        local: [],
+        different: [],
+      };
+      for (const [file, entry] of tree.entries) {
+        if (linked(local.links, file)) continue;
+        const data = local.has(file) ? read(this.root, file, this.fs) : null;
+        if (!data) {
+          result.overleaf.push(file);
+          continue;
+        }
+        let same: boolean;
+        if (entry.kind === "doc") {
+          const doc = await this.joinDoc(entry.id, file);
+          const text = decode(data);
+          same = text !== null && normalize(text) === visible(doc, doc.server);
+        } else {
+          same = blobHash(data) === entry.hash;
+        }
+        if (same) result.same++;
+        else result.different.push(file);
+      }
+      for (const file of local.keys()) {
+        if (!tree.entries.has(file) && !localOnly(file, (sibling) => local.has(sibling))) {
+          result.local.push(file);
+        }
+      }
+      return result;
+    } finally {
+      this.socket?.close();
+    }
+  }
+
+  private flatten(root: OverleafFolder) {
+    const entries = new Map<string, { kind: "doc" | "file"; id: string; hash?: string }>();
+    const folders = new Map<string, string>();
+    const byLower = new Set<string>();
+    const windows = this.fs.platform === "win32";
+    const walk = (folder: OverleafFolder, prefix: string) => {
+      folders.set(folder._id, prefix);
+      const add = (name: string, value: { kind: "doc" | "file"; id: string; hash?: string }) => {
+        const file = prefix ? `${prefix}/${name}` : name;
+        if (unsafeName(file, windows) || ignored(file) || byLower.has(file.toLowerCase())) {
+          this.skipped.add(file);
+          return;
+        }
+        byLower.add(file.toLowerCase());
+        entries.set(file, value);
+      };
+      for (const doc of folder.docs) add(doc.name, { kind: "doc", id: doc._id });
+      for (const file of folder.fileRefs) {
+        add(file.name, {
+          kind: "file",
+          id: file._id,
+          ...(file.hash !== undefined ? { hash: file.hash } : {}),
+        });
+      }
+      for (const child of folder.folders) {
+        const name = prefix ? `${prefix}/${child.name}` : child.name;
+        if (!unsafeName(name, windows) && !ignored(name)) walk(child, name);
+        else this.skipped.add(name);
+      }
+    };
+    walk(root, "");
+    return { entries, folders };
+  }
+
+  private async joinDoc(id: string, file: string, fromVersion = -1) {
+    const [lines, version, updates, , type] = (await this.socket!.call("joinDoc", id, fromVersion, {
+      encodeRanges: true,
+      supportsHistoryOT: true,
+    })) as [string[] | StringFileRaw, number, Update[], unknown, DocType | undefined];
+    const kind: DocType = type === "history-ot" ? "history-ot" : "sharejs-text-ot";
+    const server =
+      kind === "history-ot"
+        ? trackedText(lines as StringFileRaw)
+        : (lines as string[]).map(decodeLine).join("\n");
+    return { id, path: file, type: kind, server, version, updates: updates || [] };
+  }
+
+  private newDoc(joined: Awaited<ReturnType<PaperSync["joinDoc"]>>): Doc {
+    const text = visible(joined, joined.server);
+    return {
+      id: joined.id,
+      path: joined.path,
+      type: joined.type,
+      server: joined.server,
+      version: joined.version,
+      inflight: null,
+      sentAt: 0,
+      retried: false,
+      origins: [],
+      queue: new Map(),
+      local: null,
+      agreed: text,
+      dirty: false,
+      behind: null,
+      emptied: 0,
+      eol: "\n",
+      authors: { text, spans: [] },
+    };
+  }
+
+  private drop(id: string) {
+    const doc = this.docs.get(id);
+    if (doc) this.clock.clearTimeout(doc.gap);
+    this.docs.delete(id);
+  }
+
+  // Waits until size/mtime settle so editors that truncate-then-write aren't read half-written.
+  private async readStable(file: string) {
+    for (let attempt = 0; ; attempt++) {
+      this.check();
+      const before = stat(this.root, file, this.fs);
+      const data = read(this.root, file, this.fs);
+      const after = stat(this.root, file, this.fs);
+      if (!data || !before || !after) return null;
+      const known = this.seen.get(file);
+      const steady =
+        before.size === after.size &&
+        before.mtimeMs === after.mtimeMs &&
+        before.size === data.length;
+      const settled =
+        steady &&
+        ((known?.size === after.size && known.mtimeMs === after.mtimeMs) ||
+          this.clock.now() - after.mtimeMs > 150);
+      if (settled || attempt >= 20) {
+        const text = decode(data);
+        return text === null ? null : { text, eol: lineEnding(text) as "\n" | "\r\n", stat: after };
+      }
+      await this.pause(100);
+    }
+  }
+
+  private writeLocal(doc: Doc, text: string) {
+    this.check();
+    write(this.root, doc.path, doc.eol === "\r\n" ? text.replace(/\n/g, "\r\n") : text, this.fs);
+    doc.local = text;
+    this.attribute(doc, text);
+    const value = stat(this.root, doc.path, this.fs);
+    if (value) this.seen.set(doc.path, value);
+    this.notify();
+  }
+
+  private writeFile(file: string, data: Buffer) {
+    this.check();
+    write(this.root, file, data, this.fs);
+    const value = stat(this.root, file, this.fs);
+    if (value) this.seen.set(file, value);
+    this.notify();
+  }
+
+  private conflicts() {
+    return (this.saved ??= this.store.conflicts(this.link.id));
+  }
+
+  private saveConflicts(conflicts: StoredConflict[]) {
+    this.saved = conflicts;
+    this.store.saveConflicts(this.link.id, conflicts);
+    this.hooks.status();
+  }
+
+  private conflict(file: string, kind: "text" | "file", value: Conflict | { backup: string }) {
+    this.saveConflicts([
+      ...this.conflicts(),
+      {
+        id: NodeCrypto.randomUUID(),
+        path: file,
+        kind,
+        at: this.clock.now(),
+        ours: "",
+        theirs: "",
+        before: "",
+        after: "",
+        ...value,
+      } as StoredConflict,
+    ]);
+  }
+
+  private async attempt(file: string, step: () => Promise<void>, id?: string) {
+    try {
+      await step();
+    } catch (error) {
+      if (connectionLevel(error)) throw error;
+      // Stop syncing the failing file for this connection so a half-done merge is never sent.
+      if (id) {
+        this.entities.delete(id);
+        this.drop(id);
+      }
+      if (error instanceof NotFoundError && id) return;
+      this.logger.warn("Overleaf sync:", file, error);
+      this.skipped.add(file);
+      this.hooks.status();
+    }
+  }
+
+  private async reconcile(join: ProjectJoin, choice?: Choice) {
+    if (!present(this.root, this.fs)) {
+      throw new FolderError("The paper folder is missing. Syncing resumes when it is back.");
+    }
+    this.publicIds = [...this.publicIds, join.publicId].slice(-20);
+    this.readOnly = join.permissionsLevel === "readOnly" || join.permissionsLevel === "review";
+    this.track(join.project.trackChangesState ?? false);
+    this.compiler = join.project.compiler;
+    this.name = join.project.name;
+    for (const user of [join.project.owner, ...(join.project.members || [])]) {
+      const name = user?._id ? fullName(user) : "";
+      if (name && this.people.get(user!._id) !== name) {
+        this.people.set(user!._id, name);
+        this.authorsDirty = true;
+      }
+    }
+    if (this.link.name !== this.name) {
+      this.link.name = this.name;
+      this.store.saveLink(this.link);
+    }
+    this.skipped.clear();
+    const root = join.project.rootFolder[0]!;
+    this.rootFolder = root._id;
+    const tree = this.flatten(root);
+    const base = this.store.base(this.link.id);
+    let local = scan(this.root, this.fs);
+    for (const [file, entry] of tree.entries) {
+      const known = this.entities.get(entry.id);
+      if (!known || known.path === file) continue;
+      if (local.has(known.path) && !local.has(file)) this.relocate(known.path, file);
+      if (base[known.path] && !base[file]) {
+        base[file] = base[known.path]!;
+        delete base[known.path];
+      }
+    }
+    local = scan(this.root, this.fs);
+    this.links = local.links;
+    this.seen = new Map(local);
+    this.entities.clear();
+    this.folders = tree.folders;
+    for (const [id, folder] of tree.folders) {
+      this.entities.set(id, { kind: "folder", path: folder });
+    }
+    for (const [file, entry] of tree.entries) {
+      if (linked(local.links, file)) {
+        this.skipped.add(file);
+        continue;
+      }
+      this.entities.set(entry.id, { kind: entry.kind, path: file, hash: entry.hash });
+    }
+    this.rootDoc = join.project.rootDoc_id
+      ? this.entities.get(join.project.rootDoc_id)?.path
+      : undefined;
+    // Detect local moves made while offline by matching base content hashes.
+    const byPath = new Map(
+      [...this.entities]
+        .filter(([, entity]) => entity.kind !== "folder")
+        .map(([id, entity]) => [entity.path, id]),
+    );
+    const gone = Object.keys(base).filter(
+      (file) => byPath.has(file) && !local.has(file) && !linked(local.links, file),
+    );
+    const unknown = [...local.keys()].filter((file) => !tree.entries.has(file) && !base[file]);
+    if (!this.readOnly) {
+      for (const file of gone) {
+        const entryBase = base[file]!;
+        const hash = entryBase.hash;
+        const kind = entryBase.kind;
+        const target = unknown.find((candidate) => {
+          const data = read(this.root, candidate, this.fs);
+          const text = data && kind === "doc" ? decode(data) : null;
+          return (
+            data &&
+            (kind === "doc"
+              ? text !== null && blobHash(normalize(text)) === hash
+              : blobHash(data) === hash)
+          );
+        });
+        if (!target) continue;
+        await this.attempt(target, () => this.moveRemote(byPath.get(file)!, file, target));
+        if (this.entities.get(byPath.get(file)!)?.path !== target) continue;
+        unknown.splice(unknown.indexOf(target), 1);
+        base[target] = entryBase;
+        delete base[file];
+        const entry = tree.entries.get(file)!;
+        tree.entries.delete(file);
+        tree.entries.set(target, entry);
+      }
+    }
+    // Abort rather than delete everything when all synced files vanish at once.
+    const synced = Object.keys(base).filter((file) => tree.entries.has(file));
+    if (synced.length && synced.every((file) => !local.has(file) && !linked(local.links, file))) {
+      throw new FolderError(
+        "None of the synced files are in the paper folder. Syncing resumes when they are back.",
+      );
+    }
+    const baseText = (file: string) =>
+      base[file]?.kind === "doc" ? this.store.baseText(this.link.id, base[file].hash) : undefined;
+    const known = new Map(this.docs);
+    for (const doc of known.values()) this.clock.clearTimeout(doc.gap);
+    this.docs.clear();
+    const docs = [...tree.entries].filter(
+      ([file, entry]) =>
+        entry.kind === "doc" && this.entities.has(entry.id) && !linked(local.links, file),
+    );
+    const fresh = await limit(docs, async ([file, entry]) => {
+      const previous = known.get(entry.id);
+      if (previous && (await this.catchUp(previous, file))) return null;
+      return {
+        joined: await this.joinDoc(entry.id, file),
+        base: previous ? previous.agreed : baseText(file),
+        authors: previous?.authors,
+      };
+    });
+    this.check();
+    for (const item of fresh) {
+      if (!item) continue;
+      const doc = this.newDoc(item.joined);
+      if (item.authors) doc.authors = item.authors;
+      else this.restoreAuthors(doc);
+      this.docs.set(doc.id, doc);
+      await this.attempt(
+        doc.path,
+        () => this.resolveText(doc, item.base, local.has(doc.path), choice),
+        doc.id,
+      );
+    }
+    for (const [file, entry] of tree.entries) {
+      if (entry.kind === "file" && this.entities.has(entry.id)) {
+        await this.attempt(
+          file,
+          () =>
+            this.resolveFile(file, entry.id, entry.hash, base[file]?.hash, local.has(file), choice),
+          entry.id,
+        );
+      }
+    }
+    const skipped = new Set([...this.skipped].map((file) => file.toLowerCase()));
+    const added = [...local.keys()].filter((file) => !tree.entries.has(file) && !base[file]);
+    const ignoredByGit = added.length ? await this.hooks.ignored(added) : new Set<string>();
+    for (const file of local.keys()) {
+      this.check();
+      if (tree.entries.has(file) || skipped.has(file.toLowerCase())) continue;
+      const entry = base[file];
+      if (!entry) {
+        if (
+          !ignoredByGit.has(file) &&
+          !localOnly(file, (sibling) => local.has(sibling) || tree.entries.has(sibling))
+        ) {
+          await this.attempt(file, () => this.create(file));
+        }
+        continue;
+      }
+      const data = read(this.root, file, this.fs);
+      if (!data) continue;
+      const text = entry.kind === "doc" ? decode(data) : null;
+      const unchanged =
+        entry.kind === "doc"
+          ? text !== null && blobHash(normalize(text)) === entry.hash
+          : blobHash(data) === entry.hash;
+      if (unchanged) {
+        remove(this.root, file, this.fs);
+        this.seen.delete(file);
+      } else if (!this.readOnly) {
+        await this.attempt(file, () => this.create(file, data));
+      }
+    }
+    this.missing.clear();
+    this.baseDirty = true;
+    this.saveBase();
+    for (const doc of this.docs.values()) await this.flush(doc);
+    this.syncedAt = this.clock.now();
+    this.set("synced");
+    this.notify();
+  }
+
+  private async catchUp(doc: Doc, file: string) {
+    try {
+      const joined = await this.joinDoc(doc.id, file, doc.version);
+      if (joined.type !== doc.type) return false;
+      doc.path = file;
+      doc.queue.clear();
+      this.clock.clearTimeout(doc.gap);
+      doc.gap = undefined;
+      this.docs.set(doc.id, doc);
+      for (const update of joined.updates.sort((a, b) => a.v - b.v)) {
+        if (update.v === doc.version) await this.received(doc, update, true);
+      }
+      if (
+        doc.version !== joined.version ||
+        visible(doc, doc.server) !== visible(joined, joined.server)
+      ) {
+        this.drop(doc.id);
+        return false;
+      }
+      if (doc.inflight) this.send(doc, true);
+      return true;
+    } catch (error) {
+      if (connectionLevel(error)) throw error;
+      this.drop(doc.id);
+      return false;
+    }
+  }
+
+  private async resolveText(
+    doc: Doc,
+    base: string | undefined,
+    isPresent: boolean,
+    choice?: Choice,
+  ) {
+    const remote = visible(doc, doc.server);
+    const local = isPresent ? await this.readStable(doc.path) : null;
+    if (isPresent && !local && this.fs.existsSync(NodePath.join(this.root, doc.path))) {
+      this.skipped.add(doc.path);
+      return;
+    }
+    if (!local) {
+      if (base !== undefined && base === remote && !this.readOnly) {
+        await this.removeRemote(doc.id);
+        return;
+      }
+      this.writeLocal(doc, remote);
+      doc.agreed = remote;
+      return;
+    }
+    doc.eol = local.eol;
+    doc.local = normalize(local.text);
+    this.attribute(doc, doc.local);
+    const mine = doc.local;
+    if (mine === remote) {
+      doc.agreed = remote;
+      if (local.text !== remote && doc.eol === "\n") this.writeLocal(doc, remote);
+      return;
+    }
+    if (base === undefined) {
+      if (choice === "local" && !this.readOnly) return;
+      this.conflict(doc.path, "file", {
+        backup: this.store.backup(this.link.id, read(this.root, doc.path, this.fs)!),
+      });
+      this.writeLocal(doc, remote);
+      doc.agreed = remote;
+      return;
+    }
+    const merged = merge3(normalize(base), mine, remote);
+    for (const conflict of merged.conflicts) this.conflict(doc.path, "text", conflict);
+    if (merged.text !== doc.local) this.writeLocal(doc, merged.text);
+    if (merged.text === remote) doc.agreed = remote;
+    this.settle(doc);
+  }
+
+  private async resolveFile(
+    file: string,
+    id: string,
+    remote: string | undefined,
+    base: string | undefined,
+    isPresent: boolean,
+    choice?: Choice,
+  ) {
+    const data = isPresent ? read(this.root, file, this.fs) : null;
+    const mine = data ? blobHash(data) : null;
+    if (!data) {
+      if (base && base === remote && !this.readOnly) await this.removeRemote(id);
+      else await this.download(file, id);
+      return;
+    }
+    if (!remote) {
+      const theirs = await this.http!.download(`/project/${this.link.overleafId}/file/${id}`);
+      remote = blobHash(theirs);
+      this.entities.get(id)!.hash = remote;
+    }
+    if (mine === remote) {
+      this.entities.get(id)!.agreed = remote;
+      return;
+    }
+    if (this.readOnly && base === remote) {
+      this.entities.get(id)!.agreed = base;
+      return;
+    }
+    if (base === undefined ? choice === "local" : base === remote) {
+      if (!this.readOnly) await this.upload(file, data);
+      return;
+    }
+    if (base !== mine)
+      this.conflict(file, "file", { backup: this.store.backup(this.link.id, data) });
+    await this.download(file, id);
+  }
+
+  private async received(doc: Doc, update: Update, replay = false) {
+    if (update.v < doc.version) return;
+    if (update.v > doc.version) {
+      doc.queue.set(update.v, update);
+      doc.gap ??= this.clock.setTimeout(() => {
+        doc.gap = undefined;
+        if (this.docs.get(doc.id) === doc) {
+          this.fail(new ConnectionError("Overleaf updates arrived out of order."));
+        }
+      }, GAP_PATIENCE);
+      return;
+    }
+    const source = update.meta?.source;
+    const ours = Boolean(source && this.publicIds.includes(source));
+    if (!update.op || (ours && doc.inflight && doc.origins.includes(source!))) {
+      if (!doc.inflight) return;
+      doc.server = apply(doc.type, doc.server, doc.inflight);
+      doc.inflight = null;
+      doc.origins = [];
+      doc.version++;
+    } else if (update.dup) {
+      return;
+    } else if (ours) {
+      if (doc.inflight) [doc.inflight] = transformX(doc.type, doc.inflight, update.op);
+      doc.server = apply(doc.type, doc.server, update.op);
+      doc.version++;
+    } else {
+      await this.remote(doc, update.op, update.meta?.user_id);
+    }
+    for (let next = doc.queue.get(doc.version); next; next = doc.queue.get(doc.version)) {
+      doc.queue.delete(doc.version);
+      await this.received(doc, next, replay);
+    }
+    if (!doc.queue.size) {
+      this.clock.clearTimeout(doc.gap);
+      doc.gap = undefined;
+    }
+    this.settle(doc);
+    if (!replay) await this.flush(doc);
+  }
+
+  private async remote(doc: Doc, op: Op, user?: string) {
+    const predicted = doc.inflight ? apply(doc.type, doc.server, doc.inflight) : doc.server;
+    let incoming = op;
+    if (doc.inflight) [doc.inflight, incoming] = transformX(doc.type, doc.inflight, op);
+    doc.server = apply(doc.type, doc.server, op);
+    doc.version++;
+    if (doc.behind !== null) return;
+    // Keep pre-update base until writing succeeds in case VCS pauses or folder vanishes mid-read.
+    doc.behind = visible(doc, predicted);
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const file = await this.readStable(doc.path);
+      if (!file) break;
+      doc.eol = file.eol;
+      const before = normalize(file.text);
+      const pending = editFor(doc.type, predicted, before);
+      let local = incoming;
+      if (pending) [, local] = transformX(doc.type, pending, incoming);
+      const snapshot = pending ? apply(doc.type, predicted, pending) : predicted;
+      const after = visible(doc, apply(doc.type, snapshot, local));
+      this.attribute(doc, before);
+      if (after === before) {
+        doc.local = after;
+        doc.behind = null;
+        return;
+      }
+      const now = stat(this.root, doc.path, this.fs);
+      if (now && now.size === file.stat.size && now.mtimeMs === file.stat.mtimeMs) {
+        this.attribute(doc, after, user);
+        this.writeLocal(doc, after);
+        doc.behind = null;
+        return;
+      }
+    }
+  }
+
+  private settle(doc: Doc) {
+    const remote = visible(doc, doc.server);
+    const dirty = doc.local !== null && doc.local !== remote;
+    if (!doc.inflight && !dirty && doc.agreed !== remote) {
+      doc.agreed = remote;
+      this.baseDirty = true;
+    }
+    if (dirty !== doc.dirty) {
+      doc.dirty = dirty;
+      this.hooks.status();
+    }
+  }
+
+  private async flush(doc: Doc) {
+    if (doc.inflight || this.readOnly || !this.socket || doc.queue.size) return;
+    const file = await this.readStable(doc.path);
+    if (!file || doc.inflight || this.docs.get(doc.id) !== doc) return;
+    doc.eol = file.eol;
+    doc.local = normalize(file.text);
+    this.attribute(doc, doc.local);
+    const server = visible(doc, doc.server);
+    if (doc.behind !== null) {
+      const merged = merge3(doc.behind, doc.local, server);
+      for (const conflict of merged.conflicts) this.conflict(doc.path, "text", conflict);
+      if (merged.text !== doc.local) this.writeLocal(doc, merged.text);
+      doc.behind = null;
+    }
+    // Require two consecutive empty reads before clearing a non-empty Overleaf doc.
+    if (!doc.local && server && ++doc.emptied < 2) return;
+    doc.emptied = 0;
+    const tracking =
+      this.tracking && doc.type === "history-ot"
+        ? { userId: this.userId, ts: new Date(this.clock.now()).toISOString() }
+        : undefined;
+    let op = editFor(doc.type, doc.server, doc.local, tracking);
+    if (!op) {
+      this.settle(doc);
+      return;
+    }
+    op =
+      doc.type === "history-ot"
+        ? (op as RawEditOperation[]).map(sanitizeHistoryOp)
+        : sanitizeTextOp(op as TextOp);
+    const after = visible(doc, apply(doc.type, doc.server, op));
+    if (after !== doc.local) this.writeLocal(doc, after);
+    if (after === server) {
+      this.settle(doc);
+      return;
+    }
+    doc.inflight = op;
+    this.send(doc);
+    this.hooks.status();
+  }
+
+  private send(doc: Doc, again = false) {
+    this.check();
+    doc.sentAt = this.clock.now();
+    doc.retried = again;
+    if (this.socket && !doc.origins.includes(this.socket.publicId)) {
+      doc.origins.push(this.socket.publicId);
+    }
+    const meta =
+      this.tracking && doc.type === "sharejs-text-ot"
+        ? { meta: { tc: NodeCrypto.randomBytes(9).toString("hex") } }
+        : {};
+    const update = {
+      doc: doc.id,
+      op: doc.inflight,
+      v: doc.version,
+      ...meta,
+      ...(again ? { dupIfSource: this.publicIds } : {}),
+    };
+    this.socket!.call("applyOtUpdate", doc.id, update).catch((error) => {
+      if ((error as { remote?: boolean }).remote) this.drop(doc.id);
+      this.fail(error);
+    });
+  }
+
+  private async event(name: string, args: unknown[]) {
+    if (name === "otUpdateApplied") {
+      const update = args[0] as Update;
+      const doc = update && this.docs.get(update.doc);
+      if (doc) await this.received(doc, update);
+    } else if (name === "otUpdateError") {
+      const doc = this.docs.get((args[1] as { doc_id?: string } | undefined)?.doc_id || "");
+      if (doc) this.drop(doc.id);
+      this.fail(
+        new ConnectionError("Overleaf could not apply an edit. Papilot merges the file again."),
+      );
+    } else if (name === "reciveNewDoc" || name === "reciveNewFile") {
+      const [folder, entity] = args as [string, { _id: string; name: string; hash?: string }];
+      if (this.entities.has(entity._id)) return;
+      const parent = this.folders.get(folder);
+      if (parent === undefined) return;
+      const file = parent ? `${parent}/${entity.name}` : entity.name;
+      const windows = this.fs.platform === "win32";
+      if (unsafeName(file, windows) || ignored(file) || linked(this.links, file)) {
+        this.skipped.add(file);
+        return;
+      }
+      for (const [id, known] of this.entities) {
+        if (known.path === file) {
+          this.entities.delete(id);
+          this.drop(id);
+        }
+      }
+      this.entities.set(entity._id, {
+        kind: name === "reciveNewDoc" ? "doc" : "file",
+        path: file,
+        hash: entity.hash,
+      });
+      await this.attempt(
+        file,
+        async () => {
+          if (name === "reciveNewDoc") {
+            const doc = this.newDoc(await this.joinDoc(entity._id, file));
+            this.docs.set(doc.id, doc);
+            await this.resolveText(
+              doc,
+              undefined,
+              this.fs.existsSync(NodePath.join(this.root, file)),
+            );
+          } else {
+            const data = read(this.root, file, this.fs);
+            if (!data || blobHash(data) !== entity.hash) {
+              if (data) {
+                this.conflict(file, "file", { backup: this.store.backup(this.link.id, data) });
+              }
+              await this.download(file, entity._id);
+            }
+          }
+        },
+        entity._id,
+      );
+      this.baseDirty = true;
+    } else if (name === "reciveNewFolder") {
+      const [folder, entity] = args as [string, { _id: string; name: string }];
+      const parent = this.folders.get(folder);
+      if (parent === undefined || this.folders.has(entity._id)) return;
+      const value = parent ? `${parent}/${entity.name}` : entity.name;
+      this.folders.set(entity._id, value);
+      this.entities.set(entity._id, { kind: "folder", path: value });
+    } else if (name === "reciveEntityRename" || name === "reciveEntityMove") {
+      const [id, value] = args as [string, string];
+      const entity = this.entities.get(id);
+      if (!entity) return;
+      const target =
+        name === "reciveEntityRename"
+          ? NodePath.posix.dirname(entity.path) === "."
+            ? value
+            : `${NodePath.posix.dirname(entity.path)}/${value}`
+          : (() => {
+              const parent = this.folders.get(value);
+              return parent === undefined
+                ? null
+                : parent
+                  ? `${parent}/${NodePath.posix.basename(entity.path)}`
+                  : NodePath.posix.basename(entity.path);
+            })();
+      if (target === null || target === entity.path) return;
+      const windows = this.fs.platform === "win32";
+      if (unsafeName(target, windows) || ignored(target) || linked(this.links, target)) {
+        this.leave(id, target);
+      } else {
+        this.relocate(entity.path, target);
+      }
+      this.baseDirty = true;
+    } else if (name === "removeEntity") {
+      const id = args[0] as string;
+      const entity = this.entities.get(id);
+      if (!entity) return;
+      const gone =
+        entity.kind === "folder"
+          ? [...this.entities]
+              .filter(
+                ([, item]) => item.kind !== "folder" && item.path.startsWith(`${entity.path}/`),
+              )
+              .map(([key]) => key)
+          : [id];
+      for (const key of gone) {
+        const item = this.entities.get(key)!;
+        const doc = this.docs.get(key);
+        const data = read(this.root, item.path, this.fs);
+        const edited =
+          data &&
+          (doc
+            ? normalize(decode(data) ?? "") !== visible(doc, doc.server)
+            : item.kind === "file" && blobHash(data) !== item.hash);
+        if (edited) {
+          this.conflict(item.path, "file", { backup: this.store.backup(this.link.id, data) });
+        }
+        this.entities.delete(key);
+        this.drop(key);
+        remove(this.root, item.path, this.fs);
+        this.seen.delete(item.path);
+      }
+      if (entity.kind === "folder") {
+        for (const [key, item] of this.entities) {
+          if (
+            item.kind === "folder" &&
+            (item.path === entity.path || item.path.startsWith(`${entity.path}/`))
+          ) {
+            this.entities.delete(key);
+            this.folders.delete(key);
+          }
+        }
+      } else {
+        this.entities.delete(id);
+      }
+      this.notify();
+      this.baseDirty = true;
+    } else if (name === "clientTracking.clientUpdated") {
+      const user = args[0] as {
+        id: string;
+        user_id?: string;
+        name?: string;
+        email?: string;
+        doc_id?: string;
+        row?: number;
+        column?: number;
+      };
+      if (user?.id && user.id !== this.socket?.publicId) {
+        this.visit(user.id, {
+          id: user.user_id || ANONYMOUS,
+          name: fullName(user),
+          doc: user.doc_id,
+          line: user.row,
+          column: user.column,
+          seen: this.clock.now(),
+        });
+      }
+    } else if (name === "clientTracking.clientDisconnected") {
+      this.visit(args[0] as string, null);
+    } else if (name === "toggle-track-changes") {
+      this.track(args[0] as boolean | Record<string, boolean>);
+    } else if (name === "projectNameUpdated") {
+      this.name = String(args[0] || this.name);
+      this.link.name = this.name;
+      this.store.saveLink(this.link);
+      this.hooks.status();
+    } else if (name === "project:access:revoked") {
+      this.fail(new AccessError("This Overleaf account cannot open the project."));
+    }
+  }
+
+  private leave(id: string, target: string) {
+    const entity = this.entities.get(id)!;
+    const prefix = entity.path;
+    const items =
+      entity.kind === "folder"
+        ? [...this.entities].filter(
+            ([, item]) => item.path === prefix || item.path.startsWith(`${prefix}/`),
+          )
+        : ([[id, entity]] as const);
+    for (const [key, item] of items) {
+      const data = item.kind === "folder" ? null : read(this.root, item.path, this.fs);
+      if (data) {
+        this.conflict(item.path, "file", { backup: this.store.backup(this.link.id, data) });
+        remove(this.root, item.path, this.fs);
+        this.seen.delete(item.path);
+      }
+      this.entities.delete(key);
+      this.drop(key);
+      this.folders.delete(key);
+    }
+    this.skipped.add(target);
+    this.notify();
+  }
+
+  private relocate(from: string, to: string) {
+    this.check();
+    const source = NodePath.join(this.root, from);
+    const target = NodePath.join(this.root, to);
+    if (
+      this.fs.existsSync(source) &&
+      this.fs.existsSync(target) &&
+      !sameFile(source, target, this.fs)
+    ) {
+      if (this.fs.lstatSync(target).isFile()) {
+        this.conflict(to, "file", {
+          backup: this.store.backup(this.link.id, read(this.root, to, this.fs)!),
+        });
+        remove(this.root, to, this.fs);
+      } else {
+        for (const entity of [...this.entities.values()].filter(
+          (item) => item.kind !== "folder" && item.path.startsWith(`${from}/`),
+        )) {
+          this.relocate(entity.path, to + entity.path.slice(from.length));
+        }
+      }
+    }
+    if (
+      this.fs.existsSync(source) &&
+      (!this.fs.existsSync(target) || sameFile(source, target, this.fs))
+    ) {
+      move(this.root, from, to, this.fs);
+    }
+    const rename = (file: string) =>
+      file === from ? to : file.startsWith(`${from}/`) ? to + file.slice(from.length) : file;
+    for (const entity of this.entities.values()) entity.path = rename(entity.path);
+    for (const [id, folder] of this.folders) this.folders.set(id, rename(folder));
+    for (const doc of this.docs.values()) doc.path = rename(doc.path);
+    this.seen = new Map([...this.seen].map(([file, value]) => [rename(file), value]));
+    this.notify();
+  }
+
+  private async tick() {
+    if (!this.socket || this.socket.closed) return;
+    if (this.hooks.busy()) {
+      this.set("paused");
+      this.socket.close();
+      return;
+    }
+    if (!present(this.root, this.fs)) {
+      this.fail(new FolderError("The paper folder is missing. Syncing resumes when it is back."));
+      return;
+    }
+    const now = this.clock.now();
+    for (const doc of this.docs.values()) {
+      if (!doc.inflight) continue;
+      if (now - doc.sentAt > GIVE_UP_AFTER) {
+        this.fail(new ConnectionError("Overleaf did not confirm an edit. Papilot reconnects."));
+        return;
+      }
+      if (!doc.retried && now - doc.sentAt > RESEND_AFTER) this.send(doc, true);
+    }
+    const files = scan(this.root, this.fs);
+    const byPath = new Map<string, string>();
+    this.links = files.links;
+    for (const [id, entity] of this.entities) {
+      if (entity.kind !== "folder") byPath.set(entity.path, id);
+    }
+    const missing: string[] = [];
+    for (const file of byPath.keys()) {
+      if (files.has(file) || linked(files.links, file)) continue;
+      this.missing.set(file, (this.missing.get(file) || 0) + 1);
+      missing.push(file);
+    }
+    const added: string[] = [];
+    for (const [file, value] of files) {
+      const before = this.seen.get(file);
+      if (before && before.size === value.size && before.mtimeMs === value.mtimeMs) continue;
+      this.seen.set(file, value);
+      this.missing.delete(file);
+      const id = byPath.get(file);
+      if (!id) {
+        added.push(file);
+        continue;
+      }
+      if (this.readOnly) continue;
+      const entity = this.entities.get(id)!;
+      if (entity.kind === "doc") {
+        const doc = this.docs.get(id);
+        if (doc) await this.flush(doc);
+      } else {
+        const data = read(this.root, file, this.fs);
+        if (data && blobHash(data) !== entity.hash) {
+          await this.attempt(file, () => this.upload(file, data), id);
+        }
+      }
+    }
+    for (const file of Array.from(this.seen.keys())) {
+      if (!files.has(file) && !byPath.has(file)) this.seen.delete(file);
+    }
+    for (const doc of this.docs.values()) if (doc.emptied) await this.flush(doc);
+    if (this.readOnly) return;
+    const ignoredByGit = added.length ? await this.hooks.ignored(added) : new Set<string>();
+    const moves: [string, string][] = [];
+    const creations: [string, Buffer][] = [];
+    for (const file of added) {
+      if (
+        localOnly(file, (sibling) => files.has(sibling)) ||
+        ignoredByGit.has(file) ||
+        this.skipped.has(file)
+      ) {
+        continue;
+      }
+      const data = read(this.root, file, this.fs);
+      if (!data) continue;
+      const hash = blobHash(data);
+      const text = decode(data);
+      const moved = missing.find((old) => {
+        const id = byPath.get(old)!;
+        const entity = this.entities.get(id)!;
+        const doc = this.docs.get(id);
+        return entity.kind === "doc"
+          ? doc && text !== null && normalize(text) === visible(doc, doc.server)
+          : entity.hash === hash;
+      });
+      if (moved) {
+        missing.splice(missing.indexOf(moved), 1);
+        moves.push([moved, file]);
+      } else {
+        creations.push([file, data]);
+      }
+    }
+    if (missing.length && missing.length === byPath.size) {
+      this.fail(
+        new FolderError(
+          "None of the synced files are in the paper folder. Syncing resumes when they are back.",
+        ),
+      );
+      return;
+    }
+    for (const [from, to] of moves) {
+      this.missing.delete(from);
+      await this.attempt(to, () => this.moveRemote(byPath.get(from)!, from, to));
+    }
+    for (const [file, data] of creations) {
+      await this.attempt(file, () => this.create(file, data));
+    }
+    // Require two consecutive missing scans before deleting remotely.
+    for (const file of missing) {
+      if ((this.missing.get(file) ?? 0) >= 2) {
+        this.missing.delete(file);
+        await this.attempt(file, () => this.removeRemote(byPath.get(file)!));
+      }
+    }
+  }
+
+  private async folderFor(folder: string): Promise<string> {
+    if (folder === "" || folder === ".") return this.rootFolder;
+    for (const [id, value] of this.folders) if (value === folder) return id;
+    const parent = await this.folderFor(NodePath.posix.dirname(folder));
+    this.check();
+    const created = await this.http!.json<{ _id: string }>(
+      `/project/${this.link.overleafId}/folder`,
+      {
+        method: "POST",
+        entity: true,
+        body: { json: { name: NodePath.posix.basename(folder), parent_folder_id: parent } },
+      },
+    );
+    this.folders.set(created._id, folder);
+    this.entities.set(created._id, { kind: "folder", path: folder });
+    return created._id;
+  }
+
+  private async upload(file: string, data: Buffer) {
+    if (data.length > 50 * 1024 * 1024) {
+      this.skipped.add(file);
+      return;
+    }
+    const folder = await this.folderFor(NodePath.posix.dirname(file));
+    this.check();
+    const result = await this.http!.json<{
+      success: boolean;
+      entity_id?: string;
+      entity_type?: "doc" | "file";
+      hash?: string;
+    }>(`/Project/${this.link.overleafId}/upload?folder_id=${folder}`, {
+      method: "POST",
+      entity: true,
+      body: {
+        form: { name: NodePath.posix.basename(file) },
+        file: { field: "qqfile", name: NodePath.posix.basename(file), data },
+      },
+      limit: 1024 * 1024,
+    });
+    if (!result.success || !result.entity_id) throw new Error("Overleaf refused the change.");
+    for (const [id, entity] of this.entities) {
+      if (entity.path === file && id !== result.entity_id) {
+        this.entities.delete(id);
+        this.drop(id);
+      }
+    }
+    const hash = result.hash ?? blobHash(data);
+    this.entities.set(result.entity_id, {
+      kind: result.entity_type === "doc" ? "doc" : "file",
+      path: file,
+      hash,
+      agreed: hash,
+    });
+    if (result.entity_type === "doc") {
+      const doc = this.newDoc(await this.joinDoc(result.entity_id, file));
+      this.docs.set(doc.id, doc);
+      await this.flush(doc);
+    }
+    this.baseDirty = true;
+  }
+
+  private async create(file: string, data: Buffer | null = read(this.root, file, this.fs)) {
+    if (!data || this.readOnly) return;
+    try {
+      await this.upload(file, data);
+    } catch (error) {
+      if ((error as { statusCode?: number }).statusCode === 422) this.skipped.add(file);
+      else throw error;
+    }
+  }
+
+  private async download(file: string, id: string) {
+    const before = read(this.root, file, this.fs);
+    const data = await this.http!.download(`/project/${this.link.overleafId}/file/${id}`);
+    this.check();
+    const current = read(this.root, file, this.fs);
+    if (current && !current.equals(data) && (!before || !current.equals(before))) {
+      this.conflict(file, "file", { backup: this.store.backup(this.link.id, current) });
+    }
+    this.writeFile(file, data);
+    const entity = this.entities.get(id);
+    if (entity) entity.hash = entity.agreed = blobHash(data);
+    this.baseDirty = true;
+  }
+
+  private async removeRemote(id: string) {
+    this.check();
+    const entity = this.entities.get(id);
+    if (!entity) return;
+    try {
+      await this.http!.json(`/project/${this.link.overleafId}/${entity.kind}/${id}`, {
+        method: "DELETE",
+        entity: true,
+      });
+    } catch (error) {
+      if (!(error instanceof NotFoundError)) throw error;
+    }
+    this.entities.delete(id);
+    this.drop(id);
+    for (
+      let folder = NodePath.posix.dirname(entity.path);
+      folder !== ".";
+      folder = NodePath.posix.dirname(folder)
+    ) {
+      const folderId = [...this.folders].find(([, value]) => value === folder)?.[0];
+      if (
+        !folderId ||
+        [...this.entities.values()].some(
+          (item) => item.kind !== "folder" && item.path.startsWith(`${folder}/`),
+        ) ||
+        this.fs.existsSync(NodePath.join(this.root, folder))
+      ) {
+        break;
+      }
+      this.check();
+      try {
+        await this.http!.json(`/project/${this.link.overleafId}/folder/${folderId}`, {
+          method: "DELETE",
+          entity: true,
+        });
+      } catch (error) {
+        if (connectionLevel(error)) throw error;
+        break;
+      }
+      this.folders.delete(folderId);
+      this.entities.delete(folderId);
+    }
+    this.baseDirty = true;
+  }
+
+  private async moveRemote(id: string, from: string, to: string) {
+    this.check();
+    const entity = this.entities.get(id)!;
+    if (NodePath.posix.dirname(from) !== NodePath.posix.dirname(to)) {
+      const folder = await this.folderFor(NodePath.posix.dirname(to));
+      this.check();
+      await this.http!.json(`/project/${this.link.overleafId}/${entity.kind}/${id}/move`, {
+        method: "POST",
+        entity: true,
+        body: { json: { folder_id: folder } },
+      });
+    }
+    this.check();
+    if (NodePath.posix.basename(from) !== NodePath.posix.basename(to)) {
+      await this.http!.json(`/project/${this.link.overleafId}/${entity.kind}/${id}/rename`, {
+        method: "POST",
+        entity: true,
+        body: { json: { name: NodePath.posix.basename(to) } },
+      });
+    }
+    entity.path = to;
+    const doc = this.docs.get(id);
+    if (doc) doc.path = to;
+    this.baseDirty = true;
+  }
+
+  private track(state: boolean | Record<string, boolean>) {
+    const tracking =
+      state === true ||
+      (typeof state === "object" && state !== null && state[this.userId] === true);
+    if (tracking !== this.tracking) {
+      this.tracking = tracking;
+      this.hooks.status();
+    }
+  }
+
+  private saveBase(force = false) {
+    if (!this.baseDirty && !this.authorsDirty && !force) return;
+    if (!this.entities.size) return;
+    const base: Base = {};
+    const texts = new Map<string, string>();
+    if (this.skipped.size) {
+      const old = this.store.base(this.link.id);
+      for (const file of this.skipped) {
+        if (old[file]) {
+          base[file] = old[file];
+          const text =
+            old[file].kind === "doc"
+              ? this.store.baseText(this.link.id, old[file].hash)
+              : undefined;
+          if (text !== undefined) texts.set(file, text);
+        }
+      }
+    }
+    for (const doc of this.docs.values()) {
+      const hash = blobHash(doc.agreed);
+      base[doc.path] = { kind: "doc", hash };
+      texts.set(doc.path, doc.agreed);
+    }
+    for (const entity of this.entities.values()) {
+      if (entity.kind === "file" && entity.agreed) {
+        base[entity.path] = { kind: "file", hash: entity.agreed };
+      }
+    }
+    const authors: StoredAuthors = { people: Object.fromEntries(this.people), docs: {} };
+    const authorTexts = new Map<string, string>();
+    for (const [id, entity] of this.entities) {
+      const doc = this.docs.get(id);
+      const kept = this.storedAuthors?.docs[id];
+      if (doc?.authors.spans.length) {
+        const hash = blobHash(doc.authors.text);
+        authors.docs[id] = {
+          hash,
+          spans: doc.authors.spans.map((span) => [span.from, span.to, span.user, span.at]),
+        };
+        authorTexts.set(hash, doc.authors.text);
+      } else if (!doc && entity.kind === "doc" && kept) {
+        const text = this.store.baseText(this.link.id, kept.hash);
+        if (text !== undefined) {
+          authors.docs[id] = kept;
+          authorTexts.set(kept.hash, text);
+        }
+      }
+    }
+    this.store.saveBase(this.link.id, base, texts, { value: authors, texts: authorTexts });
+    this.storedAuthors = authors;
+    this.baseDirty = false;
+    this.authorsDirty = false;
+  }
+
+  /** Puts the author's version back, which then syncs like any local edit. */
+  async useMine(conflictId: string) {
+    return this.work(() => {
+      const conflicts = this.conflicts();
+      const conflict = conflicts.find((item) => item.id === conflictId);
+      if (!conflict) throw new Error("This conflict was already resolved.");
+      if (conflict.kind === "file") {
+        const data = conflict.backup && this.store.readBackup(this.link.id, conflict.backup);
+        if (!data) throw new Error("The saved version is no longer available.");
+        write(this.root, conflict.path, data, this.fs);
+      } else {
+        const data = read(this.root, conflict.path, this.fs);
+        const current = data && decode(data);
+        const text = current !== null ? restore(normalize(current), conflict) : null;
+        if (text === null) {
+          throw new Error("This passage has changed since. Edit it in the file instead.");
+        }
+        write(
+          this.root,
+          conflict.path,
+          lineEnding(current!) === "\r\n" ? text.replace(/\n/g, "\r\n") : text,
+          this.fs,
+        );
+      }
+      this.notify();
+      this.dismiss(conflictId, conflicts);
+    });
+  }
+
+  dismiss(conflictId: string, conflicts = this.conflicts()) {
+    const conflict = conflicts.find((item) => item.id === conflictId);
+    if (conflict?.backup) this.store.removeBackup(this.link.id, conflict.backup);
+    this.saveConflicts(conflicts.filter((item) => item.id !== conflictId));
+  }
+}

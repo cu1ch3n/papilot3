@@ -1,0 +1,71 @@
+{
+  "name": "@papilot/overleaf",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./types": {
+      "types": "./src/types.ts",
+      "default": "./src/types.ts"
+    },
+    "./ot": {
+      "types": "./src/ot.ts",
+      "default": "./src/ot.ts"
+    },
+    "./merge": {
+      "types": "./src/merge.ts",
+      "default": "./src/merge.ts"
+    },
+    "./files": {
+      "types": "./src/files.ts",
+      "default": "./src/files.ts"
+    },
+    "./authors": {
+      "types": "./src/authors.ts",
+      "default": "./src/authors.ts"
+    },
+    "./http": {
+      "types": "./src/http.ts",
+      "default": "./src/http.ts"
+    },
+    "./socket": {
+      "types": "./src/socket.ts",
+      "default": "./src/socket.ts"
+    },
+    "./browsers": {
+      "types": "./src/browsers.ts",
+      "default": "./src/browsers.ts"
+    },
+    "./store": {
+      "types": "./src/store.ts",
+      "default": "./src/store.ts"
+    },
+    "./engine": {
+      "types": "./src/engine.ts",
+      "default": "./src/engine.ts"
+    },
+    "./coordinator": {
+      "types": "./src/coordinator.ts",
+      "default": "./src/coordinator.ts"
+    }
+  },
+  "scripts": {
+    "typecheck": "effect-tsgo tsrs --noEmit",
+    "test": "vp test run --config ../../../vite.config.ts --dir ."
+  },
+  "dependencies": {
+    "diff": "9.0.0",
+    "https-proxy-agent": "7.0.6",
+    "parse5": "8.0.1",
+    "ws": "catalog:"
+  },
+  "devDependencies": {
+    "@types/node": "catalog:",
+    "@types/ws": "catalog:",
+    "vite-plus": "catalog:"
+  }
+}

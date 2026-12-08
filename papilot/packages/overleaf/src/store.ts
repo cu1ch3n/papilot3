@@ -1,0 +1,202 @@
+// @effect-diagnostics nodeBuiltinImport:off cryptoRandomUUID:off -- Default file-backed OverleafPersistence implementation with injected fs and clock.
+import * as NodeCrypto from "node:crypto";
+import * as NodePath from "node:path";
+import { blobHash } from "./files.ts";
+import {
+  nodeFileSystem,
+  systemClock,
+  type Account,
+  type Base,
+  type BaseEntry,
+  type Link,
+  type OverleafClock,
+  type OverleafFileSystem,
+  type OverleafPersistence,
+  type StoredAuthors,
+  type StoredConflict,
+} from "./types.ts";
+
+export type { Account, Base, BaseEntry, Link, StoredAuthors, StoredConflict };
+
+export interface OverleafStoreOptions {
+  fs?: OverleafFileSystem | undefined;
+  clock?: OverleafClock | undefined;
+}
+
+// Persists Overleaf sessions (0o600), links, content-addressed base snapshots,
+// author attribution, conflicts, and backups outside the paper folder.
+export class OverleafStore implements OverleafPersistence {
+  readonly root: string;
+  private readonly fs: OverleafFileSystem;
+  private readonly clock: OverleafClock;
+  readonly textHash = blobHash;
+
+  constructor(root: string, options: OverleafStoreOptions = {}) {
+    this.root = root;
+    this.fs = options.fs ?? nodeFileSystem;
+    this.clock = options.clock ?? systemClock;
+  }
+
+  private writeJson(file: string, value: unknown) {
+    this.fs.mkdirSync(NodePath.dirname(file), { recursive: true, mode: 0o700 });
+    const temporary = `${file}.${NodeCrypto.randomUUID().slice(0, 8)}.tmp`;
+    this.fs.writeFileSync(temporary, JSON.stringify(value), { mode: 0o600 });
+    this.fs.renameSync(temporary, file);
+  }
+
+  private readJson<T>(file: string): T | undefined {
+    try {
+      return JSON.parse(this.fs.readTextFileSync(file)) as T;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private get accountsFile() {
+    return NodePath.join(this.root, "accounts.json");
+  }
+
+  accounts() {
+    return this.readJson<Record<string, Account>>(this.accountsFile) || {};
+  }
+
+  account(origin: string) {
+    return this.accounts()[origin];
+  }
+
+  saveAccount(account: Account) {
+    this.writeJson(this.accountsFile, { ...this.accounts(), [account.origin]: account });
+  }
+
+  removeAccount(origin: string) {
+    const accounts = this.accounts();
+    delete accounts[origin];
+    this.writeJson(this.accountsFile, accounts);
+  }
+
+  /** Keeps renewed cookies unless the user signed out or switched accounts. */
+  updateCookies(account: Account) {
+    const current = this.account(account.origin);
+    if (current?.userId === account.userId) {
+      this.saveAccount({ ...current, cookies: { ...account.cookies } });
+    }
+  }
+
+  private dir(id: string) {
+    if (!/^[a-f0-9-]{36}$/.test(id)) throw new Error("Invalid link.");
+    return NodePath.join(this.root, "links", id);
+  }
+
+  links(): Link[] {
+    let ids: string[] = [];
+    try {
+      ids = this.fs.readdirSync(NodePath.join(this.root, "links"));
+    } catch {
+      return [];
+    }
+    return ids
+      .filter((id) => /^[a-f0-9-]{36}$/.test(id))
+      .map((id) => this.readJson<Link>(NodePath.join(this.dir(id), "link.json")))
+      .filter((link): link is Link => Boolean(link));
+  }
+
+  link(id: string) {
+    return this.readJson<Link>(NodePath.join(this.dir(id), "link.json"));
+  }
+
+  createLink(value: Omit<Link, "id" | "createdAt">): Link {
+    const link: Link = { ...value, id: NodeCrypto.randomUUID(), createdAt: this.clock.now() };
+    this.writeJson(NodePath.join(this.dir(link.id), "link.json"), link);
+    return link;
+  }
+
+  saveLink(link: Link) {
+    this.writeJson(NodePath.join(this.dir(link.id), "link.json"), link);
+  }
+
+  removeLink(id: string) {
+    this.fs.rmSync(this.dir(id), { recursive: true, force: true });
+  }
+
+  base(id: string): Base {
+    return this.readJson<Base>(NodePath.join(this.dir(id), "base.json")) || {};
+  }
+
+  baseText(id: string, hash: string) {
+    try {
+      return this.fs.readTextFileSync(NodePath.join(this.dir(id), "objects", hash));
+    } catch {
+      return undefined;
+    }
+  }
+
+  saveBase(
+    id: string,
+    base: Base,
+    texts: Map<string, string>,
+    authors?: { value: StoredAuthors; texts: Map<string, string> },
+  ) {
+    const objects = NodePath.join(this.dir(id), "objects");
+    this.fs.mkdirSync(objects, { recursive: true, mode: 0o700 });
+    const wanted = new Set<string>();
+    const keep = (hash: string, text: string | undefined) => {
+      wanted.add(hash);
+      const target = NodePath.join(objects, hash);
+      if (text !== undefined && !this.fs.existsSync(target)) {
+        this.fs.writeFileSync(`${target}.tmp`, text, { mode: 0o600 });
+        this.fs.renameSync(`${target}.tmp`, target);
+      }
+    };
+    for (const [file, entry] of Object.entries(base)) {
+      if (entry.kind === "doc") keep(entry.hash, texts.get(file));
+    }
+    if (authors) {
+      for (const [hash, text] of authors.texts) keep(hash, text);
+      this.writeJson(NodePath.join(this.dir(id), "authors.json"), authors.value);
+    } else {
+      for (const entry of Object.values(this.authors(id)?.docs ?? {})) wanted.add(entry.hash);
+    }
+    this.writeJson(NodePath.join(this.dir(id), "base.json"), base);
+    for (const name of this.fs.readdirSync(objects)) {
+      if (!wanted.has(name)) this.fs.rmSync(NodePath.join(objects, name), { force: true });
+    }
+  }
+
+  authors(id: string) {
+    return this.readJson<StoredAuthors>(NodePath.join(this.dir(id), "authors.json"));
+  }
+
+  conflicts(id: string) {
+    return this.readJson<StoredConflict[]>(NodePath.join(this.dir(id), "conflicts.json")) || [];
+  }
+
+  saveConflicts(id: string, conflicts: StoredConflict[]) {
+    this.writeJson(NodePath.join(this.dir(id), "conflicts.json"), conflicts);
+  }
+
+  /** Stores a copy of a local file replaced by Overleaf's version. */
+  backup(id: string, data: Buffer) {
+    const name = NodeCrypto.randomUUID();
+    const folder = NodePath.join(this.dir(id), "backups");
+    this.fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
+    this.fs.writeFileSync(NodePath.join(folder, name), data, { mode: 0o600 });
+    return name;
+  }
+
+  readBackup(id: string, name: string) {
+    if (!/^[a-f0-9-]{36}$/.test(name)) return null;
+    try {
+      return this.fs.readFileSync(NodePath.join(this.dir(id), "backups", name));
+    } catch {
+      return null;
+    }
+  }
+
+  removeBackup(id: string, name: string) {
+    if (/^[a-f0-9-]{36}$/.test(name)) {
+      this.fs.rmSync(NodePath.join(this.dir(id), "backups", name), { force: true });
+    }
+  }
+}
+
+export { OverleafStore as FileOverleafStore };

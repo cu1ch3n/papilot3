@@ -1,0 +1,334 @@
+// @effect-diagnostics nodeBuiltinImport:off globalDate:off globalTimers:off -- Pure dependency-injected library defaults wrap Node primitives.
+import * as NodeFS from "node:fs";
+import type * as NodeHttp from "node:http";
+
+export type Cookies = Record<string, string>;
+
+export interface OverleafConflict {
+  id: string;
+  path: string;
+  kind: "text" | "file";
+  at: number;
+  ours?: string;
+  theirs?: string;
+}
+
+export interface OverleafPerson {
+  id: string;
+  name: string;
+  you?: boolean;
+  file?: string;
+}
+
+export interface OverleafCursor extends OverleafPerson {
+  client: string;
+  file: string;
+  line: number;
+  column: number;
+}
+
+export interface SourceAuthor {
+  from: number;
+  to: number;
+  id: string;
+  name: string;
+  you?: boolean;
+  at: number;
+}
+
+export type OverleafSyncState =
+  | "connecting"
+  | "syncing"
+  | "synced"
+  | "offline"
+  | "paused"
+  | "signed-out"
+  | "no-access";
+
+export interface OverleafSync {
+  projectId: string;
+  origin: string;
+  overleafId: string;
+  name: string;
+  url: string;
+  state: OverleafSyncState;
+  message?: string;
+  readOnly: boolean;
+  tracking: boolean;
+  pending: number;
+  syncedAt: number | null;
+  collaborators: OverleafPerson[];
+  cursors: OverleafCursor[];
+  conflicts: OverleafConflict[];
+  skipped: string[];
+}
+
+export interface OverleafAccount {
+  origin: string;
+  email: string;
+}
+
+export interface OverleafBrowserSession {
+  id: string;
+  browser: string;
+  profile?: string;
+}
+
+export interface OverleafState {
+  accounts: OverleafAccount[];
+  syncs: OverleafSync[];
+}
+
+export interface OverleafProjectSummary {
+  id: string;
+  name: string;
+  updatedAt: number | null;
+  owner: string;
+  access: string;
+}
+
+export interface OverleafComparison {
+  name: string;
+  same: number;
+  overleaf: string[];
+  local: string[];
+  different: string[];
+}
+
+export interface ProjectLink {
+  origin: string;
+  overleafId?: string;
+  invite?: string;
+  token?: string;
+  hash?: string;
+}
+
+export interface Account {
+  origin: string;
+  cookies: Cookies;
+  userId: string;
+  email: string;
+  savedAt: number;
+  /** True when the session belongs to a local browser that stays signed in on sign-out. */
+  shared?: boolean;
+}
+
+export interface Link {
+  id: string;
+  projectId: string | null;
+  origin: string;
+  overleafId: string;
+  name: string;
+  createdAt: number;
+  /** Whose version stays where both sides differ, until the first sync completes. */
+  choice?: "overleaf" | "local";
+}
+
+export interface BaseEntry {
+  kind: "doc" | "file";
+  hash: string;
+}
+
+export type Base = Record<string, BaseEntry>;
+
+export interface StoredAuthors {
+  people: Record<string, string>;
+  docs: Record<string, { hash: string; spans: [number, number, string, number][] }>;
+}
+
+export interface StoredConflict extends OverleafConflict {
+  ours: string;
+  theirs: string;
+  before: string;
+  after: string;
+  backup?: string;
+}
+
+export interface OverleafPersistence {
+  accounts(): Record<string, Account>;
+  account(origin: string): Account | undefined;
+  saveAccount(account: Account): void;
+  removeAccount(origin: string): void;
+  updateCookies(account: Account): void;
+  links(): Link[];
+  link(id: string): Link | undefined;
+  createLink(value: Omit<Link, "id" | "createdAt">): Link;
+  saveLink(link: Link): void;
+  removeLink(id: string): void;
+  base(id: string): Base;
+  baseText(id: string, hash: string): string | undefined;
+  saveBase(
+    id: string,
+    base: Base,
+    texts: Map<string, string>,
+    authors?: { value: StoredAuthors; texts: Map<string, string> },
+  ): void;
+  textHash(data: Buffer | string): string;
+  authors(id: string): StoredAuthors | undefined;
+  conflicts(id: string): StoredConflict[];
+  saveConflicts(id: string, conflicts: StoredConflict[]): void;
+  backup(id: string, data: Buffer): string;
+  readBackup(id: string, name: string): Buffer | null;
+  removeBackup(id: string, name: string): void;
+}
+
+export interface OverleafDirEntry {
+  readonly name: string;
+  isDirectory(): boolean;
+  isFile(): boolean;
+  isSymbolicLink(): boolean;
+}
+
+export interface OverleafStat {
+  readonly size: number;
+  readonly mtimeMs: number;
+  readonly mode: number;
+  readonly ino: number;
+  readonly dev: number;
+  isDirectory(): boolean;
+  isFile(): boolean;
+  isSymbolicLink(): boolean;
+}
+
+export interface OverleafFileSystem {
+  readonly platform?: NodeJS.Platform;
+  lstatSync(filePath: string): OverleafStat;
+  statSync(filePath: string): OverleafStat;
+  existsSync(filePath: string): boolean;
+  readdirSync(dirPath: string): string[];
+  readdirWithFileTypesSync(dirPath: string): OverleafDirEntry[];
+  readFileSync(filePath: string): Buffer;
+  readTextFileSync(filePath: string): string;
+  writeFileSync(filePath: string, data: Buffer | string, options?: { mode?: number }): void;
+  mkdirSync(dirPath: string, options?: { recursive?: boolean; mode?: number }): void;
+  renameSync(fromPath: string, toPath: string): void;
+  rmSync(filePath: string, options?: { recursive?: boolean; force?: boolean }): void;
+  rmdirSync(dirPath: string): void;
+}
+
+export type OverleafTimerHandle = ReturnType<typeof setTimeout>;
+
+export interface OverleafClock {
+  now(): number;
+  setTimeout(fn: () => void, ms: number): OverleafTimerHandle;
+  clearTimeout(handle: OverleafTimerHandle | undefined): void;
+  setInterval(fn: () => void, ms: number): OverleafTimerHandle;
+  clearInterval(handle: OverleafTimerHandle | undefined): void;
+}
+
+export interface OverleafLogger {
+  warn(message: string, ...details: unknown[]): void;
+  debug?(message: string, ...details: unknown[]): void;
+}
+
+export interface OverleafHttpResponse {
+  status: number;
+  headers: NodeHttp.IncomingHttpHeaders;
+  data: Buffer;
+  location?: string | undefined;
+}
+
+export interface OverleafHttpTransportOptions {
+  method: "GET" | "POST" | "DELETE";
+  headers: Record<string, string>;
+  payload?: Buffer | undefined;
+  limit: number;
+  timeoutMs: number;
+  signal?: AbortSignal | undefined;
+  agent?: NodeHttp.Agent | undefined;
+}
+
+export interface OverleafHttpTransport {
+  request(url: URL, options: OverleafHttpTransportOptions): Promise<OverleafHttpResponse>;
+}
+
+export interface OverleafWebSocket {
+  readonly readyState: number;
+  readonly OPEN: number;
+  on(event: "message", listener: (data: Buffer | ArrayBuffer | Buffer[] | string) => void): this;
+  on(event: "error", listener: (error: Error) => void): this;
+  on(event: "close", listener: () => void): this;
+  once(
+    event: "upgrade",
+    listener: (response: { headers: NodeHttp.IncomingHttpHeaders }) => void,
+  ): this;
+  once(event: "open", listener: () => void): this;
+  once(
+    event: "unexpected-response",
+    listener: (request: unknown, response: { statusCode?: number }) => void,
+  ): this;
+  once(event: "close", listener: () => void): this;
+  removeAllListeners(event?: string): this;
+  send(data: string): void;
+  terminate(): void;
+}
+
+export interface OverleafWebSocketOptions {
+  headers: Record<string, string>;
+  agent?: NodeHttp.Agent | undefined;
+  perMessageDeflate: boolean;
+}
+
+export type OverleafWebSocketFactory = (
+  url: URL,
+  options: OverleafWebSocketOptions,
+) => OverleafWebSocket;
+
+export interface OverleafRepositoryProbe {
+  /** Whether VCS is in the middle of a merge, rebase, cherry-pick, or revert. */
+  isBusy(root: string): boolean;
+  /** Which of these new files VCS ignores so they stay local. */
+  ignored(root: string, files: string[]): Promise<Set<string>>;
+}
+
+export interface OverleafProjectLookup {
+  getPath(projectId: string): string;
+  listIds(): string[];
+}
+
+export interface OverleafBrowserProvider {
+  sessions(origin: string): Promise<OverleafBrowserSession[]>;
+  cookies(origin: string, browserId: string, signal?: AbortSignal): Promise<Cookies>;
+  cleanupCopies?(): Promise<void>;
+}
+
+export const defaultPlatform = (): NodeJS.Platform =>
+  // oxlint-disable-next-line t3code/no-global-process-runtime -- Default Node runtime fallback when no platform is injected.
+  process.platform;
+
+export const nodeFileSystem: OverleafFileSystem = {
+  get platform() {
+    return defaultPlatform();
+  },
+  lstatSync: (filePath) => NodeFS.lstatSync(filePath),
+  statSync: (filePath) => NodeFS.statSync(filePath),
+  existsSync: (filePath) => NodeFS.existsSync(filePath),
+  readdirSync: (dirPath) => NodeFS.readdirSync(dirPath),
+  readdirWithFileTypesSync: (dirPath) => NodeFS.readdirSync(dirPath, { withFileTypes: true }),
+  readFileSync: (filePath) => NodeFS.readFileSync(filePath),
+  readTextFileSync: (filePath) => NodeFS.readFileSync(filePath, "utf8"),
+  writeFileSync: (filePath, data, options) => NodeFS.writeFileSync(filePath, data, options),
+  mkdirSync: (dirPath, options) => {
+    NodeFS.mkdirSync(dirPath, options);
+  },
+  renameSync: (fromPath, toPath) => NodeFS.renameSync(fromPath, toPath),
+  rmSync: (filePath, options) => NodeFS.rmSync(filePath, options),
+  rmdirSync: (dirPath) => NodeFS.rmdirSync(dirPath),
+};
+
+export const systemClock: OverleafClock = {
+  now: () => Date.now(),
+  setTimeout: (fn, ms) => setTimeout(fn, ms),
+  clearTimeout: (handle) => {
+    clearTimeout(handle);
+  },
+  setInterval: (fn, ms) => setInterval(fn, ms),
+  clearInterval: (handle) => {
+    clearInterval(handle);
+  },
+};
+
+export const noopLogger: OverleafLogger = {
+  warn: () => {},
+  debug: () => {},
+};

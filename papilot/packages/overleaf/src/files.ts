@@ -1,0 +1,253 @@
+// @effect-diagnostics nodeBuiltinImport:off cryptoRandomUUID:off -- Pure filesystem helpers accept injected OverleafFileSystem with Node defaults.
+import * as NodeCrypto from "node:crypto";
+import * as NodePath from "node:path";
+import { defaultPlatform, nodeFileSystem, type OverleafFileSystem } from "./types.ts";
+
+const BUILD_OUTPUT =
+  /\.(?:aux|log|out|toc|lof|lot|loa|lol|fls|fdb_latexmk|synctex|synctex\.gz|synctex\(busy\)|blg|bcf|run\.xml|nav|snm|vrb|xdv|dvi|ilg|ind|idx|glg|glo|gls|acn|acr|alg|ist|thm|brf|nlo|nls|xwm|maf|mtc\d*|ptc|upa|upb|bak)$/i;
+const SYSTEM = new Set(["__macosx", "thumbs.db", "desktop.ini", "node_modules", "icon\r"]);
+const SECRET = /^(?:id_(?:rsa|dsa|ecdsa|ed25519)(?!.*\.pub$).*|.*\.(?:pem|p12|pfx|key))$/i;
+
+/** Whether a path is never synchronized, in either direction. */
+export function ignored(file: string) {
+  return file
+    .split("/")
+    .some(
+      (part) =>
+        part.startsWith(".") ||
+        SYSTEM.has(part.toLowerCase()) ||
+        part.endsWith("~") ||
+        /^#.*#$/.test(part) ||
+        /\.(?:swp|swo|tmp)$/i.test(part) ||
+        /^_minted/i.test(part),
+    );
+}
+
+/** Whether a local file stays local unless Overleaf already has it. */
+export function localOnly(file: string, exists: (sibling: string) => boolean) {
+  const name = NodePath.posix.basename(file);
+  if (BUILD_OUTPUT.test(name) || SECRET.test(name)) return true;
+  const output = /^(.*)\.(?:pdf|bbl)$/i.exec(file);
+  return Boolean(output && exists(`${output[1]}.tex`));
+}
+
+/** A name Overleaf may hold but this computer cannot. */
+export function unsafeName(file: string, windows = defaultPlatform() === "win32") {
+  return file
+    .split("/")
+    .some(
+      (part) =>
+        !part ||
+        part === "." ||
+        part === ".." ||
+        /[\\\0]/.test(part) ||
+        (windows &&
+          (/[<>:"|?*\x00-\x1f]/.test(part) ||
+            /[. ]$/.test(part) ||
+            /^(?:con|prn|aux|nul|com\d|lpt\d)(?:\.|$)/i.test(part))),
+    );
+}
+
+/** Git's blob hash, which Overleaf also uses for its files. */
+export const blobHash = (data: Buffer | string) => {
+  const bytes = typeof data === "string" ? Buffer.from(data) : data;
+  return NodeCrypto.createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
+};
+
+export interface LocalFile {
+  size: number;
+  mtimeMs: number;
+}
+
+/** Whether the paper folder is present so an unmounted disk never reads as empty. */
+export function present(root: string, fs: OverleafFileSystem = nodeFileSystem) {
+  try {
+    return fs.lstatSync(root).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+export function sameFile(a: string, b: string, fs: OverleafFileSystem = nodeFileSystem) {
+  try {
+    const x = fs.statSync(a);
+    const y = fs.statSync(b);
+    return x.ino === y.ino && x.dev === y.dev;
+  } catch {
+    return false;
+  }
+}
+
+/** Every synchronizable file of the folder and its symbolic links. */
+export function scan(root: string, fs: OverleafFileSystem = nodeFileSystem) {
+  const files = new Map<string, LocalFile>();
+  const links = new Set<string>();
+  const folders = [""];
+  while (folders.length) {
+    const folder = folders.pop()!;
+    // Abort on unreadable directories so missing entries never delete files on Overleaf.
+    const directory = folder ? inside(root, folder, fs) : root;
+    if (!fs.lstatSync(directory).isDirectory()) throw new Error("Invalid file path.");
+    const entries = fs.readdirWithFileTypesSync(directory);
+    for (const entry of entries) {
+      const file = folder ? `${folder}/${entry.name}` : entry.name;
+      if (ignored(file)) continue;
+      if (entry.isSymbolicLink()) links.add(file);
+      else if (entry.isDirectory()) folders.push(file);
+      else if (entry.isFile()) {
+        const value = stat(root, file, fs);
+        if (value) files.set(file, value);
+      }
+    }
+  }
+  return Object.assign(files, { links });
+}
+
+/** Whether a path is, or lies under, one of the folder's symbolic links. */
+export const linked = (links: Set<string>, file: string) =>
+  file.split("/").some((_, index, parts) => links.has(parts.slice(0, index + 1).join("/")));
+
+// Rejects paths escaping `root` or traversing symlinks so remote names stay contained.
+function inside(root: string, file: string, fs: OverleafFileSystem) {
+  const target = NodePath.resolve(root, file);
+  const windows = (fs.platform ?? defaultPlatform()) === "win32";
+  if (unsafeName(file, windows) || !target.startsWith(NodePath.resolve(root) + NodePath.sep)) {
+    throw new Error("Invalid file path.");
+  }
+  if (!fs.lstatSync(root).isDirectory()) throw new Error("Invalid file path.");
+  for (
+    let at = NodePath.dirname(target);
+    at.length > NodePath.resolve(root).length;
+    at = NodePath.dirname(at)
+  ) {
+    try {
+      if (fs.lstatSync(at).isSymbolicLink()) throw new Error("Invalid file path.");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+  }
+  return target;
+}
+
+export function stat(
+  root: string,
+  file: string,
+  fs: OverleafFileSystem = nodeFileSystem,
+): LocalFile | null {
+  try {
+    const value = fs.lstatSync(inside(root, file, fs));
+    if (value.isSymbolicLink()) throw new Error("Invalid file path.");
+    return value.isFile() ? { size: value.size, mtimeMs: value.mtimeMs } : null;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+}
+
+export function read(root: string, file: string, fs: OverleafFileSystem = nodeFileSystem) {
+  try {
+    const target = inside(root, file, fs);
+    if (!fs.lstatSync(target).isFile()) throw new Error("Invalid file path.");
+    return fs.readFileSync(target);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+}
+
+/** UTF-8 text, or null for bytes that are not. */
+export function decode(data: Buffer) {
+  const text = data.toString("utf8");
+  return text.includes("\uFFFD") && !Buffer.from(text).equals(data)
+    ? null
+    : text.replace(/^\uFEFF/, "");
+}
+
+/** Writes a file atomically via a temp sibling so readers never see partial bytes. */
+export function write(
+  root: string,
+  file: string,
+  data: Buffer | string,
+  fs: OverleafFileSystem = nodeFileSystem,
+) {
+  const target = inside(root, file, fs);
+  fs.mkdirSync(NodePath.dirname(target), { recursive: true });
+  let mode: number | undefined;
+  try {
+    const existing = fs.lstatSync(target);
+    if (!existing.isFile()) throw new Error("Invalid file path.");
+    mode = existing.mode & 0o777;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  const temporary = NodePath.join(
+    NodePath.dirname(target),
+    `.${NodePath.basename(target)}.${NodeCrypto.randomUUID().slice(0, 8)}.papilot`,
+  );
+  try {
+    fs.writeFileSync(temporary, data, { mode: mode ?? 0o644 });
+    fs.renameSync(temporary, target);
+  } finally {
+    fs.rmSync(temporary, { force: true });
+  }
+}
+
+export function remove(root: string, file: string, fs: OverleafFileSystem = nodeFileSystem) {
+  const target = inside(root, file, fs);
+  try {
+    if (!fs.lstatSync(target).isFile()) return;
+  } catch {
+    return;
+  }
+  fs.rmSync(target, { force: true });
+  for (
+    let folder = NodePath.posix.dirname(file);
+    folder !== ".";
+    folder = NodePath.posix.dirname(folder)
+  ) {
+    try {
+      fs.rmdirSync(NodePath.join(root, folder));
+    } catch {
+      break;
+    }
+  }
+}
+
+export function move(
+  root: string,
+  from: string,
+  to: string,
+  fs: OverleafFileSystem = nodeFileSystem,
+) {
+  const source = inside(root, from, fs);
+  const target = inside(root, to, fs);
+  fs.mkdirSync(NodePath.dirname(target), { recursive: true });
+  // Case-only renames go through a temporary name on case-insensitive disks.
+  if (from.toLowerCase() === to.toLowerCase()) {
+    const step = `${source}.${NodeCrypto.randomUUID().slice(0, 8)}.papilot`;
+    fs.renameSync(source, step);
+    fs.renameSync(step, target);
+  } else {
+    fs.renameSync(source, target);
+  }
+  for (
+    let folder = NodePath.posix.dirname(from);
+    folder !== ".";
+    folder = NodePath.posix.dirname(folder)
+  ) {
+    try {
+      fs.rmdirSync(NodePath.join(root, folder));
+    } catch {
+      break;
+    }
+  }
+}
+
+/** The line ending most of a text file uses, kept when Overleaf's edits are written. */
+export const lineEnding = (text: string) => {
+  const crlf = text.match(/\r\n/g)?.length || 0;
+  return crlf && crlf * 2 >= (text.match(/\n/g)?.length || 0) ? "\r\n" : "\n";
+};
+
+/** Line endings as Overleaf stores them. */
+export const normalize = (text: string) => text.replace(/\r\n?/g, "\n");

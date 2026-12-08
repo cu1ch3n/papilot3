@@ -14,8 +14,8 @@ against the merge base with `upstream/main`.
 
 | File                                  | Seam                                                 | Why                                                                                    |
 | ------------------------------------- | ---------------------------------------------------- | -------------------------------------------------------------------------------------- |
-| `pnpm-workspace.yaml`                 | Workspace glob (`papilot/*`)                         | Include `@papilot/*` packages in pnpm workspace resolution, typecheck, lint, and tests |
-| `pnpm-lock.yaml`                      | Workspace lockfile                                   | Record workspace links for `@papilot/web` and `@papilot/server`                        |
+| `pnpm-workspace.yaml`                 | Workspace globs (`papilot/*`, `papilot/packages/*`)  | Include `@papilot/*` packages in pnpm workspace resolution, typecheck, lint, and tests |
+| `pnpm-lock.yaml`                      | Workspace lockfile                                   | Record workspace links for `@papilot/*` packages                                       |
 | `package.json`                        | Root scripts (`check:upstream-diff`, `check:parity`) | Expose the upstream-diff guard and the parity coverage checker as repo scripts         |
 | `apps/web/package.json`               | `@papilot/web` workspace dependency                  | Allow the web app entry point to import Papilot's web registrations                    |
 | `apps/web/src/main.tsx`               | Extension entry import                               | Load `@papilot/web` registrations before app boot                                      |
