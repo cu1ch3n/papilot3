@@ -315,7 +315,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer, FetchHttpClient.la
           expectVersion: "1.2.3",
         }).pipe(Effect.provideService(HostProcess.Platform, "darwin"), Effect.flip);
         assert.equal(smokeErr._tag, "CliArchiveSmokeError");
-        assert.include(smokeErr.detail, "missing papilot");
+        assert.include(smokeErr.message, "missing papilot");
       }).pipe(Effect.scoped),
     );
   },
