@@ -4,6 +4,7 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
 import { describe, expect, it } from "@effect/vitest";
+import type { ManuscriptBuild, PapilotRpcError } from "@papilot/contracts";
 import {
   BuildCancelledError,
   collectBuildDependencies,
@@ -799,11 +800,12 @@ describe("ManuscriptService build pipeline", () => {
         expect(Option.isSome(collected)).toBe(true);
         const terminalF = Option.isSome(collected) ? [...collected.value].at(-1) : undefined;
         expect(terminalF?.type).toBe("build_updated");
-        if (terminalF?.type === "build_updated") {
-          expect(terminalF.build.status).toBe("idle");
-        }
         const snapAfterInterrupt = yield* manuscripts.getSnapshot({ projectId: project.projectId });
-        expect(snapAfterInterrupt.build.status).toBe("idle");
+        expect(snapAfterInterrupt.build).toEqual({ status: "idle", current: false });
+        if (terminalF?.type === "build_updated") {
+          // Terminal event must match getSnapshot().build identically (no stray document field).
+          expect(terminalF.build).toEqual(snapAfterInterrupt.build);
+        }
       }).pipe(Effect.provide(testLayer), Effect.ensuring(Effect.sync(() => workspace.cleanup())));
     },
   );
@@ -954,6 +956,398 @@ describe("ManuscriptService build pipeline", () => {
         expect(problemsB.status).toBe("idle");
         const explicitA = yield* manuscripts.resolveBuildArtifact(project.projectId, builtA.key!);
         expect(explicitA?.document).toBe("a.tex");
+      }).pipe(Effect.provide(testLayer), Effect.ensuring(Effect.sync(() => workspace.cleanup())));
+    },
+  );
+
+  it.live(
+    "refuses to cache stale builds when an in-workspace symlink target or a '..'-prefixed filename is removed mid-build or before cache lookup",
+    () => {
+      const workspace = createTestWorkspace("papilot-build-symlink-dotdot-");
+      const paperDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "paper"), {
+        "main.tex": "\\documentclass{article}\n\\begin{document}\nHi.\n\\end{document}\n",
+        "real-target.png": "IMG-V1",
+        "..fig.png": "DOTDOT-V1",
+      });
+      NodeFS.symlinkSync(
+        NodePath.join(paperDir, "real-target.png"),
+        NodePath.join(paperDir, "linked-fig.png"),
+      );
+      const project = workspace.addProject("proj-sym-dd", paperDir, "Symlink & DotDot Paper");
+
+      let runnerCalls = 0;
+      let deleteAction: "none" | "symlink-target" | "dotdot-file" = "none";
+      const testLayer = makePapilotTestLayer(workspace, {
+        compileRunner: async (opts) => {
+          runnerCalls += 1;
+          NodeFS.mkdirSync(opts.outDir, { recursive: true });
+          const pdfPath = NodePath.join(opts.outDir, "main.pdf");
+          const logPath = NodePath.join(opts.outDir, "main.log");
+          const flsPath = NodePath.join(opts.outDir, "main.fls");
+          const fdbPath = NodePath.join(opts.outDir, "main.fdb_latexmk");
+          NodeFS.writeFileSync(pdfPath, "%PDF-1.4\n%%EOF\n");
+          NodeFS.writeFileSync(logPath, "(./main.tex)\n");
+          NodeFS.writeFileSync(
+            flsPath,
+            `PWD ${opts.cwd}\nINPUT ./main.tex\nINPUT ./linked-fig.png\nINPUT ./..fig.png\n`,
+          );
+          if (deleteAction === "symlink-target") {
+            NodeFS.rmSync(NodePath.join(paperDir, "real-target.png"), { force: true });
+          } else if (deleteAction === "dotdot-file") {
+            NodeFS.rmSync(NodePath.join(paperDir, "..fig.png"), { force: true });
+          }
+          const dependencies = collectBuildDependencies({
+            flsPath,
+            fdbPath,
+            cwd: opts.cwd,
+            workspaceRoot: opts.workspaceRoot ?? opts.cwd,
+            outDir: opts.outDir,
+          });
+          return {
+            pdfPath,
+            synctexPath: null,
+            logPath,
+            outDir: opts.outDir,
+            jobName: "main",
+            warnings: [],
+            errors: [],
+            transcript: "",
+            dependencies,
+            seconds: 0.01,
+          };
+        },
+        progressCoalesceMs: 0,
+      });
+
+      return Effect.gen(function* () {
+        const manuscripts = yield* ManuscriptService;
+
+        // Baseline cached build with both linked-fig.png -> real-target.png and ..fig.png present.
+        const baseline = yield* manuscripts.compile({ projectId: project.projectId });
+        expect(baseline.status).toBe("ready");
+        expect(baseline.current).toBe(true);
+        expect(runnerCalls).toBe(1);
+
+        // Case 1a: In-workspace symlink target removed mid-build (leaving linked-fig.png dangling).
+        deleteAction = "symlink-target";
+        const staleSymlink = yield* manuscripts.compile({
+          projectId: project.projectId,
+          force: true,
+        });
+        expect(staleSymlink.status).toBe("ready");
+        expect(staleSymlink.current).toBe(false);
+        expect(runnerCalls).toBe(2);
+
+        // Restoring the target and compiling (non-forced) MUST miss cache and rerun.
+        deleteAction = "none";
+        NodeFS.writeFileSync(NodePath.join(paperDir, "real-target.png"), "IMG-V2");
+        const rebuiltSymlink = yield* manuscripts.compile({ projectId: project.projectId });
+        expect(rebuiltSymlink.status).toBe("ready");
+        expect(rebuiltSymlink.current).toBe(true);
+        expect(rebuiltSymlink.key).not.toBe(staleSymlink.key);
+        expect(runnerCalls).toBe(3);
+
+        // Case 1b: Valid workspace filename '..fig.png' removed mid-build.
+        deleteAction = "dotdot-file";
+        const staleDotDot = yield* manuscripts.compile({
+          projectId: project.projectId,
+          force: true,
+        });
+        expect(staleDotDot.status).toBe("ready");
+        expect(staleDotDot.current).toBe(false);
+        expect(runnerCalls).toBe(4);
+
+        deleteAction = "none";
+        NodeFS.writeFileSync(NodePath.join(paperDir, "..fig.png"), "DOTDOT-V2");
+        const rebuiltDotDot = yield* manuscripts.compile({ projectId: project.projectId });
+        expect(rebuiltDotDot.status).toBe("ready");
+        expect(rebuiltDotDot.current).toBe(true);
+        expect(rebuiltDotDot.key).not.toBe(staleDotDot.key);
+        expect(runnerCalls).toBe(5);
+
+        // Case 1c: Removing symlink target between non-forced builds is also a cache miss.
+        NodeFS.rmSync(NodePath.join(paperDir, "real-target.png"), { force: true });
+        const missAfterDangling = yield* manuscripts.compile({ projectId: project.projectId });
+        expect(missAfterDangling.status).toBe("ready");
+        expect(missAfterDangling.current).toBe(false);
+        expect(runnerCalls).toBe(6);
+      }).pipe(Effect.provide(testLayer), Effect.ensuring(Effect.sync(() => workspace.cleanup())));
+    },
+  );
+
+  it.live(
+    "guarantees every subscriber reaches a terminal build_updated equal to getSnapshot().build across A-cancel/B-interrupt/C-cache-hit and randomized interleavings",
+    () => {
+      const workspace = createTestWorkspace("papilot-build-actor-prop-");
+      const paperDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "paper"), {
+        "main.tex": "\\documentclass{article}\n\\begin{document}\nActor Test.\n\\end{document}\n",
+      });
+      const project = workspace.addProject("proj-actor", paperDir, "Actor Paper");
+
+      // Deterministic PRNG (mulberry32) so randomized interleavings are 100% reproducible.
+      let seed = 0x5eed1234;
+      const nextRand = () => {
+        seed = (seed + 0x6d2b79f5) | 0;
+        let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+
+      let autoFinish = false;
+      let startNotify: (() => void) | null = null;
+      let abortNotify: (() => void) | null = null;
+      const activeRunners = new Set<{
+        readonly finish: (mode: "succeed" | "cancel") => void;
+      }>();
+      const finishActiveRunners = () => {
+        for (const r of Array.from(activeRunners)) r.finish("succeed");
+      };
+
+      const testLayer = makePapilotTestLayer(workspace, {
+        compileRunner: async (opts) => {
+          let settled = false;
+          let resolveGate: ((mode: "succeed" | "cancel") => void) | null = null;
+          const gate = new Promise<"succeed" | "cancel">((resolve) => {
+            resolveGate = resolve;
+          });
+          const entry = {
+            finish: (mode: "succeed" | "cancel") => {
+              if (settled) return;
+              settled = true;
+              activeRunners.delete(entry);
+              resolveGate?.(mode);
+            },
+          };
+          activeRunners.add(entry);
+          startNotify?.();
+          startNotify = null;
+
+          const onAbort = () => {
+            abortNotify?.();
+            abortNotify = null;
+            // Delay abort exit by one or two microtasks randomly to exercise shutdown interleavings.
+            if (nextRand() < 0.5) {
+              queueMicrotask(() => entry.finish("cancel"));
+            } else {
+              queueMicrotask(() => queueMicrotask(() => entry.finish("cancel")));
+            }
+          };
+          if (opts.signal?.aborted) {
+            onAbort();
+          } else {
+            opts.signal?.addEventListener("abort", onAbort, { once: true });
+          }
+          if (autoFinish && !opts.signal?.aborted) {
+            queueMicrotask(() => entry.finish("succeed"));
+          }
+
+          const outcome = await gate;
+          if (outcome === "cancel" || opts.signal?.aborted) {
+            throw new BuildCancelledError();
+          }
+          NodeFS.mkdirSync(opts.outDir, { recursive: true });
+          const pdfPath = NodePath.join(opts.outDir, "main.pdf");
+          const logPath = NodePath.join(opts.outDir, "main.log");
+          NodeFS.writeFileSync(pdfPath, "%PDF-1.4\n%%EOF\n");
+          NodeFS.writeFileSync(logPath, "(./main.tex)\n");
+          return {
+            pdfPath,
+            synctexPath: null,
+            logPath,
+            outDir: opts.outDir,
+            jobName: "main",
+            warnings: [],
+            errors: [],
+            transcript: "",
+            dependencies: ["main.tex"],
+            seconds: 0.01,
+          };
+        },
+        progressCoalesceMs: 0,
+      });
+
+      return Effect.gen(function* () {
+        const manuscripts = yield* ManuscriptService;
+
+        // Track subscriber build states continuously across all runs (folded from snapshot + build_updated).
+        interface SubHandle {
+          readonly state: { current: unknown };
+          waiter: {
+            readonly expectedJson: string;
+            readonly done: Deferred.Deferred<void>;
+          } | null;
+          readonly fiber: Fiber.Fiber<void, PapilotRpcError>;
+        }
+        const startSubscriber = () =>
+          Effect.gen(function* () {
+            const ready = yield* Deferred.make<void>();
+            const handle: SubHandle = {
+              state: { current: null },
+              waiter: null,
+              fiber: undefined as unknown as Fiber.Fiber<void, PapilotRpcError>,
+            };
+            const fiber = yield* manuscripts.subscribe({ projectId: project.projectId }).pipe(
+              Stream.runForEach((event) =>
+                Effect.gen(function* () {
+                  if (event.type === "snapshot") {
+                    handle.state.current = event.snapshot.build;
+                    yield* Deferred.succeed(ready, undefined);
+                  } else if (event.type === "build_updated") {
+                    handle.state.current = event.build;
+                  }
+                  if (
+                    handle.waiter !== null &&
+                    JSON.stringify(handle.state.current) === handle.waiter.expectedJson
+                  ) {
+                    const done = handle.waiter.done;
+                    handle.waiter = null;
+                    yield* Deferred.succeed(done, undefined);
+                  }
+                }),
+              ),
+              Effect.forkChild,
+            );
+            (handle as { fiber: Fiber.Fiber<void, PapilotRpcError> }).fiber = fiber;
+            yield* Deferred.await(ready);
+            return handle;
+          });
+
+        const waitUntilSubscriberMatches = (sub: SubHandle, expected: unknown) =>
+          Effect.gen(function* () {
+            const expectedJson = JSON.stringify(expected);
+            if (JSON.stringify(sub.state.current) === expectedJson) return;
+            const done = yield* Deferred.make<void>();
+            sub.waiter = { expectedJson, done };
+            if (JSON.stringify(sub.state.current) === expectedJson) {
+              sub.waiter = null;
+              return;
+            }
+            yield* Deferred.await(done).pipe(Effect.timeoutOption("1 second"));
+            sub.waiter = null;
+            expect(sub.state.current).toEqual(expected);
+          });
+
+        const subGlobal = yield* startSubscriber();
+
+        // Phase 0: Start from idle (no prior build) and exercise cancel/interrupt returning exact idle state.
+        for (let round = 0; round < 3; round++) {
+          autoFinish = false;
+          const startedA = new Promise<void>((resolve) => {
+            startNotify = resolve;
+          });
+          const abortedA = new Promise<void>((resolve) => {
+            abortNotify = resolve;
+          });
+          const fiberA = yield* manuscripts
+            .compile({ projectId: project.projectId, force: true })
+            .pipe(Effect.forkChild);
+          yield* Effect.promise(() => startedA);
+          const fiberB = yield* manuscripts
+            .compile({ projectId: project.projectId, force: true })
+            .pipe(Effect.forkChild);
+          yield* Effect.promise(() => abortedA);
+          yield* Fiber.interrupt(fiberB);
+          yield* Fiber.join(fiberA).pipe(Effect.result);
+          const snapIdle = yield* manuscripts.getSnapshot({ projectId: project.projectId });
+          expect(snapIdle.build).toEqual({ status: "idle", current: false });
+          yield* waitUntilSubscriberMatches(subGlobal, snapIdle.build);
+        }
+
+        // Phase 1: Targeted A-cancel / B-interrupt / C-cache-hit sequence (after establishing a cached build).
+        autoFinish = false;
+        const startedSeed = new Promise<void>((resolve) => {
+          startNotify = resolve;
+        });
+        const seedBuildFiber = yield* manuscripts
+          .compile({ projectId: project.projectId, force: true })
+          .pipe(Effect.forkChild);
+        yield* Effect.promise(() => startedSeed);
+        finishActiveRunners();
+        const cachedSeed = yield* Fiber.join(seedBuildFiber);
+        expect(cachedSeed.status).toBe("ready");
+        yield* waitUntilSubscriberMatches(subGlobal, cachedSeed);
+
+        for (let round = 0; round < 5; round++) {
+          autoFinish = false;
+          const startedA = new Promise<void>((resolve) => {
+            startNotify = resolve;
+          });
+          const abortedA = new Promise<void>((resolve) => {
+            abortNotify = resolve;
+          });
+          const fiberA = yield* manuscripts
+            .compile({ projectId: project.projectId, force: true })
+            .pipe(Effect.forkChild);
+          yield* Effect.promise(() => startedA);
+          const fiberB = yield* manuscripts
+            .compile({ projectId: project.projectId, force: true })
+            .pipe(Effect.forkChild);
+          yield* Effect.promise(() => abortedA);
+          yield* Fiber.interrupt(fiberB);
+          const fiberC = yield* manuscripts
+            .compile({ projectId: project.projectId, force: false })
+            .pipe(Effect.forkChild);
+
+          const resA = yield* Fiber.join(fiberA).pipe(Effect.result);
+          const resC = yield* Fiber.join(fiberC);
+          expect(Result.isFailure(resA)).toBe(true);
+          expect(resC.status).toBe("ready");
+          expect(resC.key).toBe(cachedSeed.key);
+
+          const snap = yield* manuscripts.getSnapshot({ projectId: project.projectId });
+          expect(snap.build).toEqual(cachedSeed);
+          yield* waitUntilSubscriberMatches(subGlobal, snap.build);
+        }
+
+        // Phase 2: 25 randomized interleavings of compile(force), compile(cached), cancel, interrupt, and finish.
+        for (let trial = 0; trial < 25; trial++) {
+          autoFinish = false;
+          const subTrial = yield* startSubscriber();
+          const inFlightFibers: Array<Fiber.Fiber<ManuscriptBuild, PapilotRpcError>> = [];
+
+          for (let step = 0; step < 10; step++) {
+            const roll = nextRand();
+            if (roll < 0.32) {
+              inFlightFibers.push(
+                yield* manuscripts
+                  .compile({ projectId: project.projectId, force: true })
+                  .pipe(Effect.forkChild),
+              );
+            } else if (roll < 0.54) {
+              inFlightFibers.push(
+                yield* manuscripts
+                  .compile({ projectId: project.projectId, force: false })
+                  .pipe(Effect.forkChild),
+              );
+            } else if (roll < 0.72) {
+              yield* manuscripts.cancelCompile(project.projectId);
+            } else if (roll < 0.88 && inFlightFibers.length > 0) {
+              const idx = Math.floor(nextRand() * inFlightFibers.length);
+              const picked = inFlightFibers.splice(idx, 1)[0]!;
+              yield* Fiber.interrupt(picked);
+            } else {
+              finishActiveRunners();
+            }
+            yield* Effect.yieldNow;
+          }
+
+          // Drain any remaining runners and await every forked caller fiber.
+          autoFinish = true;
+          finishActiveRunners();
+          for (const f of inFlightFibers) {
+            yield* Fiber.join(f).pipe(Effect.result);
+          }
+
+          const finalSnap = yield* manuscripts.getSnapshot({ projectId: project.projectId });
+          expect(finalSnap.build.status).not.toBe("building");
+          expect(yield* manuscripts.cancelCompile(project.projectId)).toEqual({ cancelled: false });
+
+          yield* waitUntilSubscriberMatches(subGlobal, finalSnap.build);
+          yield* waitUntilSubscriberMatches(subTrial, finalSnap.build);
+          yield* Fiber.interrupt(subTrial.fiber);
+        }
+
+        yield* Fiber.interrupt(subGlobal.fiber);
       }).pipe(Effect.provide(testLayer), Effect.ensuring(Effect.sync(() => workspace.cleanup())));
     },
   );

@@ -161,6 +161,11 @@ describe("@papilot/latex compiler", () => {
     NodeFS.mkdirSync(outside, { recursive: true });
     try {
       NodeFS.writeFileSync(NodePath.join(workspace, "main.tex"), "\\documentclass{article}\n");
+      // Dangling symlink whose in-workspace target was deleted after TeX consumed it.
+      NodeFS.symlinkSync(
+        NodePath.join(workspace, "deleted-target.png"),
+        NodePath.join(workspace, "dangling-link.png"),
+      );
       const flsPath = NodePath.join(outDir, "main.fls");
       NodeFS.writeFileSync(
         flsPath,
@@ -168,6 +173,10 @@ describe("@papilot/latex compiler", () => {
           `PWD ${workspace}`,
           "INPUT ./main.tex",
           "INPUT ./figures/deleted-plot.png",
+          "INPUT ./..fig.png",
+          "INPUT ./..dir/..chart.png",
+          "INPUT ./dangling-link.png",
+          "INPUT ../outside/deleted-external.png",
           `INPUT ${NodePath.join(outDir, "deleted.aux")}`,
           `INPUT ${NodePath.join(outside, "deleted-external.png")}`,
         ].join("\n") + "\n",
@@ -179,7 +188,13 @@ describe("@papilot/latex compiler", () => {
         workspaceRoot: workspace,
         outDir,
       });
-      expect(deps).toEqual(["figures/deleted-plot.png", "main.tex"]);
+      expect(deps).toEqual([
+        "..dir/..chart.png",
+        "..fig.png",
+        "dangling-link.png",
+        "figures/deleted-plot.png",
+        "main.tex",
+      ]);
     } finally {
       NodeFS.rmSync(temp, { recursive: true, force: true });
     }

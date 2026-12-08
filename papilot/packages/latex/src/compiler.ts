@@ -486,7 +486,12 @@ export async function readBoundedFile(
   }
 }
 
-function resolveMissingPathInside(rootDir: string, absolutePath: string): string | null {
+function isRelativePathInside(rel: string): boolean {
+  if (!rel || NodePath.isAbsolute(rel)) return false;
+  return rel !== ".." && !rel.startsWith(`..${NodePath.sep}`);
+}
+
+function resolveWorkspaceRelativeLexical(rootDir: string, absolutePath: string): string | null {
   let realRoot: string;
   try {
     realRoot = NodeFS.realpathSync(rootDir);
@@ -501,7 +506,7 @@ function resolveMissingPathInside(rootDir: string, absolutePath: string): string
       const resolved =
         trailing.length > 0 ? NodePath.resolve(realAncestor, ...trailing.reverse()) : realAncestor;
       const rel = NodePath.relative(realRoot, resolved);
-      if (!rel || rel.startsWith("..") || NodePath.isAbsolute(rel)) return null;
+      if (!isRelativePathInside(rel)) return null;
       return rel.split(NodePath.sep).join("/");
     } catch {
       const parent = NodePath.dirname(cursor);
@@ -510,6 +515,26 @@ function resolveMissingPathInside(rootDir: string, absolutePath: string): string
       cursor = parent;
     }
   }
+}
+
+function resolveDanglingSymlinkTarget(startPath: string, maxHops = 16): string | null {
+  let current = NodePath.resolve(startPath);
+  for (let hop = 0; hop < maxHops; hop++) {
+    let stat: NodeFS.Stats;
+    try {
+      stat = NodeFS.lstatSync(current);
+    } catch {
+      return current;
+    }
+    if (!stat.isSymbolicLink()) return null;
+    try {
+      const linkTarget = NodeFS.readlinkSync(current);
+      current = NodePath.resolve(NodePath.dirname(current), linkTarget);
+    } catch {
+      return null;
+    }
+  }
+  return null;
 }
 
 export function collectBuildDependencies(options: {
@@ -526,7 +551,7 @@ export function collectBuildDependencies(options: {
     const absolute = NodePath.resolve(options.cwd, trimmed);
     if (
       canonicalInside(options.outDir, absolute) ||
-      resolveMissingPathInside(options.outDir, absolute) !== null
+      resolveWorkspaceRelativeLexical(options.outDir, absolute) !== null
     ) {
       return;
     }
@@ -538,20 +563,42 @@ export function collectBuildDependencies(options: {
         return;
       }
       candidates.add(canonical.relative);
+      // When TeX consumed an in-workspace symlink, track the link path itself too so
+      // removing, retargeting, or breaking the link invalidates cache lookups.
+      try {
+        if (NodeFS.lstatSync(absolute).isSymbolicLink()) {
+          const linkRel = resolveWorkspaceRelativeLexical(options.workspaceRoot, absolute);
+          if (linkRel) candidates.add(linkRel);
+        }
+      } catch {
+        // Ignore if link vanished between realpath and lstat.
+      }
       return;
     }
-    // Preserve workspace files that TeX consumed and that were deleted before TeX exited
-    // so the caller sees a missing dependency and refuses to cache a stale PDF.
+    // Check target existence via statSync (follows symlinks): if the target exists on disk
+    // outside the workspace (e.g., TeX Live system files), do not track it.
     try {
-      NodeFS.lstatSync(absolute);
-      // File exists on disk (e.g., symlink escape or external system file): do not track.
+      NodeFS.statSync(absolute);
       return;
     } catch {
-      const missingRel = resolveMissingPathInside(options.workspaceRoot, absolute);
-      if (missingRel) {
-        candidates.add(missingRel);
-      }
+      // Target is missing (deleted regular file or dangling symlink).
     }
+    const missingRel = resolveWorkspaceRelativeLexical(options.workspaceRoot, absolute);
+    if (!missingRel) return;
+    try {
+      if (NodeFS.lstatSync(absolute).isSymbolicLink()) {
+        const missingTarget = resolveDanglingSymlinkTarget(absolute);
+        if (
+          missingTarget &&
+          resolveWorkspaceRelativeLexical(options.outDir, missingTarget) !== null
+        ) {
+          return;
+        }
+      }
+    } catch {
+      // Deleted regular file (lstat ENOENT); fall through and record missingRel.
+    }
+    candidates.add(missingRel);
   };
 
   try {
@@ -626,10 +673,9 @@ export async function compileLatex(options: CompileOptions): Promise<CompileResu
   const startedAt = Date.now();
 
   const relativeOutDir = NodePath.relative(cwd, outDir);
-  const outDirArg =
-    relativeOutDir && !relativeOutDir.startsWith("..") && !NodePath.isAbsolute(relativeOutDir)
-      ? relativeOutDir.split(NodePath.sep).join("/")
-      : outDir;
+  const outDirArg = isRelativePathInside(relativeOutDir)
+    ? relativeOutDir.split(NodePath.sep).join("/")
+    : outDir;
 
   const command = compiler === "phitex" ? "phitex" : "latexmk";
   const args =
