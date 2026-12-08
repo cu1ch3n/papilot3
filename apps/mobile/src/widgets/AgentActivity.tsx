@@ -65,6 +65,7 @@ export interface AgentActivityText {
 
 export interface AgentActivityProps {
   readonly text?: AgentActivityText;
+  readonly urlScheme?: string;
   readonly title: string;
   readonly subtitle: string;
   readonly activeCount: number;
@@ -73,7 +74,7 @@ export interface AgentActivityProps {
 }
 
 // Widget serialization excludes module helpers; use only imported view/modifier factories.
-function AgentActivity(
+export function AgentActivity(
   props: AgentActivityProps,
   environment: LiveActivityEnvironment,
 ): LiveActivityLayout {
@@ -174,11 +175,13 @@ function AgentActivity(
   const showCompactGlyph = !attentionRow && !failedRow && !allDone && !environment.isStale;
   const summary = attentionSuffix || activeLabel;
 
-  // Widget taps target the containing app, so its production scheme is safe in every build.
+  // Widget taps target the containing app; callers pass the active build scheme via props,
+  // with the production scheme as fallback for push payloads that omit it.
+  const urlScheme = props.urlScheme || "papilot";
   const deepLinkRow = attentionRow ?? row0;
   const deepLink =
     deepLinkRow && deepLinkRow.deepLink.startsWith("/") && !deepLinkRow.deepLink.startsWith("//")
-      ? `t3code://${deepLinkRow.deepLink.slice(1)}`
+      ? `${urlScheme}://${deepLinkRow.deepLink.slice(1)}`
       : null;
   const linkModifiers = deepLink ? [widgetURL(deepLink)] : [];
 

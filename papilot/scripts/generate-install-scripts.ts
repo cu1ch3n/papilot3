@@ -352,10 +352,38 @@ version_cli() {
   case "$1" in "$2"/*) ;; *) return 1 ;; esac
   case "\${1#"$2"/}" in */*/*) return 1 ;; */${cli}) return 0 ;; *) return 1 ;; esac
 }
+# Resolve the deepest existing ancestor of $1 with cd -P and re-attach any uncreated tail
+# (such as a pruned version folder), rejecting . or .. segments in the uncreated tail.
+canonical_path() {
+  p="$1"
+  tail=""
+  while [ -n "$p" ] && [ ! -d "$p" ]; do
+    while [ "$p" != "/" ] && [ "\${p%/}" != "$p" ]; do p="\${p%/}"; done
+    [ -d "$p" ] && break
+    base="\${p##*/}"
+    case "$base" in
+      "" | . | ..) return 1 ;;
+    esac
+    parent="\${p%/*}"
+    [ "$parent" != "$p" ] || return 1
+    p="\${parent:-/}"
+    tail="\${base}\${tail:+/\$tail}"
+  done
+  [ -n "$p" ] && [ -d "$p" ] || return 1
+  real_p="$(CDPATH='' cd -P -- "$p" 2>/dev/null && pwd)" || return 1
+  if [ -z "$tail" ]; then
+    printf '%s' "$real_p"
+  elif [ "$real_p" = "/" ]; then
+    printf '/%s' "$tail"
+  else
+    printf '%s/%s' "$real_p" "$tail"
+  fi
+}
 slot_empty=true
 if [ -e "\${bin_dir}/${cli}" ] || [ -L "\${bin_dir}/${cli}" ]; then
   slot_empty=false
   owned=false
+  real_app_home="$(CDPATH='' cd -P -- "$app_home" && pwd)"
   real_versions_dir="$(CDPATH='' cd -P -- "$versions_dir" && pwd)"
   if [ -L "\${bin_dir}/${cli}" ]; then
     existing="$(readlink "\${bin_dir}/${cli}" 2>/dev/null || true)"
@@ -364,8 +392,9 @@ if [ -e "\${bin_dir}/${cli}" ] || [ -L "\${bin_dir}/${cli}" ]; then
     existing="$(script_cli "\${bin_dir}/${cli}")"
   fi
   if [ -n "$existing" ]; then
-    # Through a symlinked ${name} home the path names the alias; resolve its folder to compare.
-    existing_dir="$(CDPATH='' cd -P -- "$(dirname -- "$existing")" 2>/dev/null && pwd || true)"
+    # Through a symlinked ${name} home or temp root (for example macOS /var -> /private/var),
+    # canonicalize both sides so pruned version links and desktop launchers still match.
+    real_existing="$(canonical_path "$existing" 2>/dev/null || true)"
     # The text alone counts only without . or .. segments (a pruned version leaves a dangling path).
     case "$existing" in
       */./* | */../* | */. | */..) ;;
@@ -374,8 +403,9 @@ if [ -e "\${bin_dir}/${cli}" ] || [ -L "\${bin_dir}/${cli}" ]; then
           [ "$existing" = "\${app_home}/bin/${cli}" ]; then owned=true; fi
         ;;
     esac
-    if [ -n "$existing_dir" ] && version_cli "\${existing_dir}/\${existing##*/}" "$real_versions_dir"; then
-      owned=true
+    if [ -n "$real_existing" ]; then
+      if version_cli "$real_existing" "$real_versions_dir" ||
+        [ "$real_existing" = "\${real_app_home}/bin/${cli}" ]; then owned=true; fi
     fi
   fi
   "$owned" || fail "another ${cli} is already at \${bin_dir}/${cli}. Remove it and run this again, or run \${target_dir}/${cli} directly."
@@ -415,7 +445,16 @@ read_from() {
 path_command=
 path_rest="$bin_dir"
 path_prefix=
-case "$bin_dir" in "$HOME"/*) path_rest="\${bin_dir#"$HOME"}" path_prefix='$HOME' ;; esac
+real_home="$(CDPATH='' cd -P -- "$HOME" 2>/dev/null && pwd || true)"
+real_bin_dir="$(CDPATH='' cd -P -- "$bin_dir" 2>/dev/null && pwd || true)"
+case "$bin_dir" in
+  "$HOME"/*) path_rest="\${bin_dir#"$HOME"}" path_prefix='$HOME' ;;
+  *)
+    if [ -n "$real_home" ] && [ -n "$real_bin_dir" ]; then
+      case "$real_bin_dir" in "$real_home"/*) path_rest="\${real_bin_dir#"$real_home"}" path_prefix='$HOME' ;; esac
+    fi
+    ;;
+esac
 case "$path_rest" in *[!A-Za-z0-9_./-]*) path_rest= ;; esac
 if [ -n "$path_rest" ]; then
   # Last on PATH, so it never shadows another ${cli}.
@@ -437,7 +476,11 @@ fi
 # A ${cli} earlier on PATH runs instead; the PATH command adds this folder last.
 # A PATH entry with a trailing slash gives \`dir//${cli}\`.
 first_cli="$(command -v ${cli} 2>/dev/null | tr -s / || true)"
-case "$first_cli" in "" | "\${bin_dir}/${cli}") first_cli= ;; esac
+case "$first_cli" in "" | "\${bin_dir}/${cli}" | "\${real_bin_dir}/${cli}") first_cli= ;; esac
+if [ -n "$first_cli" ] && [ -n "$real_bin_dir" ]; then
+  real_first_cli="$(canonical_path "$first_cli" 2>/dev/null || true)"
+  [ "$real_first_cli" != "\${real_bin_dir}/${cli}" ] || first_cli=
+fi
 if [ -n "$first_cli" ]; then
   shown="$(printf '%sx' "\${bin_dir}/${cli}" | sed "s/'/'\\\\\\\\''/g")"
   printf "  Another ${cli} at %s runs first, so run %s'%s'%s to use this one.\\\\n\\\\n" "$first_cli" "$bold" "\${shown%x}" "$reset"

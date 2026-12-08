@@ -42,6 +42,7 @@ import {
   WINDOWS_PACKAGED_PAYLOAD_FILE_LIMIT,
   WINDOWS_SERVER_ASAR_IGNORE_GLOBS,
   WINDOWS_SERVER_ASAR_RESOURCE,
+  windowsSidecarPackageName,
   WSL_RUNTIME_ARCHIVE_EXTRA_RESOURCE,
   WSL_RUNTIME_ARCHIVE_HASH_EXTRA_RESOURCE,
   WSL_RUNTIME_ARCHIVE_HASH_NAME,
@@ -1140,6 +1141,7 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
               entry.endsWith("=/usr/share/metainfo/ai.papilot.desktop.metainfo.xml"),
             ),
           );
+          assert.equal(windowsSidecarPackageName(), "papilot-server");
         } finally {
           unregister();
           resetAppBrandingForTests();

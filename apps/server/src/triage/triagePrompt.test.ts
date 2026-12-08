@@ -33,8 +33,11 @@ it("brands static triage text without rewriting paths containing 'T3 Code'", () 
     envPrefix: "PAPILOT_",
     urls: {
       ...DEFAULT_APP_BRANDING.urls,
+      website: "https://github.com/cu1ch3n/papilot3/releases",
       repository: "https://github.com/cu1ch3n/papilot3",
       desktopReleaseRepository: "cu1ch3n/papilot3",
+      npmPackageName: null,
+      hostedAppHost: "",
     },
   });
 
@@ -46,6 +49,12 @@ it("brands static triage text without rewriting paths containing 'T3 Code'", () 
   });
   assert.include(seed, "A Papilot user");
   assert.include(seed, "`papilot triage`");
+  assert.include(seed, "https://github.com/cu1ch3n/papilot3");
+  assert.include(seed, "cu1ch3n/papilot3");
+  assert.include(seed, "`papilot serve`");
+  assert.notInclude(seed, "pingdotgg/t3code");
+  assert.notInclude(seed, "app.t3.codes");
+  assert.notInclude(seed, "`npx t3 serve`");
   assert.include(seed, contextPath);
   assert.notInclude(seed, "/tmp/Papilot/data");
 

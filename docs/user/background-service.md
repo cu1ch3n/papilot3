@@ -33,7 +33,7 @@ PAPILOT_PORT=3773
 PAPILOT_HOST=127.0.0.1
 ```
 
-- `PATH`, `PAPILOT_HOME`, `T3_BOOT_SERVICE_UNIT`, and `T3_SERVICE_LAUNCHER_CONTEXT` cannot be overridden here.
+- `PATH`, `PAPILOT_HOME`, `PAPILOT_BOOT_SERVICE_UNIT`, and `PAPILOT_SERVICE_LAUNCHER_CONTEXT` cannot be overridden here.
 - Run `t3 service restart` after editing (and `chmod 600 ~/.t3/service.env` if it holds secrets).
 
 ## Platform support

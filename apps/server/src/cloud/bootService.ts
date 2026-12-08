@@ -638,6 +638,7 @@ export interface LegacyBootServiceUnit {
   readonly kind: "systemd" | "launchd" | "schtasks";
   readonly unitPath: string;
   readonly removeHint: string;
+  readonly unreadable?: boolean;
 }
 
 /**
@@ -739,9 +740,14 @@ export const findLegacyBootServiceUnits = Effect.fn("cloud.boot_service.find_leg
 
     const matching: Array<LegacyBootServiceUnit> = [];
     for (const candidate of candidates) {
-      const raw = yield* fs.readFile(candidate.unitPath).pipe(Effect.option);
-      if (Option.isNone(raw)) continue;
-      const contents = decodeServiceUnit(raw.value);
+      const rawResult = yield* Effect.result(fs.readFile(candidate.unitPath));
+      if (rawResult._tag === "Failure") {
+        if (rawResult.failure.reason._tag === "NotFound") continue;
+        // An unreadable legacy unit (for example chmod 000) may still target this home; refuse rather than stranding it.
+        matching.push({ ...candidate, unreadable: true });
+        continue;
+      }
+      const contents = decodeServiceUnit(rawResult.success);
       const unitBaseDir = legacyServiceUnitBaseDirOf(contents);
       if (unitBaseDir !== undefined) {
         const canonicalUnitBaseDir = normalizeForCompare(yield* canonical(unitBaseDir));

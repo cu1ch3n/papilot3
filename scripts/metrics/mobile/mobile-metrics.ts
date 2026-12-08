@@ -168,7 +168,7 @@ const measureOnce = Effect.fn("mobileMetrics.measureOnce")(function* (options: M
       ? SCROLL_HOME_THREAD_COUNT
       : 0,
     checkout: options.checkout,
-    metroEnv: options.renders ? { EXPO_PUBLIC_T3_RENDER_COUNTER: "1" } : {},
+    metroEnv: options.renders ? { EXPO_PUBLIC_PAPILOT_RENDER_COUNTER: "1" } : {},
     build: options.build,
     environment: {
       serverEnv: forge.env,

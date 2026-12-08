@@ -14,6 +14,11 @@ import * as NodeEvents from "node:events";
 import * as NodeHttp from "node:http";
 
 import { npmReleaseDatabaseMigration } from "@t3tools/shared/cliRelease";
+import {
+  DEFAULT_APP_BRANDING,
+  registerAppBranding,
+  resetAppBrandingForTests,
+} from "@t3tools/shared/branding";
 
 import { buildNpmLauncher } from "./build-npm-launcher.ts";
 
@@ -354,5 +359,32 @@ fs.readFileSync = (file, ...rest) => {
           [],
         );
       }),
+  );
+
+  it.effect("refuses to build an npm launcher when urls.npmPackageName is null (Papilot)", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const outputDir = yield* fs.makeTempDirectoryScoped({ prefix: "papilot-npm-disabled-" });
+
+      const unregister = registerAppBranding({
+        ...DEFAULT_APP_BRANDING,
+        baseName: "Papilot",
+        cliCommand: "papilot",
+        urls: {
+          ...DEFAULT_APP_BRANDING.urls,
+          npmPackageName: null,
+        },
+      });
+      try {
+        const error = yield* buildNpmLauncher({ version: VERSION, outputDir }).pipe(Effect.flip);
+        assert.equal(error._tag, "NpmLauncherDisabledError");
+        assert.include(error.message, "Papilot");
+        assert.isFalse(yield* fs.exists(path.join(outputDir, "t3.tgz")));
+      } finally {
+        unregister();
+        resetAppBrandingForTests();
+      }
+    }),
   );
 });

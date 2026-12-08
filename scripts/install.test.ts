@@ -164,10 +164,36 @@ describe.skipIf(!isPosixInstallHost)("install.sh papilot command", () => {
         NodePath.join(home, "runtime/versions/1.0.0/helper"),
       );
 
-      // An upgrade over an older version's link, written through a symlinked home.
+      // An upgrade over an older version's link, written through a symlinked home
+      // AND a symlinked temp root (simulating macOS /var -> /private/var).
       await NodeFSP.rm(link);
       await NodeFSP.symlink(NodePath.join(home, "runtime/versions/1.0.0/papilot"), link);
       await NodeFSP.symlink(home, NodePath.join(root, "alias"));
+      const rootAliasParent = await NodeFSP.mkdtemp(
+        NodePath.join(NodeOS.tmpdir(), "t3-install-root-alias-"),
+      );
+      try {
+        const rootAlias = NodePath.join(rootAliasParent, "symlinked-root");
+        await NodeFSP.symlink(root, rootAlias);
+        const aliasedHome = NodePath.join(rootAlias, "home");
+        const aliasedBinDir = NodePath.join(rootAlias, "bin");
+        await NodeFSP.rm(link);
+        await NodeFSP.symlink(NodePath.join(aliasedHome, "runtime/versions/1.0.0/papilot"), link);
+        const upgradeThroughSymlinkedRoot = await installOver({
+          script: "install.sh",
+          home: NodePath.join(rootAlias, "alias"),
+          binDir: aliasedBinDir,
+          env: { HOME: rootAlias, SHELL: "/bin/zsh", PATH: "/usr/bin:/bin" },
+        });
+        expect(upgradeThroughSymlinkedRoot.code, upgradeThroughSymlinkedRoot.output).toBe(0);
+        expect(await NodeFSP.readFile(link, "utf8")).toBe(
+          launcherScript(NodePath.join(rootAlias, "alias/runtime/versions/1.2.3/papilot")),
+        );
+      } finally {
+        await NodeFSP.rm(rootAliasParent, { recursive: true, force: true });
+      }
+      await NodeFSP.rm(link);
+      await NodeFSP.symlink(NodePath.join(home, "runtime/versions/1.0.0/papilot"), link);
       const upgrade = await installOver({
         script: "install.sh",
         home: NodePath.join(root, "alias"),

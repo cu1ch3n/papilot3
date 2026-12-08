@@ -982,6 +982,10 @@ interface StagePackageJson {
   };
 }
 
+export function windowsSidecarPackageName(): string {
+  return `${getAppBranding().serviceName}-server`;
+}
+
 export const STAGE_INSTALL_ARGS = ["install", "--prod"] as const;
 export const DESKTOP_ELECTRON_LANGUAGES = ["en-US"] as const;
 export const DESKTOP_FILE_EXCLUSIONS = [
@@ -3232,7 +3236,7 @@ export const stageWindowsServerSidecar = Effect.fn("stageWindowsServerSidecar")(
     sidecarDependencies,
   );
   const sidecarPackageJson = {
-    name: "t3code-server",
+    name: windowsSidecarPackageName(),
     version: input.appVersion,
     private: true,
     packageManager: rootPackageJson.packageManager,

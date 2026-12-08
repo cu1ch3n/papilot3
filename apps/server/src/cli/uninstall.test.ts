@@ -210,6 +210,75 @@ it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("t3 uninstall com
       }
     }),
   );
+
+  it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+    "refuses to uninstall when a legacy service plist exists but is unreadable (chmod 000)",
+    () =>
+      Effect.gen(function* () {
+        registerAppBranding(TEST_PAPILOT_BRANDING);
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs
+          .makeTempDirectoryScoped({ prefix: "t3-uninstall-unreadable-" })
+          .pipe(Effect.flatMap(fs.realPath));
+        const baseDir = path.join(root, ".papilot3");
+        const runtimeDir = path.join(baseDir, "runtime");
+        yield* fs.makeDirectory(path.join(runtimeDir, "versions", "1.0.0"), { recursive: true });
+        yield* fs.writeFileString(path.join(runtimeDir, "versions", "1.0.0", "papilot"), "");
+
+        const legacyPlist = path.join(
+          root,
+          "Library/LaunchAgents/com.t3tools.t3code.service.plist",
+        );
+        yield* fs.makeDirectory(path.dirname(legacyPlist), { recursive: true });
+        yield* fs.writeFileString(legacyPlist, "<plist/>");
+        yield* fs.chmod(legacyPlist, 0o000);
+        yield* Effect.addFinalizer(() => fs.chmod(legacyPlist, 0o600).pipe(Effect.ignore));
+
+        vi.spyOn(BootService, "layer").mockReturnValue(
+          Layer.succeed(
+            BootService.BootService,
+            BootService.BootService.of({
+              status: Effect.succeed({
+                supported: true,
+                installed: false,
+                current: false,
+                unitPath: path.join(root, "Library/LaunchAgents/ai.papilot.desktop.service.plist"),
+                logPath: path.join(baseDir, "userdata/logs/boot-service.log"),
+              }),
+              withStopped: (operation) => operation,
+              restart: Effect.die("unexpected restart"),
+              install: () => Effect.die("unexpected install"),
+              uninstall: Effect.succeed(false),
+            }),
+          ),
+        );
+
+        const env = { HOME: root };
+        const error = yield* Command.runWith(uninstallCommand, { version: packageJson.version })([
+          "--base-dir",
+          baseDir,
+          "--yes",
+        ]).pipe(
+          Effect.provideService(HostProcess.Platform, "darwin"),
+          Effect.provideService(HostProcess.Environment, env),
+          Effect.provideService(HostProcess.HomeDirectory, root),
+          Effect.provideService(HostProcess.IsExecutable, false),
+          Effect.provide(
+            Layer.mergeAll(
+              ConfigProvider.layer(ConfigProvider.fromEnv({ env })),
+              Layer.fresh(TestConsole.layer),
+            ),
+          ),
+          Effect.flip,
+        );
+
+        assert.equal(error._tag, "CliUninstallError");
+        assert.include(error.message, legacyPlist);
+        assert.include(error.message, "unreadable");
+        assert.isTrue(yield* fs.exists(runtimeDir));
+      }),
+  );
 });
 
 it.layer(NodeServices.layer)("t3 uninstall launcher", (it) => {

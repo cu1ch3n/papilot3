@@ -1553,6 +1553,8 @@ describe("branded SSH remote runner and launch scripts", () => {
     assert.include(launch, 'STATE_DIR="$HOME/.papilot3/ssh-launch/$STATE_KEY"');
     assert.include(launch, 'DEFAULT_SERVER_HOME="$HOME/.papilot3"');
     assert.include(launch, 'RUNNER_FILE="$STATE_DIR/run-papilot.sh"');
+    assert.include(launch, 'cmp -s "$RUNNER_FILE" "$SIBLING_DIR/run-papilot.sh"');
+    assert.notInclude(launch, "run-t3.sh");
     assert.notInclude(launch, "$HOME/.t3");
     assert.notInclude(launch, "Remote T3 server");
 

@@ -1,6 +1,13 @@
 import type { NavigationState, PartialState } from "@react-navigation/native";
 import { getAppBranding } from "@t3tools/shared/branding";
 
+export function getAppUrlScheme(
+  isDev: boolean = typeof __DEV__ !== "undefined" && __DEV__,
+): string {
+  const mobile = getAppBranding().mobile;
+  return isDev ? mobile.devScheme : mobile.scheme;
+}
+
 function isBareAppSchemeUrl(url: string): boolean {
   const { scheme, devScheme, previewScheme } = getAppBranding().mobile;
   const escaped = [scheme, devScheme, previewScheme]

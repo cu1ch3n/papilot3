@@ -118,6 +118,34 @@ describe("rebrandContent", () => {
     );
     expect(rebrandContent(once)).toBe(once);
   });
+
+  it("rewrites live T3_ runtime/protocol env var families without touching internal T3_ constants", () => {
+    const input = [
+      'export const SERVICE_LAUNCHER_CONTEXT_ENV = "T3_SERVICE_LAUNCHER_CONTEXT";',
+      'export const SERVICE_UNIT_ENV = "T3_BOOT_SERVICE_UNIT";',
+      "const root = process.env.T3_WORKTREE_ROOT ?? process.env.T3_PROJECT_ROOT;",
+      "const auth = process.env.T3_SSH_AUTH_SECRET;",
+      "const probe = process.env.EXPO_PUBLIC_T3_BEHAVIOR_PROBE;",
+      "const theme = T3_CHAT_THEME;",
+      "const file = T3_PROJECT_FILE_NAME;",
+      "const custom = process.env.MY_T3_BOOT_SERVICE_UNIT;",
+    ].join("\n");
+
+    const once = rebrandContent(input);
+    expect(once).toBe(
+      [
+        'export const SERVICE_LAUNCHER_CONTEXT_ENV = "PAPILOT_SERVICE_LAUNCHER_CONTEXT";',
+        'export const SERVICE_UNIT_ENV = "PAPILOT_BOOT_SERVICE_UNIT";',
+        "const root = process.env.PAPILOT_WORKTREE_ROOT ?? process.env.PAPILOT_PROJECT_ROOT;",
+        "const auth = process.env.PAPILOT_SSH_AUTH_SECRET;",
+        "const probe = process.env.EXPO_PUBLIC_PAPILOT_BEHAVIOR_PROBE;",
+        "const theme = T3_CHAT_THEME;",
+        "const file = T3_PROJECT_FILE_NAME;",
+        "const custom = process.env.MY_T3_BOOT_SERVICE_UNIT;",
+      ].join("\n"),
+    );
+    expect(rebrandContent(once)).toBe(once);
+  });
 });
 
 describe("runRebrand", () => {

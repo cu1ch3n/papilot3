@@ -190,8 +190,13 @@ export const buildTriageSeedPrompt = (input: {
 }) => {
   const branding = getAppBranding();
   const repoUrl = branding.urls.repository;
-  const repoSlug = repoUrl.replace(/^https?:\/\/github\.com\//, "").replace(/\/$/, "");
-  const playbook =
+  const repoSlug =
+    branding.urls.desktopReleaseRepository ||
+    repoUrl.replace(/^https?:\/\/github\.com\//, "").replace(/\/$/, "");
+  const hostedWebsiteCopy = branding.urls.hostedAppHost
+    ? `the website (${branding.urls.hostedAppHost})`
+    : "the web app";
+  let playbook =
     repoUrl === "https://github.com/pingdotgg/t3code"
       ? TRIAGE_PLAYBOOK
       : TRIAGE_PLAYBOOK.replaceAll("https://github.com/pingdotgg/t3code", repoUrl)
@@ -200,6 +205,20 @@ export const buildTriageSeedPrompt = (input: {
             `https://raw.githubusercontent.com/${repoSlug}/`,
           )
           .replaceAll("pingdotgg/t3code", repoSlug);
+  if (branding.urls.hostedAppHost !== "app.t3.codes") {
+    playbook = playbook
+      .replaceAll("the website (app.t3.codes)", hostedWebsiteCopy)
+      .replaceAll("app.t3.codes", branding.urls.hostedAppHost || branding.urls.website);
+  }
+  if (branding.urls.npmPackageName === null) {
+    playbook = playbook
+      .replaceAll("`npx t3 serve`", `\`${branding.cliCommand} serve\``)
+      .replaceAll("`npx t3 triage`", `\`${branding.cliCommand} triage\``);
+  } else if (branding.urls.npmPackageName !== "t3") {
+    playbook = playbook
+      .replaceAll("`npx t3 serve`", `\`npx ${branding.urls.npmPackageName} serve\``)
+      .replaceAll("`npx t3 triage`", `\`npx ${branding.urls.npmPackageName} triage\``);
+  }
   const brand = (text: string) => applyBrandProductNames(text, branding);
   const intro = brand(
     `A T3 Code user is having a problem with their install and started this \

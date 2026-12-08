@@ -52,18 +52,18 @@ For custom workspace generation (e.g., per-thread build dirs or submodule setup)
 
 `create` runs in the project folder (10-minute timeout, serialized per project) with these environment variables:
 
-| Variable                   | Value                                         |
-| -------------------------- | --------------------------------------------- |
-| `T3_PROJECT_ROOT`          | The project folder.                           |
-| `T3_WORKTREE_ROOT`         | Empty folder to populate for this thread.     |
-| `T3_WORKTREE_PROJECT_PATH` | Target path for the project folder inside it. |
-| `T3_WORKTREE_BRANCH`       | The thread's branch name.                     |
-| `T3_WORKTREE_BASE`         | Base branch, or empty if none.                |
-| `T3_WORKTREE_REPOSITORIES` | Selected repositories, one path per line.     |
+| Variable                        | Value                                         |
+| ------------------------------- | --------------------------------------------- |
+| `PAPILOT_PROJECT_ROOT`          | The project folder.                           |
+| `PAPILOT_WORKTREE_ROOT`         | Empty folder to populate for this thread.     |
+| `PAPILOT_WORKTREE_PROJECT_PATH` | Target path for the project folder inside it. |
+| `PAPILOT_WORKTREE_BRANCH`       | The thread's branch name.                     |
+| `PAPILOT_WORKTREE_BASE`         | Base branch, or empty if none.                |
+| `PAPILOT_WORKTREE_REPOSITORIES` | Selected repositories, one path per line.     |
 
 Requirements for layout scripts:
 
-- Create linked worktrees on `T3_WORKTREE_BRANCH` via `git worktree add` (clones or other branches are rejected).
+- Create linked worktrees on `PAPILOT_WORKTREE_BRANCH` via `git worktree add` (clones or other branches are rejected).
 - `create` must be idempotent (if re-run when a folder is missing, check out the existing branch). Failed `create` runs roll back created checkouts.
 - `remove` (optional) runs before T3 Code cleans up and should handle partially missing folders and delete generated files.
 
@@ -72,7 +72,7 @@ Example (`sh`) for a single repo that also initializes submodules:
 ```json
 {
   "worktreeLayout": {
-    "create": "(git worktree add \"$T3_WORKTREE_PROJECT_PATH\" \"$T3_WORKTREE_BRANCH\" 2>/dev/null || git worktree add -b \"$T3_WORKTREE_BRANCH\" \"$T3_WORKTREE_PROJECT_PATH\" ${T3_WORKTREE_BASE:-HEAD}) && git -C \"$T3_WORKTREE_PROJECT_PATH\" submodule update --init"
+    "create": "(git worktree add \"$PAPILOT_WORKTREE_PROJECT_PATH\" \"$PAPILOT_WORKTREE_BRANCH\" 2>/dev/null || git worktree add -b \"$PAPILOT_WORKTREE_BRANCH\" \"$PAPILOT_WORKTREE_PROJECT_PATH\" ${PAPILOT_WORKTREE_BASE:-HEAD}) && git -C \"$PAPILOT_WORKTREE_PROJECT_PATH\" submodule update --init"
   }
 }
 ```

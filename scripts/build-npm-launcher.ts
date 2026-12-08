@@ -12,6 +12,7 @@ import { Command, Flag } from "effect/cli";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { getAppBranding } from "@t3tools/shared/branding";
 import { fromJsonStringPretty } from "@t3tools/shared/schemaJson";
 import serverPackageJson from "../apps/server/package.json" with { type: "json" };
 
@@ -20,6 +21,15 @@ import { windowsSystemTar } from "./lib/windows-tar.ts";
 export const NPM_LAUNCHER_PACKAGE_NAME = "t3";
 
 const encodePackageJson = Schema.encodeEffect(fromJsonStringPretty(Schema.Unknown));
+
+export class NpmLauncherDisabledError extends Schema.TaggedError<NpmLauncherDisabledError>()(
+  "NpmLauncherDisabledError",
+  { productName: Schema.String },
+) {
+  override get message(): string {
+    return `npm launcher distribution is disabled for ${this.productName} (urls.npmPackageName is null).`;
+  }
+}
 
 export class NpmLauncherCommandFailedError extends Schema.TaggedError<NpmLauncherCommandFailedError>()(
   "NpmLauncherCommandFailedError",
@@ -64,6 +74,10 @@ export const buildNpmLauncher = Effect.fn("buildNpmLauncher")(function* (input: 
   readonly version: string;
   readonly outputDir: string;
 }) {
+  const branding = getAppBranding();
+  if (branding.urls.npmPackageName === null) {
+    return yield* new NpmLauncherDisabledError({ productName: branding.baseName });
+  }
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
@@ -124,6 +138,7 @@ const command = Command.make(
 ).pipe(Command.withDescription("Build the t3 npm launcher package."));
 
 if (import.meta.main) {
+  await import("@papilot/branding/register");
   Command.run(command, { version: "0.0.0" }).pipe(
     Effect.provide(Layer.mergeAll(Logger.layer([Logger.consolePretty()]), NodeServices.layer)),
     NodeRuntime.runMain,

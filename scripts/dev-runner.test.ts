@@ -4,6 +4,11 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NetService from "@t3tools/shared/Net";
+import {
+  DEFAULT_APP_BRANDING,
+  registerAppBranding,
+  resetAppBrandingForTests,
+} from "@t3tools/shared/branding";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { afterAll, assert, describe, it } from "@effect/vitest";
 import * as ConfigProvider from "effect/ConfigProvider";
@@ -422,6 +427,85 @@ it.layer(NodeServices.layer)("dev-runner", (it) => {
             NodeFS.writeFileSync(file, "");
             assert.deepStrictEqual(yield* spawnedArgs(undefined), []);
             NodeFS.rmSync(file);
+          }
+        }).pipe(Effect.scoped),
+      );
+
+      it.effect("protects the branded ~/.papilot3 home and seeds from it rather than ~/.t3", () =>
+        Effect.gen(function* () {
+          const path = yield* Path.Path;
+          const root = yield* makeWorktree;
+          const fakeHome = path.join(root, "home");
+          const papilotHome = path.join(fakeHome, ".papilot3");
+          const upstreamDb = path.join(fakeHome, ".t3", "userdata", "statev2.sqlite");
+          const papilotDb = path.join(papilotHome, "userdata", "statev2.sqlite");
+          NodeFS.mkdirSync(path.dirname(upstreamDb), { recursive: true });
+          NodeFS.writeFileSync(upstreamDb, "");
+
+          const unregister = registerAppBranding({
+            ...DEFAULT_APP_BRANDING,
+            baseName: "Papilot",
+            cliCommand: "papilot",
+            envPrefix: "PAPILOT_",
+            serviceName: "papilot",
+            defaultHomeDirName: ".papilot3",
+          });
+          try {
+            const envForLive = yield* createDevRunnerEnv({
+              mode: "dev",
+              baseEnv: {},
+              serverOffset: 0,
+              webOffset: 0,
+              t3Home: papilotHome,
+              browser: undefined,
+              autoBootstrapProjectFromCwd: undefined,
+              logWebSocketEvents: undefined,
+              host: undefined,
+              port: undefined,
+              devUrl: undefined,
+            }).pipe(Effect.provideService(HostProcess.HomeDirectory, fakeHome));
+            assert.isUndefined(envForLive.PAPILOT_HOME);
+
+            const collectSeedRuns = () =>
+              Effect.gen(function* () {
+                const spawned: Array<ReadonlyArray<string>> = [];
+                const spawnerLayer = Layer.succeed(
+                  ChildProcessSpawner.ChildProcessSpawner,
+                  ChildProcessSpawner.make((command) => {
+                    spawned.push(
+                      (command as unknown as { readonly args: ReadonlyArray<string> }).args,
+                    );
+                    return Effect.succeed(mockProcess(0));
+                  }),
+                );
+                yield* runDevRunnerWithInput({
+                  ...devServerInput,
+                  t3Home: undefined,
+                  seed: undefined,
+                }).pipe(
+                  Effect.provide(Layer.mergeAll(emptyConfigLayer, netServiceLayer, spawnerLayer)),
+                  Effect.provideService(HostProcess.Platform, "linux"),
+                  Effect.provideService(HostProcess.WorkingDirectory, root),
+                  Effect.provideService(HostProcess.HomeDirectory, fakeHome),
+                  Effect.provideService(HostProcess.Environment, {}),
+                  Effect.scoped,
+                );
+                return spawned.filter((args) =>
+                  args.some((arg) => arg.endsWith("migrate-dev-db.ts")),
+                );
+              });
+
+            // Only ~/.t3 exists: must never seed from the upstream user's DB.
+            assert.deepStrictEqual(yield* collectSeedRuns(), []);
+
+            // Once ~/.papilot3/userdata/statev2.sqlite exists, seed reads from it.
+            NodeFS.mkdirSync(path.dirname(papilotDb), { recursive: true });
+            NodeFS.writeFileSync(papilotDb, "");
+            const [seedArgs] = yield* collectSeedRuns();
+            assert.includeMembers([...(seedArgs ?? [])], ["--source", papilotDb]);
+          } finally {
+            unregister();
+            resetAppBrandingForTests();
           }
         }).pipe(Effect.scoped),
       );

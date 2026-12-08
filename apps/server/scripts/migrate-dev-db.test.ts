@@ -8,6 +8,12 @@ import * as Path from "effect/Path";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { runMigrations } from "../src/persistence/Migrations.ts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import {
+  DEFAULT_APP_BRANDING,
+  registerAppBranding,
+  resetAppBrandingForTests,
+} from "@t3tools/shared/branding";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { dropResumableFamilies, runMigrateDevDb } from "./migrate-dev-db.ts";
 
@@ -296,6 +302,57 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layerDigest))("migrate-dev-d
         { sharedHome: sourceDir },
       ).pipe(Effect.flip);
       assert.equal(error._tag, "MigrateDevDbSharedHomeError");
+    }),
+  );
+
+  it.effect("protects and seeds from the branded default home (~/.papilot3) instead of ~/.t3", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const fakeHome = yield* fs.makeTempDirectoryScoped({ prefix: "migrate-dev-db-brand-" });
+      const papilotHome = path.join(fakeHome, ".papilot3");
+      const isolatedWorktreeHome = path.join(fakeHome, "worktree-dev");
+      const papilotDb = yield* createFixtureSource(papilotHome);
+
+      const unregister = registerAppBranding({
+        ...DEFAULT_APP_BRANDING,
+        baseName: "Papilot",
+        cliCommand: "papilot",
+        envPrefix: "PAPILOT_",
+        serviceName: "papilot",
+        defaultHomeDirName: ".papilot3",
+      });
+      try {
+        // Without an explicit sharedHome override, both guards must refuse ~/.papilot3.
+        const dropError = yield* dropResumableFamilies(papilotDb).pipe(
+          Effect.provideService(HostProcess.HomeDirectory, fakeHome),
+          Effect.flip,
+        );
+        assert.equal(dropError._tag, "MigrateDevDbSharedHomeError");
+
+        const rebuildError = yield* runMigrateDevDb({
+          baseDir: papilotHome,
+          source: papilotDb,
+          projects: 5,
+          threadsPerProject: 10,
+        }).pipe(Effect.provideService(HostProcess.HomeDirectory, fakeHome), Effect.flip);
+        assert.equal(rebuildError._tag, "MigrateDevDbSharedHomeError");
+
+        // With no --source flag, seeding reads ~/.papilot3/userdata/statev2.sqlite (even with no ~/.t3).
+        const migrated = yield* runMigrateDevDb({
+          baseDir: isolatedWorktreeHome,
+          projects: 5,
+          threadsPerProject: 10,
+        }).pipe(Effect.provideService(HostProcess.HomeDirectory, fakeHome));
+        assert.equal(
+          migrated.databasePath,
+          path.join(isolatedWorktreeHome, "userdata", "statev2.sqlite"),
+        );
+        assert.equal(migrated.projects.length, 1);
+      } finally {
+        unregister();
+        resetAppBrandingForTests();
+      }
     }),
   );
 });

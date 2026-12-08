@@ -255,10 +255,14 @@ const runUninstall = Effect.fn("cli.uninstall.run")(function* (input: {
 
   if (plan.legacyUnits.length > 0) {
     const details = plan.legacyUnits
-      .map((unit) => `  - ${unit.unitPath}\n    ${unit.removeHint}`)
+      .map((unit) => {
+        const note = unit.unreadable ? " (unreadable; cannot verify which home it targets)" : "";
+        return `  - ${unit.unitPath}${note}\n    ${unit.removeHint}`;
+      })
       .join("\n");
+    const hasUnreadable = plan.legacyUnits.some((unit) => unit.unreadable === true);
     return yield* new CliUninstallError({
-      reason: `Refusing to remove ${input.baseDir} while a legacy background service still targets it:\n${details}\nRemove the legacy service first, then rerun \`${cliCommand} uninstall\`.`,
+      reason: `Refusing to remove ${input.baseDir} while a legacy background service ${hasUnreadable ? "may still target" : "still targets"} it:\n${details}\nRemove the legacy service first, then rerun \`${cliCommand} uninstall\`.`,
     });
   }
 

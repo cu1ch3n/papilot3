@@ -25,7 +25,10 @@ import {
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 
+import { getAppBranding } from "@t3tools/shared/branding";
+
 import { m } from "../../i18n/messages";
+import { getAppUrlScheme } from "../../lib/appLinking";
 import { runtime } from "../../lib/runtime";
 import { appAtomRegistry } from "../../state/atom-registry";
 import { environmentServerConfigsAtom } from "../../state/server";
@@ -528,7 +531,8 @@ function armAgentAwarenessLiveActivityForLocalWorkNow(input: {
     const activity = startAgentLiveActivity(
       {
         text: agentActivityText(1, m),
-        title: "T3 Code",
+        urlScheme: getAppUrlScheme(),
+        title: getAppBranding().baseName,
         subtitle: m(msg("Agent work in progress")),
         activeCount: 1,
         updatedAt: nowIso,
@@ -1130,6 +1134,7 @@ export const refreshActiveLiveActivityRemoteRegistration = Effect.fn(
                   Math.max(aggregate.activeCount, aggregate.activities.length),
                   m,
                 ),
+                urlScheme: getAppUrlScheme(),
                 title: aggregate.title,
                 subtitle: aggregate.subtitle,
                 activeCount: aggregate.activeCount,

@@ -3,27 +3,62 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
-// Keep the upstream prefix split so running the codemod on this file (if ever invoked directly)
-// cannot corrupt its own source literal.
+// Keep upstream prefixes split so running the codemod on this file (if ever invoked directly)
+// cannot corrupt its own source literals.
 const UPSTREAM_ENV_PREFIX = ["T3CODE", ""].join("_");
+const UPSTREAM_SHORT_ENV_PREFIX = ["T3", ""].join("_");
+const UPSTREAM_EXPO_SHORT_ENV_PREFIX = ["EXPO_PUBLIC_T3", ""].join("_");
 const PAPILOT_ENV_PREFIX = "PAPILOT_";
+const PAPILOT_EXPO_ENV_PREFIX = "EXPO_PUBLIC_PAPILOT_";
 
 /**
- * Internal marker/prefix families that immediately precede the env prefix without a word boundary
+ * Internal marker/prefix families that immediately precede `T3CODE_` without a word boundary
  * and must also be renamed (for example `VITE_T3CODE_RELAY_URL`, `__T3CODE_BUILD_CHANNEL__`,
  * `__T3CODE_TELEMETRY_CHANNEL__`, and `__T3CODE_ENV_PATH_START__`).
  * Arbitrary identifier prefixes such as `VENDOR_T3CODE_HOME` are never matched.
  */
 export const REBRAND_MARKER_PREFIXES = ["VITE_", "__"] as const;
 
+/**
+ * Live runtime/protocol env var families that upstream prefixed with `T3_` instead of `T3CODE_`.
+ * Each prefix matches at a token boundary and rewrites `T3_` -> `PAPILOT_`, while leaving
+ * internal TypeScript/C/CMake identifiers (such as `T3_CHAT_THEME` or `T3_PROJECT_FILE_NAME`)
+ * untouched.
+ */
+export const REBRAND_T3_ENV_PREFIXES = [
+  `${UPSTREAM_SHORT_ENV_PREFIX}BOOT_SERVICE_`,
+  `${UPSTREAM_SHORT_ENV_PREFIX}SERVICE_LAUNCHER_`,
+  `${UPSTREAM_SHORT_ENV_PREFIX}WORKTREE_`,
+  `${UPSTREAM_SHORT_ENV_PREFIX}PROJECT_ROOT`,
+  `${UPSTREAM_SHORT_ENV_PREFIX}SSH_AUTH_`,
+] as const;
+
+const TOKEN_BOUNDARY = "(?:(?<![A-Za-z0-9_])|(?<=\\\\[nrt]))";
+
 // Matches:
 // 1. Complete env tokens at a non-identifier boundary (`T3CODE_*`, `$T3CODE_*`, `"T3CODE_*"`),
 // 2. Explicitly listed internal marker families (`VITE_T3CODE_*`, `__T3CODE_*`) at a non-identifier boundary,
 // 3. Env tokens immediately after an escaped newline/tab in a source string literal (`"\nT3CODE_*"`).
 const REBRAND_TOKEN_PATTERN = new RegExp(
-  `(?:(?<![A-Za-z0-9_])|(?<=\\\\[nrt]))(${REBRAND_MARKER_PREFIXES.map(escapeRegExp).join("|")})?${UPSTREAM_ENV_PREFIX}`,
+  `${TOKEN_BOUNDARY}(${REBRAND_MARKER_PREFIXES.map(escapeRegExp).join("|")})?${UPSTREAM_ENV_PREFIX}`,
   "gu",
 );
+
+const REBRAND_SHORT_ENV_PATTERN = new RegExp(
+  `${TOKEN_BOUNDARY}${UPSTREAM_SHORT_ENV_PREFIX}(?=(?:BOOT_SERVICE_|SERVICE_LAUNCHER_|WORKTREE_|PROJECT_ROOT(?![A-Za-z0-9_])|SSH_AUTH_))`,
+  "gu",
+);
+
+const REBRAND_EXPO_SHORT_ENV_PATTERN = new RegExp(
+  `${TOKEN_BOUNDARY}${UPSTREAM_EXPO_SHORT_ENV_PREFIX}`,
+  "gu",
+);
+
+const CANDIDATE_FIXED_STRINGS: ReadonlyArray<string> = [
+  UPSTREAM_ENV_PREFIX,
+  ...REBRAND_T3_ENV_PREFIXES,
+  UPSTREAM_EXPO_SHORT_ENV_PREFIX,
+];
 
 export interface RebrandExcludeRule {
   readonly pattern: string;
@@ -195,22 +230,34 @@ export function isRebrandTargetPath(filePath: string): boolean {
   return true;
 }
 
+function hasCandidatePrefix(content: string): boolean {
+  return CANDIDATE_FIXED_STRINGS.some((needle) => content.includes(needle));
+}
+
 /**
- * Deterministically and idempotently rewrites complete upstream env tokens and explicitly
- * listed internal marker families (`VITE_T3CODE_*`, `__T3CODE_*`) to `PAPILOT_`.
+ * Deterministically and idempotently rewrites complete upstream env tokens, explicitly listed
+ * internal marker families (`VITE_T3CODE_*`, `__T3CODE_*`), and live `T3_*` protocol/runtime
+ * env var families (`T3_BOOT_SERVICE_*`, `T3_SERVICE_LAUNCHER_*`, `T3_WORKTREE_*`,
+ * `T3_PROJECT_ROOT`, `T3_SSH_AUTH_*`, `EXPO_PUBLIC_T3_*`) to `PAPILOT_`.
  */
 export function rebrandContent(content: string): string {
-  if (!content.includes(UPSTREAM_ENV_PREFIX)) return content;
-  return content.replace(
-    REBRAND_TOKEN_PATTERN,
-    (_match, prefix = "") => `${prefix}${PAPILOT_ENV_PREFIX}`,
-  );
+  if (!hasCandidatePrefix(content)) return content;
+  return content
+    .replace(REBRAND_TOKEN_PATTERN, (_match, prefix = "") => `${prefix}${PAPILOT_ENV_PREFIX}`)
+    .replace(REBRAND_SHORT_ENV_PATTERN, PAPILOT_ENV_PREFIX)
+    .replace(REBRAND_EXPO_SHORT_ENV_PATTERN, PAPILOT_EXPO_ENV_PREFIX);
 }
 
 function countPrefixOccurrences(content: string): number {
   let count = 0;
-  for (const _match of content.matchAll(REBRAND_TOKEN_PATTERN)) {
-    count += 1;
+  for (const pattern of [
+    REBRAND_TOKEN_PATTERN,
+    REBRAND_SHORT_ENV_PATTERN,
+    REBRAND_EXPO_SHORT_ENV_PATTERN,
+  ]) {
+    for (const _match of content.matchAll(pattern)) {
+      count += 1;
+    }
   }
   return count;
 }
@@ -275,15 +322,22 @@ function formatRebrandedFiles(cwd: string, files: ReadonlyArray<string>): void {
 }
 
 function listCandidateFilesWithPrefix(cwd: string): ReadonlyArray<string> {
-  const result = NodeChildProcess.spawnSync(
-    "git",
-    ["grep", "-l", "-z", "-I", "--fixed-strings", "-e", UPSTREAM_ENV_PREFIX, "--", ".", ":!.repos"],
-    {
-      cwd,
-      encoding: "utf8",
-      maxBuffer: 64 * 1024 * 1024,
-    },
-  );
+  const grepArgs = [
+    "grep",
+    "-l",
+    "-z",
+    "-I",
+    "--fixed-strings",
+    ...CANDIDATE_FIXED_STRINGS.flatMap((needle) => ["-e", needle]),
+    "--",
+    ".",
+    ":!.repos",
+  ];
+  const result = NodeChildProcess.spawnSync("git", grepArgs, {
+    cwd,
+    encoding: "utf8",
+    maxBuffer: 64 * 1024 * 1024,
+  });
   // Exit code 1 means zero matches across all tracked text files.
   if (result.status === 1) return [];
   if (result.status !== 0) {
@@ -328,7 +382,7 @@ export function runRebrand(options?: {
     if (buffer.includes(0)) continue;
 
     const current = buffer.toString("utf8");
-    if (!current.includes(UPSTREAM_ENV_PREFIX)) continue;
+    if (!hasCandidatePrefix(current)) continue;
 
     const replacements = countPrefixOccurrences(current);
     const rewritten = rebrandContent(current);
@@ -364,7 +418,7 @@ if (import.meta.main) {
       if (check) {
         if (result.changedFiles.length > 0) {
           console.error(
-            `Rebrand check failed: ${result.changedFiles.length} tracked file(s) still contain ${UPSTREAM_ENV_PREFIX} (${result.totalReplacements} occurrence(s)). Run \`pnpm rebrand\` to update them:`,
+            `Rebrand check failed: ${result.changedFiles.length} tracked file(s) still contain upstream env prefixes (${result.totalReplacements} occurrence(s)). Run \`pnpm rebrand\` to update them:`,
           );
           for (const entry of result.changedFiles) {
             console.error(`  - ${entry.path} (${entry.replacements})`);
