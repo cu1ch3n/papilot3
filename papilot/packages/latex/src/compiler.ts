@@ -4,10 +4,15 @@ import * as NodePath from "node:path";
 
 import type { BuildProgress, LatexCompiler, LatexEngine } from "@papilot/contracts";
 
+import { cleanRelativePath } from "./documents.ts";
 import { stripComments } from "./outline.ts";
 import { progressReader } from "./progress.ts";
+import { canonicalInside } from "./synctex.ts";
 import { unwrapLog } from "./texLog.ts";
 import { sourceInputKey, sourceInputs, structuralSource } from "./texSource.ts";
+
+export const MAX_TRANSCRIPT_BYTES = 2 * 1024 * 1024;
+export const MAX_LOG_BYTES = 4 * 1024 * 1024;
 
 export class BuildError extends Error {
   details: string[];
@@ -174,11 +179,118 @@ export function fatalLog(log: Buffer | string): boolean {
   );
 }
 
+export function safeMainArg(mainFile: string): string {
+  const clean = cleanRelativePath(mainFile);
+  if (!clean) {
+    throw new BuildError("LaTeX root document path must not be empty.");
+  }
+  return `./${clean}`;
+}
+
+export function safeJobName(mainFile: string): string {
+  const raw = NodePath.posix.basename(mainFile.replaceAll("\\", "/"), ".tex").trim();
+  const sanitized = raw.replace(/[^A-Za-z0-9._-]+/g, "_");
+  if (!sanitized || sanitized.startsWith("-") || sanitized.startsWith(".")) {
+    const stripped = sanitized.replace(/^[-.]+/, "");
+    return stripped ? `doc_${stripped}` : "main";
+  }
+  return sanitized;
+}
+
+function isAbsoluteAnyPlatform(raw: string): boolean {
+  return (
+    raw.startsWith("/") ||
+    raw.startsWith("\\") ||
+    /^[A-Za-z]:/u.test(raw) ||
+    NodePath.isAbsolute(raw)
+  );
+}
+
+export function validateCompileMainFile(
+  cwd: string,
+  workspaceRoot: string,
+  mainFile: string,
+): {
+  readonly relative: string;
+  readonly arg: string;
+  readonly jobName: string;
+  readonly realPath: string;
+} {
+  if (!mainFile || mainFile.includes("\0") || isAbsoluteAnyPlatform(mainFile)) {
+    throw new BuildError(`Invalid root document path '${mainFile}'.`);
+  }
+  let clean: string;
+  try {
+    clean = cleanRelativePath(mainFile);
+  } catch {
+    throw new BuildError(`Invalid root document path '${mainFile}'.`);
+  }
+  if (!clean || !/\.tex$/i.test(clean)) {
+    throw new BuildError(`Root document '${mainFile}' must be a regular .tex file.`);
+  }
+  const absolute = NodePath.resolve(cwd, ...clean.split("/"));
+  const canonicalInWorkspace = canonicalInside(workspaceRoot, absolute);
+  const canonicalInCwd = canonicalInside(cwd, absolute);
+  if (!canonicalInWorkspace || !canonicalInCwd) {
+    throw new BuildError(`Root document '${mainFile}' resolves outside the workspace.`);
+  }
+  let stat: NodeFS.Stats;
+  try {
+    stat = NodeFS.statSync(canonicalInWorkspace.realPath);
+  } catch {
+    throw new BuildError(`Root document '${mainFile}' does not exist.`);
+  }
+  if (!stat.isFile()) {
+    throw new BuildError(`Root document '${mainFile}' must be a regular .tex file.`);
+  }
+  return {
+    relative: clean,
+    arg: safeMainArg(clean),
+    jobName: safeJobName(clean),
+    realPath: canonicalInWorkspace.realPath,
+  };
+}
+
+export function validateLatexmkrcPath(
+  cwd: string,
+  workspaceRoot: string,
+  latexmkrc: string,
+): { readonly arg: string; readonly realPath: string; readonly workspaceRelative: string } {
+  if (!latexmkrc || latexmkrc.includes("\0") || isAbsoluteAnyPlatform(latexmkrc)) {
+    throw new BuildError("Absolute or invalid latexmkrc paths are not allowed.");
+  }
+  const normalized = latexmkrc.replaceAll("\\", "/");
+  const absolute = NodePath.resolve(cwd, ...normalized.split("/"));
+  const canonical = canonicalInside(workspaceRoot, absolute);
+  if (!canonical) {
+    throw new BuildError("latexmkrc resolves outside the project workspace.");
+  }
+  let stat: NodeFS.Stats;
+  try {
+    stat = NodeFS.statSync(canonical.realPath);
+  } catch {
+    throw new BuildError("latexmkrc file does not exist.");
+  }
+  if (!stat.isFile()) {
+    throw new BuildError("latexmkrc must be a regular file.");
+  }
+  const realCwd = NodeFS.realpathSync(cwd);
+  const relFromCwd = NodePath.relative(realCwd, canonical.realPath).split(NodePath.sep).join("/");
+  const arg =
+    relFromCwd.startsWith("./") || relFromCwd.startsWith("../") ? relFromCwd : `./${relFromCwd}`;
+  return {
+    arg,
+    realPath: canonical.realPath,
+    workspaceRelative: canonical.relative,
+  };
+}
+
 export function latexmkArgs(options: {
   engine: LatexEngine;
   jobName: string;
   outDir: string;
   haltOnError?: boolean;
+  allowShellEscape?: boolean;
   latexmkrc?: string | null;
   mainFile: string;
 }): string[] {
@@ -187,23 +299,32 @@ export function latexmkArgs(options: {
     xelatex: "-xelatex",
     lualatex: "-lualatex",
   };
+  const rcArg = options.latexmkrc
+    ? options.latexmkrc.startsWith("./") || options.latexmkrc.startsWith("../")
+      ? options.latexmkrc
+      : `./${options.latexmkrc.replaceAll("\\", "/")}`
+    : null;
   return [
     "-norc",
-    ...(options.latexmkrc ? ["-r", options.latexmkrc] : []),
+    ...(rcArg ? ["-r", rcArg] : []),
     engineFlag[options.engine],
     `-outdir=${options.outDir}`,
     `-jobname=${options.jobName}`,
+    "-recorder",
     "-synctex=1",
     "-interaction=nonstopmode",
+    options.allowShellEscape ? "-shell-escape" : "-no-shell-escape",
     ...(options.haltOnError ? ["-halt-on-error"] : ["-f"]),
     "-file-line-error",
-    options.mainFile,
+    safeMainArg(options.mainFile),
   ];
 }
 
 export interface CompileOptions {
   /** Absolute directory TeX runs in (contains `mainFile`). */
   cwd: string;
+  /** Optional project workspace root used to enforce canonical path containment (defaults to `cwd`). */
+  workspaceRoot?: string;
   /** Relative filename of the root `.tex` file inside `cwd` (e.g. `main.tex`). */
   mainFile: string;
   /** Absolute directory where build artifacts (`.pdf`, `.synctex.gz`, `.log`, `.aux`) are written. */
@@ -211,8 +332,12 @@ export interface CompileOptions {
   engine: LatexEngine;
   compiler?: LatexCompiler;
   haltOnError?: boolean;
+  /** Keep TeX shell-escape disabled unless explicitly opted in. */
+  allowShellEscape?: boolean;
   latexmkrc?: string | null;
   timeoutMs?: number;
+  maxTranscriptBytes?: number;
+  maxLogBytes?: number;
   env?: NodeJS.ProcessEnv;
   signal?: AbortSignal;
   onProgress?: (progress: BuildProgress) => void;
@@ -227,42 +352,228 @@ export interface CompileResult {
   warnings: string[];
   errors: string[];
   transcript: string;
+  dependencies: string[];
   seconds: number;
 }
 
-function killProcessTree(pid: number, signal: NodeJS.Signals): void {
+export interface KillProcessTreeDeps {
+  readonly platform?: NodeJS.Platform;
+  readonly kill?: (pid: number, signal?: NodeJS.Signals | number) => boolean | void;
+  readonly spawn?: (
+    command: string,
+    args: ReadonlyArray<string>,
+    options: NodeChildProcess.SpawnOptions,
+  ) => { unref?: () => void; on?: (event: string, listener: (...args: unknown[]) => void) => void };
+}
+
+export function killProcessTree(
+  pid: number,
+  signal: NodeJS.Signals,
+  deps?: KillProcessTreeDeps,
+): void {
+  // oxlint-disable-next-line t3code/no-global-process-runtime -- Pure non-Effect subprocess killer.
+  const platform = deps?.platform ?? process.platform;
+  const killFn = deps?.kill ?? ((targetPid, sig) => process.kill(targetPid, sig));
+  const spawnFn = deps?.spawn ?? NodeChildProcess.spawn;
+
+  if (platform === "win32") {
+    try {
+      const killer = spawnFn("taskkill", ["/PID", String(pid), "/T", "/F"], {
+        stdio: "ignore",
+        windowsHide: true,
+      });
+      killer.on?.("error", () => {
+        try {
+          killFn(pid, signal);
+        } catch {
+          // Process already exited.
+        }
+      });
+      killer.unref?.();
+      return;
+    } catch {
+      try {
+        killFn(pid, signal);
+      } catch {
+        // Process already exited.
+      }
+      return;
+    }
+  }
+
   try {
-    // oxlint-disable-next-line t3code/no-global-process-runtime -- Pure non-Effect subprocess killer.
-    if (process.platform !== "win32") {
-      process.kill(-pid, signal);
-    } else {
-      process.kill(pid, signal);
+    killFn(-pid, signal);
+  } catch {
+    try {
+      killFn(pid, signal);
+    } catch {
+      // Process already exited.
+    }
+  }
+}
+
+export function createBoundedTailBuffer(maxBytes: number): {
+  readonly push: (chunk: Buffer) => void;
+  readonly toString: (encoding?: BufferEncoding) => string;
+  readonly byteLength: () => number;
+  readonly isTruncated: () => boolean;
+} {
+  const limit = Math.max(1, maxBytes);
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+  let truncated = false;
+
+  const push = (chunk: Buffer) => {
+    if (chunk.byteLength === 0) return;
+    if (chunk.byteLength >= limit) {
+      chunks.length = 0;
+      chunks.push(chunk.subarray(chunk.byteLength - limit));
+      totalBytes = limit;
+      truncated = true;
+      return;
+    }
+    chunks.push(chunk);
+    totalBytes += chunk.byteLength;
+    while (totalBytes > limit && chunks.length > 0) {
+      const overflow = totalBytes - limit;
+      const head = chunks[0]!;
+      if (head.byteLength <= overflow) {
+        chunks.shift();
+        totalBytes -= head.byteLength;
+      } else {
+        chunks[0] = head.subarray(overflow);
+        totalBytes -= overflow;
+      }
+      truncated = true;
+    }
+  };
+
+  return {
+    push,
+    byteLength: () => totalBytes,
+    isTruncated: () => truncated,
+    toString(encoding: BufferEncoding = "latin1") {
+      const body = Buffer.concat(chunks, totalBytes).toString(encoding);
+      return truncated ? `[output truncated to last ${limit} bytes]\n${body}` : body;
+    },
+  };
+}
+
+export async function readBoundedFile(
+  filePath: string,
+  maxBytes: number = MAX_LOG_BYTES,
+): Promise<{ readonly buffer: Buffer; readonly truncated: boolean }> {
+  const limit = Math.max(1, maxBytes);
+  let handle: NodeFS.promises.FileHandle;
+  try {
+    handle = await NodeFS.promises.open(filePath, "r");
+  } catch {
+    return { buffer: Buffer.alloc(0), truncated: false };
+  }
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile() || stat.size === 0) {
+      return { buffer: Buffer.alloc(0), truncated: false };
+    }
+    const truncated = stat.size > limit;
+    const length = truncated ? limit : stat.size;
+    const offset = truncated ? stat.size - limit : 0;
+    const buffer = Buffer.allocUnsafe(length);
+    const { bytesRead } = await handle.read(buffer, 0, length, offset);
+    return { buffer: buffer.subarray(0, bytesRead), truncated };
+  } finally {
+    await handle.close();
+  }
+}
+
+export function collectBuildDependencies(options: {
+  readonly flsPath: string;
+  readonly fdbPath: string;
+  readonly cwd: string;
+  readonly workspaceRoot: string;
+  readonly outDir: string;
+}): string[] {
+  const candidates = new Set<string>();
+  const recordPath = (rawPath: string) => {
+    const trimmed = rawPath.trim();
+    if (!trimmed) return;
+    const absolute = NodePath.resolve(options.cwd, trimmed);
+    if (canonicalInside(options.outDir, absolute)) return;
+    const canonical = canonicalInside(options.workspaceRoot, absolute);
+    if (!canonical) return;
+    try {
+      if (!NodeFS.statSync(canonical.realPath).isFile()) return;
+    } catch {
+      return;
+    }
+    candidates.add(canonical.relative);
+  };
+
+  try {
+    const fls = NodeFS.readFileSync(options.flsPath, "utf8");
+    for (const line of fls.split(/\r?\n/)) {
+      if (line.startsWith("INPUT ")) {
+        recordPath(line.slice("INPUT ".length));
+      }
     }
   } catch {
-    // Process already exited.
+    // .fls is absent for phitex or aborted builds.
   }
+
+  try {
+    const fdb = NodeFS.readFileSync(options.fdbPath, "utf8");
+    let inSourceBlock = false;
+    for (const line of fdb.split(/\r?\n/)) {
+      if (/^\s*\["/.test(line)) {
+        inSourceBlock = true;
+        continue;
+      }
+      if (/^\s*\(generated\)/.test(line)) {
+        inSourceBlock = false;
+        continue;
+      }
+      if (!inSourceBlock) continue;
+      const quoted = /^\s*"([^"]+)"\s+\d+\s+\d+/.exec(line);
+      if (quoted?.[1]) {
+        recordPath(quoted[1]);
+      }
+    }
+  } catch {
+    // .fdb_latexmk is absent for phitex or aborted builds.
+  }
+
+  return [...candidates].sort();
 }
 
 export async function compileLatex(options: CompileOptions): Promise<CompileResult> {
   const {
     cwd,
+    workspaceRoot = cwd,
     mainFile,
     outDir,
     engine,
     compiler = "latexmk",
     haltOnError = false,
+    allowShellEscape = false,
     latexmkrc = null,
     timeoutMs = 300_000,
+    maxTranscriptBytes = MAX_TRANSCRIPT_BYTES,
+    maxLogBytes = MAX_LOG_BYTES,
     signal,
     onProgress,
   } = options;
 
   if (signal?.aborted) throw new BuildCancelledError();
 
+  const validatedMain = validateCompileMainFile(cwd, workspaceRoot, mainFile);
+  const validatedRc = latexmkrc ? validateLatexmkrcPath(cwd, workspaceRoot, latexmkrc) : null;
+
   await NodeFS.promises.mkdir(outDir, { recursive: true });
-  const jobName = NodePath.posix.basename(mainFile.replaceAll("\\", "/"), ".tex") || "main";
+  const jobName = validatedMain.jobName;
   const pdfPath = NodePath.join(outDir, `${jobName}.pdf`);
   const logPath = NodePath.join(outDir, `${jobName}.log`);
+  const flsPath = NodePath.join(outDir, `${jobName}.fls`);
+  const fdbPath = NodePath.join(outDir, `${jobName}.fdb_latexmk`);
   const synctexGzPath = NodePath.join(outDir, `${jobName}.synctex.gz`);
   const synctexPlainPath = NodePath.join(outDir, `${jobName}.synctex`);
 
@@ -285,15 +596,16 @@ export async function compileLatex(options: CompileOptions): Promise<CompileResu
           "--outdir",
           outDirArg,
           ...(haltOnError ? ["--halt-on-error"] : []),
-          mainFile,
+          validatedMain.arg,
         ]
       : latexmkArgs({
           engine,
           jobName,
           outDir: outDirArg,
           haltOnError,
-          latexmkrc,
-          mainFile,
+          allowShellEscape,
+          latexmkrc: validatedRc?.arg ?? null,
+          mainFile: validatedMain.relative,
         });
 
   const env: NodeJS.ProcessEnv = {
@@ -306,7 +618,7 @@ export async function compileLatex(options: CompileOptions): Promise<CompileResu
     onProgress?.({ ...value, startedAt });
   }, null);
 
-  const chunks: Buffer[] = [];
+  const transcriptBuffer = createBoundedTailBuffer(maxTranscriptBytes);
   let timedOut = false;
 
   const exitCode = await new Promise<number | null>((resolve, reject) => {
@@ -319,12 +631,13 @@ export async function compileLatex(options: CompileOptions): Promise<CompileResu
       windowsHide: true,
     });
 
+    let forceKillTimer: ReturnType<typeof setTimeout> | undefined;
     const onAbort = () => {
       if (child.pid) killProcessTree(child.pid, "SIGTERM");
-      const forceKill = setTimeout(() => {
+      forceKillTimer = setTimeout(() => {
         if (child.pid) killProcessTree(child.pid, "SIGKILL");
       }, 2_000);
-      forceKill.unref();
+      forceKillTimer.unref();
     };
 
     const timer = setTimeout(() => {
@@ -334,17 +647,25 @@ export async function compileLatex(options: CompileOptions): Promise<CompileResu
     timer.unref();
 
     signal?.addEventListener("abort", onAbort, { once: true });
+    if (signal?.aborted) {
+      onAbort();
+    }
 
     const onData = (chunk: Buffer) => {
-      chunks.push(chunk);
+      transcriptBuffer.push(chunk);
       progress(chunk);
     };
     child.stdout?.on("data", onData);
     child.stderr?.on("data", onData);
 
-    child.once("error", (error: NodeJS.ErrnoException) => {
+    const cleanupTimers = () => {
       clearTimeout(timer);
+      if (forceKillTimer !== undefined) clearTimeout(forceKillTimer);
       signal?.removeEventListener("abort", onAbort);
+    };
+
+    child.once("error", (error: NodeJS.ErrnoException) => {
+      cleanupTimers();
       if (error.code === "ENOENT") {
         reject(
           new BuildError(
@@ -359,8 +680,7 @@ export async function compileLatex(options: CompileOptions): Promise<CompileResu
     });
 
     child.once("close", (code) => {
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", onAbort);
+      cleanupTimers();
       resolve(code);
     });
   });
@@ -370,8 +690,8 @@ export async function compileLatex(options: CompileOptions): Promise<CompileResu
     throw new BuildError(`LaTeX compilation timed out after ${Math.round(timeoutMs / 1000)}s.`);
   }
 
-  const transcript = Buffer.concat(chunks).toString("latin1");
-  const logBuffer = await NodeFS.promises.readFile(logPath).catch(() => Buffer.alloc(0));
+  const transcript = transcriptBuffer.toString("latin1");
+  const { buffer: logBuffer } = await readBoundedFile(logPath, maxLogBytes);
   const logText = logBuffer.toString("latin1");
   const diagnostics = compilerDiagnostics(logText, transcript);
   const warningList = warnings(logText);
@@ -408,6 +728,14 @@ export async function compileLatex(options: CompileOptions): Promise<CompileResu
       ? synctexPlainPath
       : null;
 
+  const dependencies = collectBuildDependencies({
+    flsPath,
+    fdbPath,
+    cwd,
+    workspaceRoot,
+    outDir,
+  });
+
   return {
     pdfPath,
     synctexPath,
@@ -417,6 +745,7 @@ export async function compileLatex(options: CompileOptions): Promise<CompileResu
     warnings: warningList,
     errors: exitCode === 0 ? [] : diagnostics,
     transcript,
+    dependencies,
     seconds: Number(((Date.now() - startedAt) / 1000).toFixed(2)),
   };
 }

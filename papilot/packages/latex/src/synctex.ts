@@ -2,6 +2,7 @@
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
+import * as NodeSea from "node:sea";
 import * as NodeZlib from "node:zlib";
 
 let ansiEncoding: string | undefined;
@@ -144,11 +145,29 @@ interface WasmNamespace {
 
 const wasmRuntime = (globalThis as unknown as { readonly WebAssembly: WasmNamespace }).WebAssembly;
 
+export const SYNCTEX_WASM_ASSET_NAME = "synctex.wasm";
+export const SYNCTEX_WASM_PATH = NodePath.resolve(import.meta.dirname, "./synctex.wasm");
+
+export function loadSynctexWasmBytes(deps?: {
+  readonly isSea?: () => boolean;
+  readonly getRawAsset?: (key: string) => ArrayBuffer | ArrayBufferView;
+  readonly readFileSync?: (url: URL) => Uint8Array;
+}): Uint8Array {
+  const isSea = deps?.isSea ?? NodeSea.isSea;
+  if (isSea()) {
+    const raw = (deps?.getRawAsset ?? NodeSea.getRawAsset)(SYNCTEX_WASM_ASSET_NAME);
+    if (raw instanceof Uint8Array) return raw;
+    if (ArrayBuffer.isView(raw)) {
+      return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+    }
+    return new Uint8Array(raw);
+  }
+  const readFile = deps?.readFileSync ?? ((url: URL) => NodeFS.readFileSync(url));
+  return readFile(new URL("./synctex.wasm", import.meta.url));
+}
+
 let compiled: object | undefined;
-const wasmModule = () =>
-  (compiled ??= new wasmRuntime.Module(
-    NodeFS.readFileSync(new URL("./synctex.wasm", import.meta.url)),
-  ));
+const wasmModule = () => (compiled ??= new wasmRuntime.Module(loadSynctexWasmBytes()));
 
 interface WasmExports {
   readonly memory: WasmMemory;
@@ -501,27 +520,73 @@ export function resolveSynctexInput(input: string, base: string): string {
   return pathApi(input, base).resolve(base, input);
 }
 
-export function relativeInside(root: string, target: string): string | null {
-  const api = pathApi(root, target);
-  const inside = (base: string, file: string) => {
-    const relative = api.relative(base, file);
-    if (
-      !relative ||
-      relative === ".." ||
-      relative.startsWith(`..${api.sep}`) ||
-      api.isAbsolute(relative)
-    ) {
-      return null;
-    }
-    return relative.split(api.sep).join("/");
-  };
-  const direct = inside(root, target);
-  if (direct) return direct;
+function tryRealpath(filePath: string): string | null {
   try {
-    return inside(NodeFS.realpathSync(root), NodeFS.realpathSync(target));
+    return NodeFS.realpathSync(filePath);
   } catch {
     return null;
   }
+}
+
+function insideLexical(api: typeof NodePath, base: string, file: string): string | null {
+  const relative = api.relative(base, file);
+  if (
+    !relative ||
+    relative === ".." ||
+    relative.startsWith(`..${api.sep}`) ||
+    api.isAbsolute(relative)
+  ) {
+    return null;
+  }
+  return relative.split(api.sep).join("/");
+}
+
+/**
+ * Resolves `target` canonically via `realpathSync` and verifies it resides strictly inside
+ * `realpathSync(root)`. Returns `null` if either path does not exist or if any symlink escapes `root`.
+ */
+export function canonicalInside(
+  root: string,
+  target: string,
+): { readonly relative: string; readonly realPath: string } | null {
+  const api = pathApi(root, target);
+  const realRoot = tryRealpath(root);
+  const realTarget = tryRealpath(target);
+  if (realRoot === null || realTarget === null) return null;
+  const relative = insideLexical(api, realRoot, realTarget);
+  if (!relative) return null;
+  return { relative, realPath: realTarget };
+}
+
+export function relativeInside(root: string, target: string): string | null {
+  const api = pathApi(root, target);
+  const realRoot = tryRealpath(root);
+  if (realRoot !== null) {
+    const realTarget = tryRealpath(target);
+    if (realTarget !== null) {
+      return insideLexical(api, realRoot, realTarget);
+    }
+    // Reject dangling symlinks at target.
+    try {
+      if (NodeFS.lstatSync(target).isSymbolicLink()) return null;
+    } catch {
+      // Target itself does not exist; verify its deepest existing ancestor stays inside realRoot.
+    }
+    let ancestor = api.dirname(target);
+    while (true) {
+      const realAncestor = tryRealpath(ancestor);
+      if (realAncestor !== null) {
+        if (realAncestor !== realRoot && !insideLexical(api, realRoot, realAncestor)) {
+          return null;
+        }
+        break;
+      }
+      const next = api.dirname(ancestor);
+      if (next === ancestor) break;
+      ancestor = next;
+    }
+  }
+  return insideLexical(api, root, target);
 }
 
 export function parseSynctex(

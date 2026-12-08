@@ -3,6 +3,8 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import { LATEX_ENGINES, type LatexEngine, type RepositoryFile } from "@papilot/contracts";
 
+import { canonicalInside } from "./synctex.ts";
+
 const SKIP_DIRS = new Set([
   ".git",
   ".papilot",
@@ -83,6 +85,28 @@ function readSourceHead(filePath: string): string {
   }
 }
 
+export function resolveCanonicalFileInside(
+  root: string,
+  rawRelative: string,
+): { readonly relative: string; readonly absolute: string; readonly realPath: string } | null {
+  let clean: string;
+  try {
+    clean = cleanRelativePath(rawRelative);
+  } catch {
+    return null;
+  }
+  if (!clean) return null;
+  const absolute = NodePath.resolve(root, ...clean.split("/"));
+  const canonical = canonicalInside(root, absolute);
+  if (!canonical) return null;
+  try {
+    if (!NodeFS.statSync(canonical.realPath).isFile()) return null;
+  } catch {
+    return null;
+  }
+  return { relative: canonical.relative, absolute, realPath: canonical.realPath };
+}
+
 export function existingTex(root: string, file: unknown): file is string {
   if (typeof file !== "string" || !/\.tex$/i.test(file)) return false;
   try {
@@ -93,7 +117,7 @@ export function existingTex(root: string, file: unknown): file is string {
       current = NodePath.join(current, part);
       if (NodeFS.lstatSync(current).isSymbolicLink()) return false;
     }
-    return NodeFS.statSync(current).isFile();
+    return resolveCanonicalFileInside(root, clean) !== null;
   } catch {
     return false;
   }
@@ -133,8 +157,9 @@ export function findLatexmkrc(root: string, docDir: string): string | null {
   for (const dir of dirs) {
     for (const name of ["latexmkrc", ".latexmkrc"]) {
       const candidate = NodePath.posix.join(dir, name);
-      if (NodeFS.existsSync(NodePath.join(root, candidate))) {
-        return candidate;
+      const resolved = resolveCanonicalFileInside(root, candidate);
+      if (resolved) {
+        return resolved.relative;
       }
     }
   }
@@ -154,14 +179,17 @@ export function detectMain(root: string): string {
 
   for (const directory of topDirs) {
     for (const rc of ["latexmkrc", ".latexmkrc"]) {
-      const file = NodePath.join(directory, rc);
-      const fullPath = NodePath.join(root, file);
-      if (NodeFS.existsSync(fullPath)) {
-        const match = NodeFS.readFileSync(fullPath, "utf8").match(
+      const candidate = NodePath.posix.join(directory, rc);
+      const resolvedRc = resolveCanonicalFileInside(root, candidate);
+      if (resolvedRc) {
+        const match = NodeFS.readFileSync(resolvedRc.realPath, "utf8").match(
           /@default_files\s*=\s*\(\s*['"]([^'"]+)['"]/,
         );
-        if (match?.[1] && NodeFS.existsSync(NodePath.join(root, directory, match[1]))) {
-          return NodePath.posix.join(directory, match[1]);
+        if (match?.[1]) {
+          const target = NodePath.posix.join(directory, match[1]);
+          if (existingTex(root, target)) {
+            return cleanRelativePath(target);
+          }
         }
       }
     }
@@ -178,7 +206,9 @@ export function detectMain(root: string): string {
       }
     })
     .filter((file) => {
-      const text = readSourceHead(NodePath.join(root, file));
+      const resolved = resolveCanonicalFileInside(root, file);
+      if (!resolved) return false;
+      const text = readSourceHead(resolved.realPath);
       return /^[^%\n]*\\documentclass/m.test(text) && text.includes("\\begin{document}");
     });
 
@@ -216,7 +246,11 @@ export function detectEngine(
   if (options?.explicitEngine && LATEX_ENGINES.includes(options.explicitEngine)) {
     return options.explicitEngine;
   }
-  const text = readSourceHead(NodePath.join(root, main));
+  const resolvedMain = resolveCanonicalFileInside(root, main);
+  if (!resolvedMain) {
+    return "pdflatex";
+  }
+  const text = readSourceHead(resolvedMain.realPath);
   const magic = text
     .split("\n")
     .slice(0, 40)

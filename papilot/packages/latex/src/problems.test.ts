@@ -1,3 +1,7 @@
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+
 import { countProblems } from "@papilot/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
@@ -130,5 +134,33 @@ describe("@papilot/latex problems", () => {
       { kind: "reference", severity: "warning", message: "warn", page: 1 },
     ]);
     expect(sorted.map((p) => p.severity)).toEqual(["error", "warning", "minor"]);
+  });
+
+  it("does not double-prefix nested root paths like paper/main.tex when root is workspaceRoot", () => {
+    const temp = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-nested-prob-"));
+    const paperDir = NodePath.join(temp, "paper");
+    NodeFS.mkdirSync(paperDir, { recursive: true });
+    try {
+      NodeFS.writeFileSync(NodePath.join(paperDir, "main.tex"), "\\documentclass{article}\n");
+      const log = "(./main.tex\n./main.tex:7: Undefined control sequence.\n)\n";
+      const fromWorkspaceRoot = collectProblems(log, {
+        cwd: paperDir,
+        root: temp,
+        sourceDir: "paper",
+      });
+      expect(fromWorkspaceRoot).toHaveLength(1);
+      expect(fromWorkspaceRoot[0]?.file).toBe("paper/main.tex");
+
+      // Legacy calling convention (root === cwd with sourceDir prefix) also produces single prefix.
+      const fromDocRoot = collectProblems(log, {
+        cwd: paperDir,
+        root: paperDir,
+        sourceDir: "paper",
+      });
+      expect(fromDocRoot).toHaveLength(1);
+      expect(fromDocRoot[0]?.file).toBe("paper/main.tex");
+    } finally {
+      NodeFS.rmSync(temp, { recursive: true, force: true });
+    }
   });
 });

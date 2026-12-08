@@ -144,7 +144,9 @@ const buildExeCmd = Command.make(
 
       // Executables reject non-builtin imports even when bundling succeeds; inspect the emitted graph.
       const bootstrapPath = path.join(serverDir, "dist-exe/bin.mjs");
-      const cliModulePaths = Object.values(cliAssets(cliAssetDir));
+      const cliModulePaths = Object.values(cliAssets(cliAssetDir)).filter((filePath) =>
+        filePath.endsWith(".mjs"),
+      );
       for (const bundlePath of [bootstrapPath, ...cliModulePaths]) {
         const specifiers = findEsmImportsOfExternalPackages(yield* fs.readFileString(bundlePath));
         if (specifiers.length > 0) {

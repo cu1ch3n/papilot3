@@ -1,3 +1,4 @@
+import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -10,19 +11,33 @@ import {
   buildDate,
   compileLatex,
   compilerDiagnostics,
+  createBoundedTailBuffer,
   includes,
+  killProcessTree,
   latexmkArgs,
+  readBoundedFile,
+  safeJobName,
+  safeMainArg,
+  validateCompileMainFile,
+  validateLatexmkrcPath,
   warnings,
 } from "./compiler.ts";
+import { findLatexmkrc } from "./documents.ts";
 import { whichExecutable } from "./installation.ts";
 import { readPdfPageSizes } from "./pdfPages.ts";
 import { progressReader, type RawBuildProgress } from "./progress.ts";
-import { SynctexIndex } from "./synctex.ts";
+import {
+  canonicalInside,
+  loadSynctexWasmBytes,
+  relativeInside,
+  SYNCTEX_WASM_ASSET_NAME,
+  SynctexIndex,
+} from "./synctex.ts";
 
 const hasLatexmk = Boolean(whichExecutable("latexmk") && whichExecutable("pdflatex"));
 
 describe("@papilot/latex compiler", () => {
-  it("builds latexmk arguments, parses diagnostics/warnings, tracks progress, and resolves affected targets", () => {
+  it("builds latexmk arguments with -no-shell-escape, -recorder, and unambiguous ./ main arg", () => {
     expect(
       latexmkArgs({
         engine: "xelatex",
@@ -35,16 +50,41 @@ describe("@papilot/latex compiler", () => {
     ).toEqual([
       "-norc",
       "-r",
-      ".latexmkrc",
+      "./.latexmkrc",
       "-xelatex",
       "-outdir=build",
       "-jobname=paper",
+      "-recorder",
       "-synctex=1",
       "-interaction=nonstopmode",
+      "-no-shell-escape",
       "-halt-on-error",
       "-file-line-error",
-      "paper.tex",
+      "./paper.tex",
     ]);
+
+    // Leading-dash filenames cannot inject CLI flags.
+    expect(safeMainArg("-shell-escape.tex")).toBe("./-shell-escape.tex");
+    expect(safeJobName("-shell-escape.tex")).toBe("doc_shell-escape");
+    expect(
+      latexmkArgs({
+        engine: "pdflatex",
+        jobName: safeJobName("-shell-escape.tex"),
+        outDir: "build",
+        mainFile: "-shell-escape.tex",
+      }).at(-1),
+    ).toBe("./-shell-escape.tex");
+
+    // Shell-escape is enabled only when explicitly requested.
+    expect(
+      latexmkArgs({
+        engine: "pdflatex",
+        jobName: "paper",
+        outDir: "build",
+        allowShellEscape: true,
+        mainFile: "paper.tex",
+      }),
+    ).toContain("-shell-escape");
 
     const fixedDate = new Date("2026-05-01T00:00:00Z");
     expect(buildDate(fixedDate, {})).toHaveProperty("FORCE_SOURCE_DATE", "1");
@@ -97,19 +137,156 @@ describe("@papilot/latex compiler", () => {
     ]);
   });
 
+  it("refuses absolute or symlink-escaping latexmkrc and non-.tex root files, and blocks symlink escapes in relativeInside", () => {
+    const temp = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-sec-"));
+    const workspace = NodePath.join(temp, "workspace");
+    const outside = NodePath.join(temp, "outside");
+    NodeFS.mkdirSync(workspace, { recursive: true });
+    NodeFS.mkdirSync(outside, { recursive: true });
+
+    try {
+      const outsideRc = NodePath.join(outside, "evil.latexmkrc");
+      const outsideSecret = NodePath.join(outside, "secret.tex");
+      NodeFS.writeFileSync(outsideRc, "$pdf_mode = 1;\n");
+      NodeFS.writeFileSync(outsideSecret, "\\section{Secret}\n");
+
+      NodeFS.writeFileSync(NodePath.join(workspace, "main.tex"), "\\documentclass{article}\n");
+      NodeFS.writeFileSync(NodePath.join(workspace, "notes.txt"), "not tex\n");
+      NodeFS.writeFileSync(NodePath.join(workspace, ".latexmkrc"), "$pdf_mode = 1;\n");
+      NodeFS.symlinkSync(outsideRc, NodePath.join(workspace, "escape.rc"));
+      NodeFS.symlinkSync(outsideSecret, NodePath.join(workspace, "evil.tex"));
+
+      // Canonical confinement blocks symlink escapes in relativeInside & canonicalInside.
+      expect(relativeInside(workspace, NodePath.join(workspace, "evil.tex"))).toBeNull();
+      expect(canonicalInside(workspace, NodePath.join(workspace, "evil.tex"))).toBeNull();
+      expect(relativeInside(workspace, NodePath.join(workspace, "main.tex"))).toBe("main.tex");
+
+      // latexmkrc refuses absolute paths and symlink escapes, accepts regular inside-workspace rc.
+      expect(() => validateLatexmkrcPath(workspace, workspace, outsideRc)).toThrow();
+      expect(() => validateLatexmkrcPath(workspace, workspace, "escape.rc")).toThrow();
+      expect(validateLatexmkrcPath(workspace, workspace, ".latexmkrc").arg).toBe("./.latexmkrc");
+
+      // Auto-detection ignores symlinked .latexmkrc pointing outside workspace.
+      NodeFS.rmSync(NodePath.join(workspace, ".latexmkrc"));
+      NodeFS.symlinkSync(outsideRc, NodePath.join(workspace, ".latexmkrc"));
+      expect(findLatexmkrc(workspace, "")).toBeNull();
+
+      // Main file validation requires a regular .tex file inside the workspace.
+      expect(() => validateCompileMainFile(workspace, workspace, "notes.txt")).toThrow();
+      expect(() => validateCompileMainFile(workspace, workspace, "evil.tex")).toThrow();
+      expect(() =>
+        validateCompileMainFile(workspace, workspace, NodePath.join(workspace, "main.tex")),
+      ).toThrow();
+      expect(validateCompileMainFile(workspace, workspace, "main.tex").arg).toBe("./main.tex");
+    } finally {
+      NodeFS.rmSync(temp, { recursive: true, force: true });
+    }
+  });
+
+  it("uses taskkill /T /F on Windows and kills real parent+child process trees", async () => {
+    const spawned: Array<{ readonly command: string; readonly args: ReadonlyArray<string> }> = [];
+    killProcessTree(4242, "SIGTERM", {
+      platform: "win32",
+      spawn: (command, args) => {
+        spawned.push({ command, args });
+        return { unref() {}, on() {} };
+      },
+      kill: () => {},
+    });
+    expect(spawned).toEqual([{ command: "taskkill", args: ["/PID", "4242", "/T", "/F"] }]);
+
+    const posixKills: Array<{ readonly pid: number; readonly sig: unknown }> = [];
+    killProcessTree(4242, "SIGTERM", {
+      platform: "linux",
+      kill: (pid, sig) => {
+        posixKills.push({ pid, sig });
+      },
+    });
+    expect(posixKills).toEqual([{ pid: -4242, sig: "SIGTERM" }]);
+
+    // Real process-tree test (runs on both POSIX and Windows CI): grandchild holds stdout open until killed.
+    const parentScript = [
+      'const cp = require("node:child_process");',
+      'const child = cp.spawn(process.execPath, ["-e", "process.stdout.write(\'READY\\\\n\'); setInterval(() => {}, 60000);"], { stdio: ["ignore", "inherit", "ignore"] });',
+      "setInterval(() => {}, 60000);",
+    ].join(" ");
+    const parent = NodeChildProcess.spawn(process.execPath, ["-e", parentScript], {
+      // oxlint-disable-next-line t3code/no-global-process-runtime -- Cross-platform process-tree cancellation test.
+      detached: process.platform !== "win32",
+      stdio: ["ignore", "pipe", "ignore"],
+      windowsHide: true,
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      let buf = "";
+      parent.stdout.on("data", (chunk: Buffer) => {
+        buf += chunk.toString("utf8");
+        if (buf.includes("READY")) resolve();
+      });
+      parent.once("error", reject);
+      parent.once("exit", () => reject(new Error("Parent exited before grandchild became ready.")));
+    });
+
+    const exited = new Promise<void>((resolve) => parent.once("exit", () => resolve()));
+    const pipeClosed = new Promise<void>((resolve) => parent.stdout.once("close", () => resolve()));
+    killProcessTree(parent.pid!, "SIGTERM");
+    await Promise.all([exited, pipeClosed]);
+  });
+
+  it("loads synctex.wasm via node:sea getRawAsset in SEA builds and bounds transcript/log buffering", async () => {
+    const fakeWasm = new Uint8Array([0x00, 0x61, 0x73, 0x6d]);
+    const requestedKeys: string[] = [];
+    const fromSea = loadSynctexWasmBytes({
+      isSea: () => true,
+      getRawAsset: (key) => {
+        requestedKeys.push(key);
+        return fakeWasm.buffer;
+      },
+      readFileSync: () => {
+        throw new Error("Should not read sibling file from disk in SEA mode");
+      },
+    });
+    expect(requestedKeys).toEqual([SYNCTEX_WASM_ASSET_NAME]);
+    expect([...fromSea]).toEqual([0x00, 0x61, 0x73, 0x6d]);
+
+    const tail = createBoundedTailBuffer(16);
+    tail.push(Buffer.from("0123456789"));
+    tail.push(Buffer.from("ABCDEFGHIJ"));
+    expect(tail.isTruncated()).toBe(true);
+    expect(tail.byteLength()).toBe(16);
+    expect(tail.toString("utf8")).toBe("[output truncated to last 16 bytes]\n456789ABCDEFGHIJ");
+
+    const temp = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-bounded-"));
+    try {
+      const logPath = NodePath.join(temp, "big.log");
+      NodeFS.writeFileSync(logPath, "A".repeat(100) + "TAIL1234", "latin1");
+      const bounded = await readBoundedFile(logPath, 16);
+      expect(bounded.truncated).toBe(true);
+      expect(bounded.buffer.byteLength).toBe(16);
+      expect(bounded.buffer.toString("latin1")).toBe("AAAAAAAATAIL1234");
+    } finally {
+      NodeFS.rmSync(temp, { recursive: true, force: true });
+    }
+  });
+
   it.skipIf(!hasLatexmk)(
-    "compiles a disposable LaTeX fixture with latexmk, reads PDF page sizes, and queries SyncTeX",
+    "compiles a disposable LaTeX fixture (including a leading-dash filename) with latexmk, reads PDF page sizes, records .fls dependencies, and queries SyncTeX",
     async () => {
       const temp = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-compile-"));
       try {
-        const mainPath = NodePath.join(temp, "main.tex");
+        const mainPath = NodePath.join(temp, "-paper.tex");
+        NodeFS.writeFileSync(
+          NodePath.join(temp, "macros.tex"),
+          "\\newcommand{\\greeting}{Hello from Papilot compilation test.}\n",
+        );
         NodeFS.writeFileSync(
           mainPath,
           [
             "\\documentclass{article}",
+            "\\input{macros}",
             "\\begin{document}",
             "\\section{Introduction}",
-            "Hello from Papilot compilation test.",
+            "\\greeting",
             "\\end{document}",
             "",
           ].join("\n"),
@@ -117,14 +294,18 @@ describe("@papilot/latex compiler", () => {
         const outDir = NodePath.join(temp, "out");
         const result = await compileLatex({
           cwd: temp,
-          mainFile: "main.tex",
+          workspaceRoot: temp,
+          mainFile: "-paper.tex",
           outDir,
           engine: "pdflatex",
         });
 
         expect(NodeFS.existsSync(result.pdfPath)).toBe(true);
+        expect(result.jobName).toBe("doc_paper");
         expect(result.synctexPath).not.toBeNull();
         expect(result.errors).toEqual([]);
+        expect(result.dependencies).toContain("-paper.tex");
+        expect(result.dependencies).toContain("macros.tex");
 
         const sizes = readPdfPageSizes(result.pdfPath);
         expect(sizes).toHaveLength(1);
@@ -133,14 +314,14 @@ describe("@papilot/latex compiler", () => {
 
         const synctex = new SynctexIndex(result.pdfPath, { root: temp, cwd: temp });
         try {
-          const boxes = synctex.view(mainPath, 4);
+          const boxes = synctex.view(mainPath, 5);
           expect(boxes.length).toBeGreaterThan(0);
           const first = boxes[0]!;
           expect(first[0]).toBe(1);
 
           const hits = synctex.edit(1, first[3] + 10, first[4] - 4);
           expect(hits.length).toBeGreaterThan(0);
-          expect(hits[0]?.line).toBe(4);
+          expect(hits[0]?.line).toBe(5);
         } finally {
           synctex.close();
         }

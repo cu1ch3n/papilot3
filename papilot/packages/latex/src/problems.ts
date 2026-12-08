@@ -7,6 +7,7 @@ import { countProblems, type BuildProblem, type NormalizedRect } from "@papilot/
 import {
   SynctexIndex,
   parseSynctexView,
+  relativeInside,
   type SyncBox,
   type SynctexOptions,
   type ViewResult,
@@ -378,14 +379,13 @@ export function collectProblems(
     return result;
   };
   const parsed = parseLatexLog(log, isFile, opened, encoding);
+  const resolvedRoot = NodePath.resolve(root);
+  const resolvedCwd = NodePath.resolve(cwd);
+  const prefixWithSourceDir = Boolean(sourceDir) && resolvedRoot === resolvedCwd;
   const display = (absolute: string): string | undefined => {
-    const relative = NodePath.relative(root, absolute);
-    return !relative ||
-      relative === ".." ||
-      relative.startsWith(`..${NodePath.sep}`) ||
-      NodePath.isAbsolute(relative)
-      ? undefined
-      : NodePath.posix.join(sourceDir || "", relative.split(NodePath.sep).join("/"));
+    const relative = relativeInside(root, absolute);
+    if (!relative) return undefined;
+    return prefixWithSourceDir ? NodePath.posix.join(sourceDir, relative) : relative;
   };
   const generated = (absolute: string): boolean => {
     const inside = NodePath.relative(outDir, absolute);

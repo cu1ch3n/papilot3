@@ -29,13 +29,24 @@ export const SynctexBox = Schema.Struct({
 });
 export type SynctexBox = typeof SynctexBox.Type;
 
+export const MAX_SYNCTEX_LINE = 1_000_000;
+export const MAX_SYNCTEX_LINE_SPAN = 40;
+export const MAX_SYNCTEX_PAGE = 100_000;
+
+export const PositiveLineNumber = Schema.Int.check(
+  Schema.isBetween({ minimum: 1, maximum: MAX_SYNCTEX_LINE }),
+);
+export const NonNegativePageIndex = Schema.Int.check(
+  Schema.isBetween({ minimum: 0, maximum: MAX_SYNCTEX_PAGE }),
+);
+
 export const SynctexForwardInput = Schema.Struct({
   projectId: ProjectId,
   buildKey: Schema.optionalKey(Schema.String),
   file: Schema.String,
-  line: Schema.Number,
-  endLine: Schema.optionalKey(Schema.Number),
-  nearPage: Schema.optionalKey(Schema.Number),
+  line: PositiveLineNumber,
+  endLine: Schema.optionalKey(PositiveLineNumber),
+  nearPage: Schema.optionalKey(NonNegativePageIndex),
 });
 export type SynctexForwardInput = typeof SynctexForwardInput.Type;
 
@@ -50,7 +61,7 @@ export const SynctexInverseInput = Schema.Struct({
   projectId: ProjectId,
   buildKey: Schema.optionalKey(Schema.String),
   /** 0-based page index. */
-  page: Schema.Number,
+  page: NonNegativePageIndex,
   /** Horizontal coordinate: PDF big points from page left, or 0..1 when `normalized` is true. */
   x: Schema.Number,
   /** Vertical coordinate: PDF big points from page top, or 0..1 when `normalized` is true. */

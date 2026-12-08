@@ -1,4 +1,5 @@
 import {
+  AuthDiagnosticsReadScope,
   AuthFilesystemReadScope,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
@@ -60,8 +61,8 @@ export const PAPILOT_RPC_SCOPES = {
   [PAPILOT_WS_METHODS.paperConfigure]: AuthOrchestrationOperateScope,
   [PAPILOT_WS_METHODS.paperDetect]: AuthOrchestrationOperateScope,
 
-  [PAPILOT_WS_METHODS.manuscriptGet]: AuthOrchestrationReadScope,
-  [PAPILOT_WS_METHODS.manuscriptSubscribe]: AuthOrchestrationReadScope,
+  [PAPILOT_WS_METHODS.manuscriptGet]: AuthFilesystemReadScope,
+  [PAPILOT_WS_METHODS.manuscriptSubscribe]: AuthFilesystemReadScope,
   [PAPILOT_WS_METHODS.manuscriptCompile]: AuthOrchestrationOperateScope,
   [PAPILOT_WS_METHODS.manuscriptCancelCompile]: AuthOrchestrationOperateScope,
   [PAPILOT_WS_METHODS.manuscriptProblems]: AuthOrchestrationReadScope,
@@ -90,7 +91,7 @@ export const PAPILOT_RPC_SCOPES = {
   [PAPILOT_WS_METHODS.settingsUpdate]: AuthSettingsWriteScope,
   [PAPILOT_WS_METHODS.quickNotesGet]: AuthOrchestrationReadScope,
   [PAPILOT_WS_METHODS.quickNotesSet]: AuthSettingsWriteScope,
-  [PAPILOT_WS_METHODS.latexDetect]: AuthOrchestrationReadScope,
+  [PAPILOT_WS_METHODS.latexDetect]: AuthDiagnosticsReadScope,
   [PAPILOT_WS_METHODS.latexSetCompiler]: AuthSettingsWriteScope,
-  [PAPILOT_WS_METHODS.systemRequirements]: AuthOrchestrationReadScope,
+  [PAPILOT_WS_METHODS.systemRequirements]: AuthDiagnosticsReadScope,
 } as const satisfies Readonly<Record<PapilotWsMethod, AuthEnvironmentScope>>;

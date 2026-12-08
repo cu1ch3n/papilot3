@@ -129,7 +129,26 @@ export interface ServerExtension {
   readonly capabilities?: Readonly<Record<string, boolean>>;
 }
 
+export interface ServerRuntimeAsset {
+  readonly fileName: string;
+  readonly sourcePath: string;
+}
+
 const registeredExtensions = new Map<string, ServerExtension>();
+const registeredRuntimeAssets = new Map<string, ServerRuntimeAsset>();
+
+export function registerServerRuntimeAsset(asset: ServerRuntimeAsset): () => void {
+  registeredRuntimeAssets.set(asset.fileName, asset);
+  return () => {
+    if (registeredRuntimeAssets.get(asset.fileName) === asset) {
+      registeredRuntimeAssets.delete(asset.fileName);
+    }
+  };
+}
+
+export function getServerRuntimeAssets(): ReadonlyArray<ServerRuntimeAsset> {
+  return Array.from(registeredRuntimeAssets.values());
+}
 
 export function registerServerExtension(extension: ServerExtension): () => void {
   registeredExtensions.set(extension.id, extension);
@@ -165,4 +184,5 @@ export function getExtensionCapabilities(): Readonly<Record<string, boolean>> {
 
 export function resetServerExtensionsForTests(): void {
   registeredExtensions.clear();
+  registeredRuntimeAssets.clear();
 }
