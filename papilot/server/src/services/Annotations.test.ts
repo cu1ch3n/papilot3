@@ -1,8 +1,12 @@
 import { describe, expect, it } from "@effect/vitest";
 import type { ProjectId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as Result from "effect/Result";
+import * as Stream from "effect/Stream";
 
 import { AnnotationService } from "./AnnotationService.ts";
+import { ManuscriptEvents } from "./ManuscriptEvents.ts";
 import { createTestWorkspace, makePapilotTestLayer } from "../testHelpers.ts";
 
 describe("AnnotationService", () => {
@@ -10,7 +14,8 @@ describe("AnnotationService", () => {
     "supports create/update/delete/restore across text, rect, point, and delete kinds, plus color groups and batch undo",
     () => {
       const workspace = createTestWorkspace("papilot-annotations-");
-      const projectId = "proj-paper" as ProjectId;
+      const project = workspace.addProject("proj-paper", workspace.stateDir, "Paper");
+      const projectId = project.projectId;
       return Effect.gen(function* () {
         const service = yield* AnnotationService;
 
@@ -125,6 +130,96 @@ describe("AnnotationService", () => {
         yield* service.deleteForProject(projectId);
         expect((yield* service.list({ projectId })).annotations).toEqual([]);
         expect(yield* service.getAnchorSource(projectId, "a".repeat(64))).toBeNull();
+      }).pipe(
+        Effect.provide(makePapilotTestLayer(workspace)),
+        Effect.ensuring(Effect.sync(() => workspace.cleanup())),
+      );
+    },
+  );
+
+  it.effect(
+    "serializes concurrent batchClear accurately, validates setGroupInstructions atomically, and rejects deleted projects",
+    () => {
+      const workspace = createTestWorkspace("papilot-annotations-races-");
+      const project = workspace.addProject("proj-race", workspace.stateDir, "Race Paper");
+      const projectId = project.projectId;
+      return Effect.gen(function* () {
+        const service = yield* AnnotationService;
+        const events = yield* ManuscriptEvents;
+
+        const a1 = yield* service.create({
+          projectId,
+          key: "b1",
+          kind: "text",
+          page: 0,
+          rect: [0.1, 0.1, 0.2, 0.2],
+          comment: "One",
+        });
+        const a2 = yield* service.create({
+          projectId,
+          key: "b1",
+          kind: "text",
+          page: 0,
+          rect: [0.2, 0.2, 0.3, 0.3],
+          comment: "Two",
+        });
+
+        // Item 13: Concurrent batchClear calls never report the same ID twice.
+        const [clear1, clear2] = yield* Effect.all(
+          [
+            service.batchClear({ projectId, ids: [a1.id, a2.id] }),
+            service.batchClear({ projectId, ids: [a1.id, a2.id] }),
+          ],
+          { concurrency: "unbounded" },
+        );
+        const set1 = new Set(clear1.changed);
+        const set2 = new Set(clear2.changed);
+        const overlap = [...set1].filter((id) => set2.has(id));
+        expect(overlap).toEqual([]);
+        expect([...set1, ...set2].sort()).toEqual([a1.id, a2.id].sort());
+
+        // Item 14: Partial group instruction patch with one invalid key commits NOTHING and emits NO event.
+        const seqBefore = yield* events.currentSequence(projectId);
+        const eventFiber = yield* events
+          .subscribe(projectId)
+          .pipe(Stream.take(1), Stream.runCollect, Effect.forkChild);
+        yield* Effect.yieldNow;
+
+        const invalidPatch = yield* service
+          .setGroupInstructions({
+            projectId,
+            instructions: { green: "Should not persist", bogus: "Invalid group" },
+          })
+          .pipe(Effect.result);
+        expect(Result.isFailure(invalidPatch)).toBe(true);
+        if (Result.isFailure(invalidPatch)) {
+          expect(invalidPatch.failure.code).toBe("invalid_input");
+        }
+        expect(yield* service.getGroupInstructions(projectId)).toEqual({});
+        expect(yield* events.currentSequence(projectId)).toBe(seqBefore);
+        yield* Fiber.interrupt(eventFiber);
+
+        // Item 12: Deleted/non-existent project is rejected by AnnotationService.
+        workspace.projects.delete(projectId);
+        const missingCreate = yield* service
+          .create({
+            projectId,
+            key: "b1",
+            kind: "text",
+            page: 0,
+            rect: [0.1, 0.1, 0.2, 0.2],
+            comment: "After delete",
+          })
+          .pipe(Effect.result);
+        expect(Result.isFailure(missingCreate)).toBe(true);
+        if (Result.isFailure(missingCreate)) {
+          expect(missingCreate.failure.code).toBe("not_found");
+        }
+
+        const missingList = yield* service
+          .list({ projectId: "proj-nonexistent" as ProjectId })
+          .pipe(Effect.result);
+        expect(Result.isFailure(missingList)).toBe(true);
       }).pipe(
         Effect.provide(makePapilotTestLayer(workspace)),
         Effect.ensuring(Effect.sync(() => workspace.cleanup())),

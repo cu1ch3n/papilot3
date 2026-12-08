@@ -20,10 +20,13 @@ import {
 } from "@papilot/contracts";
 import { isNoteGroup, regroupAnnotation } from "@papilot/latex/notes";
 import type { ProjectId, ThreadId } from "@t3tools/contracts";
+import * as ServerExtensions from "@t3tools/shared/serverExtensions";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 
 import { PapilotSqlite } from "../persistence/PapilotSqlite.ts";
 import { ManuscriptEvents } from "./ManuscriptEvents.ts";
@@ -143,14 +146,31 @@ export class AnnotationService extends Context.Service<
 >()("@papilot/server/services/AnnotationService") {}
 
 const makeAnnotationService = Effect.gen(function* () {
+  const host = yield* ServerExtensions.ServerExtensionHost;
   const sql = yield* PapilotSqlite;
   const events = yield* ManuscriptEvents;
 
+  const isPapilotRpcError = Schema.is(PapilotRpcError);
   const mapSqlError = (operation: string) => (error: unknown) =>
-    new PapilotRpcError({
-      code: "internal_error",
-      message: `Failed to ${operation}: ${error instanceof Error ? error.message : String(error)}`,
-    });
+    isPapilotRpcError(error)
+      ? error
+      : new PapilotRpcError({
+          code: "internal_error",
+          message: `Failed to ${operation}: ${error instanceof Error ? error.message : String(error)}`,
+        });
+
+  const requireProject = Effect.fn("AnnotationService.requireProject")(function* (
+    projectId: ProjectId,
+  ) {
+    const project = yield* host.getProject(projectId);
+    if (Option.isNone(project)) {
+      return yield* new PapilotRpcError({
+        code: "not_found",
+        message: `Project '${projectId}' was not found.`,
+      });
+    }
+    return project.value;
+  });
 
   const getGroupInstructions = Effect.fn("AnnotationService.getGroupInstructions")(function* (
     projectId: ProjectId,
@@ -196,6 +216,7 @@ const makeAnnotationService = Effect.gen(function* () {
   );
 
   const list = Effect.fn("AnnotationService.list")(function* (input: AnnotationsListInput) {
+    yield* requireProject(input.projectId);
     const rows = input.includeDeleted
       ? yield* (
           input.document !== undefined
@@ -248,6 +269,7 @@ const makeAnnotationService = Effect.gen(function* () {
   });
 
   const create = Effect.fn("AnnotationService.create")(function* (input: AnnotationCreateInput) {
+    yield* requireProject(input.projectId);
     if (!Number.isInteger(input.page) || input.page < 0) {
       return yield* new PapilotRpcError({
         code: "invalid_input",
@@ -294,6 +316,7 @@ const makeAnnotationService = Effect.gen(function* () {
   });
 
   const update = Effect.fn("AnnotationService.update")(function* (input: AnnotationUpdateInput) {
+    yield* requireProject(input.projectId);
     const existing = rowToAnnotation(yield* findRow(input.projectId, input.annotationId));
     if (existing.deletedAt !== undefined) {
       return yield* new PapilotRpcError({
@@ -351,6 +374,7 @@ const makeAnnotationService = Effect.gen(function* () {
   const deleteAnnotation = Effect.fn("AnnotationService.delete")(function* (
     input: AnnotationDeleteInput,
   ) {
+    yield* requireProject(input.projectId);
     const existing = rowToAnnotation(yield* findRow(input.projectId, input.annotationId));
     const now = yield* Clock.currentTimeMillis;
     const deleted: Annotation = {
@@ -372,6 +396,7 @@ const makeAnnotationService = Effect.gen(function* () {
   });
 
   const restore = Effect.fn("AnnotationService.restore")(function* (input: AnnotationRestoreInput) {
+    yield* requireProject(input.projectId);
     const existing = rowToAnnotation(yield* findRow(input.projectId, input.annotationId));
     const now = yield* Clock.currentTimeMillis;
     const { deletedAt: _d, deletedBatch: _b, ...rest } = existing;
@@ -393,6 +418,7 @@ const makeAnnotationService = Effect.gen(function* () {
   });
 
   const regroup = Effect.fn("AnnotationService.regroup")(function* (input: AnnotationRegroupInput) {
+    yield* requireProject(input.projectId);
     if (input.group !== null && !isNoteGroup(input.group)) {
       return yield* new PapilotRpcError({
         code: "invalid_input",
@@ -400,38 +426,56 @@ const makeAnnotationService = Effect.gen(function* () {
       });
     }
     const now = yield* Clock.currentTimeMillis;
-    const changed: string[] = [];
-    const failed: Array<{ id: string; error: string }> = [];
+    const uniqueIds = [...new Set(input.ids)];
 
-    for (const id of input.ids) {
-      const rows = yield* sql<AnnotationRow>`
-        SELECT id, project_id, document, build_key, data, thread_id, created_at, updated_at, deleted_at, deleted_batch
-        FROM annotations
-        WHERE id = ${id} AND project_id = ${input.projectId} AND deleted_at IS NULL
-      `.pipe(Effect.mapError(mapSqlError("load annotation for regroup")));
-      const row = rows[0];
-      if (!row) {
-        failed.push({ id, error: "Annotation not found." });
-        continue;
-      }
-      const existing = rowToAnnotation(row);
-      const updated = {
-        ...regroupAnnotation(existing, input.group, input.groupInstruction),
-        updatedAt: now,
-      };
-      const data = serializeAnnotationData(updated);
-      yield* sql`
-        UPDATE annotations
-        SET data = ${data}, updated_at = ${now}
-        WHERE id = ${id} AND project_id = ${input.projectId}
-      `.pipe(Effect.mapError(mapSqlError("regroup annotation")));
-      changed.push(id);
-    }
+    const { changed, failed, annotations, groupInstructions } = yield* sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const updatedIds: string[] = [];
+          const missing: Array<{ id: string; error: string }> = [];
 
-    const [annotations, groupInstructions] = yield* Effect.all([
-      listActiveForProject(input.projectId),
-      getGroupInstructions(input.projectId),
-    ]);
+          for (const id of uniqueIds) {
+            const rows = yield* sql<AnnotationRow>`
+              SELECT id, project_id, document, build_key, data, thread_id, created_at, updated_at, deleted_at, deleted_batch
+              FROM annotations
+              WHERE id = ${id} AND project_id = ${input.projectId} AND deleted_at IS NULL
+            `;
+            const row = rows[0];
+            if (!row) {
+              missing.push({ id, error: "Annotation not found." });
+              continue;
+            }
+            const existing = rowToAnnotation(row);
+            const updated = {
+              ...regroupAnnotation(existing, input.group, input.groupInstruction),
+              updatedAt: now,
+            };
+            const data = serializeAnnotationData(updated);
+            const returned = yield* sql<{ readonly id: string }>`
+              UPDATE annotations
+              SET data = ${data}, updated_at = ${now}
+              WHERE id = ${id} AND project_id = ${input.projectId} AND deleted_at IS NULL
+              RETURNING id
+            `;
+            if (returned.length > 0) {
+              updatedIds.push(id);
+            } else {
+              missing.push({ id, error: "Annotation not found." });
+            }
+          }
+
+          const nextAnnotations = yield* listActiveForProject(input.projectId);
+          const nextInstructions = yield* getGroupInstructions(input.projectId);
+          return {
+            changed: updatedIds,
+            failed: missing,
+            annotations: nextAnnotations,
+            groupInstructions: nextInstructions,
+          };
+        }),
+      )
+      .pipe(Effect.mapError(mapSqlError("regroup annotations")));
+
     if (changed.length > 0) {
       yield* events.publish(input.projectId, {
         type: "annotations_replaced",
@@ -449,34 +493,79 @@ const makeAnnotationService = Effect.gen(function* () {
   const batchClear = Effect.fn("AnnotationService.batchClear")(function* (
     input: AnnotationBatchClearInput,
   ) {
+    yield* requireProject(input.projectId);
     const now = yield* Clock.currentTimeMillis;
     const batch = nextId();
-    const active = yield* listActiveForProject(input.projectId, input.document);
-    const wanted = input.ids !== undefined ? new Set(input.ids) : null;
-    const targets = wanted ? active.filter((item) => wanted.has(item.id)) : active;
-    const changed: string[] = [];
-    const failed: Array<{ id: string; error: string }> = [];
 
-    if (wanted) {
-      const present = new Set(targets.map((item) => item.id));
-      for (const id of wanted) {
-        if (!present.has(id)) failed.push({ id, error: "Annotation not found." });
-      }
-    }
+    const { changed, failed, annotations, groupInstructions } = yield* sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const updatedIds: string[] = [];
+          const missing: Array<{ id: string; error: string }> = [];
 
-    for (const target of targets) {
-      yield* sql`
-        UPDATE annotations
-        SET deleted_at = ${now}, deleted_batch = ${batch}, updated_at = ${now}
-        WHERE id = ${target.id} AND project_id = ${input.projectId} AND deleted_at IS NULL
-      `.pipe(Effect.mapError(mapSqlError("clear annotation")));
-      changed.push(target.id);
-    }
+          if (input.ids !== undefined) {
+            const requestedIds = [...new Set(input.ids)];
+            for (const id of requestedIds) {
+              const returned =
+                input.document !== undefined
+                  ? yield* sql<{ readonly id: string }>`
+                      UPDATE annotations
+                      SET deleted_at = ${now}, deleted_batch = ${batch}, updated_at = ${now}
+                      WHERE id = ${id}
+                        AND project_id = ${input.projectId}
+                        AND deleted_at IS NULL
+                        AND (document = ${input.document} OR document IS NULL)
+                      RETURNING id
+                    `
+                  : yield* sql<{ readonly id: string }>`
+                      UPDATE annotations
+                      SET deleted_at = ${now}, deleted_batch = ${batch}, updated_at = ${now}
+                      WHERE id = ${id}
+                        AND project_id = ${input.projectId}
+                        AND deleted_at IS NULL
+                      RETURNING id
+                    `;
+              if (returned[0]) {
+                updatedIds.push(returned[0].id);
+              } else {
+                missing.push({ id, error: "Annotation not found." });
+              }
+            }
+          } else {
+            const returned =
+              input.document !== undefined
+                ? yield* sql<{ readonly id: string }>`
+                    UPDATE annotations
+                    SET deleted_at = ${now}, deleted_batch = ${batch}, updated_at = ${now}
+                    WHERE project_id = ${input.projectId}
+                      AND deleted_at IS NULL
+                      AND (document = ${input.document} OR document IS NULL)
+                    RETURNING id
+                  `
+                : yield* sql<{ readonly id: string }>`
+                    UPDATE annotations
+                    SET deleted_at = ${now}, deleted_batch = ${batch}, updated_at = ${now}
+                    WHERE project_id = ${input.projectId}
+                      AND deleted_at IS NULL
+                    RETURNING id
+                  `;
+            for (const row of returned) {
+              updatedIds.push(row.id);
+            }
+          }
 
-    const [annotations, groupInstructions] = yield* Effect.all([
-      listActiveForProject(input.projectId),
-      getGroupInstructions(input.projectId),
-    ]);
+          const nextAnnotations = yield* listActiveForProject(input.projectId);
+          const nextInstructions = yield* getGroupInstructions(input.projectId);
+          return {
+            changed: updatedIds,
+            failed: missing,
+            annotations: nextAnnotations,
+            groupInstructions: nextInstructions,
+          };
+        }),
+      )
+      .pipe(Effect.mapError(mapSqlError("clear annotations")));
+
     if (changed.length > 0) {
       yield* events.publish(input.projectId, {
         type: "annotations_replaced",
@@ -495,27 +584,31 @@ const makeAnnotationService = Effect.gen(function* () {
   const batchUndoClear = Effect.fn("AnnotationService.batchUndoClear")(function* (
     input: AnnotationBatchUndoClearInput,
   ) {
+    yield* requireProject(input.projectId);
     const now = yield* Clock.currentTimeMillis;
-    const rows = yield* sql<{ readonly id: string }>`
-      SELECT id
-      FROM annotations
-      WHERE project_id = ${input.projectId} AND deleted_batch = ${input.batch} AND deleted_at IS NOT NULL
-      ORDER BY created_at ASC, rowid ASC
-    `.pipe(Effect.mapError(mapSqlError("load cleared annotation batch")));
 
-    const restoredIds = rows.map((row) => row.id);
-    if (restoredIds.length > 0) {
-      yield* sql`
-        UPDATE annotations
-        SET deleted_at = NULL, deleted_batch = NULL, updated_at = ${now}
-        WHERE project_id = ${input.projectId} AND deleted_batch = ${input.batch} AND deleted_at IS NOT NULL
-      `.pipe(Effect.mapError(mapSqlError("restore cleared annotation batch")));
-    }
+    const { restoredIds, annotations, groupInstructions } = yield* sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const returned = yield* sql<{ readonly id: string }>`
+            UPDATE annotations
+            SET deleted_at = NULL, deleted_batch = NULL, updated_at = ${now}
+            WHERE project_id = ${input.projectId}
+              AND deleted_batch = ${input.batch}
+              AND deleted_at IS NOT NULL
+            RETURNING id
+          `;
+          const nextAnnotations = yield* listActiveForProject(input.projectId);
+          const nextInstructions = yield* getGroupInstructions(input.projectId);
+          return {
+            restoredIds: returned.map((row) => row.id),
+            annotations: nextAnnotations,
+            groupInstructions: nextInstructions,
+          };
+        }),
+      )
+      .pipe(Effect.mapError(mapSqlError("restore cleared annotation batch")));
 
-    const [annotations, groupInstructions] = yield* Effect.all([
-      listActiveForProject(input.projectId),
-      getGroupInstructions(input.projectId),
-    ]);
     if (restoredIds.length > 0) {
       yield* events.publish(input.projectId, {
         type: "annotations_replaced",
@@ -535,7 +628,9 @@ const makeAnnotationService = Effect.gen(function* () {
   const setGroupInstructions = Effect.fn("AnnotationService.setGroupInstructions")(function* (
     input: AnnotationSetGroupInstructionsInput,
   ) {
-    const now = yield* Clock.currentTimeMillis;
+    yield* requireProject(input.projectId);
+    // Validate the entire patch up front before starting a write transaction.
+    const normalizedEntries: Array<readonly [string, string]> = [];
     for (const [key, value] of Object.entries(input.instructions)) {
       if (!isNoteGroup(key)) {
         return yield* new PapilotRpcError({
@@ -543,27 +638,38 @@ const makeAnnotationService = Effect.gen(function* () {
           message: `Unknown annotation color group '${key}'.`,
         });
       }
-      const group = canonicalGroup(key);
-      const trimmed = value?.trim() ?? "";
-      if (!trimmed) {
-        yield* sql`
-          DELETE FROM annotation_group_instructions
-          WHERE project_id = ${input.projectId} AND color_group = ${group}
-        `.pipe(Effect.mapError(mapSqlError("delete group instruction")));
-      } else {
-        yield* sql`
-          INSERT INTO annotation_group_instructions (project_id, color_group, instruction, updated_at)
-          VALUES (${input.projectId}, ${group}, ${trimmed}, ${now})
-          ON CONFLICT(project_id, color_group) DO UPDATE
-          SET instruction = excluded.instruction, updated_at = excluded.updated_at
-        `.pipe(Effect.mapError(mapSqlError("save group instruction")));
-      }
+      normalizedEntries.push([canonicalGroup(key), value?.trim() ?? ""] as const);
     }
 
-    const [annotations, groupInstructions] = yield* Effect.all([
-      listActiveForProject(input.projectId),
-      getGroupInstructions(input.projectId),
-    ]);
+    const now = yield* Clock.currentTimeMillis;
+    const { annotations, groupInstructions } = yield* sql
+      .withTransaction(
+        Effect.gen(function* () {
+          for (const [group, trimmed] of normalizedEntries) {
+            if (!trimmed) {
+              yield* sql`
+                DELETE FROM annotation_group_instructions
+                WHERE project_id = ${input.projectId} AND color_group = ${group}
+              `;
+            } else {
+              yield* sql`
+                INSERT INTO annotation_group_instructions (project_id, color_group, instruction, updated_at)
+                VALUES (${input.projectId}, ${group}, ${trimmed}, ${now})
+                ON CONFLICT(project_id, color_group) DO UPDATE
+                SET instruction = excluded.instruction, updated_at = excluded.updated_at
+              `;
+            }
+          }
+          const nextAnnotations = yield* listActiveForProject(input.projectId);
+          const nextInstructions = yield* getGroupInstructions(input.projectId);
+          return {
+            annotations: nextAnnotations,
+            groupInstructions: nextInstructions,
+          };
+        }),
+      )
+      .pipe(Effect.mapError(mapSqlError("update group instructions")));
+
     yield* events.publish(input.projectId, {
       type: "annotations_replaced",
       annotations,
@@ -596,9 +702,13 @@ const makeAnnotationService = Effect.gen(function* () {
 
   const deleteForProject = Effect.fn("AnnotationService.deleteForProject")(
     function* (projectId: ProjectId) {
-      yield* sql`DELETE FROM annotations WHERE project_id = ${projectId}`;
-      yield* sql`DELETE FROM annotation_group_instructions WHERE project_id = ${projectId}`;
-      yield* sql`DELETE FROM anchor_sources WHERE project_id = ${projectId}`;
+      yield* sql.withTransaction(
+        Effect.gen(function* () {
+          yield* sql`DELETE FROM annotations WHERE project_id = ${projectId}`;
+          yield* sql`DELETE FROM annotation_group_instructions WHERE project_id = ${projectId}`;
+          yield* sql`DELETE FROM anchor_sources WHERE project_id = ${projectId}`;
+        }),
+      );
     },
     Effect.mapError(mapSqlError("delete project annotation data")),
   );

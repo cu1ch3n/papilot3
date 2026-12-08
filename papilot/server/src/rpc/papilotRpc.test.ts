@@ -2,10 +2,18 @@
 import * as NodePath from "node:path";
 
 import { describe, expect, it } from "@effect/vitest";
-import { PAPILOT_RPC_SCOPES, PAPILOT_WS_METHODS, PapilotRpcGroup } from "@papilot/contracts";
 import {
+  MAX_SYNCTEX_LINE,
+  PAPILOT_RPC_SCOPES,
+  PAPILOT_WS_METHODS,
+  PapilotRpcGroup,
+  SynctexForwardInput,
+} from "@papilot/contracts";
+import { SYNCTEX_WASM_ASSET_NAME } from "@papilot/latex/synctex";
+import {
+  AuthDiagnosticsReadScope,
+  AuthFilesystemReadScope,
   AuthOrchestrationOperateScope,
-  AuthOrchestrationReadScope,
   AuthSettingsWriteScope,
   clientRpcRequiredScopes,
   RpcScopeAuthorization,
@@ -13,17 +21,21 @@ import {
 import * as ServerExtensions from "@t3tools/shared/serverExtensions";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Result from "effect/Result";
 import * as RpcTest from "effect/rpc/RpcTest";
+import * as Schema from "effect/Schema";
 
 import { layerPapilotRpcHandlers, registerPapilotServer } from "../index.ts";
+import { registerPapilotServerRuntimeAssets } from "../registerAssets.ts";
 import { createTestWorkspace, makePapilotTestLayer, writeDisposablePaper } from "../testHelpers.ts";
 
 describe("PapilotRpcGroup & ServerExtension registration", () => {
   it.effect(
-    "registers extension metadata, RPC scopes, and serves PapilotRpcGroup end-to-end",
+    "registers extension metadata, consistent RPC scopes, SEA WASM assets, and serves PapilotRpcGroup end-to-end",
     () => {
       ServerExtensions.resetServerExtensionsForTests();
       const unregister = registerPapilotServer();
+      const unregisterAssets = registerPapilotServerRuntimeAssets();
       const workspace = createTestWorkspace("papilot-rpc-");
       const paperDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "paper"));
       const project = workspace.addProject("proj-rpc", paperDir, "RPC Paper");
@@ -42,8 +54,18 @@ describe("PapilotRpcGroup & ServerExtension registration", () => {
           papilot: true,
           "papilot.manuscript": true,
         });
+        expect(ServerExtensions.getServerRuntimeAssets().map((a) => a.fileName)).toContain(
+          SYNCTEX_WASM_ASSET_NAME,
+        );
+        // Item 5: manuscript.get, manuscript.subscribe, and outline.get require identical filesystem:read scope.
         expect(ServerExtensions.getExtensionRpcScope(PAPILOT_WS_METHODS.manuscriptGet)).toBe(
-          AuthOrchestrationReadScope,
+          AuthFilesystemReadScope,
+        );
+        expect(ServerExtensions.getExtensionRpcScope(PAPILOT_WS_METHODS.manuscriptSubscribe)).toBe(
+          AuthFilesystemReadScope,
+        );
+        expect(ServerExtensions.getExtensionRpcScope(PAPILOT_WS_METHODS.outlineGet)).toBe(
+          AuthFilesystemReadScope,
         );
         expect(ServerExtensions.getExtensionRpcScope(PAPILOT_WS_METHODS.annotationsCreate)).toBe(
           AuthOrchestrationOperateScope,
@@ -51,10 +73,43 @@ describe("PapilotRpcGroup & ServerExtension registration", () => {
         expect(ServerExtensions.getExtensionRpcScope(PAPILOT_WS_METHODS.settingsUpdate)).toBe(
           AuthSettingsWriteScope,
         );
+        expect(ServerExtensions.getExtensionRpcScope(PAPILOT_WS_METHODS.latexDetect)).toBe(
+          AuthDiagnosticsReadScope,
+        );
         expect(clientRpcRequiredScopes(PAPILOT_WS_METHODS.manuscriptCompile, {})).toEqual([
           AuthOrchestrationOperateScope,
         ]);
         expect(Object.keys(PAPILOT_RPC_SCOPES).length).toBe(Object.keys(PAPILOT_WS_METHODS).length);
+
+        // Item 3: Schema rejects unsafe/unbounded/non-positive SyncTeX line numbers.
+        const decodeForward = Schema.decodeUnknownEffect(SynctexForwardInput);
+        expect(
+          Result.isFailure(
+            yield* decodeForward({
+              projectId: project.projectId,
+              file: "main.tex",
+              line: Number.MAX_SAFE_INTEGER + 2,
+            }).pipe(Effect.result),
+          ),
+        ).toBe(true);
+        expect(
+          Result.isFailure(
+            yield* decodeForward({
+              projectId: project.projectId,
+              file: "main.tex",
+              line: MAX_SYNCTEX_LINE + 1,
+            }).pipe(Effect.result),
+          ),
+        ).toBe(true);
+        expect(
+          Result.isFailure(
+            yield* decodeForward({
+              projectId: project.projectId,
+              file: "main.tex",
+              line: 0,
+            }).pipe(Effect.result),
+          ),
+        ).toBe(true);
 
         const client = yield* RpcTest.makeClient(PapilotRpcGroup);
 
@@ -90,6 +145,7 @@ describe("PapilotRpcGroup & ServerExtension registration", () => {
         Effect.provide(handlersLayer),
         Effect.ensuring(
           Effect.sync(() => {
+            unregisterAssets();
             unregister();
             ServerExtensions.resetServerExtensionsForTests();
             workspace.cleanup();

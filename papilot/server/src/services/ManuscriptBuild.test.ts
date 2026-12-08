@@ -1,13 +1,22 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Disposable LaTeX fixtures for build service tests.
+import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
 import { describe, expect, it } from "@effect/vitest";
+import {
+  BuildCancelledError,
+  type CompileOptions,
+  type CompileResult,
+} from "@papilot/latex/compiler";
 import { whichExecutable } from "@papilot/latex/installation";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as Result from "effect/Result";
 import * as Stream from "effect/Stream";
 
+import { AnnotationService } from "./AnnotationService.ts";
 import { ManuscriptService } from "./ManuscriptService.ts";
 import { createTestWorkspace, makePapilotTestLayer, writeDisposablePaper } from "../testHelpers.ts";
 
@@ -15,15 +24,17 @@ const hasLatexmk = Boolean(whichExecutable("latexmk") && whichExecutable("pdflat
 
 describe("ManuscriptService build pipeline", () => {
   it.live.skipIf(!hasLatexmk)(
-    "compiles a disposable LaTeX paper, streams build updates, reports problems & log, and resolves PDF artifact",
+    "compiles a disposable LaTeX paper, validates dependency & config cache, reports nested-root problems without doubled prefix, and streams build updates",
     () => {
       const workspace = createTestWorkspace("papilot-build-service-");
       const paperDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "paper"), {
-        "main.tex": [
+        "paper/macros.tex": "\\newcommand{\\greeting}{Hello world}\n",
+        "paper/main.tex": [
           "\\documentclass{article}",
+          "\\input{macros}",
           "\\begin{document}",
           "\\section{Introduction}",
-          "See Section~\\ref{sec:missing} for details.",
+          "\\greeting. See Section~\\ref{sec:missing} for details.",
           "\\end{document}",
           "",
         ].join("\n"),
@@ -56,12 +67,36 @@ describe("ManuscriptService build pipeline", () => {
         expect(types[0]).toBe("snapshot");
         expect(types).toContain("build_updated");
 
+        // Item 16: Nested root paper/main.tex problem paths must NOT double-prefix ("paper/paper/main.tex").
         const problems = yield* manuscripts.getProblems({ projectId: project.projectId });
         expect(problems.status).toBe("ready");
         expect(problems.log).toBe(true);
-        expect(
-          problems.problems.some((p) => p.kind === "reference" && p.key === "sec:missing"),
-        ).toBe(true);
+        const missingRef = problems.problems.find(
+          (p) => p.kind === "reference" && p.key === "sec:missing",
+        );
+        expect(missingRef).toBeDefined();
+        expect(missingRef?.file).toBe("paper/main.tex");
+
+        // Item 9: Unchanged inputs hit cache (same key), while editing a non-outline dependency invalidates cache.
+        const cached = yield* manuscripts.compile({ projectId: project.projectId });
+        expect(cached.key).toBe(built.key);
+
+        NodeFS.writeFileSync(
+          NodePath.join(paperDir, "paper/macros.tex"),
+          "\\newcommand{\\greeting}{Updated macro text}\n",
+        );
+        const rebuiltAfterDepEdit = yield* manuscripts.compile({ projectId: project.projectId });
+        expect(rebuiltAfterDepEdit.status).toBe("ready");
+        expect(rebuiltAfterDepEdit.key).not.toBe(built.key);
+
+        // Changing effective compiler configuration (haltOnError) also invalidates cache.
+        yield* manuscripts.configurePaper({
+          projectId: project.projectId,
+          haltOnError: true,
+        });
+        const rebuiltAfterConfig = yield* manuscripts.compile({ projectId: project.projectId });
+        expect(rebuiltAfterConfig.status).toBe("ready");
+        expect(rebuiltAfterConfig.key).not.toBe(rebuiltAfterDepEdit.key);
 
         const logResult = yield* manuscripts.getLog({ projectId: project.projectId });
         expect(logResult.log).toContain("sec:missing");
@@ -71,12 +106,8 @@ describe("ManuscriptService build pipeline", () => {
         expect(NodeFS.existsSync(artifact!.pdfPath)).toBe(true);
 
         // A broken LaTeX edit with haltOnError produces a failed build status & problem entry.
-        yield* manuscripts.configurePaper({
-          projectId: project.projectId,
-          haltOnError: true,
-        });
         NodeFS.writeFileSync(
-          NodePath.join(paperDir, "main.tex"),
+          NodePath.join(paperDir, "paper/main.tex"),
           "\\documentclass{article}\n\\begin{document}\n\\undefinedcommandhere\n\\end{document}\n",
         );
         const failed = yield* manuscripts.compile({
@@ -90,6 +121,300 @@ describe("ManuscriptService build pipeline", () => {
         Effect.provide(makePapilotTestLayer(workspace)),
         Effect.ensuring(Effect.sync(() => workspace.cleanup())),
       );
+    },
+  );
+
+  it.live(
+    "awaits child exit before releasing semaphore on fiber interruption, drops superseded waiters, streams live progress & cancellation terminal state, preserves snapshot/subscribe continuity, and prunes old build dirs",
+    () => {
+      const workspace = createTestWorkspace("papilot-build-concurrency-");
+      const paperDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "paper"));
+      const project = workspace.addProject("proj-conc", paperDir, "Concurrency Paper");
+
+      const timeline: string[] = [];
+      let callCount = 0;
+      let releaseFirstAbort: (() => void) | null = null;
+      let firstStarted: (() => void) | null = null;
+      const firstStartedPromise = new Promise<void>((resolve) => {
+        firstStarted = resolve;
+      });
+      let firstAbortObserved: (() => void) | null = null;
+      const firstAbortObservedPromise = new Promise<void>((resolve) => {
+        firstAbortObserved = resolve;
+      });
+
+      let mode: "interrupt" | "supersede" | "progress-cancel" | "retention" = "interrupt";
+      let supersedeStartResolve: (() => void) | null = null;
+      const supersedeStartedPromise = new Promise<void>((resolve) => {
+        supersedeStartResolve = resolve;
+      });
+      let supersedeAbortResolve: (() => void) | null = null;
+      const supersedeAbortedPromise = new Promise<void>((resolve) => {
+        supersedeAbortResolve = resolve;
+      });
+      let releaseSupersedeFirst: (() => void) | null = null;
+
+      let progressStartResolve: (() => void) | null = null;
+      const progressStartedPromise = new Promise<void>((resolve) => {
+        progressStartResolve = resolve;
+      });
+
+      const stubPdf = (outDir: string): CompileResult => {
+        NodeFS.mkdirSync(outDir, { recursive: true });
+        const pdfPath = NodePath.join(outDir, "main.pdf");
+        const logPath = NodePath.join(outDir, "main.log");
+        NodeFS.writeFileSync(pdfPath, "%PDF-1.4\n%%EOF\n");
+        NodeFS.writeFileSync(logPath, "(./main.tex)\n");
+        return {
+          pdfPath,
+          synctexPath: null,
+          logPath,
+          outDir,
+          jobName: "main",
+          warnings: [],
+          errors: [],
+          transcript: "",
+          dependencies: ["main.tex"],
+          seconds: 0.01,
+        };
+      };
+
+      const compileRunner = async (opts: CompileOptions): Promise<CompileResult> => {
+        const id = ++callCount;
+        timeline.push(`start:${mode}:${id}`);
+
+        if (mode === "interrupt" && id === 1) {
+          firstStarted?.();
+          await new Promise<void>((resolve) => {
+            opts.signal?.addEventListener(
+              "abort",
+              () => {
+                timeline.push("abort:1");
+                firstAbortObserved?.();
+                releaseFirstAbort = () => {
+                  timeline.push("exit:1");
+                  resolve();
+                };
+              },
+              { once: true },
+            );
+          });
+          throw new BuildCancelledError();
+        }
+
+        if (mode === "supersede" && id === 3) {
+          supersedeStartResolve?.();
+          await new Promise<void>((resolve) => {
+            opts.signal?.addEventListener(
+              "abort",
+              () => {
+                releaseSupersedeFirst = resolve;
+                supersedeAbortResolve?.();
+              },
+              { once: true },
+            );
+          });
+          throw new BuildCancelledError();
+        }
+
+        if (mode === "progress-cancel") {
+          opts.onProgress?.({
+            step: "tex",
+            pass: 1,
+            pages: 1,
+            total: 4,
+            startedAt: 1_700_000_000_000,
+          });
+          opts.onProgress?.({
+            step: "bibliography",
+            pass: 1,
+            pages: 2,
+            total: 4,
+            startedAt: 1_700_000_000_000,
+          });
+          progressStartResolve?.();
+          await new Promise<void>((resolve) => {
+            if (opts.signal?.aborted) {
+              resolve();
+              return;
+            }
+            opts.signal?.addEventListener("abort", () => resolve(), { once: true });
+          });
+          throw new BuildCancelledError();
+        }
+
+        return stubPdf(opts.outDir);
+      };
+
+      const testLayer = makePapilotTestLayer(workspace, {
+        compileRunner,
+        maxRetainedBuildDirs: 2,
+        progressCoalesceMs: 0,
+      });
+
+      return Effect.gen(function* () {
+        const manuscripts = yield* ManuscriptService;
+        const annotations = yield* AnnotationService;
+
+        // Item 6: Interrupting compile RPC aborts child and awaits exit BEFORE releasing semaphore permit.
+        const interruptedFiber = yield* manuscripts
+          .compile({ projectId: project.projectId, force: true })
+          .pipe(Effect.forkChild);
+        yield* Effect.promise(() => firstStartedPromise);
+
+        const interruptTask = yield* Fiber.interrupt(interruptedFiber).pipe(Effect.forkChild);
+        yield* Effect.promise(() => firstAbortObservedPromise);
+
+        // Start second compile while first compile's child is still shutting down.
+        const secondFiber = yield* manuscripts
+          .compile({ projectId: project.projectId, force: true })
+          .pipe(Effect.forkChild);
+        yield* Effect.yieldNow;
+        // Second compile MUST NOT have started yet because first child hasn't exited.
+        expect(timeline).toEqual(["start:interrupt:1", "abort:1"]);
+
+        releaseFirstAbort!();
+        yield* Fiber.join(interruptTask);
+        const secondResult = yield* Fiber.join(secondFiber);
+        expect(secondResult.status).toBe("ready");
+        expect(timeline).toEqual(["start:interrupt:1", "abort:1", "exit:1", "start:interrupt:2"]);
+
+        // Item 8: Supersede race — two replacements arriving while A stops drop middle B without running it.
+        mode = "supersede";
+        const buildA = yield* manuscripts
+          .compile({ projectId: project.projectId, force: true })
+          .pipe(Effect.forkChild);
+        yield* Effect.promise(() => supersedeStartedPromise);
+
+        const buildB = yield* manuscripts
+          .compile({ projectId: project.projectId, force: true })
+          .pipe(Effect.forkChild);
+        yield* Effect.promise(() => supersedeAbortedPromise);
+
+        const buildC = yield* manuscripts
+          .compile({ projectId: project.projectId, force: true })
+          .pipe(Effect.forkChild);
+        // Yield a couple turns so buildC registers its sequence before A releases the lock.
+        yield* Effect.yieldNow;
+        yield* Effect.yieldNow;
+
+        releaseSupersedeFirst!();
+        const resA = yield* Fiber.join(buildA).pipe(Effect.result);
+        const resB = yield* Fiber.join(buildB).pipe(Effect.result);
+        const resC = yield* Fiber.join(buildC);
+        expect(Result.isFailure(resA)).toBe(true);
+        expect(Result.isFailure(resB)).toBe(true);
+        expect(resC.status).toBe("ready");
+        // Runner was called for A (3) and C (4), NEVER for obsolete middle B!
+        expect(callCount).toBe(4);
+
+        // Item 15: Live progress arrives WHILE compiling, and cancelCompile emits terminal build_updated.
+        mode = "progress-cancel";
+        const subOpened = yield* Deferred.make<void>();
+        const progressArrived = yield* Deferred.make<void>();
+        let sawProgress = false;
+        const liveSub = yield* manuscripts.subscribe({ projectId: project.projectId }).pipe(
+          Stream.tap((event) =>
+            Effect.gen(function* () {
+              if (event.type === "snapshot") {
+                yield* Deferred.succeed(subOpened, undefined);
+              }
+              if (event.type === "build_progress") {
+                sawProgress = true;
+                yield* Deferred.succeed(progressArrived, undefined);
+              }
+            }),
+          ),
+          Stream.takeUntil(
+            (event) =>
+              sawProgress && event.type === "build_updated" && event.build.status !== "building",
+          ),
+          Stream.runCollect,
+          Effect.forkChild,
+        );
+        yield* Deferred.await(subOpened);
+
+        const runningBuild = yield* manuscripts
+          .compile({ projectId: project.projectId, force: true })
+          .pipe(Effect.forkChild);
+        yield* Effect.promise(() => progressStartedPromise);
+        // Progress MUST arrive at the subscriber BEFORE cancelCompile is invoked!
+        yield* Deferred.await(progressArrived);
+
+        const cancelled = yield* manuscripts.cancelCompile(project.projectId);
+        expect(cancelled).toEqual({ cancelled: true });
+        yield* Fiber.join(runningBuild).pipe(Effect.result);
+
+        const collectedLive = yield* Fiber.join(liveSub);
+        const lastEvent = [...collectedLive].at(-1);
+        expect(lastEvent?.type).toBe("build_updated");
+        if (lastEvent?.type === "build_updated") {
+          expect(lastEvent.build.status).not.toBe("building");
+        }
+
+        // Item 11: Subscribe buffers deltas before snapshot so concurrent annotations are never lost.
+        const snapSeen = yield* Deferred.make<void>();
+        const subWithRace = yield* manuscripts.subscribe({ projectId: project.projectId }).pipe(
+          Stream.tap((event) =>
+            event.type === "snapshot" ? Deferred.succeed(snapSeen, undefined) : Effect.void,
+          ),
+          Stream.takeUntil(
+            (event) =>
+              event.type === "annotation_upserted" && event.annotation.comment === "Sentinel",
+          ),
+          Stream.runCollect,
+          Effect.forkChild,
+        );
+        const racedNote = yield* annotations.create({
+          projectId: project.projectId,
+          key: resC.key!,
+          kind: "text",
+          page: 0,
+          rect: [0.1, 0.1, 0.2, 0.2],
+          comment: "Concurrent note",
+        });
+        yield* Deferred.await(snapSeen);
+        const sentinelNote = yield* annotations.create({
+          projectId: project.projectId,
+          key: resC.key!,
+          kind: "text",
+          page: 0,
+          rect: [0.2, 0.2, 0.3, 0.3],
+          comment: "Sentinel",
+        });
+        const subItems = [...(yield* Fiber.join(subWithRace))];
+        const firstSnap = subItems[0];
+        expect(firstSnap?.type).toBe("snapshot");
+        const seenIds = new Set<string>();
+        if (firstSnap?.type === "snapshot") {
+          for (const ann of firstSnap.snapshot.annotations) seenIds.add(ann.id);
+        }
+        for (const item of subItems.slice(1)) {
+          if (item.type === "annotation_upserted") seenIds.add(item.annotation.id);
+        }
+        expect(seenIds.has(racedNote.id)).toBe(true);
+        expect(seenIds.has(sentinelNote.id)).toBe(true);
+
+        // Item 18: Artifact retention prunes superseded build directories after replacement commits.
+        mode = "retention";
+        const buildRoot = NodePath.join(
+          workspace.stateDir,
+          "papilot",
+          "builds",
+          NodeCrypto.createHash("sha256").update(project.projectId).digest("hex").slice(0, 24),
+        );
+        let latestKey = "";
+        for (let i = 0; i < 4; i++) {
+          const b = yield* manuscripts.compile({ projectId: project.projectId, force: true });
+          expect(b.status).toBe("ready");
+          latestKey = b.key!;
+        }
+        const remainingDirs = NodeFS.readdirSync(buildRoot, { withFileTypes: true })
+          .filter((entry) => entry.isDirectory())
+          .map((entry) => entry.name);
+        expect(remainingDirs.length).toBeLessThanOrEqual(2);
+        expect(remainingDirs).toContain(latestKey);
+      }).pipe(Effect.provide(testLayer), Effect.ensuring(Effect.sync(() => workspace.cleanup())));
     },
   );
 });

@@ -1,13 +1,17 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Disposable LaTeX fixtures for document service tests.
+import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
 import { describe, expect, it } from "@effect/vitest";
+import type { ProjectId } from "@t3tools/contracts";
 import * as ServerExtensions from "@t3tools/shared/serverExtensions";
 import * as Effect from "effect/Effect";
+import * as Result from "effect/Result";
 
-import { ManuscriptService } from "./ManuscriptService.ts";
+import { PapilotSqlite } from "../persistence/PapilotSqlite.ts";
 import { createTestWorkspace, makePapilotTestLayer, writeDisposablePaper } from "../testHelpers.ts";
+import { ManuscriptService } from "./ManuscriptService.ts";
 
 describe("ManuscriptService documents & project lifecycle hook", () => {
   it.effect(
@@ -82,6 +86,85 @@ describe("ManuscriptService documents & project lifecycle hook", () => {
 
         yield* hooks.notifyProjectDeleted(paperProject.projectId);
         expect(yield* manuscripts.getPaper(paperProject.projectId)).toBeNull();
+      }).pipe(
+        Effect.provide(makePapilotTestLayer(workspace)),
+        Effect.ensuring(Effect.sync(() => workspace.cleanup())),
+      );
+    },
+  );
+
+  it.effect(
+    "rejects absolute/symlink-escaping latexmkrc, blocks symlink escape in outline, and reconciles orphaned projects",
+    () => {
+      const workspace = createTestWorkspace("papilot-docs-sec-");
+      const outsideDir = NodePath.join(workspace.stateDir, "outside");
+      NodeFS.mkdirSync(outsideDir, { recursive: true });
+      const outsideRc = NodePath.join(outsideDir, "evil.latexmkrc");
+      const outsideTex = NodePath.join(outsideDir, "secret.tex");
+      NodeFS.writeFileSync(outsideRc, "$pdf_mode = 1;\n");
+      NodeFS.writeFileSync(outsideTex, "\\section{Leaked Secret}\n");
+
+      const paperDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "paper"), {
+        "main.tex": [
+          "\\documentclass{article}",
+          "\\begin{document}",
+          "\\section{Safe}",
+          "\\input{evil}",
+          "\\end{document}",
+          "",
+        ].join("\n"),
+      });
+      NodeFS.symlinkSync(outsideRc, NodePath.join(paperDir, "escape.rc"));
+      NodeFS.symlinkSync(outsideTex, NodePath.join(paperDir, "evil.tex"));
+
+      const project = workspace.addProject("proj-live", paperDir, "Live Paper");
+
+      // Create an orphaned build directory on disk for a deleted project.
+      const orphanId = "proj-orphan" as ProjectId;
+      const orphanSeg = NodeCrypto.createHash("sha256").update(orphanId).digest("hex").slice(0, 24);
+      const orphanBuildDir = NodePath.join(workspace.stateDir, "papilot", "builds", orphanSeg);
+      NodeFS.mkdirSync(orphanBuildDir, { recursive: true });
+      NodeFS.writeFileSync(NodePath.join(orphanBuildDir, "stale.pdf"), "%PDF-1.4\n");
+
+      return Effect.gen(function* () {
+        const manuscripts = yield* ManuscriptService;
+        const sql = yield* PapilotSqlite;
+
+        // Item 1: Reject absolute and symlink-escaping latexmkrc paths.
+        const absRc = yield* manuscripts
+          .configurePaper({ projectId: project.projectId, latexmkrc: outsideRc })
+          .pipe(Effect.result);
+        expect(Result.isFailure(absRc)).toBe(true);
+        if (Result.isFailure(absRc)) expect(absRc.failure.code).toBe("invalid_input");
+
+        const symlinkRc = yield* manuscripts
+          .configurePaper({ projectId: project.projectId, latexmkrc: "escape.rc" })
+          .pipe(Effect.result);
+        expect(Result.isFailure(symlinkRc)).toBe(true);
+        if (Result.isFailure(symlinkRc)) expect(symlinkRc.failure.code).toBe("invalid_input");
+
+        // Item 2: Outline refuses to read symlinked \input{evil} pointing outside workspace.
+        const outline = yield* manuscripts.getOutline({ projectId: project.projectId });
+        expect(outline.nodes.map((node) => node.title)).toEqual(["Safe"]);
+
+        // Item 12: Orphaned DB rows & build directories are cleaned up by reconcileOrphanedProjects.
+        yield* manuscripts.configurePaper({ projectId: project.projectId, main: "main.tex" });
+        yield* sql`
+          INSERT INTO paper_projects (project_id, main, engine, compiler, source_dir, halt_on_error, latexmkrc, created_at, updated_at)
+          VALUES (${orphanId}, 'main.tex', 'pdflatex', 'latexmk', '', 0, NULL, 1, 1)
+        `;
+        yield* sql`
+          INSERT INTO annotations (id, project_id, document, build_key, data, created_at, updated_at)
+          VALUES ('orphan-note', ${orphanId}, 'main.tex', 'k', '{}', 1, 1)
+        `;
+
+        // Startup already cleaned the orphan dir; re-create it to prove reconcileOrphanedProjects removes both rows & dirs.
+        NodeFS.mkdirSync(orphanBuildDir, { recursive: true });
+        const cleaned = yield* manuscripts.reconcileOrphanedProjects();
+        expect(cleaned).toBeGreaterThanOrEqual(2);
+        expect(yield* manuscripts.getPaper(orphanId)).toBeNull();
+        expect(yield* manuscripts.getPaper(project.projectId)).not.toBeNull();
+        expect(NodeFS.existsSync(orphanBuildDir)).toBe(false);
       }).pipe(
         Effect.provide(makePapilotTestLayer(workspace)),
         Effect.ensuring(Effect.sync(() => workspace.cleanup())),

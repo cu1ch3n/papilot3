@@ -79,6 +79,19 @@ describe("ManuscriptService reading anchors", () => {
           anchors: [{ id: "pelicans", source: captured.source!, near: 1 }],
         });
         expect(deleted.anchors[0]?.place).toBeNull();
+
+        // Replacing the anchored source file with a symlink outside workspace returns null (blocks symlink escape).
+        const outsideDir = NodePath.join(workspace.stateDir, "outside-anchor");
+        NodeFS.mkdirSync(outsideDir, { recursive: true });
+        const outsideTex = NodePath.join(outsideDir, "escaped.tex");
+        NodeFS.writeFileSync(outsideTex, "Opening words.\n\nA unique paragraph about pelicans.\n");
+        NodeFS.rmSync(introPath);
+        NodeFS.symlinkSync(outsideTex, introPath);
+        const escaped = yield* manuscripts.resolveAnchors({
+          projectId: project.projectId,
+          anchors: [{ id: "pelicans", source: captured.source!, near: 1 }],
+        });
+        expect(escaped.anchors[0]?.place).toBeNull();
       }).pipe(
         Effect.provide(makePapilotTestLayer(workspace)),
         Effect.ensuring(Effect.sync(() => workspace.cleanup())),

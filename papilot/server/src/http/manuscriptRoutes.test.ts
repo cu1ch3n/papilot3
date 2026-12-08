@@ -8,9 +8,9 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { HttpServerRequest, HttpServerResponse } from "effect/http";
 
-import { handleManuscriptArtifactRequest } from "./manuscriptRoutes.ts";
 import { PapilotSqlite } from "../persistence/PapilotSqlite.ts";
 import { createTestWorkspace, makePapilotTestLayer } from "../testHelpers.ts";
+import { handleManuscriptArtifactRequest } from "./manuscriptRoutes.ts";
 
 function makeRequest(
   url: string,
@@ -26,16 +26,21 @@ function makeRequest(
 
 describe("manuscriptRoutes authenticated PDF & SyncTeX serving", () => {
   it.effect(
-    "enforces authentication/scope, serves PDF and SyncTeX with ETag/304 and byte ranges 206/416",
+    "enforces auth/scope, streams PDF and SyncTeX with ETag/304 and byte ranges 206/416, and refuses deleted projects",
     () => {
       const workspace = createTestWorkspace("papilot-http-");
       const pdfPath = NodePath.join(workspace.stateDir, "sample.pdf");
       const synctexPath = NodePath.join(workspace.stateDir, "sample.synctex.gz");
-      const pdfBytes = Buffer.from("%PDF-1.4\n0123456789ABCDEF\n%%EOF\n");
+      // Multi-chunk payload (>128 KiB) to verify streaming backpressure path.
+      const pdfBytes = Buffer.concat([
+        Buffer.from("%PDF-1.4\n"),
+        Buffer.alloc(150 * 1024, 0x41),
+        Buffer.from("\n%%EOF\n"),
+      ]);
       const synctexBytes = Buffer.from([0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00]);
       NodeFS.writeFileSync(pdfPath, pdfBytes);
       NodeFS.writeFileSync(synctexPath, synctexBytes);
-      workspace.addProject("proj-http", workspace.stateDir);
+      const project = workspace.addProject("proj-http", workspace.stateDir);
 
       const testLayer = makePapilotTestLayer(workspace);
 
@@ -74,13 +79,18 @@ describe("manuscriptRoutes authenticated PDF & SyncTeX serving", () => {
         const forbidden = yield* invoke("/api/papilot/projects/proj-http/builds/latest/pdf");
         expect(forbidden.status).toBe(403);
 
-        // Authorized full PDF -> 200
+        // Authorized full PDF -> 200 streaming response
         workspace.authScopes.current = [AuthOrchestrationReadScope];
         const ok = yield* invoke("/api/papilot/projects/proj-http/builds/latest/pdf");
         expect(ok.status).toBe(200);
+        expect(ok.body._tag).toBe("Stream");
         expect(ok.headers["content-type"]).toContain("application/pdf");
         expect(ok.headers["accept-ranges"]).toBe("bytes");
         expect(ok.headers["x-papilot-build-key"]).toBe("build123");
+        const fullArrayBuffer = yield* Effect.promise(() =>
+          HttpServerResponse.toWeb(ok).arrayBuffer(),
+        );
+        expect(fullArrayBuffer.byteLength).toBe(pdfBytes.byteLength);
         const etag = ok.headers.etag;
         expect(etag).toBeDefined();
 
@@ -90,18 +100,19 @@ describe("manuscriptRoutes authenticated PDF & SyncTeX serving", () => {
         });
         expect(notModified.status).toBe(304);
 
-        // Byte range -> 206
+        // Byte range -> 206 streaming response
         const partial = yield* invoke("/api/papilot/projects/proj-http/builds/build123/pdf", {
           headers: { range: "bytes=0-7" },
         });
         expect(partial.status).toBe(206);
+        expect(partial.body._tag).toBe("Stream");
         expect(partial.headers["content-range"]).toBe(`bytes 0-7/${pdfBytes.byteLength}`);
         const partialText = yield* Effect.promise(() => HttpServerResponse.toWeb(partial).text());
         expect(partialText).toBe("%PDF-1.4");
 
         // Unsatisfiable range -> 416
         const unsatisfiable = yield* invoke("/api/papilot/projects/proj-http/builds/build123/pdf", {
-          headers: { range: "bytes=9999-10000" },
+          headers: { range: "bytes=999999-1000000" },
         });
         expect(unsatisfiable.status).toBe(416);
 
@@ -112,14 +123,20 @@ describe("manuscriptRoutes authenticated PDF & SyncTeX serving", () => {
         expect(head.status).toBe(200);
         expect(head.headers["content-length"]).toBe(String(pdfBytes.byteLength));
 
-        // SyncTeX -> 200 gzip
+        // SyncTeX -> 200 gzip stream
         const synctex = yield* invoke("/api/papilot/projects/proj-http/builds/latest/synctex");
         expect(synctex.status).toBe(200);
+        expect(synctex.body._tag).toBe("Stream");
         expect(synctex.headers["content-type"]).toContain("application/gzip");
 
         // Unknown build -> 404
         const missing = yield* invoke("/api/papilot/projects/proj-http/builds/unknown/pdf");
         expect(missing.status).toBe(404);
+
+        // Deleted project -> 404 even while build row/file remain on disk.
+        workspace.projects.delete(project.projectId);
+        const afterDelete = yield* invoke("/api/papilot/projects/proj-http/builds/latest/pdf");
+        expect(afterDelete.status).toBe(404);
       }).pipe(Effect.provide(testLayer), Effect.ensuring(Effect.sync(() => workspace.cleanup())));
     },
   );

@@ -17,6 +17,7 @@ import * as ManuscriptEvents from "./services/ManuscriptEvents.ts";
 import * as ManuscriptService from "./services/ManuscriptService.ts";
 import * as PapilotSettingsService from "./services/PapilotSettingsService.ts";
 
+export { PAPILOT_RPC_SCOPES, PAPILOT_WS_METHODS, PapilotRpcGroup } from "@papilot/contracts";
 export { handleManuscriptArtifactRequest, layerManuscriptRoutes } from "./http/manuscriptRoutes.ts";
 export * as PapilotMigrations from "./persistence/PapilotMigrations.ts";
 export * as PapilotSqlite from "./persistence/PapilotSqlite.ts";
@@ -35,6 +36,14 @@ export const layerPapilotProjectHooks = Layer.effectDiscard(
   Effect.gen(function* () {
     const hooks = yield* ServerExtensions.ProjectLifecycleHooks;
     const manuscripts = yield* ManuscriptService.ManuscriptService;
+    yield* manuscripts.reconcileOrphanedProjects().pipe(
+      Effect.asVoid,
+      Effect.catchCause((cause) =>
+        Effect.logWarning("Papilot failed to reconcile orphaned project state at startup", {
+          cause,
+        }),
+      ),
+    );
     yield* hooks.register({
       onProjectCreated: (project) =>
         manuscripts.ensurePaperForProject(project).pipe(

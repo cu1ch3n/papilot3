@@ -5,6 +5,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as PubSub from "effect/PubSub";
 import * as Ref from "effect/Ref";
+import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
 export type ManuscriptEventPayload =
@@ -30,6 +31,13 @@ export class ManuscriptEvents extends Context.Service<
       projectId: ProjectId,
       payload: ManuscriptEventPayload,
     ) => Effect.Effect<ManuscriptStreamEvent>;
+    /**
+     * Subscribes to the project's PubSub stream inside the caller's `Scope` immediately,
+     * buffering any events published after this call until the returned stream is pulled.
+     */
+    readonly openSubscription: (
+      projectId: ProjectId,
+    ) => Effect.Effect<Stream.Stream<ManuscriptStreamEvent>, never, Scope.Scope>;
     readonly subscribe: (projectId: ProjectId) => Stream.Stream<ManuscriptStreamEvent>;
   }
 >()("@papilot/server/services/ManuscriptEvents") {}
@@ -60,15 +68,23 @@ const makeManuscriptEvents = Effect.gen(function* () {
     return event;
   });
 
-  const subscribe = (projectId: ProjectId): Stream.Stream<ManuscriptStreamEvent> =>
-    Stream.fromPubSub(pubsub).pipe(
+  const openSubscription = Effect.fn("ManuscriptEvents.openSubscription")(function* (
+    projectId: ProjectId,
+  ) {
+    const subscription = yield* PubSub.subscribe(pubsub);
+    return Stream.fromSubscription(subscription).pipe(
       Stream.filter((envelope) => envelope.projectId === projectId),
       Stream.map((envelope) => envelope.event),
     );
+  });
+
+  const subscribe = (projectId: ProjectId): Stream.Stream<ManuscriptStreamEvent> =>
+    Stream.unwrap(openSubscription(projectId));
 
   return ManuscriptEvents.of({
     currentSequence,
     publish,
+    openSubscription,
     subscribe,
   });
 });

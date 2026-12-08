@@ -911,9 +911,9 @@ export const make = Effect.gen(function* () {
       yield* commit({ type: "project.delete", commandId: input.commandId, projectId });
       if (isFirstDelete) {
         yield* clearProjectSettingsOverrides(projectId);
-        if (Option.isSome(projectLifecycleHooks)) {
-          yield* projectLifecycleHooks.value.notifyProjectDeleted(projectId);
-        }
+      }
+      if (Option.isSome(projectLifecycleHooks)) {
+        yield* projectLifecycleHooks.value.notifyProjectDeleted(projectId);
       }
       yield* projectEnrichment.invalidate([existing.value.workspaceRoot]);
       return yield* readCommitted(projectId);

@@ -1,6 +1,7 @@
-// @effect-diagnostics nodeBuiltinImport:off -- Uses node:fs positional file reads for HTTP byte-range streaming.
+// @effect-diagnostics nodeBuiltinImport:off -- Streams PDF/SyncTeX files with backpressure via node:fs ReadStream.
 import * as NodeFS from "node:fs";
 
+import * as NodeStream from "@effect/platform-node/NodeStream";
 import { AuthOrchestrationReadScope, type ProjectId } from "@t3tools/contracts";
 import * as ServerExtensions from "@t3tools/shared/serverExtensions";
 import * as Effect from "effect/Effect";
@@ -12,6 +13,8 @@ import { ManuscriptService } from "../services/ManuscriptService.ts";
 
 const MANUSCRIPT_ARTIFACT_PATTERN =
   /^\/api\/papilot\/projects\/([^/]+)\/builds\/([^/]+)\/(pdf|synctex)$/;
+
+const ARTIFACT_STREAM_CHUNK_BYTES = 64 * 1024;
 
 interface ParsedByteRange {
   readonly _tag: "Range";
@@ -85,6 +88,20 @@ function parseRequestPathname(rawUrl: string): string | null {
   } catch {
     return null;
   }
+}
+
+function streamFileSlice(
+  filePath: string,
+  range?: { readonly start: number; readonly end: number },
+) {
+  return NodeStream.fromReadable<Uint8Array, Error>({
+    evaluate: () =>
+      NodeFS.createReadStream(filePath, {
+        highWaterMark: ARTIFACT_STREAM_CHUNK_BYTES,
+        ...(range !== undefined ? { start: range.start, end: range.end } : {}),
+      }),
+    onError: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
+  });
 }
 
 export const handleManuscriptArtifactRequest = Effect.fn(
@@ -187,35 +204,25 @@ export const handleManuscriptArtifactRequest = Effect.fn(
     }
     if (parsed?._tag === "Range") {
       const length = parsed.end - parsed.start + 1;
-      const chunk = yield* Effect.promise(async () => {
-        const handle = await NodeFS.promises.open(filePath, "r");
-        try {
-          const buffer = Buffer.allocUnsafe(length);
-          const { bytesRead } = await handle.read(buffer, 0, length, parsed.start);
-          return new Uint8Array(buffer.buffer, buffer.byteOffset, bytesRead);
-        } finally {
-          await handle.close();
-        }
-      });
-      return HttpServerResponse.uint8Array(chunk, {
-        status: 206,
-        contentType,
-        headers: {
-          ...baseHeaders,
-          "Content-Range": `bytes ${parsed.start}-${parsed.start + chunk.byteLength - 1}/${stat.size}`,
+      return HttpServerResponse.stream(
+        streamFileSlice(filePath, { start: parsed.start, end: parsed.end }),
+        {
+          status: 206,
+          contentType,
+          contentLength: length,
+          headers: {
+            ...baseHeaders,
+            "Content-Range": `bytes ${parsed.start}-${parsed.end}/${stat.size}`,
+          },
         },
-      });
+      );
     }
   }
 
-  const bytes = yield* Effect.promise(async () => {
-    const buffer = await NodeFS.promises.readFile(filePath);
-    return new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
-  });
-
-  return HttpServerResponse.uint8Array(bytes, {
+  return HttpServerResponse.stream(streamFileSlice(filePath), {
     status: 200,
     contentType,
+    contentLength: stat.size,
     headers: baseHeaders,
   });
 });

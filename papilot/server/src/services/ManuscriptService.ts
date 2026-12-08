@@ -5,6 +5,8 @@ import * as NodePath from "node:path";
 
 import {
   countProblems,
+  MAX_SYNCTEX_LINE,
+  MAX_SYNCTEX_LINE_SPAN,
   PapilotRpcError,
   type AnchorCaptureInput,
   type AnchorCaptureResult,
@@ -47,13 +49,21 @@ import {
   opcodesWithin,
   sourceExcerptFromText,
 } from "@papilot/latex/anchors";
-import { BuildCancelledError, BuildError, compileLatex } from "@papilot/latex/compiler";
 import {
-  cleanRelativePath,
+  BuildCancelledError,
+  BuildError,
+  compileLatex,
+  MAX_LOG_BYTES,
+  readBoundedFile,
+  type CompileOptions,
+  type CompileResult,
+} from "@papilot/latex/compiler";
+import {
   detectEngine,
   findLatexmkrc,
   inspectPaper,
   listRepositoryDocuments,
+  resolveCanonicalFileInside,
 } from "@papilot/latex/documents";
 import { buildOutline } from "@papilot/latex/outline";
 import { readPdfPageSizes } from "@papilot/latex/pdfPages";
@@ -65,19 +75,23 @@ import {
   type PageGeometry,
 } from "@papilot/latex/problems";
 import {
-  relativeInside,
+  canonicalInside,
   resolveSynctexInput,
   SynctexIndex,
   type ViewResult,
 } from "@papilot/latex/synctex";
 import type { ProjectId } from "@t3tools/contracts";
 import * as ServerExtensions from "@t3tools/shared/serverExtensions";
+import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
 import * as Result from "effect/Result";
+import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
@@ -85,6 +99,15 @@ import { PapilotSqlite } from "../persistence/PapilotSqlite.ts";
 import { AnnotationService } from "./AnnotationService.ts";
 import { ManuscriptEvents } from "./ManuscriptEvents.ts";
 import { PapilotSettingsService } from "./PapilotSettingsService.ts";
+
+export const MAX_RETAINED_BUILD_DIRS_PER_PROJECT = 2;
+const PROGRESS_COALESCE_MS = 100;
+
+export interface ManuscriptServiceOptions {
+  readonly compileRunner?: (options: CompileOptions) => Promise<CompileResult>;
+  readonly maxRetainedBuildDirs?: number;
+  readonly progressCoalesceMs?: number;
+}
 
 interface PaperProjectRow {
   readonly project_id: string;
@@ -104,6 +127,8 @@ interface ManuscriptBuildRow {
   readonly build_key: string;
   readonly status: string;
   readonly tree_hash: string | null;
+  readonly config_hash: string | null;
+  readonly deps_json: string | null;
   readonly pdf_path: string | null;
   readonly synctex_path: string | null;
   readonly log_path: string | null;
@@ -113,6 +138,11 @@ interface ManuscriptBuildRow {
   readonly failure_id: string | null;
   readonly built_at: number | null;
   readonly updated_at: number;
+}
+
+interface DependencyDigest {
+  readonly path: string;
+  readonly sha256: string;
 }
 
 export interface ResolvedBuildArtifact {
@@ -180,23 +210,6 @@ function parseJsonArray<T>(raw: string | null): T[] {
   }
 }
 
-function resolveWorkspaceFile(
-  workspaceRoot: string,
-  rawRelative: string,
-): { readonly relative: string; readonly absolute: string } | null {
-  let clean: string;
-  try {
-    clean = cleanRelativePath(rawRelative);
-  } catch {
-    return null;
-  }
-  if (!clean) return null;
-  const absolute = NodePath.resolve(workspaceRoot, ...clean.split("/"));
-  const inside = relativeInside(workspaceRoot, absolute);
-  if (!inside) return null;
-  return { relative: clean, absolute };
-}
-
 function rowToManuscriptBuild(
   row: ManuscriptBuildRow | undefined,
   activeProgress?: BuildProgress,
@@ -234,22 +247,102 @@ function safeSegment(value: string): string {
   return NodeCrypto.createHash("sha256").update(value).digest("hex").slice(0, 24);
 }
 
-function computeBuildKey(
+function hashFileSha256(realPath: string): string | null {
+  try {
+    return NodeCrypto.createHash("sha256").update(NodeFS.readFileSync(realPath)).digest("hex");
+  } catch {
+    return null;
+  }
+}
+
+function computeCompilerConfigHash(
   paper: PaperProject,
-  treeHash: string,
-  force: boolean | undefined,
+  workspaceRoot: string,
+  allowShellEscape: boolean,
 ): string {
+  let rcHash: string | null = null;
+  if (paper.latexmkrc) {
+    const resolvedRc = resolveCanonicalFileInside(workspaceRoot, paper.latexmkrc);
+    rcHash = resolvedRc ? hashFileSha256(resolvedRc.realPath) : "invalid";
+  }
   return NodeCrypto.createHash("sha256")
     .update(
       toJsonString([
         paper.main,
         paper.engine,
         paper.compiler,
+        paper.sourceDir,
         paper.haltOnError,
-        treeHash,
-        force ? nextId() : "cached",
+        paper.latexmkrc,
+        rcHash,
+        allowShellEscape,
       ]),
     )
+    .digest("hex")
+    .slice(0, 24);
+}
+
+function buildDependencyManifest(
+  workspaceRoot: string,
+  files: ReadonlyArray<string>,
+): DependencyDigest[] {
+  const unique = [...new Set(files)].sort();
+  const manifest: DependencyDigest[] = [];
+  for (const relative of unique) {
+    const resolved = resolveCanonicalFileInside(workspaceRoot, relative);
+    if (!resolved) continue;
+    const sha256 = hashFileSha256(resolved.realPath);
+    if (sha256 === null) continue;
+    manifest.push({ path: resolved.relative, sha256 });
+  }
+  return manifest;
+}
+
+function hashDependencyManifest(manifest: ReadonlyArray<DependencyDigest>): string {
+  const hash = NodeCrypto.createHash("sha256");
+  for (const entry of manifest) {
+    hash.update(entry.path);
+    hash.update("\0");
+    hash.update(entry.sha256);
+    hash.update("\0");
+  }
+  return hash.digest("hex").slice(0, 16);
+}
+
+function isDependencyManifestFresh(
+  workspaceRoot: string,
+  rawDepsJson: string | null,
+  requiredFiles: ReadonlyArray<string>,
+): boolean {
+  const manifest = parseJsonArray<DependencyDigest>(rawDepsJson);
+  if (manifest.length === 0) return false;
+  const recorded = new Map<string, string>();
+  for (const entry of manifest) {
+    if (typeof entry?.path !== "string" || typeof entry?.sha256 !== "string") {
+      return false;
+    }
+    recorded.set(entry.path, entry.sha256);
+  }
+  for (const required of requiredFiles) {
+    const resolved = resolveCanonicalFileInside(workspaceRoot, required);
+    if (!resolved || !recorded.has(resolved.relative)) {
+      return false;
+    }
+  }
+  for (const [relative, expectedSha] of recorded) {
+    const resolved = resolveCanonicalFileInside(workspaceRoot, relative);
+    if (!resolved) return false;
+    const actualSha = hashFileSha256(resolved.realPath);
+    if (actualSha === null || actualSha !== expectedSha) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function computeFreshBuildKey(paper: PaperProject, configHash: string, treeHash: string): string {
+  return NodeCrypto.createHash("sha256")
+    .update(toJsonString([paper.main, configHash, treeHash, nextId()]))
     .digest("hex")
     .slice(0, 16);
 }
@@ -307,12 +400,12 @@ function readOutlineForWorkspace(workspaceRoot: string, main: string): OutlineRe
   const baseDir = docDir === "." ? "" : docDir;
   const read = (relativeFile: string): string | null => {
     const joined = baseDir ? NodePath.posix.join(baseDir, relativeFile) : relativeFile;
-    const resolved = resolveWorkspaceFile(workspaceRoot, joined);
-    if (!resolved || !NodeFS.existsSync(resolved.absolute)) return null;
+    const resolved = resolveCanonicalFileInside(workspaceRoot, joined);
+    if (!resolved) return null;
     try {
-      const stat = NodeFS.statSync(resolved.absolute);
+      const stat = NodeFS.statSync(resolved.realPath);
       if (!stat.isFile() || stat.size > 4_000_000) return null;
-      return NodeFS.readFileSync(resolved.absolute, "utf8");
+      return NodeFS.readFileSync(resolved.realPath, "utf8");
     } catch {
       return null;
     }
@@ -342,23 +435,6 @@ function outlineSourceFiles(outline: OutlineResult, main: string): string[] {
     for (const file of node.files) files.add(file);
   }
   return [...files].sort();
-}
-
-function hashWorkspaceTexFiles(workspaceRoot: string, files: readonly string[]): string {
-  const hash = NodeCrypto.createHash("sha256");
-  for (const relative of [...files].sort()) {
-    const resolved = resolveWorkspaceFile(workspaceRoot, relative);
-    if (!resolved) continue;
-    hash.update(relative);
-    hash.update("\0");
-    try {
-      hash.update(NodeFS.readFileSync(resolved.absolute));
-    } catch {
-      // Missing file contributes empty bytes.
-    }
-    hash.update("\0");
-  }
-  return hash.digest("hex").slice(0, 16);
 }
 
 function makePageGeometryLookup(pages: ReadonlyArray<PageDimensions>) {
@@ -426,6 +502,7 @@ export class ManuscriptService extends Context.Service<
       project: ServerExtensions.ServerExtensionProject,
     ) => Effect.Effect<PaperProject | null, PapilotRpcError>;
     readonly deletePaperForProject: (projectId: ProjectId) => Effect.Effect<void, PapilotRpcError>;
+    readonly reconcileOrphanedProjects: () => Effect.Effect<number, PapilotRpcError>;
     readonly getSnapshot: (
       input: ManuscriptGetInput,
     ) => Effect.Effect<ManuscriptSnapshot, PapilotRpcError>;
@@ -470,16 +547,29 @@ export class ManuscriptService extends Context.Service<
   }
 >()("@papilot/server/services/ManuscriptService") {}
 
-const makeManuscriptService = Effect.gen(function* () {
+const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* (
+  options: ManuscriptServiceOptions = {},
+) {
+  const compileRunner = options.compileRunner ?? compileLatex;
+  const maxRetainedBuildDirs = Math.max(
+    1,
+    options.maxRetainedBuildDirs ?? MAX_RETAINED_BUILD_DIRS_PER_PROJECT,
+  );
+  const progressCoalesceMs = Math.max(0, options.progressCoalesceMs ?? PROGRESS_COALESCE_MS);
+
   const sql = yield* PapilotSqlite;
   const host = yield* ServerExtensions.ServerExtensionHost;
   const annotations = yield* AnnotationService;
   const settings = yield* PapilotSettingsService;
   const events = yield* ManuscriptEvents;
+  const clock = yield* Clock.Clock;
 
   const projectLocks = new Map<ProjectId, Semaphore.Semaphore>();
   const activeControllers = new Map<ProjectId, AbortController>();
   const activeProgress = new Map<ProjectId, BuildProgress>();
+  const latestCompileSeq = new Map<ProjectId, number>();
+  const cancelledUpToSeq = new Map<ProjectId, number>();
+  const inFlightBuildKeys = new Set<string>();
 
   const getLock = (projectId: ProjectId) => {
     let lock = projectLocks.get(projectId);
@@ -497,14 +587,18 @@ const makeManuscriptService = Effect.gen(function* () {
       }
       activeControllers.clear();
       activeProgress.clear();
+      inFlightBuildKeys.clear();
     }),
   );
 
+  const isPapilotRpcError = Schema.is(PapilotRpcError);
   const mapSqlError = (operation: string) => (error: unknown) =>
-    new PapilotRpcError({
-      code: "internal_error",
-      message: `Failed to ${operation}: ${error instanceof Error ? error.message : String(error)}`,
-    });
+    isPapilotRpcError(error)
+      ? error
+      : new PapilotRpcError({
+          code: "internal_error",
+          message: `Failed to ${operation}: ${error instanceof Error ? error.message : String(error)}`,
+        });
 
   const requireProject = Effect.fn("ManuscriptService.requireProject")(function* (
     projectId: ProjectId,
@@ -521,47 +615,47 @@ const makeManuscriptService = Effect.gen(function* () {
 
   const getPaper = Effect.fn("ManuscriptService.getPaper")(function* (projectId: ProjectId) {
     const rows = yield* sql<PaperProjectRow>`
-      SELECT project_id, main, engine, compiler, source_dir, halt_on_error, latexmkrc, created_at, updated_at
-      FROM paper_projects
-      WHERE project_id = ${projectId}
-    `.pipe(Effect.mapError(mapSqlError("load paper project")));
+        SELECT project_id, main, engine, compiler, source_dir, halt_on_error, latexmkrc, created_at, updated_at
+        FROM paper_projects
+        WHERE project_id = ${projectId}
+      `.pipe(Effect.mapError(mapSqlError("load paper project")));
     return rows[0] ? rowToPaper(rows[0]) : null;
   });
 
   const listPapers = Effect.fn("ManuscriptService.listPapers")(function* () {
     const rows = yield* sql<PaperProjectRow>`
-      SELECT project_id, main, engine, compiler, source_dir, halt_on_error, latexmkrc, created_at, updated_at
-      FROM paper_projects
-      ORDER BY updated_at DESC, project_id ASC
-    `.pipe(Effect.mapError(mapSqlError("list paper projects")));
+        SELECT project_id, main, engine, compiler, source_dir, halt_on_error, latexmkrc, created_at, updated_at
+        FROM paper_projects
+        ORDER BY updated_at DESC, project_id ASC
+      `.pipe(Effect.mapError(mapSqlError("list paper projects")));
     return rows.map(rowToPaper);
   });
 
   const upsertPaper = Effect.fn("ManuscriptService.upsertPaper")(function* (paper: PaperProject) {
     yield* sql`
-      INSERT INTO paper_projects (
-        project_id, main, engine, compiler, source_dir, halt_on_error, latexmkrc, created_at, updated_at
-      )
-      VALUES (
-        ${paper.projectId},
-        ${paper.main},
-        ${paper.engine},
-        ${paper.compiler},
-        ${paper.sourceDir},
-        ${paper.haltOnError ? 1 : 0},
-        ${paper.latexmkrc},
-        ${paper.createdAt},
-        ${paper.updatedAt}
-      )
-      ON CONFLICT(project_id) DO UPDATE SET
-        main = excluded.main,
-        engine = excluded.engine,
-        compiler = excluded.compiler,
-        source_dir = excluded.source_dir,
-        halt_on_error = excluded.halt_on_error,
-        latexmkrc = excluded.latexmkrc,
-        updated_at = excluded.updated_at
-    `.pipe(Effect.mapError(mapSqlError("save paper project")));
+        INSERT INTO paper_projects (
+          project_id, main, engine, compiler, source_dir, halt_on_error, latexmkrc, created_at, updated_at
+        )
+        VALUES (
+          ${paper.projectId},
+          ${paper.main},
+          ${paper.engine},
+          ${paper.compiler},
+          ${paper.sourceDir},
+          ${paper.haltOnError ? 1 : 0},
+          ${paper.latexmkrc},
+          ${paper.createdAt},
+          ${paper.updatedAt}
+        )
+        ON CONFLICT(project_id) DO UPDATE SET
+          main = excluded.main,
+          engine = excluded.engine,
+          compiler = excluded.compiler,
+          source_dir = excluded.source_dir,
+          halt_on_error = excluded.halt_on_error,
+          latexmkrc = excluded.latexmkrc,
+          updated_at = excluded.updated_at
+      `.pipe(Effect.mapError(mapSqlError("save paper project")));
     return paper;
   });
 
@@ -603,17 +697,17 @@ const makeManuscriptService = Effect.gen(function* () {
         message: "No LaTeX root document was specified or detected in this project.",
       });
     }
-    const resolved = resolveWorkspaceFile(project.workspaceRoot, mainCandidate);
+    if (!/\.tex$/i.test(mainCandidate)) {
+      return yield* new PapilotRpcError({
+        code: "invalid_input",
+        message: `Root document '${mainCandidate}' must be a regular .tex file.`,
+      });
+    }
+    const resolved = resolveCanonicalFileInside(project.workspaceRoot, mainCandidate);
     if (!resolved) {
       return yield* new PapilotRpcError({
         code: "invalid_input",
-        message: `Invalid root document path '${mainCandidate}'.`,
-      });
-    }
-    if (!NodeFS.existsSync(resolved.absolute)) {
-      return yield* new PapilotRpcError({
-        code: "not_found",
-        message: `Root document '${resolved.relative}' does not exist in '${project.workspaceRoot}'.`,
+        message: `Root document '${mainCandidate}' is missing, not a regular file, or escapes the workspace.`,
       });
     }
 
@@ -626,6 +720,26 @@ const makeManuscriptService = Effect.gen(function* () {
     const detectedRc = yield* Effect.sync(() =>
       findLatexmkrc(project.workspaceRoot, derivedSourceDir),
     );
+
+    let validatedLatexmkrc: string | null;
+    if (input.latexmkrc === null) {
+      validatedLatexmkrc = null;
+    } else if (input.latexmkrc !== undefined) {
+      const resolvedRc = resolveCanonicalFileInside(project.workspaceRoot, input.latexmkrc);
+      if (!resolvedRc) {
+        return yield* new PapilotRpcError({
+          code: "invalid_input",
+          message: `Invalid latexmkrc path '${input.latexmkrc}': must be a regular file inside the project workspace.`,
+        });
+      }
+      validatedLatexmkrc = resolvedRc.relative;
+    } else {
+      const candidateRc = existing?.latexmkrc ?? detectedRc;
+      validatedLatexmkrc = candidateRc
+        ? (resolveCanonicalFileInside(project.workspaceRoot, candidateRc)?.relative ?? null)
+        : null;
+    }
+
     const now = yield* Clock.currentTimeMillis;
 
     const paper = yield* upsertPaper({
@@ -637,8 +751,7 @@ const makeManuscriptService = Effect.gen(function* () {
         input.sourceDir ??
         (input.main ? derivedSourceDir : (existing?.sourceDir ?? derivedSourceDir)),
       haltOnError: input.haltOnError ?? existing?.haltOnError ?? false,
-      latexmkrc:
-        input.latexmkrc !== undefined ? input.latexmkrc : (existing?.latexmkrc ?? detectedRc),
+      latexmkrc: validatedLatexmkrc,
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
     });
@@ -668,31 +781,31 @@ const makeManuscriptService = Effect.gen(function* () {
   ) {
     if (document !== undefined) {
       const rows = yield* sql<ManuscriptBuildRow>`
-        SELECT project_id, document, build_key, status, tree_hash, pdf_path, synctex_path, log_path,
-               pages_json, problems_json, error, failure_id, built_at, updated_at
-        FROM manuscript_builds
-        WHERE project_id = ${projectId} AND document = ${document}
-      `.pipe(Effect.mapError(mapSqlError("load manuscript build")));
+          SELECT project_id, document, build_key, status, tree_hash, config_hash, deps_json,
+                 pdf_path, synctex_path, log_path, pages_json, problems_json, error, failure_id, built_at, updated_at
+          FROM manuscript_builds
+          WHERE project_id = ${projectId} AND document = ${document}
+        `.pipe(Effect.mapError(mapSqlError("load manuscript build")));
       return rows[0];
     }
     const paper = yield* getPaper(projectId);
     if (paper) {
       const rows = yield* sql<ManuscriptBuildRow>`
-        SELECT project_id, document, build_key, status, tree_hash, pdf_path, synctex_path, log_path,
-               pages_json, problems_json, error, failure_id, built_at, updated_at
-        FROM manuscript_builds
-        WHERE project_id = ${projectId} AND document = ${paper.main}
-      `.pipe(Effect.mapError(mapSqlError("load manuscript build")));
+          SELECT project_id, document, build_key, status, tree_hash, config_hash, deps_json,
+                 pdf_path, synctex_path, log_path, pages_json, problems_json, error, failure_id, built_at, updated_at
+          FROM manuscript_builds
+          WHERE project_id = ${projectId} AND document = ${paper.main}
+        `.pipe(Effect.mapError(mapSqlError("load manuscript build")));
       if (rows[0]) return rows[0];
     }
     const rows = yield* sql<ManuscriptBuildRow>`
-      SELECT project_id, document, build_key, status, tree_hash, pdf_path, synctex_path, log_path,
-             pages_json, problems_json, error, failure_id, built_at, updated_at
-      FROM manuscript_builds
-      WHERE project_id = ${projectId}
-      ORDER BY updated_at DESC
-      LIMIT 1
-    `.pipe(Effect.mapError(mapSqlError("load latest manuscript build")));
+        SELECT project_id, document, build_key, status, tree_hash, config_hash, deps_json,
+               pdf_path, synctex_path, log_path, pages_json, problems_json, error, failure_id, built_at, updated_at
+        FROM manuscript_builds
+        WHERE project_id = ${projectId}
+        ORDER BY updated_at DESC
+        LIMIT 1
+      `.pipe(Effect.mapError(mapSqlError("load latest manuscript build")));
     return rows[0];
   });
 
@@ -704,12 +817,12 @@ const makeManuscriptService = Effect.gen(function* () {
       return yield* readBuildRow(projectId);
     }
     const rows = yield* sql<ManuscriptBuildRow>`
-      SELECT project_id, document, build_key, status, tree_hash, pdf_path, synctex_path, log_path,
-             pages_json, problems_json, error, failure_id, built_at, updated_at
-      FROM manuscript_builds
-      WHERE project_id = ${projectId} AND build_key = ${buildKey}
-      LIMIT 1
-    `.pipe(Effect.mapError(mapSqlError("load manuscript build by key")));
+        SELECT project_id, document, build_key, status, tree_hash, config_hash, deps_json,
+               pdf_path, synctex_path, log_path, pages_json, problems_json, error, failure_id, built_at, updated_at
+        FROM manuscript_builds
+        WHERE project_id = ${projectId} AND build_key = ${buildKey}
+        LIMIT 1
+      `.pipe(Effect.mapError(mapSqlError("load manuscript build by key")));
     return rows[0];
   });
 
@@ -717,66 +830,199 @@ const makeManuscriptService = Effect.gen(function* () {
     row: ManuscriptBuildRow,
   ) {
     yield* sql`
-      INSERT INTO manuscript_builds (
-        project_id, document, build_key, status, tree_hash, pdf_path, synctex_path, log_path,
-        pages_json, problems_json, error, failure_id, built_at, updated_at
-      )
-      VALUES (
-        ${row.project_id},
-        ${row.document},
-        ${row.build_key},
-        ${row.status},
-        ${row.tree_hash},
-        ${row.pdf_path},
-        ${row.synctex_path},
-        ${row.log_path},
-        ${row.pages_json},
-        ${row.problems_json},
-        ${row.error},
-        ${row.failure_id},
-        ${row.built_at},
-        ${row.updated_at}
-      )
-      ON CONFLICT(project_id, document) DO UPDATE SET
-        build_key = excluded.build_key,
-        status = excluded.status,
-        tree_hash = excluded.tree_hash,
-        pdf_path = excluded.pdf_path,
-        synctex_path = excluded.synctex_path,
-        log_path = excluded.log_path,
-        pages_json = excluded.pages_json,
-        problems_json = excluded.problems_json,
-        error = excluded.error,
-        failure_id = excluded.failure_id,
-        built_at = excluded.built_at,
-        updated_at = excluded.updated_at
-    `.pipe(Effect.mapError(mapSqlError("save manuscript build")));
+        INSERT INTO manuscript_builds (
+          project_id, document, build_key, status, tree_hash, config_hash, deps_json,
+          pdf_path, synctex_path, log_path, pages_json, problems_json, error, failure_id, built_at, updated_at
+        )
+        VALUES (
+          ${row.project_id},
+          ${row.document},
+          ${row.build_key},
+          ${row.status},
+          ${row.tree_hash},
+          ${row.config_hash},
+          ${row.deps_json},
+          ${row.pdf_path},
+          ${row.synctex_path},
+          ${row.log_path},
+          ${row.pages_json},
+          ${row.problems_json},
+          ${row.error},
+          ${row.failure_id},
+          ${row.built_at},
+          ${row.updated_at}
+        )
+        ON CONFLICT(project_id, document) DO UPDATE SET
+          build_key = excluded.build_key,
+          status = excluded.status,
+          tree_hash = excluded.tree_hash,
+          config_hash = excluded.config_hash,
+          deps_json = excluded.deps_json,
+          pdf_path = excluded.pdf_path,
+          synctex_path = excluded.synctex_path,
+          log_path = excluded.log_path,
+          pages_json = excluded.pages_json,
+          problems_json = excluded.problems_json,
+          error = excluded.error,
+          failure_id = excluded.failure_id,
+          built_at = excluded.built_at,
+          updated_at = excluded.updated_at
+      `.pipe(Effect.mapError(mapSqlError("save manuscript build")));
   });
+
+  const pruneSupersededBuildDirs = Effect.fn("ManuscriptService.pruneSupersededBuildDirs")(
+    function* (projectId: ProjectId) {
+      const buildRoot = NodePath.join(host.stateDir, "papilot", "builds", safeSegment(projectId));
+      const referencedRows = yield* sql<{
+        readonly build_key: string;
+        readonly pdf_path: string | null;
+        readonly log_path: string | null;
+      }>`
+          SELECT build_key, pdf_path, log_path
+          FROM manuscript_builds
+          WHERE project_id = ${projectId}
+        `.pipe(Effect.mapError(mapSqlError("list referenced build keys")));
+
+      const keepNames = new Set<string>();
+      for (const row of referencedRows) {
+        keepNames.add(row.build_key);
+        for (const artifactPath of [row.pdf_path, row.log_path]) {
+          if (!artifactPath) continue;
+          const rel = NodePath.relative(buildRoot, artifactPath);
+          const firstSeg = rel.split(NodePath.sep)[0];
+          if (firstSeg && firstSeg !== ".." && !NodePath.isAbsolute(rel)) {
+            keepNames.add(firstSeg);
+          }
+        }
+      }
+      for (const activeKey of inFlightBuildKeys) {
+        keepNames.add(activeKey);
+      }
+
+      yield* Effect.promise(async () => {
+        let entries: NodeFS.Dirent[];
+        try {
+          entries = await NodeFS.promises.readdir(buildRoot, { withFileTypes: true });
+        } catch {
+          return;
+        }
+        const superseded: Array<{ readonly name: string; readonly mtimeMs: number }> = [];
+        for (const entry of entries) {
+          if (!entry.isDirectory() || keepNames.has(entry.name)) continue;
+          try {
+            const stat = await NodeFS.promises.stat(NodePath.join(buildRoot, entry.name));
+            superseded.push({ name: entry.name, mtimeMs: stat.mtimeMs });
+          } catch {
+            // Ignore disappearing dirs.
+          }
+        }
+        const allowedSuperseded = Math.max(0, maxRetainedBuildDirs - keepNames.size);
+        superseded.sort((a, b) => b.mtimeMs - a.mtimeMs);
+        for (const stale of superseded.slice(allowedSuperseded)) {
+          await NodeFS.promises
+            .rm(NodePath.join(buildRoot, stale.name), { recursive: true, force: true })
+            .catch(() => undefined);
+        }
+      });
+    },
+  );
 
   const deletePaperForProject = Effect.fn("ManuscriptService.deletePaperForProject")(function* (
     projectId: ProjectId,
   ) {
+    const currentSeq = latestCompileSeq.get(projectId) ?? 0;
+    cancelledUpToSeq.set(projectId, currentSeq);
     const controller = activeControllers.get(projectId);
     if (controller) {
       controller.abort();
-      activeControllers.delete(projectId);
     }
-    activeProgress.delete(projectId);
+
+    const lock = getLock(projectId);
+    yield* lock.withPermits(1)(
+      Effect.gen(function* () {
+        activeProgress.delete(projectId);
+
+        yield* sql
+          .withTransaction(
+            Effect.gen(function* () {
+              yield* sql`DELETE FROM paper_projects WHERE project_id = ${projectId}`;
+              yield* sql`DELETE FROM manuscript_builds WHERE project_id = ${projectId}`;
+              yield* sql`DELETE FROM annotations WHERE project_id = ${projectId}`;
+              yield* sql`DELETE FROM annotation_group_instructions WHERE project_id = ${projectId}`;
+              yield* sql`DELETE FROM anchor_sources WHERE project_id = ${projectId}`;
+            }),
+          )
+          .pipe(Effect.mapError(mapSqlError("delete project paper state")));
+
+        const buildRoot = NodePath.join(host.stateDir, "papilot", "builds", safeSegment(projectId));
+        yield* Effect.promise(() =>
+          NodeFS.promises.rm(buildRoot, { recursive: true, force: true }).catch(() => undefined),
+        );
+      }),
+    );
+
     projectLocks.delete(projectId);
-
-    yield* sql`DELETE FROM paper_projects WHERE project_id = ${projectId}`.pipe(
-      Effect.mapError(mapSqlError("delete paper project")),
-    );
-    yield* sql`DELETE FROM manuscript_builds WHERE project_id = ${projectId}`.pipe(
-      Effect.mapError(mapSqlError("delete manuscript builds")),
-    );
-    yield* annotations.deleteForProject(projectId);
-
-    const buildRoot = NodePath.join(host.stateDir, "papilot", "builds", safeSegment(projectId));
-    yield* Effect.promise(() =>
-      NodeFS.promises.rm(buildRoot, { recursive: true, force: true }).catch(() => undefined),
-    );
+    latestCompileSeq.delete(projectId);
+    cancelledUpToSeq.delete(projectId);
   });
+
+  const reconcileOrphanedProjects = Effect.fn("ManuscriptService.reconcileOrphanedProjects")(
+    function* () {
+      const liveProjects = yield* host.listProjects;
+      const liveIds = new Set(liveProjects.map((project) => project.projectId));
+      const liveSegments = new Set(liveProjects.map((project) => safeSegment(project.projectId)));
+
+      const orphanedIds = yield* sql
+        .withTransaction(
+          Effect.gen(function* () {
+            const rows = yield* sql<{ readonly project_id: string }>`
+                SELECT DISTINCT project_id FROM paper_projects
+                UNION
+                SELECT DISTINCT project_id FROM manuscript_builds
+                UNION
+                SELECT DISTINCT project_id FROM annotations
+                UNION
+                SELECT DISTINCT project_id FROM annotation_group_instructions
+                UNION
+                SELECT DISTINCT project_id FROM anchor_sources
+              `;
+            const orphans = rows
+              .map((row) => row.project_id as ProjectId)
+              .filter((id) => !liveIds.has(id));
+            for (const orphanId of orphans) {
+              yield* sql`DELETE FROM paper_projects WHERE project_id = ${orphanId}`;
+              yield* sql`DELETE FROM manuscript_builds WHERE project_id = ${orphanId}`;
+              yield* sql`DELETE FROM annotations WHERE project_id = ${orphanId}`;
+              yield* sql`DELETE FROM annotation_group_instructions WHERE project_id = ${orphanId}`;
+              yield* sql`DELETE FROM anchor_sources WHERE project_id = ${orphanId}`;
+            }
+            return orphans;
+          }),
+        )
+        .pipe(Effect.mapError(mapSqlError("reconcile orphaned project rows")));
+
+      const buildsParent = NodePath.join(host.stateDir, "papilot", "builds");
+      const removedDirs = yield* Effect.promise(async () => {
+        let count = 0;
+        let entries: NodeFS.Dirent[];
+        try {
+          entries = await NodeFS.promises.readdir(buildsParent, { withFileTypes: true });
+        } catch {
+          return 0;
+        }
+        for (const entry of entries) {
+          if (!entry.isDirectory() || liveSegments.has(entry.name)) continue;
+          await NodeFS.promises
+            .rm(NodePath.join(buildsParent, entry.name), { recursive: true, force: true })
+            .catch(() => undefined);
+          count++;
+        }
+        return count;
+      });
+
+      return orphanedIds.length + removedDirs;
+    },
+  );
 
   const getOutline = Effect.fn("ManuscriptService.getOutline")(function* (input: OutlineGetInput) {
     const project = yield* requireProject(input.projectId);
@@ -790,11 +1036,11 @@ const makeManuscriptService = Effect.gen(function* () {
         signature: "",
       } satisfies OutlineResult;
     }
-    const resolved = resolveWorkspaceFile(project.workspaceRoot, document);
+    const resolved = resolveCanonicalFileInside(project.workspaceRoot, document);
     if (!resolved) {
       return yield* new PapilotRpcError({
         code: "invalid_input",
-        message: `Document '${document}' is outside the project workspace.`,
+        message: `Document '${document}' is missing or outside the project workspace.`,
       });
     }
     return yield* Effect.sync(() =>
@@ -806,13 +1052,33 @@ const makeManuscriptService = Effect.gen(function* () {
     input: ManuscriptGetInput,
   ) {
     const project = yield* requireProject(input.projectId);
-    const paper = (yield* getPaper(input.projectId)) ?? (yield* ensurePaperForProject(project));
-    const document = input.document ?? paper?.main;
-    const [buildRow, annotationList, sequence] = yield* Effect.all([
-      readBuildRow(input.projectId, document),
-      annotations.list({ projectId: input.projectId, ...(document ? { document } : {}) }),
-      events.currentSequence(input.projectId),
-    ]);
+    yield* ensurePaperForProject(project);
+
+    // Capture sequence BEFORE reading SQLite in a single transaction.
+    // Because every mutator commits SQLite before publishing to ManuscriptEvents,
+    // any event with seq <= sequence is guaranteed present in this snapshot, and
+    // any later mutation publishes seq > sequence for subscribers.
+    const sequence = yield* events.currentSequence(input.projectId);
+    const { paper, document, buildRow, annotationList } = yield* sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const nextPaper = yield* getPaper(input.projectId);
+          const nextDoc = input.document ?? nextPaper?.main;
+          const nextBuildRow = yield* readBuildRow(input.projectId, nextDoc);
+          const nextAnnotations = yield* annotations.list({
+            projectId: input.projectId,
+            ...(nextDoc ? { document: nextDoc } : {}),
+          });
+          return {
+            paper: nextPaper,
+            document: nextDoc,
+            buildRow: nextBuildRow,
+            annotationList: nextAnnotations,
+          };
+        }),
+      )
+      .pipe(Effect.mapError(mapSqlError("read manuscript snapshot")));
+
     const build = rowToManuscriptBuild(buildRow, activeProgress.get(input.projectId));
     const outline = document
       ? yield* Effect.sync(() => readOutlineForWorkspace(project.workspaceRoot, document))
@@ -835,26 +1101,32 @@ const makeManuscriptService = Effect.gen(function* () {
   ): Stream.Stream<ManuscriptStreamEvent, PapilotRpcError> =>
     Stream.unwrap(
       Effect.gen(function* () {
+        // Subscribe first inside the stream's Scope so every delta emitted while
+        // taking the snapshot is buffered and never lost.
+        const live = yield* events.openSubscription(input.projectId);
         const snapshot = yield* getSnapshot(input);
         const initial: ManuscriptStreamEvent = {
           type: "snapshot",
           sequence: snapshot.sequence,
           snapshot,
         };
-        const live = events
-          .subscribe(input.projectId)
-          .pipe(Stream.filter((event) => event.sequence > snapshot.sequence));
-        return Stream.concat(Stream.make(initial), live);
+        return Stream.concat(
+          Stream.make(initial),
+          live.pipe(Stream.filter((event) => event.sequence > snapshot.sequence)),
+        );
       }),
     );
 
   const cancelCompile = Effect.fn("ManuscriptService.cancelCompile")((projectId: ProjectId) =>
     Effect.sync(() => {
+      const currentSeq = latestCompileSeq.get(projectId) ?? 0;
       const controller = activeControllers.get(projectId);
-      if (!controller) return { cancelled: false };
-      controller.abort();
-      activeControllers.delete(projectId);
-      activeProgress.delete(projectId);
+      const hadQueued = currentSeq > (cancelledUpToSeq.get(projectId) ?? 0);
+      if (!controller && !hadQueued) {
+        return { cancelled: false };
+      }
+      cancelledUpToSeq.set(projectId, currentSeq);
+      controller?.abort();
       return { cancelled: true };
     }),
   );
@@ -872,219 +1144,368 @@ const makeManuscriptService = Effect.gen(function* () {
       });
     }
 
+    const mySeq = (latestCompileSeq.get(input.projectId) ?? 0) + 1;
+    latestCompileSeq.set(input.projectId, mySeq);
+
     const prior = activeControllers.get(input.projectId);
     if (prior) {
       prior.abort();
     }
 
+    const isSupersededOrCancelled = () =>
+      latestCompileSeq.get(input.projectId) !== mySeq ||
+      (cancelledUpToSeq.get(input.projectId) ?? 0) >= mySeq;
+
     const lock = getLock(input.projectId);
     return yield* lock.withPermits(1)(
-      Effect.gen(function* () {
-        const controller = new AbortController();
-        activeControllers.set(input.projectId, controller);
-
-        const outline = yield* Effect.sync(() =>
-          readOutlineForWorkspace(project.workspaceRoot, paper.main),
-        );
-        const treeHash = yield* Effect.sync(() =>
-          hashWorkspaceTexFiles(project.workspaceRoot, outlineSourceFiles(outline, paper.main)),
-        );
-        const buildKey = computeBuildKey(paper, treeHash, input.force);
-
-        const existingRow = yield* readBuildRow(input.projectId, paper.main);
-        if (
-          !input.force &&
-          existingRow &&
-          existingRow.status === "ready" &&
-          existingRow.build_key === buildKey &&
-          existingRow.pdf_path &&
-          NodeFS.existsSync(existingRow.pdf_path)
-        ) {
-          activeControllers.delete(input.projectId);
-          return rowToManuscriptBuild(existingRow);
-        }
-
-        const startedAt = yield* Clock.currentTimeMillis;
-        const initialProgress: BuildProgress = {
-          step: "tex",
-          pass: 1,
-          pages: 0,
-          total: null,
-          startedAt,
-        };
-        activeProgress.set(input.projectId, initialProgress);
-        yield* events.publish(input.projectId, {
-          type: "build_updated",
-          build: {
-            ...rowToManuscriptBuild(existingRow, initialProgress),
-            status: "building",
-            document: paper.main,
-            progress: initialProgress,
-          },
-        });
-
-        const docRelDir = NodePath.posix.dirname(paper.main);
-        const cwd =
-          docRelDir === "."
-            ? project.workspaceRoot
-            : NodePath.join(project.workspaceRoot, docRelDir);
-        const mainFile = NodePath.posix.basename(paper.main);
-        const outDir = NodePath.join(
-          host.stateDir,
-          "papilot",
-          "builds",
-          safeSegment(input.projectId),
-          buildKey,
-        );
-        const latexmkrcArg = paper.latexmkrc
-          ? NodePath.posix.relative(docRelDir === "." ? "." : docRelDir, paper.latexmkrc)
-          : null;
-
-        const progressQueue: BuildProgress[] = [];
-
-        const compileAttempt = yield* Effect.tryPromise({
-          try: () =>
-            compileLatex({
-              cwd,
-              mainFile,
-              outDir,
-              engine: paper.engine,
-              compiler: paper.compiler,
-              haltOnError: paper.haltOnError,
-              latexmkrc: latexmkrcArg,
-              signal: controller.signal,
-              onProgress: (progress) => {
-                activeProgress.set(input.projectId, progress);
-                progressQueue.push(progress);
-              },
-            }),
-          catch: classifyCompileError,
-        }).pipe(Effect.result);
-
-        if (activeControllers.get(input.projectId) === controller) {
-          activeControllers.delete(input.projectId);
-        }
-        activeProgress.delete(input.projectId);
-
-        for (const progress of progressQueue.slice(-3)) {
-          yield* events.publish(input.projectId, { type: "build_progress", progress });
-        }
-
-        if (Result.isFailure(compileAttempt)) {
-          const err = compileAttempt.failure;
-          if (err.cancelled) {
+      Effect.scoped(
+        Effect.gen(function* () {
+          if (isSupersededOrCancelled()) {
             return yield* new PapilotRpcError({
               code: "conflict",
-              message: "Compilation was cancelled.",
+              message: "Compilation was superseded or cancelled.",
             });
           }
-          const failureId = nextId();
-          const details = err.details;
-          const logText = err.log;
-          const logPath = NodePath.join(outDir, `${NodePath.posix.basename(mainFile, ".tex")}.log`);
-          if (logText && !NodeFS.existsSync(logPath)) {
-            yield* Effect.promise(() =>
-              NodeFS.promises
-                .mkdir(outDir, { recursive: true })
-                .then(() => NodeFS.promises.writeFile(logPath, logText, "utf8"))
-                .catch(() => undefined),
-            );
+
+          // Re-validate root document & latexmkrc canonically right before running the compiler.
+          const validatedMain = resolveCanonicalFileInside(project.workspaceRoot, paper.main);
+          if (!validatedMain || !/\.tex$/i.test(validatedMain.relative)) {
+            return yield* new PapilotRpcError({
+              code: "invalid_input",
+              message: `Root document '${paper.main}' is missing, not a regular .tex file, or outside the workspace.`,
+            });
           }
-          const collected = logText
-            ? collectProblems(logText, {
-                cwd,
-                root: project.workspaceRoot,
-                sourceDir: paper.sourceDir,
-                outDir,
-              })
-            : [];
-          const rawProblems: BuildProblem[] = sortProblems(
-            collected.length > 0
-              ? collected.map(({ source: _source, occurrence: _occ, ...problem }) => problem)
-              : fallbackDiagnosticProblems(details.length > 0 ? details : [err.message]),
+
+          let validatedRcRelative: string | null = null;
+          if (paper.latexmkrc) {
+            const resolvedRc = resolveCanonicalFileInside(project.workspaceRoot, paper.latexmkrc);
+            if (!resolvedRc) {
+              return yield* new PapilotRpcError({
+                code: "invalid_input",
+                message: `Configured latexmkrc '${paper.latexmkrc}' is missing or resolves outside the project workspace.`,
+              });
+            }
+            validatedRcRelative = resolvedRc.relative;
+          }
+
+          const outline = yield* Effect.sync(() =>
+            readOutlineForWorkspace(project.workspaceRoot, validatedMain.relative),
           );
-          const message = err.message;
-          const failedAt = yield* Clock.currentTimeMillis;
-          const failedRow: ManuscriptBuildRow = {
+          const baseInputFiles = [
+            ...outlineSourceFiles(outline, validatedMain.relative),
+            ...(validatedRcRelative ? [validatedRcRelative] : []),
+          ];
+          const allowShellEscape = false;
+          const configHash = computeCompilerConfigHash(
+            paper,
+            project.workspaceRoot,
+            allowShellEscape,
+          );
+          const existingRow = yield* readBuildRow(input.projectId, paper.main);
+
+          if (
+            !input.force &&
+            existingRow &&
+            existingRow.status === "ready" &&
+            existingRow.config_hash === configHash &&
+            existingRow.pdf_path &&
+            NodeFS.existsSync(existingRow.pdf_path) &&
+            isDependencyManifestFresh(project.workspaceRoot, existingRow.deps_json, baseInputFiles)
+          ) {
+            return rowToManuscriptBuild(existingRow);
+          }
+
+          if (isSupersededOrCancelled()) {
+            return yield* new PapilotRpcError({
+              code: "conflict",
+              message: "Compilation was superseded or cancelled.",
+            });
+          }
+
+          const baseManifest = buildDependencyManifest(project.workspaceRoot, baseInputFiles);
+          const initialTreeHash = hashDependencyManifest(baseManifest);
+          const buildKey = computeFreshBuildKey(paper, configHash, initialTreeHash);
+
+          const startedAt = yield* Clock.currentTimeMillis;
+          const initialProgress: BuildProgress = {
+            step: "tex",
+            pass: 1,
+            pages: 0,
+            total: null,
+            startedAt,
+          };
+          activeProgress.set(input.projectId, initialProgress);
+          yield* events.publish(input.projectId, {
+            type: "build_updated",
+            build: {
+              ...rowToManuscriptBuild(existingRow, initialProgress),
+              status: "building",
+              document: paper.main,
+              progress: initialProgress,
+            },
+          });
+
+          const docRelDir = NodePath.posix.dirname(validatedMain.relative);
+          const cwd =
+            docRelDir === "."
+              ? project.workspaceRoot
+              : NodePath.join(project.workspaceRoot, docRelDir);
+          const mainFile = NodePath.posix.basename(validatedMain.relative);
+          const outDir = NodePath.join(
+            host.stateDir,
+            "papilot",
+            "builds",
+            safeSegment(input.projectId),
+            buildKey,
+          );
+          const latexmkrcArg = validatedRcRelative
+            ? NodePath.posix.relative(docRelDir === "." ? "." : docRelDir, validatedRcRelative)
+            : null;
+
+          const progressQueue = yield* Queue.sliding<BuildProgress, Cause.Done>(1);
+          const progressFiber = yield* Effect.forkScoped(
+            Stream.fromQueue(progressQueue).pipe(
+              Stream.runForEach((progress) =>
+                events.publish(input.projectId, { type: "build_progress", progress }),
+              ),
+            ),
+          );
+
+          let lastOfferedStep: string | null = null;
+          let lastOfferedPass = -1;
+          let lastOfferedPages = -1;
+          let lastOfferedAt = 0;
+
+          const handle = yield* Effect.acquireRelease(
+            Effect.sync(() => {
+              const controller = new AbortController();
+              activeControllers.set(input.projectId, controller);
+              inFlightBuildKeys.add(buildKey);
+              const promise = compileRunner({
+                cwd,
+                workspaceRoot: project.workspaceRoot,
+                mainFile,
+                outDir,
+                engine: paper.engine,
+                compiler: paper.compiler,
+                haltOnError: paper.haltOnError,
+                allowShellEscape,
+                latexmkrc: latexmkrcArg,
+                signal: controller.signal,
+                onProgress: (progress) => {
+                  activeProgress.set(input.projectId, progress);
+                  const nowMs = clock.currentTimeMillisUnsafe();
+                  const stepOrPassChanged =
+                    progress.step !== lastOfferedStep || progress.pass !== lastOfferedPass;
+                  const pageChangedAfterInterval =
+                    progress.pages !== lastOfferedPages &&
+                    nowMs - lastOfferedAt >= progressCoalesceMs;
+                  if (stepOrPassChanged || pageChangedAfterInterval) {
+                    lastOfferedStep = progress.step;
+                    lastOfferedPass = progress.pass;
+                    lastOfferedPages = progress.pages;
+                    lastOfferedAt = nowMs;
+                    Queue.offerUnsafe(progressQueue, progress);
+                  }
+                },
+              });
+              return { controller, promise, settled: false };
+            }),
+            (state) =>
+              Effect.gen(function* () {
+                if (!state.controller.signal.aborted) {
+                  state.controller.abort();
+                }
+                // Wait for the child process to actually exit before releasing the semaphore permit.
+                yield* Effect.promise(() => state.promise.catch(() => undefined));
+                yield* Queue.end(progressQueue).pipe(Effect.ignore);
+                yield* Fiber.await(progressFiber).pipe(Effect.ignore);
+                if (activeControllers.get(input.projectId) === state.controller) {
+                  activeControllers.delete(input.projectId);
+                }
+                activeProgress.delete(input.projectId);
+                inFlightBuildKeys.delete(buildKey);
+
+                // Publish a terminal build_updated state if cancelled/interrupted with no replacement queued.
+                if (!state.settled && latestCompileSeq.get(input.projectId) === mySeq) {
+                  const latestRow = yield* readBuildRow(input.projectId, paper.main).pipe(
+                    Effect.orElseSucceed(() => undefined),
+                  );
+                  const terminalBuild: ManuscriptBuild = latestRow
+                    ? rowToManuscriptBuild(latestRow)
+                    : { status: "idle", current: false, document: paper.main };
+                  yield* events
+                    .publish(input.projectId, {
+                      type: "build_updated",
+                      build: terminalBuild,
+                    })
+                    .pipe(Effect.ignore);
+                }
+              }),
+          );
+
+          const compileAttempt = yield* Effect.callback<CompileResult, CompileFailureInfo>(
+            (resume) => {
+              handle.promise.then(
+                (result) => resume(Effect.succeed(result)),
+                (error) => resume(Effect.fail(classifyCompileError(error))),
+              );
+              return Effect.sync(() => {
+                if (!handle.controller.signal.aborted) {
+                  handle.controller.abort();
+                }
+              });
+            },
+          ).pipe(Effect.result);
+
+          const finalProgress = activeProgress.get(input.projectId);
+          if (
+            finalProgress &&
+            (finalProgress.step !== lastOfferedStep ||
+              finalProgress.pass !== lastOfferedPass ||
+              finalProgress.pages !== lastOfferedPages)
+          ) {
+            Queue.offerUnsafe(progressQueue, finalProgress);
+          }
+          yield* Queue.end(progressQueue).pipe(Effect.ignore);
+          yield* Fiber.await(progressFiber).pipe(Effect.ignore);
+
+          if (Result.isFailure(compileAttempt)) {
+            const err = compileAttempt.failure;
+            if (err.cancelled) {
+              return yield* new PapilotRpcError({
+                code: "conflict",
+                message: "Compilation was cancelled.",
+              });
+            }
+            const failureId = nextId();
+            const details = err.details;
+            const logText = err.log;
+            const logPath = NodePath.join(
+              outDir,
+              `${NodePath.posix.basename(mainFile, ".tex")}.log`,
+            );
+            if (logText && !NodeFS.existsSync(logPath)) {
+              yield* Effect.promise(() =>
+                NodeFS.promises
+                  .mkdir(outDir, { recursive: true })
+                  .then(() => NodeFS.promises.writeFile(logPath, logText, "utf8"))
+                  .catch(() => undefined),
+              );
+            }
+            const collected = logText
+              ? collectProblems(logText, {
+                  cwd,
+                  root: project.workspaceRoot,
+                  sourceDir: paper.sourceDir,
+                  outDir,
+                })
+              : [];
+            const rawProblems: BuildProblem[] = sortProblems(
+              collected.length > 0
+                ? collected.map(({ source: _source, occurrence: _occ, ...problem }) => problem)
+                : fallbackDiagnosticProblems(details.length > 0 ? details : [err.message]),
+            );
+            const message = err.message;
+            const failedAt = yield* Clock.currentTimeMillis;
+            const failedRow: ManuscriptBuildRow = {
+              project_id: input.projectId,
+              document: paper.main,
+              build_key: buildKey,
+              status: "failed",
+              tree_hash: initialTreeHash,
+              config_hash: configHash,
+              deps_json: null,
+              pdf_path: existingRow?.pdf_path ?? null,
+              synctex_path: existingRow?.synctex_path ?? null,
+              log_path: NodeFS.existsSync(logPath) ? logPath : null,
+              pages_json: existingRow?.pages_json ?? null,
+              problems_json: toJsonString(rawProblems),
+              error: message,
+              failure_id: failureId,
+              built_at: existingRow?.built_at ?? null,
+              updated_at: failedAt,
+            };
+            yield* saveBuildRow(failedRow);
+            handle.settled = true;
+            activeProgress.delete(input.projectId);
+            const failedBuild = rowToManuscriptBuild(failedRow);
+            yield* events.publish(input.projectId, { type: "build_updated", build: failedBuild });
+            yield* events.publish(input.projectId, {
+              type: "problems_updated",
+              problems: countProblems(rawProblems),
+            });
+            yield* pruneSupersededBuildDirs(input.projectId);
+            return failedBuild;
+          }
+
+          const compiled = compileAttempt.success;
+          const pages = yield* Effect.sync(() => readPdfPageSizes(compiled.pdfPath));
+          const { buffer: logBuf } = yield* Effect.promise(() =>
+            readBoundedFile(compiled.logPath, MAX_LOG_BYTES),
+          );
+          const logText = logBuf.toString("latin1");
+          const parsedProblems = collectProblems(logText, {
+            cwd,
+            root: project.workspaceRoot,
+            sourceDir: paper.sourceDir,
+            outDir,
+          });
+
+          const locatedProblems: BuildProblem[] =
+            compiled.synctexPath && pages.length > 0 && parsedProblems.length > 0
+              ? yield* Effect.sync(() =>
+                  locateProblems(
+                    parsedProblems,
+                    compiled.pdfPath,
+                    makePageGeometryLookup(pages),
+                    undefined,
+                    { root: project.workspaceRoot, cwd },
+                  ),
+                )
+              : parsedProblems.map(({ source: _source, occurrence: _occ, ...problem }) => problem);
+
+          const sortedProblems = sortProblems(locatedProblems);
+          const allDependencies = buildDependencyManifest(project.workspaceRoot, [
+            ...baseInputFiles,
+            ...compiled.dependencies,
+          ]);
+          const treeHash = hashDependencyManifest(allDependencies);
+          const builtAt = yield* Clock.currentTimeMillis;
+          const readyRow: ManuscriptBuildRow = {
             project_id: input.projectId,
             document: paper.main,
             build_key: buildKey,
-            status: "failed",
+            status: "ready",
             tree_hash: treeHash,
-            pdf_path: existingRow?.pdf_path ?? null,
-            synctex_path: existingRow?.synctex_path ?? null,
-            log_path: NodeFS.existsSync(logPath) ? logPath : null,
-            pages_json: existingRow?.pages_json ?? null,
-            problems_json: toJsonString(rawProblems),
-            error: message,
-            failure_id: failureId,
-            built_at: existingRow?.built_at ?? null,
-            updated_at: failedAt,
+            config_hash: configHash,
+            deps_json: toJsonString(allDependencies),
+            pdf_path: compiled.pdfPath,
+            synctex_path: compiled.synctexPath,
+            log_path: compiled.logPath,
+            pages_json: toJsonString(pages),
+            problems_json: toJsonString(sortedProblems),
+            error: null,
+            failure_id: null,
+            built_at: builtAt,
+            updated_at: builtAt,
           };
-          yield* saveBuildRow(failedRow);
-          const failedBuild = rowToManuscriptBuild(failedRow);
-          yield* events.publish(input.projectId, { type: "build_updated", build: failedBuild });
+          yield* saveBuildRow(readyRow);
+          handle.settled = true;
+          activeProgress.delete(input.projectId);
+          inFlightBuildKeys.delete(buildKey);
+
+          const readyBuild = rowToManuscriptBuild(readyRow);
+          yield* events.publish(input.projectId, { type: "build_updated", build: readyBuild });
           yield* events.publish(input.projectId, {
             type: "problems_updated",
-            problems: countProblems(rawProblems),
+            problems: countProblems(sortedProblems),
           });
-          return failedBuild;
-        }
-
-        const compiled = compileAttempt.success;
-        const pages = yield* Effect.sync(() => readPdfPageSizes(compiled.pdfPath));
-        const logText = yield* Effect.promise(() =>
-          NodeFS.promises.readFile(compiled.logPath, "latin1").catch(() => ""),
-        );
-        const parsedProblems = collectProblems(logText, {
-          cwd,
-          root: project.workspaceRoot,
-          sourceDir: paper.sourceDir,
-          outDir,
-        });
-
-        const locatedProblems: BuildProblem[] =
-          compiled.synctexPath && pages.length > 0 && parsedProblems.length > 0
-            ? yield* Effect.sync(() =>
-                locateProblems(
-                  parsedProblems,
-                  compiled.pdfPath,
-                  makePageGeometryLookup(pages),
-                  undefined,
-                  { root: project.workspaceRoot, cwd },
-                ),
-              )
-            : parsedProblems.map(({ source: _source, occurrence: _occ, ...problem }) => problem);
-
-        const sortedProblems = sortProblems(locatedProblems);
-        const builtAt = yield* Clock.currentTimeMillis;
-        const readyRow: ManuscriptBuildRow = {
-          project_id: input.projectId,
-          document: paper.main,
-          build_key: buildKey,
-          status: "ready",
-          tree_hash: treeHash,
-          pdf_path: compiled.pdfPath,
-          synctex_path: compiled.synctexPath,
-          log_path: compiled.logPath,
-          pages_json: toJsonString(pages),
-          problems_json: toJsonString(sortedProblems),
-          error: null,
-          failure_id: null,
-          built_at: builtAt,
-          updated_at: builtAt,
-        };
-        yield* saveBuildRow(readyRow);
-
-        const readyBuild = rowToManuscriptBuild(readyRow);
-        yield* events.publish(input.projectId, { type: "build_updated", build: readyBuild });
-        yield* events.publish(input.projectId, {
-          type: "problems_updated",
-          problems: countProblems(sortedProblems),
-        });
-        yield* events.publish(input.projectId, { type: "outline_updated", outline });
-        return readyBuild;
-      }),
+          yield* events.publish(input.projectId, { type: "outline_updated", outline });
+          yield* pruneSupersededBuildDirs(input.projectId);
+          return readyBuild;
+        }),
+      ),
     );
   });
 
@@ -1118,12 +1539,14 @@ const makeManuscriptService = Effect.gen(function* () {
         log: "",
       } satisfies ManuscriptLogResult;
     }
-    const raw = yield* Effect.promise(() =>
-      NodeFS.promises.readFile(row.log_path!, "latin1").catch(() => ""),
+    const { buffer, truncated } = yield* Effect.promise(() =>
+      readBoundedFile(row.log_path!, MAX_LOG_BYTES),
     );
+    const raw = buffer.toString("latin1");
+    const text = truncated ? `[log truncated to last ${MAX_LOG_BYTES} bytes]\n${raw}` : raw;
     return {
       key: row.build_key,
-      log: scrubLog(raw, project.workspaceRoot),
+      log: scrubLog(text, project.workspaceRoot),
     } satisfies ManuscriptLogResult;
   });
 
@@ -1157,6 +1580,10 @@ const makeManuscriptService = Effect.gen(function* () {
     projectId: ProjectId,
     buildKey: string,
   ) {
+    // Never serve artifacts for a deleted or unknown project.
+    const project = yield* host.getProject(projectId);
+    if (Option.isNone(project)) return null;
+
     const row = yield* resolveBuildRowByKey(projectId, buildKey);
     if (!row?.pdf_path || !NodeFS.existsSync(row.pdf_path)) return null;
     return {
@@ -1174,6 +1601,24 @@ const makeManuscriptService = Effect.gen(function* () {
   const synctexForward = Effect.fn("ManuscriptService.synctexForward")(function* (
     input: SynctexForwardInput,
   ) {
+    if (!Number.isSafeInteger(input.line) || input.line < 1 || input.line > MAX_SYNCTEX_LINE) {
+      return yield* new PapilotRpcError({
+        code: "invalid_input",
+        message: `Line number must be an integer between 1 and ${MAX_SYNCTEX_LINE}.`,
+      });
+    }
+    if (
+      input.endLine !== undefined &&
+      (!Number.isSafeInteger(input.endLine) ||
+        input.endLine < 1 ||
+        input.endLine > MAX_SYNCTEX_LINE)
+    ) {
+      return yield* new PapilotRpcError({
+        code: "invalid_input",
+        message: `End line number must be an integer between 1 and ${MAX_SYNCTEX_LINE}.`,
+      });
+    }
+
     const project = yield* requireProject(input.projectId);
     const artifact = yield* resolveBuildArtifact(input.projectId, input.buildKey ?? "latest");
     if (!artifact) {
@@ -1182,18 +1627,18 @@ const makeManuscriptService = Effect.gen(function* () {
         message: "No compiled PDF is available for SyncTeX forward lookup.",
       });
     }
-    const resolvedFile = resolveWorkspaceFile(project.workspaceRoot, input.file);
+    const resolvedFile = resolveCanonicalFileInside(project.workspaceRoot, input.file);
     if (!resolvedFile) {
       return yield* new PapilotRpcError({
         code: "invalid_input",
-        message: `File '${input.file}' is outside the project workspace.`,
+        message: `File '${input.file}' is missing or outside the project workspace.`,
       });
     }
     const docRelDir = NodePath.posix.dirname(artifact.document);
     const cwd =
       docRelDir === "." ? project.workspaceRoot : NodePath.join(project.workspaceRoot, docRelDir);
-    const endLine = Math.max(input.line, input.endLine ?? input.line);
-    const spanLimit = Math.min(endLine, input.line + 40);
+    const rawEnd = input.endLine !== undefined ? Math.max(input.line, input.endLine) : input.line;
+    const span = Math.min(rawEnd - input.line, MAX_SYNCTEX_LINE_SPAN);
 
     const boxes = yield* Effect.sync(() => {
       const index = new SynctexIndex(artifact.pdfPath, {
@@ -1202,8 +1647,9 @@ const makeManuscriptService = Effect.gen(function* () {
       });
       try {
         const found: SynctexBox[] = [];
-        for (let line = input.line; line <= spanLimit; line++) {
-          for (const row of index.view(resolvedFile.absolute, line)) {
+        for (let offset = 0; offset <= span; offset++) {
+          const line = input.line + offset;
+          for (const row of index.view(resolvedFile.realPath, line)) {
             found.push(viewResultToSynctexBox(row));
           }
         }
@@ -1254,10 +1700,14 @@ const makeManuscriptService = Effect.gen(function* () {
         const mapped: Array<{ file: string; line: number }> = [];
         for (const hit of rawHits) {
           const resolved = resolveSynctexInput(hit.input, cwd);
-          const rel = relativeInside(project.workspaceRoot, resolved);
-          if (!rel) continue;
-          if (!mapped.some((existing) => existing.file === rel && existing.line === hit.line)) {
-            mapped.push({ file: rel, line: hit.line });
+          const canonical = canonicalInside(project.workspaceRoot, resolved);
+          if (!canonical) continue;
+          if (
+            !mapped.some(
+              (existing) => existing.file === canonical.relative && existing.line === hit.line,
+            )
+          ) {
+            mapped.push({ file: canonical.relative, line: hit.line });
           }
         }
         return mapped;
@@ -1275,15 +1725,14 @@ const makeManuscriptService = Effect.gen(function* () {
       } satisfies SynctexInverseResult;
     }
 
-    const resolvedHit = resolveWorkspaceFile(project.workspaceRoot, firstHit.file);
-    const excerpt =
-      resolvedHit && NodeFS.existsSync(resolvedHit.absolute)
-        ? sourceExcerptFromText(
-            NodeFS.readFileSync(resolvedHit.absolute, "utf8"),
-            [firstHit.line, firstHit.line],
-            5,
-          )
-        : undefined;
+    const resolvedHit = resolveCanonicalFileInside(project.workspaceRoot, firstHit.file);
+    const excerpt = resolvedHit
+      ? sourceExcerptFromText(
+          NodeFS.readFileSync(resolvedHit.realPath, "utf8"),
+          [firstHit.line, firstHit.line],
+          5,
+        )
+      : undefined;
 
     return {
       buildKey: artifact.buildKey,
@@ -1327,11 +1776,11 @@ const makeManuscriptService = Effect.gen(function* () {
     if (!best) return { source: null } satisfies AnchorCaptureResult;
 
     const [file, hitLines] = best;
-    const resolved = resolveWorkspaceFile(project.workspaceRoot, file);
-    if (!resolved || !NodeFS.existsSync(resolved.absolute)) {
+    const resolved = resolveCanonicalFileInside(project.workspaceRoot, file);
+    if (!resolved) {
       return { source: null } satisfies AnchorCaptureResult;
     }
-    const text = yield* Effect.promise(() => NodeFS.promises.readFile(resolved.absolute, "utf8"));
+    const text = yield* Effect.promise(() => NodeFS.promises.readFile(resolved.realPath, "utf8"));
     const allLines = linesOf(text);
     const minLine = Math.min(...hitLines);
     const maxLine = Math.max(...hitLines);
@@ -1343,7 +1792,7 @@ const makeManuscriptService = Effect.gen(function* () {
     const quote = (input.quote ?? "").replace(/‸/g, "").replace(/\s+/g, " ").trim();
     return {
       source: {
-        file,
+        file: resolved.relative,
         revision,
         lines: [minLine, maxLine],
         ...(quote ? { quote } : {}),
@@ -1373,13 +1822,12 @@ const makeManuscriptService = Effect.gen(function* () {
       const cacheKey = toJsonString([source.file, source.revision]);
       if (!comparisons.has(cacheKey)) {
         const original = yield* annotations.getAnchorSource(input.projectId, source.revision);
-        const resolved = resolveWorkspaceFile(project.workspaceRoot, source.file);
-        const current =
-          resolved && NodeFS.existsSync(resolved.absolute)
-            ? yield* Effect.promise(() =>
-                NodeFS.promises.readFile(resolved.absolute, "utf8").catch(() => null),
-              )
-            : null;
+        const resolved = resolveCanonicalFileInside(project.workspaceRoot, source.file);
+        const current = resolved
+          ? yield* Effect.promise(() =>
+              NodeFS.promises.readFile(resolved.realPath, "utf8").catch(() => null),
+            )
+          : null;
         if (original !== null && current !== null) {
           const before = linesOf(original);
           const after = linesOf(current);
@@ -1444,6 +1892,7 @@ const makeManuscriptService = Effect.gen(function* () {
     detectPaper,
     ensurePaperForProject,
     deletePaperForProject,
+    reconcileOrphanedProjects,
     getSnapshot,
     subscribe,
     compile,
@@ -1461,4 +1910,7 @@ const makeManuscriptService = Effect.gen(function* () {
   });
 });
 
-export const layer = Layer.effect(ManuscriptService, makeManuscriptService);
+export const makeLayer = (options: ManuscriptServiceOptions = {}) =>
+  Layer.effect(ManuscriptService, makeManuscriptServiceWith(options));
+
+export const layer = makeLayer();

@@ -2,8 +2,12 @@ import * as Effect from "effect/Effect";
 import * as Migrator from "effect/sql/Migrator";
 
 import Migration0001 from "./Migrations/001_InitialSchema.ts";
+import Migration0002 from "./Migrations/002_BuildDependencies.ts";
 
-const migrationEntries = [[1, "InitialSchema", Migration0001]] as const;
+const migrationEntries = [
+  [1, "InitialSchema", Migration0001],
+  [2, "BuildDependencies", Migration0002],
+] as const;
 
 const makeLoader = () =>
   Migrator.fromRecord(

@@ -14,7 +14,16 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import { HttpServerResponse } from "effect/http";
 
-import { layerPapilotProjectHooks, layerPapilotServices, PapilotSqlite } from "./index.ts";
+import {
+  AnnotationService,
+  layerPapilotProjectHooks,
+  layerPapilotServices,
+  ManuscriptEvents,
+  ManuscriptService,
+  PapilotSettingsService,
+  PapilotSqlite,
+} from "./index.ts";
+import type { ManuscriptServiceOptions } from "./services/ManuscriptService.ts";
 
 export interface TestWorkspace {
   readonly stateDir: string;
@@ -82,12 +91,24 @@ export function makeTestHostLayer(workspace: TestWorkspace) {
   );
 }
 
-export function makePapilotTestLayer(workspace: TestWorkspace) {
+export function makePapilotTestLayer(
+  workspace: TestWorkspace,
+  manuscriptOptions?: ManuscriptServiceOptions,
+) {
   const hostLayer = makeTestHostLayer(workspace);
   const hooksLayer = ServerExtensions.layerProjectLifecycleHooks;
   const sqliteLayer = PapilotSqlite.layerMemory;
   const baseDeps = Layer.mergeAll(hostLayer, hooksLayer, sqliteLayer);
-  return Layer.provideMerge(layerPapilotProjectHooks, layerPapilotServices).pipe(
+  const servicesLayer = manuscriptOptions
+    ? ManuscriptService.makeLayer(manuscriptOptions).pipe(
+        Layer.provideMerge(
+          Layer.mergeAll(AnnotationService.layer, PapilotSettingsService.layer).pipe(
+            Layer.provideMerge(ManuscriptEvents.layer),
+          ),
+        ),
+      )
+    : layerPapilotServices;
+  return Layer.provideMerge(layerPapilotProjectHooks, servicesLayer).pipe(
     Layer.provideMerge(baseDeps),
   );
 }
