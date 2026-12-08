@@ -87,6 +87,14 @@ Avoid running repo-wide `pnpm test` or `vp check` locally unless requested; CI r
 | Server tests                   | `pnpm test:cached -- --concurrency 2 apps/server`                                                                       | Or run individual `apps/server/**/*.test.ts` files directly                               |
 | Desktop packaging script tests | `TMPDIR=/tmp pnpm --filter @t3tools/scripts exec vp test run --config ../vite.config.ts build-desktop-artifact.test.ts` | Set `TMPDIR=/tmp` if your shell's `TMPDIR` contains a dot-directory (e.g. `.t3/`)         |
 | i18n & unused code             | `pnpm i18n:check && pnpm knip:check`                                                                                    | Run after changing copy, `gt.config.json`, or exports/dependencies                        |
+| Parity coverage check          | `pnpm check:parity /Users/chen/papilot` (or `PAPILOT_LEGACY_DIR=/Users/chen/papilot pnpm check:parity`)                 | Fails if any old route, test, check script, setting, CLI flag, or shortcut is unmapped    |
+
+### Parity coverage check
+
+`papilot/scripts/check-parity.ts` (`pnpm check:parity`) mechanically enumerates routes, events, settings pages/keys, environment variables, CLI flags, keyboard shortcuts, agent tools, skills, background jobs, desktop IPC/menus, locales, user docs, tests, and check scripts from a checkout of old Papilot (`PapilotAI/papilot`) and fails if any item is missing from `docs/papilot/parity.md` (either a numbered parity row of any disposition or an entry in `## Infrastructure, not ported`).
+
+- **In CI (`.github/workflows/papilot-ci.yml`):** the `parity` job checks out `PapilotAI/papilot` at `main` on `workflow_dispatch` and weekly on a schedule so drift in the old repo surfaces automatically.
+- **Locally:** CI only sees `PapilotAI/papilot` `main` and cannot see the uncommitted workspace-redesign working tree in `/Users/chen/papilot`; run `pnpm check:parity /Users/chen/papilot` locally to cover both `main` and the uncommitted redesign.
 
 ## Upstream merge procedure
 
@@ -133,11 +141,11 @@ git merge --no-ff upstream/main
 
 ### Papilot workflows
 
-| Workflow                                      | Triggers                                       | Runner         | Purpose                                                                                                                                                                              |
-| --------------------------------------------- | ---------------------------------------------- | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `.github/workflows/papilot-ci.yml`            | `pull_request`, `push` (`main`), manual        | `ubuntu-24.04` | Change-gated CI: upstream-diff guard, `fmt`, `lint`, `knip`, `i18n`, `typecheck`, web build, package + `infra/relay` + web unit tests, cached server tests, opt-in web browser tests |
-| `.github/workflows/papilot-upstream-sync.yml` | Weekly Monday 06:17 UTC, manual                | `ubuntu-24.04` | Merges `pingdotgg/t3code` `main` into `sync/upstream-YYYYMMDD` (never pushes to `main`), opens PR with conflict list / clean summary and new upstream workflows                      |
-| `.github/workflows/papilot-relay-deploy.yml`  | Manual (`workflow_dispatch`, `staging`/`prod`) | `ubuntu-24.04` | Deploys `infra/relay` unchanged with Alchemy into Papilot's own accounts using `PAPILOT_RELAY_*` vars/secrets                                                                        |
+| Workflow                                      | Triggers                                                                    | Runner         | Purpose                                                                                                                                                                                                                                                             |
+| --------------------------------------------- | --------------------------------------------------------------------------- | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `.github/workflows/papilot-ci.yml`            | `pull_request`, `push` (`main`), weekly Monday 07:17 UTC (`parity`), manual | `ubuntu-24.04` | Change-gated CI: upstream-diff guard, `fmt`, `lint`, `knip`, `i18n`, `typecheck`, web build, package + `infra/relay` + web unit tests, cached server tests, opt-in web browser tests, plus weekly/manual `parity` coverage check against `PapilotAI/papilot` `main` |
+| `.github/workflows/papilot-upstream-sync.yml` | Weekly Monday 06:17 UTC, manual                                             | `ubuntu-24.04` | Merges `pingdotgg/t3code` `main` into `sync/upstream-YYYYMMDD` (never pushes to `main`), opens PR with conflict list / clean summary and new upstream workflows                                                                                                     |
+| `.github/workflows/papilot-relay-deploy.yml`  | Manual (`workflow_dispatch`, `staging`/`prod`)                              | `ubuntu-24.04` | Deploys `infra/relay` unchanged with Alchemy into Papilot's own accounts using `PAPILOT_RELAY_*` vars/secrets                                                                                                                                                       |
 
 ### Secrets and variables
 
