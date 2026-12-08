@@ -1,7 +1,11 @@
 import type { DesktopBridge, DesktopUpdateState } from "@t3tools/contracts";
-import { getAppBranding } from "@t3tools/shared/branding";
 
 const FALLBACK_TRIAGE_COMMAND = "npx t3 triage";
+// The boot script runs before the app bundle, so it reads branding stamped onto <html> at build
+// time instead of importing the branding registry.
+const DEFAULT_APP_NAME = "T3 Code";
+const DEFAULT_DOWNLOAD_URL = "https://t3.codes/download";
+const DEFAULT_ISSUE_URL = "https://github.com/pingdotgg/t3code/issues/new";
 const LAST_FAILURE_KEY = "t3code:boot-failed-at";
 const REPEAT_FAILURE_MS = 5 * 60_000;
 const MAX_CAUSES = 3;
@@ -237,7 +241,7 @@ function mountUpdateButton(
           : undefined;
     run?.then(
       (result) => render(result.state),
-      (error: unknown) => console.warn(`Could not update ${getAppBranding().baseName}.`, error),
+      (error: unknown) => console.warn(`Could not update ${readBootBranding().appName}.`, error),
     );
   });
   // A pushed state is newer than the initial read, so the read must not overwrite it.
@@ -256,11 +260,17 @@ function mountUpdateButton(
   }
 }
 
+function readBootBranding() {
+  const data = document.documentElement.dataset;
+  return {
+    appName: data.appName || DEFAULT_APP_NAME,
+    downloadUrl: data.appDownloadUrl || DEFAULT_DOWNLOAD_URL,
+    issueUrl: data.appIssueUrl || DEFAULT_ISSUE_URL,
+  };
+}
+
 export function showBootError(error: unknown) {
-  const branding = getAppBranding();
-  const appName = branding.baseName;
-  const downloadUrl = branding.urls.desktopDownload;
-  const issueUrl = branding.urls.issueTracker;
+  const { appName, downloadUrl, issueUrl } = readBootBranding();
   console.error(`${appName} failed to start.`, error);
   const bootShell = document.getElementById("boot-shell");
   if (!bootShell) return;
