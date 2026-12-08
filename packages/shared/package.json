@@ -444,6 +444,10 @@
       "types": "./src/serverFeatureFlags.ts",
       "import": "./src/serverFeatureFlags.ts"
     },
+    "./branding": {
+      "types": "./src/branding.ts",
+      "import": "./src/branding.ts"
+    },
     "./HostProcess": {
       "types": "./src/HostProcess.ts",
       "import": "./src/HostProcess.ts"

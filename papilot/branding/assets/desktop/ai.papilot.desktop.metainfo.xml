@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>ai.papilot.desktop</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>Papilot</name>
+  <summary>AI workspace for LaTeX papers</summary>
+  <developer id="ai.papilot">
+    <name>Papilot Contributors</name>
+  </developer>
+  <description>
+    <p>
+      Papilot is an AI workspace for writing, reviewing, and compiling LaTeX papers
+      with your existing coding agent subscriptions.
+    </p>
+    <p>
+      Papilot is an unofficial fork based on the T3 Code source code. It is not affiliated
+      with, endorsed by, or maintained by T3 Tools, Inc.
+    </p>
+  </description>
+  <launchable type="desktop-id">ai.papilot.desktop.desktop</launchable>
+  <icon type="stock">papilot</icon>
+  <provides>
+    <binary>papilot</binary>
+  </provides>
+  <categories>
+    <category>Office</category>
+    <category>Development</category>
+  </categories>
+  <url type="homepage">https://github.com/cu1ch3n/papilot3/releases</url>
+  <url type="bugtracker">https://github.com/cu1ch3n/papilot3/issues</url>
+  <url type="vcs-browser">https://github.com/cu1ch3n/papilot3</url>
+</component>
