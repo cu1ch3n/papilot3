@@ -6,10 +6,13 @@ This repository is a public, unofficial fork of the MIT-licensed T3 Code source
 
 ## Goals
 
-- **Full rewrite, full parity.** Every feature of Papilot 0.15 is ported into this codebase's own
-  architecture: Effect services on the server, Effect/Schema contracts in `packages/contracts`,
+- **Every feature accounted for.** Every feature of Papilot 0.x is tracked in
+  `docs/papilot/parity.md` with an explicit disposition: `port` into this codebase's own
+  architecture (Effect services on the server, Effect/Schema contracts in `@papilot/contracts`,
   orchestration-v2 for thread and task state, Tailwind with `components/ui` primitives in the web
-  app, and `gt-react` for translations. No sidecar running the old Fastify server.
+  app, and `gt-react` for translations — no sidecar running the old Fastify server),
+  `replaced-by-T3` where T3 Code already provides an equal or better capability, or `drop?` pending
+  maintainer sign-off.
 - **Keep Papilot separate from the T3 core** so we can merge `upstream/main` regularly (see
   "Separation from upstream" below).
 - **Product scope.** Keep terminals and worktrees. Pull requests and issues are hidden by default and
@@ -61,6 +64,16 @@ The T3 core is a dependency we update often, not code we own. Every rule below e
    `papilot/branding`.
 8. **Regular sync.** Upstream is merged (not rebased) on a regular cadence through a
    `sync/upstream-YYYYMMDD` branch that must pass all checks, including the guard.
+
+## Cutover gate
+
+Before cutting Papilot users over from Papilot 0.x to `papilot3`, all five gates must be green:
+
+1. Every `port` row in `docs/papilot/parity.md` is implemented with its planned tests passing.
+2. Every `replaced-by-T3` row in `docs/papilot/parity.md` is verified against the named T3 Code capability.
+3. Every `drop?` row in `docs/papilot/parity.md` is approved (or reclassified) by the maintainer.
+4. `pnpm check:parity` is green against `PapilotAI/papilot` `main` (and locally against any uncommitted reference work).
+5. A side-by-side screenshot comparison per feature area (old Papilot vs `papilot3`) is signed off by the maintainer.
 
 ## Plan documents
 

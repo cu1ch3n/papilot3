@@ -12,6 +12,9 @@ Tasks only the maintainer can do. Agents append to this list; the integrator kee
 - [ ] Commit or branch the uncommitted workspace redesign in `~/papilot` (command palette,
       sidebar tree, context menu, task unread, composer queue, locale updates). It is input to the
       parity inventory and is easy to lose.
+- [ ] Review the **"Proposed replacements and drops"** summary table at the top of
+      `docs/papilot/parity.md` (20 `replaced-by-T3` and 5 `drop?` proposals) and approve or override
+      each proposal before cutover.
 - [ ] Review `docs/papilot/parity.md` and `docs/papilot/architecture.md` once they land, and answer
       their open questions.
 
