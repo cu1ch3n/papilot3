@@ -4,6 +4,7 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
 const PAPILOT_OWNED_PREFIXES = ["papilot/", "docs/papilot/"] as const;
+const PAPILOT_OWNED_PATTERNS = [".github/workflows/papilot-*.yml"] as const;
 
 export function normalizeRepoPath(filePath: string): string {
   return filePath.trim().replaceAll("\\", "/").replace(/^\.\//u, "");
@@ -11,7 +12,10 @@ export function normalizeRepoPath(filePath: string): string {
 
 export function isPapilotOwnedPath(filePath: string): boolean {
   const normalized = normalizeRepoPath(filePath);
-  return PAPILOT_OWNED_PREFIXES.some((prefix) => normalized.startsWith(prefix));
+  return (
+    PAPILOT_OWNED_PREFIXES.some((prefix) => normalized.startsWith(prefix)) ||
+    PAPILOT_OWNED_PATTERNS.some((pattern) => matchesLedgerEntry(normalized, pattern))
+  );
 }
 
 function escapeRegExp(literal: string): string {
@@ -157,15 +161,15 @@ export function runUpstreamDiffCheck(options?: {
   const ledgerRelativePath = options?.ledgerRelativePath ?? "papilot/UPSTREAM_PATCHES.md";
   const remoteRef = `${remote}/${branch}`;
 
-  const remoteCheck = runGit(cwd, ["remote", "get-url", remote]);
-  if (!remoteCheck.ok) {
-    throw new Error(
-      `Missing git remote "${remote}". Add it first, e.g.: git remote add ${remote} https://github.com/pingdotgg/t3code.git`,
-    );
-  }
-
   const refCheck = runGit(cwd, ["rev-parse", "--verify", "--quiet", `refs/remotes/${remoteRef}`]);
   if (!refCheck.ok) {
+    const remoteCheck = runGit(cwd, ["remote", "get-url", remote]);
+    if (!remoteCheck.ok) {
+      throw new Error(
+        `Missing git remote "${remote}". Add it first, e.g.: git remote add ${remote} https://github.com/pingdotgg/t3code.git`,
+      );
+    }
+
     const fetched = runGit(cwd, ["fetch", remote, branch]);
     if (!fetched.ok) {
       throw new Error(
@@ -227,7 +231,7 @@ if (import.meta.main) {
     const result = runUpstreamDiffCheck();
     if (result.unrecordedFiles.length > 0) {
       console.error(
-        `Upstream diff guard failed: ${result.unrecordedFiles.length} changed file(s) outside papilot/ and docs/papilot/ are not recorded in papilot/UPSTREAM_PATCHES.md (merge base ${result.mergeBase.slice(0, 10)}):`,
+        `Upstream diff guard failed: ${result.unrecordedFiles.length} changed file(s) outside Papilot-owned paths (papilot/, docs/papilot/, .github/workflows/papilot-*.yml) are not recorded in papilot/UPSTREAM_PATCHES.md (merge base ${result.mergeBase.slice(0, 10)}):`,
       );
       for (const file of result.unrecordedFiles) {
         console.error(`  - ${file}`);
