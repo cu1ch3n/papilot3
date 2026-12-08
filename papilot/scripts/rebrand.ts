@@ -9,19 +9,21 @@ const UPSTREAM_ENV_PREFIX = ["T3CODE", ""].join("_");
 const PAPILOT_ENV_PREFIX = "PAPILOT_";
 
 /**
- * Tracked directory prefixes included in the env-prefix rebrand codemod.
- * Tracked top-level root config and documentation files (paths without `/`) are also included
- * unless excluded below.
+ * Internal marker/prefix families that immediately precede the env prefix without a word boundary
+ * and must also be renamed (for example `VITE_T3CODE_RELAY_URL`, `__T3CODE_BUILD_CHANNEL__`,
+ * `__T3CODE_TELEMETRY_CHANNEL__`, and `__T3CODE_ENV_PATH_START__`).
+ * Arbitrary identifier prefixes such as `VENDOR_T3CODE_HOME` are never matched.
  */
-export const REBRAND_INCLUDE_ROOTS = [
-  "apps/",
-  "packages/",
-  "scripts/",
-  "infra/",
-  ".github/",
-  "docs/",
-  "papilot/",
-] as const;
+export const REBRAND_MARKER_PREFIXES = ["VITE_", "__"] as const;
+
+// Matches:
+// 1. Complete env tokens at a non-identifier boundary (`T3CODE_*`, `$T3CODE_*`, `"T3CODE_*"`),
+// 2. Explicitly listed internal marker families (`VITE_T3CODE_*`, `__T3CODE_*`) at a non-identifier boundary,
+// 3. Env tokens immediately after an escaped newline/tab in a source string literal (`"\nT3CODE_*"`).
+const REBRAND_TOKEN_PATTERN = new RegExp(
+  `(?:(?<![A-Za-z0-9_])|(?<=\\\\[nrt]))(${REBRAND_MARKER_PREFIXES.map(escapeRegExp).join("|")})?${UPSTREAM_ENV_PREFIX}`,
+  "gu",
+);
 
 export interface RebrandExcludeRule {
   readonly pattern: string;
@@ -31,7 +33,8 @@ export interface RebrandExcludeRule {
 
 /**
  * Explicit exclusion list with reasons.
- * Any tracked file matching an entry (unless rescued by `except`) is skipped by the codemod.
+ * All tracked non-binary text files in the repository are scanned by default; any tracked file
+ * matching an entry below (unless rescued by `except`) is skipped by the codemod.
  */
 export const REBRAND_EXCLUDE_RULES: ReadonlyArray<RebrandExcludeRule> = [
   // Vendored read-only reference repositories (never edit).
@@ -87,6 +90,10 @@ export const REBRAND_EXCLUDE_RULES: ReadonlyArray<RebrandExcludeRule> = [
     reason: "codemod-aware diff guard unit tests",
   },
   {
+    pattern: "papilot/scripts/generate-install-scripts.test.ts",
+    reason: "tests upstream default branding output for generated install scripts",
+  },
+  {
     pattern: "papilot/UPSTREAM_PATCHES.md",
     reason: "upstream patch ledger documenting the codemod",
   },
@@ -94,10 +101,6 @@ export const REBRAND_EXCLUDE_RULES: ReadonlyArray<RebrandExcludeRule> = [
   {
     pattern: "docs/papilot/development.md",
     reason: "development guide documenting the codemod and upstream sync procedure",
-  },
-  {
-    pattern: "docs/papilot/architecture.md",
-    reason: "architecture guide documenting the codemod",
   },
 ];
 
@@ -177,11 +180,6 @@ export function isRebrandTargetPath(filePath: string): boolean {
   const normalized = normalizeRepoPath(filePath);
   if (normalized.length === 0) return false;
 
-  const isRootFile = !normalized.includes("/");
-  const inIncludedRoot =
-    isRootFile || REBRAND_INCLUDE_ROOTS.some((prefix) => normalized.startsWith(prefix));
-  if (!inIncludedRoot) return false;
-
   const extension = NodePath.extname(normalized).toLowerCase();
   if (BINARY_EXTENSIONS.has(extension)) return false;
 
@@ -197,21 +195,24 @@ export function isRebrandTargetPath(filePath: string): boolean {
   return true;
 }
 
-/** Deterministically and idempotently rewrites the upstream env prefix to `PAPILOT_`. */
+/**
+ * Deterministically and idempotently rewrites complete upstream env tokens and explicitly
+ * listed internal marker families (`VITE_T3CODE_*`, `__T3CODE_*`) to `PAPILOT_`.
+ */
 export function rebrandContent(content: string): string {
   if (!content.includes(UPSTREAM_ENV_PREFIX)) return content;
-  return content.replaceAll(UPSTREAM_ENV_PREFIX, PAPILOT_ENV_PREFIX);
+  return content.replace(
+    REBRAND_TOKEN_PATTERN,
+    (_match, prefix = "") => `${prefix}${PAPILOT_ENV_PREFIX}`,
+  );
 }
 
 function countPrefixOccurrences(content: string): number {
   let count = 0;
-  let offset = 0;
-  for (;;) {
-    const found = content.indexOf(UPSTREAM_ENV_PREFIX, offset);
-    if (found === -1) return count;
+  for (const _match of content.matchAll(REBRAND_TOKEN_PATTERN)) {
     count += 1;
-    offset = found + UPSTREAM_ENV_PREFIX.length;
   }
+  return count;
 }
 
 export interface RebrandFileChange {
@@ -273,6 +274,29 @@ function formatRebrandedFiles(cwd: string, files: ReadonlyArray<string>): void {
   }
 }
 
+function listCandidateFilesWithPrefix(cwd: string): ReadonlyArray<string> {
+  const result = NodeChildProcess.spawnSync(
+    "git",
+    ["grep", "-l", "-z", "-I", "--fixed-strings", "-e", UPSTREAM_ENV_PREFIX, "--", ".", ":!.repos"],
+    {
+      cwd,
+      encoding: "utf8",
+      maxBuffer: 64 * 1024 * 1024,
+    },
+  );
+  // Exit code 1 means zero matches across all tracked text files.
+  if (result.status === 1) return [];
+  if (result.status !== 0) {
+    throw new Error(
+      `Failed to scan tracked files with git grep: ${result.stderr?.trim() || "unknown git error"}`,
+    );
+  }
+  return (result.stdout ?? "")
+    .split("\0")
+    .map(normalizeRepoPath)
+    .filter((entry) => entry.length > 0);
+}
+
 export function runRebrand(options?: {
   readonly cwd?: string;
   readonly check?: boolean;
@@ -282,12 +306,13 @@ export function runRebrand(options?: {
   const check = options?.check === true;
   const shouldFormat = options?.format !== false;
   const trackedFiles = listTrackedFiles(cwd);
+  const checkedFiles = trackedFiles.filter(isRebrandTargetPath).length;
+  const candidateFiles = listCandidateFilesWithPrefix(cwd);
 
-  let checkedFiles = 0;
   let totalReplacements = 0;
   const changedFiles: Array<RebrandFileChange> = [];
 
-  for (const file of trackedFiles) {
+  for (const file of candidateFiles) {
     if (!isRebrandTargetPath(file)) continue;
     const absolutePath = NodePath.join(cwd, file);
     let stat: NodeFS.Stats;
@@ -302,7 +327,6 @@ export function runRebrand(options?: {
     const buffer = NodeFS.readFileSync(absolutePath);
     if (buffer.includes(0)) continue;
 
-    checkedFiles += 1;
     const current = buffer.toString("utf8");
     if (!current.includes(UPSTREAM_ENV_PREFIX)) continue;
 

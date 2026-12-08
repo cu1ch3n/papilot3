@@ -8,9 +8,14 @@ import * as Path from "effect/Path";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
-import { afterAll, expect } from "vite-plus/test";
+import { afterAll, afterEach, expect } from "vite-plus/test";
 import * as NodeChildProcess from "node:child_process";
 
+import {
+  DEFAULT_APP_BRANDING,
+  registerAppBranding,
+  resetAppBrandingForTests,
+} from "@t3tools/shared/branding";
 import { ManagedPolicyFileError } from "@t3tools/shared/managedPolicyFile";
 import * as DesktopManagedPolicy from "../app/DesktopManagedPolicy.ts";
 import {
@@ -376,4 +381,36 @@ describe("windowsToWslPathImpl", () => {
       ]);
     }),
   );
+});
+
+describe("branded WSL runtime scripts", () => {
+  afterEach(() => {
+    resetAppBrandingForTests();
+  });
+
+  it("uses branded defaultHomeDirName and cliCommand for runtime discovery and verification", () => {
+    registerAppBranding({
+      ...DEFAULT_APP_BRANDING,
+      baseName: "Papilot",
+      cliCommand: "papilot",
+      defaultHomeDirName: ".papilot3",
+    });
+
+    const install = buildWslRuntimeInstallScript(
+      "/tmp/papilot-1.2.3-linux-x64.tar.gz",
+      "sha256-abc",
+      "a".repeat(64),
+      null,
+    );
+    expect(install).toContain('runtime_parent="$HOME/.papilot3/wsl-runtime"');
+    expect(install).toContain('[ -x "$1/papilot" ] && "$1/papilot" --version >/dev/null');
+    expect(install).toContain('sha256sum "$1/papilot"');
+    expect(install).toContain("does not contain a working papilot executable");
+    expect(install).not.toContain("$HOME/.t3");
+    expect(install).not.toContain('"$1/t3"');
+
+    const prune = buildWslRuntimePruneScript("sha256-abc", null);
+    expect(prune).toContain('runtime_parent="$HOME/.papilot3/wsl-runtime"');
+    expect(prune).not.toContain("$HOME/.t3");
+  });
 });

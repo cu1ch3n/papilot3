@@ -44,9 +44,11 @@ import {
   decodeServiceUnit,
   disabledServiceTask,
   encodeServiceTask,
+  legacyServiceUnitBaseDirOf,
   serviceTaskIsDisabled,
   serviceUnitBaseDirOf as bootServiceBaseDirOf,
   serviceUnitEnvironmentValueOf,
+  serviceUnitProgramOf,
   parseServiceState,
   serviceStateActiveVersion,
   serviceStateHasPendingUpdate,
@@ -65,6 +67,7 @@ export const BOOT_SERVICE_UNIT_FILE = `${BOOT_SERVICE_NAME}.service`;
 // (com.t3tools.t3code), so launchd and TCC records never collide.
 export const BOOT_SERVICE_LAUNCHD_LABEL = "com.t3tools.t3code.service";
 export const BOOT_SERVICE_PLIST_FILE = `${BOOT_SERVICE_LAUNCHD_LABEL}.plist`;
+export const BOOT_SERVICE_TASK_FILE = `${BOOT_SERVICE_NAME}-task.xml`;
 export const BOOT_SERVICE_LOG_FILE = "boot-service.log";
 /** `schtasks /Query /HRESULT` exits with this when the task is not registered. */
 const WINDOWS_TASK_NOT_FOUND = 0x80070002;
@@ -631,6 +634,140 @@ export const bootServiceUnitPath = Effect.fn("cloud.boot_service.unit_path")(fun
   return path.join(unitDir, getBootServiceUnitFile());
 });
 
+export interface LegacyBootServiceUnit {
+  readonly kind: "systemd" | "launchd" | "schtasks";
+  readonly unitPath: string;
+  readonly removeHint: string;
+}
+
+/**
+ * Finds pre-rename upstream background-service units targeting `baseDir` so
+ * uninstall refuses to delete the runtime directory out from under them.
+ */
+export const findLegacyBootServiceUnits = Effect.fn("cloud.boot_service.find_legacy_units")(
+  function* (input: { readonly baseDir: string; readonly currentUnitPath?: string | undefined }) {
+    const platform = yield* HostProcess.Platform;
+    const environment = yield* HostProcess.Environment;
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const fallbackHome = yield* HostProcess.HomeDirectory;
+    const homeDir =
+      (platform === "win32" ? environment.USERPROFILE : environment.HOME) || fallbackHome;
+
+    const candidates: Array<LegacyBootServiceUnit> = [];
+    const seen = new Set<string>();
+    const addCandidate = (candidate: LegacyBootServiceUnit) => {
+      if (candidate.unitPath === input.currentUnitPath) return;
+      const key = platform === "win32" ? candidate.unitPath.toLowerCase() : candidate.unitPath;
+      if (seen.has(key)) return;
+      seen.add(key);
+      candidates.push(candidate);
+    };
+
+    if (platform === "linux") {
+      if (getBootServiceUnitFile() !== BOOT_SERVICE_UNIT_FILE) {
+        const removeHint = `Run \`systemctl --user disable --now ${BOOT_SERVICE_UNIT_FILE}\` and remove the old unit file.`;
+        if (input.currentUnitPath) {
+          addCandidate({
+            kind: "systemd",
+            unitPath: path.join(path.dirname(input.currentUnitPath), BOOT_SERVICE_UNIT_FILE),
+            removeHint,
+          });
+        }
+        if (homeDir !== "") {
+          const unitDir = defaultSystemdUnitDir(path, homeDir, environment.XDG_CONFIG_HOME ?? "");
+          addCandidate({
+            kind: "systemd",
+            unitPath: path.join(unitDir, BOOT_SERVICE_UNIT_FILE),
+            removeHint,
+          });
+        }
+      }
+    } else if (platform === "darwin") {
+      if (getBootServicePlistFile() !== BOOT_SERVICE_PLIST_FILE) {
+        const removeHint = `Run \`launchctl bootout gui/$(id -u)/${BOOT_SERVICE_LAUNCHD_LABEL}\` and remove the old plist.`;
+        if (input.currentUnitPath) {
+          addCandidate({
+            kind: "launchd",
+            unitPath: path.join(path.dirname(input.currentUnitPath), BOOT_SERVICE_PLIST_FILE),
+            removeHint,
+          });
+        }
+        if (homeDir !== "") {
+          addCandidate({
+            kind: "launchd",
+            unitPath: path.join(homeDir, "Library", "LaunchAgents", BOOT_SERVICE_PLIST_FILE),
+            removeHint,
+          });
+        }
+      }
+    } else if (platform === "win32") {
+      if (
+        getBootServiceName() !== BOOT_SERVICE_NAME ||
+        getBootServiceTaskFile() !== BOOT_SERVICE_TASK_FILE
+      ) {
+        const removeHint = `Stop and delete the old "${BOOT_SERVICE_NAME}" scheduled task in Task Scheduler (or \`schtasks /Delete /F\`) and remove the old task XML.`;
+        const localAppData = environment.LOCALAPPDATA ?? "";
+        if (localAppData !== "") {
+          addCandidate({
+            kind: "schtasks",
+            unitPath: path.join(localAppData, BOOT_SERVICE_NAME, BOOT_SERVICE_TASK_FILE),
+            removeHint,
+          });
+        }
+        if (input.currentUnitPath) {
+          addCandidate({
+            kind: "schtasks",
+            unitPath: path.join(
+              path.dirname(path.dirname(input.currentUnitPath)),
+              BOOT_SERVICE_NAME,
+              BOOT_SERVICE_TASK_FILE,
+            ),
+            removeHint,
+          });
+        }
+      }
+    }
+
+    if (candidates.length === 0) return [] as ReadonlyArray<LegacyBootServiceUnit>;
+
+    const canonical = (dir: string) =>
+      fs.realPath(dir).pipe(Effect.orElseSucceed(() => path.resolve(dir)));
+    const normalizeForCompare = (dir: string) => (platform === "win32" ? dir.toLowerCase() : dir);
+    const targetHome = normalizeForCompare(yield* canonical(input.baseDir));
+    const targetVersionsDir = pinnedRuntimeVersionsDir(path, yield* canonical(input.baseDir));
+
+    const matching: Array<LegacyBootServiceUnit> = [];
+    for (const candidate of candidates) {
+      const raw = yield* fs.readFile(candidate.unitPath).pipe(Effect.option);
+      if (Option.isNone(raw)) continue;
+      const contents = decodeServiceUnit(raw.value);
+      const unitBaseDir = legacyServiceUnitBaseDirOf(contents);
+      if (unitBaseDir !== undefined) {
+        const canonicalUnitBaseDir = normalizeForCompare(yield* canonical(unitBaseDir));
+        if (canonicalUnitBaseDir === targetHome) {
+          matching.push(candidate);
+          continue;
+        }
+      }
+      const program = serviceUnitProgramOf(contents);
+      if (program !== undefined) {
+        const canonicalProgram = yield* canonical(program);
+        if (
+          launcherOwnsVersionsDir(
+            path,
+            normalizeForCompare(targetVersionsDir),
+            normalizeForCompare(canonicalProgram),
+          )
+        ) {
+          matching.push(candidate);
+        }
+      }
+    }
+    return matching as ReadonlyArray<LegacyBootServiceUnit>;
+  },
+);
+
 export class BootServiceUnsupportedError extends Schema.TaggedError<BootServiceUnsupportedError>()(
   "BootServiceUnsupportedError",
   { platform: Schema.String },
@@ -748,9 +885,9 @@ export class BootServiceOtherBaseDirError extends Schema.TaggedError<BootService
   },
 ) {
   override get message(): string {
-    return applyBrandProductNames(
-      `The T3 Code service on this machine serves ${this.installedBaseDir}, not ${this.baseDir}. Pass ${formatBootServiceBaseDirOption(this.installedBaseDir)} to manage it, or run \`t3 service uninstall ${formatBootServiceBaseDirOption(this.installedBaseDir)}\` first to move it; both data directories are kept.`,
-    );
+    const branding = getAppBranding();
+    const baseDirOption = formatBootServiceBaseDirOption(this.installedBaseDir);
+    return `The ${branding.baseName} service on this machine serves ${this.installedBaseDir}, not ${this.baseDir}. Pass ${baseDirOption} to manage it, or run \`${branding.cliCommand} service uninstall ${baseDirOption}\` first to move it; both data directories are kept.`;
   }
 
   // A refusal the user fixes by rerunning, so the CLI prints the message, not a stack trace.
@@ -764,9 +901,9 @@ export class BootServiceBaseDirUnsupportedError extends Schema.TaggedError<BootS
   { baseDir: Schema.String },
 ) {
   override get message(): string {
-    return applyBrandProductNames(
-      `systemd cannot run T3 Code from ${JSON.stringify(this.baseDir)}: the path contains a quote, backslash or control character. Choose another T3 home with --base-dir.`,
-    );
+    const branding = getAppBranding();
+    const homeLabel = applyBrandProductNames("T3 home", branding);
+    return `systemd cannot run ${branding.baseName} from ${JSON.stringify(this.baseDir)}: the path contains a quote, backslash or control character. Choose another ${homeLabel} with --base-dir.`;
   }
 
   override get [CliError.userMessage]() {

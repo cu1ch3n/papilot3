@@ -194,7 +194,34 @@ function formatWithVp(cwd: string, file: string, content: string): string | unde
   return result.stdout;
 }
 
-function isCodemodOnlyUpstreamFile(cwd: string, mergeBase: string, file: string): boolean {
+function loadGitModeMap(cwd: string, args: ReadonlyArray<string>): ReadonlyMap<string, string> {
+  const result = NodeChildProcess.spawnSync("git", args, {
+    cwd,
+    encoding: "utf8",
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  const modes = new Map<string, string>();
+  if (result.status !== 0) return modes;
+  for (const record of (result.stdout ?? "").split("\0")) {
+    if (record.length === 0) continue;
+    const tabIndex = record.indexOf("\t");
+    if (tabIndex === -1) continue;
+    const mode = record.slice(0, record.indexOf(" "));
+    const file = normalizeRepoPath(record.slice(tabIndex + 1));
+    if (mode.length > 0 && file.length > 0) {
+      modes.set(file, mode);
+    }
+  }
+  return modes;
+}
+
+function isCodemodOnlyUpstreamFile(
+  cwd: string,
+  mergeBase: string,
+  file: string,
+  upstreamModes: ReadonlyMap<string, string>,
+  indexModes: ReadonlyMap<string, string>,
+): boolean {
   if (!isRebrandTargetPath(file)) return false;
 
   const absolutePath = NodePath.resolve(cwd, file);
@@ -205,6 +232,18 @@ function isCodemodOnlyUpstreamFile(cwd: string, mergeBase: string, file: string)
     return false;
   }
   if (!stat.isFile()) return false;
+
+  const upstreamMode = upstreamModes.get(file);
+  if (upstreamMode !== "100644" && upstreamMode !== "100755") return false;
+  // Require the Git file mode (executable bit) to match upstream so mode-only or mode-losing edits
+  // cannot pass as codemod-only.
+  const indexMode = indexModes.get(file);
+  if (indexMode !== undefined && indexMode !== upstreamMode) return false;
+  // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone Node CLI guard script has no Effect runtime.
+  if (process.platform !== "win32") {
+    const workingTreeMode = (stat.mode & 0o111) !== 0 ? "100755" : "100644";
+    if (workingTreeMode !== upstreamMode) return false;
+  }
 
   const currentBytes = NodeFS.readFileSync(absolutePath);
   if (currentBytes.includes(0)) return false;
@@ -297,9 +336,13 @@ export function runUpstreamDiffCheck(options?: {
   const candidates = findUnrecordedUpstreamChanges(changedList, ledgerEntries);
   const codemodOnlyFiles: Array<string> = [];
   const unrecordedFiles: Array<string> = [];
+  const upstreamModes =
+    candidates.length > 0 ? loadGitModeMap(cwd, ["ls-tree", "-r", "-z", mergeBase]) : new Map();
+  const indexModes =
+    candidates.length > 0 ? loadGitModeMap(cwd, ["ls-files", "--stage", "-z"]) : new Map();
 
   for (const file of candidates) {
-    if (isCodemodOnlyUpstreamFile(cwd, mergeBase, file)) {
+    if (isCodemodOnlyUpstreamFile(cwd, mergeBase, file, upstreamModes, indexModes)) {
       codemodOnlyFiles.push(file);
     } else {
       unrecordedFiles.push(file);

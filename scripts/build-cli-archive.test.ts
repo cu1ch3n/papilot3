@@ -8,8 +8,28 @@ import * as Path from "effect/Path";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as NetService from "@t3tools/shared/Net";
+import { registerAppBranding, resetAppBrandingForTests } from "@t3tools/shared/branding";
+import { cliArchiveFileName as sharedCliArchiveFileName } from "@t3tools/shared/cliRelease";
+import { PAPILOT_BRANDING } from "@papilot/branding";
+import { FetchHttpClient } from "effect/http";
+import * as Layer from "effect/Layer";
+import { afterEach } from "vite-plus/test";
 
-import { awaitCliNotarization, signMacArchiveContents } from "./build-cli-archive.ts";
+import {
+  awaitCliNotarization,
+  cliArchiveExecutableName,
+  cliArchiveFileName,
+  cliArchiveStem,
+  resolveBuiltCliExecutable,
+  signMacArchiveContents,
+} from "./build-cli-archive.ts";
+import { smokeCliArchive } from "./smoke-cli-archive.ts";
+
+afterEach(() => {
+  resetAppBrandingForTests();
+});
 
 const signedEnv = {
   PAPILOT_CLI_MAC_SIGN_IDENTITY: "Developer ID Application: Test (TEAM)",
@@ -218,3 +238,85 @@ it.layer(NodeServices.layer)("build-cli-archive notarization", (it) => {
     }).pipe(Effect.scoped),
   );
 });
+
+it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer, FetchHttpClient.layer))(
+  "build-cli-archive branding",
+  (it) => {
+    it.effect("uses the branded executable name for lookup, staging stem, and smoke checks", () =>
+      Effect.gen(function* () {
+        registerAppBranding(PAPILOT_BRANDING);
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "papilot-cli-archive-brand-" });
+        const serverDir = path.join(root, "apps/server");
+        const distExeDir = path.join(serverDir, "dist-exe");
+        yield* fs.makeDirectory(distExeDir, { recursive: true });
+
+        assert.equal(cliArchiveExecutableName("mac"), "papilot");
+        assert.equal(cliArchiveExecutableName("win"), "papilot.exe");
+        assert.equal(cliArchiveStem("1.2.3", "mac", "arm64"), "papilot-1.2.3-darwin-arm64");
+        assert.equal(
+          cliArchiveFileName("1.2.3", "mac", "arm64"),
+          "papilot-1.2.3-darwin-arm64.tar.gz",
+        );
+        assert.equal(
+          sharedCliArchiveFileName("1.2.3", "darwin-arm64"),
+          "papilot-1.2.3-darwin-arm64.tar.gz",
+        );
+
+        // Host build falls back to unsuffixed `papilot`, not `t3`.
+        const hostResolved = yield* resolveBuiltCliExecutable({
+          serverDir,
+          platform: "mac",
+          arch: "arm64",
+        }).pipe(
+          Effect.provideService(HostProcess.Platform, "darwin"),
+          Effect.provideService(HostProcess.Architecture, "arm64"),
+        );
+        assert.equal(hostResolved.executableName, "papilot");
+        assert.equal(hostResolved.builtExecutable, path.join(distExeDir, "papilot"));
+
+        // Cross-target prefers `papilot-<target>` when present (and expects it when missing).
+        const crossTarget = path.join(distExeDir, "papilot-linux-x64");
+        yield* fs.writeFileString(crossTarget, "stub");
+        const crossResolved = yield* resolveBuiltCliExecutable({
+          serverDir,
+          platform: "linux",
+          arch: "x64",
+        }).pipe(
+          Effect.provideService(HostProcess.Platform, "darwin"),
+          Effect.provideService(HostProcess.Architecture, "arm64"),
+        );
+        assert.equal(crossResolved.builtExecutable, crossTarget);
+
+        // Archive smoke check rejects an archive containing `t3` instead of `papilot`.
+        const stageRoot = path.join(root, "stage");
+        const contentDir = path.join(stageRoot, "papilot-1.2.3-darwin-arm64");
+        yield* fs.makeDirectory(path.join(contentDir, "client/.vite"), { recursive: true });
+        yield* fs.writeFileString(path.join(contentDir, "t3"), "#!/bin/sh\n");
+        yield* fs.writeFileString(path.join(contentDir, "client/index.html"), "<html></html>");
+        yield* fs.writeFileString(path.join(contentDir, "client/.vite/manifest.json"), "{}");
+        const badArchive = path.join(root, "bad.tar.gz");
+        const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        yield* spawner
+          .spawn(
+            ChildProcess.make("tar", [
+              "-czf",
+              badArchive,
+              "-C",
+              stageRoot,
+              "papilot-1.2.3-darwin-arm64",
+            ]),
+          )
+          .pipe(Effect.flatMap((child) => child.exitCode));
+
+        const smokeErr = yield* smokeCliArchive({
+          archive: badArchive,
+          expectVersion: "1.2.3",
+        }).pipe(Effect.provideService(HostProcess.Platform, "darwin"), Effect.flip);
+        assert.equal(smokeErr._tag, "CliArchiveSmokeError");
+        assert.include(smokeErr.detail, "missing papilot");
+      }).pipe(Effect.scoped),
+    );
+  },
+);

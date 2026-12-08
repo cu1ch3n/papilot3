@@ -15,7 +15,7 @@ import {
   resolveDesktopAppControlAddress,
   type DesktopAppControlAddress,
 } from "@t3tools/shared/desktopAppControl";
-import { applyBrandProductNames } from "@t3tools/shared/branding";
+import { applyBrandProductNames, getAppBranding } from "@t3tools/shared/branding";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Config from "effect/Config";
 import * as Console from "effect/Console";
@@ -79,7 +79,7 @@ export class DesktopAppRequestFailedError extends Schema.TaggedError<DesktopAppR
   },
 ) {
   override get message(): string {
-    return applyBrandProductNames(`T3 Code could not open ${this.workspaceRoot} (${this.code}).`);
+    return `${getAppBranding().baseName} could not open ${this.workspaceRoot} (${this.code}).`;
   }
 }
 
@@ -271,7 +271,7 @@ const runAppCommand = Effect.fn("cli.app")(function* (flags: {
     });
   }
 
-  yield* Console.log(applyBrandProductNames(`Opened ${workspaceRoot} in T3 Code.`));
+  yield* Console.log(`Opened ${workspaceRoot} in ${getAppBranding().baseName}.`);
 });
 
 export const appCommand = Command.make("app", {

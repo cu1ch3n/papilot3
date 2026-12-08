@@ -16,6 +16,7 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import * as NetService from "@t3tools/shared/Net";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { getAppBranding } from "@t3tools/shared/branding";
 import { windowsSystemTar } from "./lib/windows-tar.ts";
 import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
 
@@ -58,7 +59,7 @@ const runExecutable = Effect.fn("runExecutable")(function* (
   return { stdout, stderr, exitCode };
 });
 
-const smokeCliArchive = Effect.fn("smokeCliArchive")(function* (input: {
+export const smokeCliArchive = Effect.fn("smokeCliArchive")(function* (input: {
   readonly archive: string;
   readonly expectVersion: string;
 }) {
@@ -96,7 +97,8 @@ const smokeCliArchive = Effect.fn("smokeCliArchive")(function* (input: {
     });
   }
   const contentDir = path.join(scratch, root);
-  const executable = path.join(contentDir, platform === "win32" ? "t3.exe" : "t3");
+  const cli = getAppBranding().cliCommand;
+  const executable = path.join(contentDir, platform === "win32" ? `${cli}.exe` : cli);
   const bundledLibatomic = path.join(contentDir, "lib/libatomic.so.1");
   for (const required of [
     executable,
@@ -122,7 +124,7 @@ const smokeCliArchive = Effect.fn("smokeCliArchive")(function* (input: {
       (yield* fs.realPath(loaded)) !== (yield* fs.realPath(bundledLibatomic))
     ) {
       return yield* new CliArchiveSmokeError({
-        step: "checking that t3 loads the bundled libatomic",
+        step: `checking that ${cli} loads the bundled libatomic`,
         detail: ldd,
       });
     }
@@ -216,6 +218,7 @@ const command = Command.make(
 ).pipe(Command.withDescription("Extract a CLI archive and run its executable."));
 
 if (import.meta.main) {
+  await import("@papilot/branding/register");
   Command.run(command, { version: "0.0.0" }).pipe(
     Effect.provide(
       Layer.mergeAll(

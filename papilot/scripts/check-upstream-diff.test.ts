@@ -255,4 +255,58 @@ describe("runUpstreamDiffCheck", () => {
       NodeFS.rmSync(tempDir, { recursive: true, force: true });
     }
   });
+
+  it("rejects a codemod-only file whose Git executable mode changed from upstream", () => {
+    const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-diff-mode-"));
+    try {
+      const git = (...args: ReadonlyArray<string>) => {
+        const result = NodeChildProcess.spawnSync("git", args, {
+          cwd: tempDir,
+          encoding: "utf8",
+          env: {
+            ...process.env,
+            GIT_AUTHOR_NAME: "Test",
+            GIT_AUTHOR_EMAIL: "test@example.com",
+            GIT_COMMITTER_NAME: "Test",
+            GIT_COMMITTER_EMAIL: "test@example.com",
+          },
+        });
+        if (result.status !== 0) {
+          throw new Error(`git ${args.join(" ")} failed: ${result.stderr}`);
+        }
+        return result.stdout.trim();
+      };
+
+      git("init");
+      const scriptPath = NodePath.join(tempDir, "scripts/example.sh");
+      NodeFS.mkdirSync(NodePath.dirname(scriptPath), { recursive: true });
+      NodeFS.writeFileSync(scriptPath, '#!/bin/sh\necho "$T3CODE_HOME"\n', { mode: 0o755 });
+      git("add", "-A");
+      git("update-index", "--chmod=+x", "scripts/example.sh");
+      git("commit", "-m", "upstream base");
+      const baseSha = git("rev-parse", "HEAD");
+      git("update-ref", "refs/remotes/upstream/main", baseSha);
+
+      NodeFS.mkdirSync(NodePath.join(tempDir, "papilot"), { recursive: true });
+      NodeFS.writeFileSync(
+        NodePath.join(tempDir, "papilot/UPSTREAM_PATCHES.md"),
+        "| File | Seam | Why |\n| --- | --- | --- |\n",
+      );
+
+      // Codemod preserves mode -> accepted as codemod-only.
+      runRebrand({ cwd: tempDir, check: false });
+      const preserved = runUpstreamDiffCheck({ cwd: tempDir });
+      expect(preserved.codemodOnlyFiles).toEqual(["scripts/example.sh"]);
+      expect(preserved.unrecordedFiles).toEqual([]);
+
+      // Dropping executable bit (mode 100755 -> 100644) must fail the guard.
+      NodeFS.chmodSync(scriptPath, 0o644);
+      git("update-index", "--chmod=-x", "scripts/example.sh");
+      const modeLost = runUpstreamDiffCheck({ cwd: tempDir });
+      expect(modeLost.codemodOnlyFiles).toEqual([]);
+      expect(modeLost.unrecordedFiles).toEqual(["scripts/example.sh"]);
+    } finally {
+      NodeFS.rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
 });

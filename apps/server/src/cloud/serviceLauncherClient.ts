@@ -1,5 +1,6 @@
 import type { ServerSelfUpdateOutcome } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { getAppBranding } from "@t3tools/shared/branding";
 import * as Context from "effect/Context";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
@@ -172,14 +173,19 @@ const repointWindowsShims = Effect.fn("cloud.service_launcher_client.repoint_win
     const recorded = yield* fs
       .readFileString(path.join(path.dirname(versionsDir), "launchers"))
       .pipe(Effect.orElseSucceed(() => ""));
+    const cli = getAppBranding().cliCommand;
+    const shimName = `${cli}.cmd`;
+    const shimNameLower = shimName.toLowerCase();
     const candidates = new Set(
       [
-        ...(installBinDir === undefined ? [] : [path.join(installBinDir, "t3.cmd")]),
+        ...(installBinDir === undefined ? [] : [path.join(installBinDir, shimName)]),
         ...(environment["PATH"] ?? environment["Path"] ?? "")
           .split(";")
           .filter((directory) => directory.trim().length > 0)
-          .map((directory) => path.join(directory, "t3.cmd")),
-        ...recorded.split(/\r?\n/).filter((shim) => path.basename(shim).toLowerCase() === "t3.cmd"),
+          .map((directory) => path.join(directory, shimName)),
+        ...recorded
+          .split(/\r?\n/)
+          .filter((shim) => path.basename(shim).toLowerCase() === shimNameLower),
       ]
         .filter((shim) => path.isAbsolute(shim))
         .map((shim) => path.resolve(shim)),
@@ -195,7 +201,7 @@ const repointWindowsShims = Effect.fn("cloud.service_launcher_client.repoint_win
         Effect.catchCause((cause) =>
           Cause.hasInterrupts(cause)
             ? Effect.interrupt
-            : Effect.logWarning("Could not move the t3 command to the updated version", {
+            : Effect.logWarning(`Could not move the ${cli} command to the updated version`, {
                 launchedAs: shim,
                 cause,
               }),
@@ -213,17 +219,18 @@ export const repointLaunchers = Effect.fn("cloud.service_launcher_client.repoint
     const platform = yield* HostProcess.Platform;
     if (platform === "win32") return yield* repointWindowsShims(input);
     if (platform !== "linux" && platform !== "darwin") return;
+    const cli = getAppBranding().cliCommand;
     const installBinDir =
       environment["PAPILOT_INSTALL_BIN_DIR"] ||
       (environment["HOME"] ? path.join(environment["HOME"], ".local", "bin") : undefined);
     const candidates = new Set<string>();
-    if (installBinDir !== undefined) candidates.add(path.join(installBinDir, "t3"));
+    if (installBinDir !== undefined) candidates.add(path.join(installBinDir, cli));
     const searchPath = environment["PATH"] ?? "";
     const cwd = yield* HostProcess.WorkingDirectory;
     for (const directory of searchPath.split(":")) {
       // Like the shell, an empty entry of a nonempty PATH is the working directory.
       if (directory.length === 0 && searchPath.length === 0) continue;
-      const candidate = path.join(directory || cwd, "t3");
+      const candidate = path.join(directory || cwd, cli);
       if (directory.length === 0) {
         // The shell passes over a working-directory entry it cannot run and keeps searching.
         const info = yield* fs.stat(candidate).pipe(Effect.option);
@@ -236,7 +243,7 @@ export const repointLaunchers = Effect.fn("cloud.service_launcher_client.repoint
       if (
         yield* fs.exists(candidate).pipe(
           Effect.catch((cause) =>
-            Effect.logWarning("Could not check the t3 command on PATH", {
+            Effect.logWarning(`Could not check the ${cli} command on PATH`, {
               launchedAs: candidate,
               cause,
             }).pipe(Effect.as(false)),
@@ -253,7 +260,7 @@ export const repointLaunchers = Effect.fn("cloud.service_launcher_client.repoint
       .readFileString(path.join(path.dirname(versionsDir), "launchers"))
       .pipe(Effect.orElseSucceed(() => ""));
     for (const launcher of recorded.split(/\r?\n/)) {
-      if (path.isAbsolute(launcher) && path.basename(launcher) === "t3") {
+      if (path.isAbsolute(launcher) && path.basename(launcher) === cli) {
         candidates.add(path.resolve(launcher));
       }
     }
@@ -293,7 +300,7 @@ export const repointLaunchers = Effect.fn("cloud.service_launcher_client.repoint
         Effect.catchCause((cause) =>
           Cause.hasInterrupts(cause)
             ? Effect.interrupt
-            : Effect.logWarning("Could not move the t3 command to the updated version", {
+            : Effect.logWarning(`Could not move the ${cli} command to the updated version`, {
                 launchedAs,
                 cause,
               }),

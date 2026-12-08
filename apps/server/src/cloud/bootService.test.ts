@@ -3,6 +3,11 @@ import * as NodeSqlite from "node:sqlite";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import {
+  DEFAULT_APP_BRANDING,
+  registerAppBranding,
+  resetAppBrandingForTests,
+} from "@t3tools/shared/branding";
 import * as Clock from "effect/Clock";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Duration from "effect/Duration";
@@ -1254,4 +1259,40 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
       expect((yield* service.status).current).toBe(true);
     }),
   );
+
+  it("brands BootService path error copy without rewriting paths containing 'T3 Code'", () => {
+    registerAppBranding({
+      ...DEFAULT_APP_BRANDING,
+      baseName: "Papilot",
+      cliCommand: "papilot",
+      envPrefix: "PAPILOT_",
+      serviceName: "papilot",
+    });
+    try {
+      const otherDir = "/tmp/T3 Code/installed-data";
+      const targetDir = "/tmp/T3 Code/new-data";
+      const otherError = new BootService.BootServiceOtherBaseDirError({
+        installedBaseDir: otherDir,
+        baseDir: targetDir,
+      });
+      expect(otherError.message).toContain("The Papilot service on this machine serves");
+      expect(otherError.message).toContain(
+        `\`papilot service uninstall --base-dir '${otherDir}'\``,
+      );
+      expect(otherError.message).toContain(otherDir);
+      expect(otherError.message).toContain(targetDir);
+      expect(otherError.message).not.toContain("/tmp/Papilot/");
+
+      const badPath = '/tmp/T3 Code/"bad"';
+      const unsupportedError = new BootService.BootServiceBaseDirUnsupportedError({
+        baseDir: badPath,
+      });
+      expect(unsupportedError.message).toContain("systemd cannot run Papilot from");
+      expect(unsupportedError.message).toContain(JSON.stringify(badPath));
+      expect(unsupportedError.message).toContain("Choose another Papilot home");
+      expect(unsupportedError.message).not.toContain("/tmp/Papilot/");
+    } finally {
+      resetAppBrandingForTests();
+    }
+  });
 });

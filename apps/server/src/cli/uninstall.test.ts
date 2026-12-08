@@ -10,7 +10,25 @@ import * as TestConsole from "effect/testing/TestConsole";
 import { Command } from "effect/cli";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NetService from "@t3tools/shared/Net";
+import {
+  DEFAULT_APP_BRANDING,
+  registerAppBranding,
+  resetAppBrandingForTests,
+} from "@t3tools/shared/branding";
 import { afterEach, vi } from "vite-plus/test";
+
+const TEST_PAPILOT_BRANDING = {
+  ...DEFAULT_APP_BRANDING,
+  baseName: "Papilot",
+  cliCommand: "papilot",
+  envPrefix: "PAPILOT_",
+  serviceName: "papilot",
+  defaultHomeDirName: ".papilot3",
+  desktop: {
+    ...DEFAULT_APP_BRANDING.desktop,
+    appId: "ai.papilot.desktop",
+  },
+} as const;
 
 import packageJson from "../../package.json" with { type: "json" };
 import * as BootService from "../cloud/bootService.ts";
@@ -24,7 +42,10 @@ import {
 
 vi.mock("node:child_process", { spy: true });
 
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => {
+  vi.restoreAllMocks();
+  resetAppBrandingForTests();
+});
 
 it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("t3 uninstall command", (it) => {
   it.effect.each([
@@ -85,6 +106,108 @@ it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("t3 uninstall com
       );
       assert.deepStrictEqual(uninstalls, input.removed);
       assert.include(output, input.output);
+    }),
+  );
+
+  it.effect.each([
+    {
+      label: "refuses to remove runtimeDir while a legacy systemd unit targets this home",
+      platform: "linux" as const,
+      unitRelPath: ".config/systemd/user/t3code.service",
+      unitContents: (baseDir: string) =>
+        `[Service]\nEnvironment=${DEFAULT_APP_BRANDING.envPrefix}HOME=${baseDir}\nExecStart=${baseDir}/runtime/versions/1.0.0/t3 __service-launcher\n`,
+      expectedHint: "systemctl --user disable --now t3code.service",
+    },
+    {
+      label: "refuses to remove runtimeDir while a legacy launchd plist targets this home",
+      platform: "darwin" as const,
+      unitRelPath: "Library/LaunchAgents/com.t3tools.t3code.service.plist",
+      unitContents: (baseDir: string) =>
+        `<?xml version="1.0"?><plist><dict><key>EnvironmentVariables</key><dict><key>${DEFAULT_APP_BRANDING.envPrefix}HOME</key><string>${baseDir}</string></dict></dict></plist>`,
+      expectedHint: "launchctl bootout gui/$(id -u)/com.t3tools.t3code.service",
+    },
+    {
+      label: "refuses to remove runtimeDir while a legacy Windows task XML targets this home",
+      platform: "win32" as const,
+      unitRelPath: "AppData/Local/t3code/t3code-task.xml",
+      unitContents: (baseDir: string) =>
+        `<Task><Actions><Exec><Arguments>--headless "${baseDir}/runtime/versions/1.0.0/t3.exe" "__service-launcher" "--base-dir" "${baseDir}"</Arguments></Exec></Actions></Task>`,
+      expectedHint: 'old "t3code" scheduled task',
+    },
+  ])("$label", (testCase) =>
+    Effect.gen(function* () {
+      registerAppBranding(TEST_PAPILOT_BRANDING);
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs
+        .makeTempDirectoryScoped({ prefix: "papilot-uninstall-legacy-" })
+        .pipe(Effect.flatMap(fs.realPath));
+      const baseDir = path.join(root, "home");
+      const otherDir = path.join(root, "other-home");
+      const runtimeDir = path.join(baseDir, "runtime");
+      yield* fs.makeDirectory(path.join(runtimeDir, "versions", "1.0.0"), { recursive: true });
+      yield* fs.makeDirectory(otherDir, { recursive: true });
+
+      const legacyUnitPath = path.join(root, testCase.unitRelPath);
+      yield* fs.makeDirectory(path.dirname(legacyUnitPath), { recursive: true });
+      yield* fs.writeFileString(legacyUnitPath, testCase.unitContents(baseDir));
+
+      vi.spyOn(BootService, "layer").mockReturnValue(
+        Layer.succeed(
+          BootService.BootService,
+          BootService.BootService.of({
+            status: Effect.succeed({
+              supported: true,
+              installed: false,
+              current: false,
+              unitPath: path.join(root, "current-unit"),
+              logPath: path.join(baseDir, "userdata/logs/boot-service.log"),
+            }),
+            withStopped: (operation) => operation,
+            restart: Effect.die("unexpected restart"),
+            install: () => Effect.die("unexpected install"),
+            uninstall: Effect.succeed(false),
+          }),
+        ),
+      );
+
+      const env: Record<string, string> =
+        testCase.platform === "win32"
+          ? { USERPROFILE: root, LOCALAPPDATA: path.join(root, "AppData/Local") }
+          : { HOME: root };
+
+      const run = (targetDir: string) =>
+        Command.runWith(uninstallCommand, { version: packageJson.version })([
+          "--base-dir",
+          targetDir,
+          "--yes",
+        ]).pipe(
+          Effect.provideService(HostProcess.Platform, testCase.platform),
+          Effect.provideService(HostProcess.Environment, env),
+          Effect.provideService(HostProcess.HomeDirectory, root),
+          Effect.provideService(HostProcess.IsExecutable, false),
+          Effect.provide(
+            Layer.mergeAll(
+              ConfigProvider.layer(ConfigProvider.fromEnv({ env })),
+              Layer.fresh(TestConsole.layer),
+            ),
+          ),
+        );
+
+      const error = yield* run(baseDir).pipe(Effect.flip);
+      assert.equal(error._tag, "CliUninstallError");
+      assert.include(error.message, legacyUnitPath);
+      assert.include(error.message, testCase.expectedHint);
+      // Runtime directory must still exist because uninstall refused to strand the legacy unit.
+      assert.isTrue(yield* fs.exists(runtimeDir));
+
+      // Uninstalling a different home is unaffected by the legacy unit targeting `baseDir`.
+      const otherRuntimeDir = path.join(otherDir, "runtime");
+      yield* fs.makeDirectory(otherRuntimeDir, { recursive: true });
+      if (testCase.platform !== "win32") {
+        yield* run(otherDir);
+        assert.isFalse(yield* fs.exists(otherRuntimeDir));
+      }
     }),
   );
 });

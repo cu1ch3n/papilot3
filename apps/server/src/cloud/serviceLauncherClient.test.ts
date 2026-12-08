@@ -3,10 +3,29 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import { assert, expect, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import {
+  DEFAULT_APP_BRANDING,
+  registerAppBranding,
+  resetAppBrandingForTests,
+} from "@t3tools/shared/branding";
 import * as Effect from "effect/Effect";
 import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import { afterEach } from "vite-plus/test";
+
+afterEach(() => {
+  resetAppBrandingForTests();
+});
+
+const TEST_PAPILOT_BRANDING = {
+  ...DEFAULT_APP_BRANDING,
+  baseName: "Papilot",
+  cliCommand: "papilot",
+  envPrefix: "PAPILOT_",
+  serviceName: "papilot",
+  defaultHomeDirName: ".papilot3",
+} as const;
 
 import {
   SERVICE_LAUNCHER_CONTEXT_ENV,
@@ -322,5 +341,74 @@ it.layer(NodeServices.layer)("self-update launchers", (it) => {
       assert.equal(yield* fs.readFileString(installed), "user-owned file");
       assert.equal(yield* fs.readLink(onPath), foreign);
     }).pipe(Effect.provideService(HostProcess.Platform, "linux")),
+  );
+
+  it.effect("repoints branded POSIX and Windows launchers using cliCommand", () =>
+    Effect.gen(function* () {
+      registerAppBranding(TEST_PAPILOT_BRANDING);
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "papilot-update-" });
+      const baseDir = path.join(root, ".papilot3");
+
+      // POSIX: custom install bin, PATH, and recorded launcher all use `papilot`.
+      const posixExe = (version: string) =>
+        path.join(baseDir, "runtime/versions", version, "papilot");
+      const posixInstalled = path.join(root, "custom/bin/papilot");
+      const posixOnPath = path.join(root, "bin/papilot");
+      const posixRecorded = path.join(root, "recorded/bin/papilot");
+      for (const file of [posixExe("1.0.0"), posixExe("2.0.0")]) {
+        yield* fs.makeDirectory(path.dirname(file), { recursive: true });
+        yield* fs.writeFileString(file, "");
+      }
+      for (const launcher of [posixInstalled, posixOnPath, posixRecorded]) {
+        yield* fs.makeDirectory(path.dirname(launcher), { recursive: true });
+        yield* fs.writeFileString(launcher, posixLauncherScript(posixExe("1.0.0")), {
+          mode: 0o755,
+        });
+      }
+      yield* fs.writeFileString(path.join(baseDir, "runtime/launchers"), `${posixRecorded}\n`);
+
+      yield* ServiceLauncherClient.repointLaunchers({ baseDir, targetVersion: "2.0.0" }).pipe(
+        Effect.provideService(HostProcess.Platform, "linux"),
+        Effect.provideService(HostProcess.Environment, {
+          HOME: root,
+          PAPILOT_INSTALL_BIN_DIR: path.dirname(posixInstalled),
+          PATH: path.dirname(posixOnPath),
+        }),
+      );
+
+      for (const launcher of [posixInstalled, posixOnPath, posixRecorded]) {
+        assert.equal(yield* fs.readFileString(launcher), posixLauncherScript(posixExe("2.0.0")));
+      }
+
+      // Windows: install dir, PATH, and recorded launchers all use `papilot.cmd`.
+      const winExe = (version: string) =>
+        path.join(baseDir, "runtime/versions", version, "papilot.exe");
+      const winShim = path.join(root, "win-bin/papilot.cmd");
+      const winRecorded = path.join(root, "win-recorded/papilot.cmd");
+      for (const file of [winExe("1.0.0"), winExe("2.0.0")]) {
+        yield* fs.makeDirectory(path.dirname(file), { recursive: true });
+        yield* fs.writeFileString(file, "");
+      }
+      for (const shim of [winShim, winRecorded]) {
+        yield* fs.makeDirectory(path.dirname(shim), { recursive: true });
+        yield* fs.writeFileString(shim, `@echo off\r\n"${winExe("1.0.0")}" %*`);
+      }
+      yield* fs.writeFileString(path.join(baseDir, "runtime/launchers"), `${winRecorded}\n`);
+
+      yield* ServiceLauncherClient.repointLaunchers({ baseDir, targetVersion: "2.0.0" }).pipe(
+        Effect.provideService(HostProcess.Platform, "win32"),
+        Effect.provideService(HostProcess.Environment, {
+          USERPROFILE: root,
+          PAPILOT_INSTALL_BIN_DIR: path.dirname(winShim),
+          PATH: path.dirname(winShim),
+        }),
+      );
+
+      for (const shim of [winShim, winRecorded]) {
+        assert.equal(yield* fs.readFileString(shim), `@echo off\r\n"${winExe("2.0.0")}" %*`);
+      }
+    }),
   );
 });

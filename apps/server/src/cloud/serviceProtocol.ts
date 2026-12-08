@@ -1,4 +1,5 @@
 import type { ServerSelfUpdateOutcome } from "@t3tools/contracts";
+import { DEFAULT_APP_BRANDING } from "@t3tools/shared/branding";
 
 // Protocol 4 launchers coordinate selection writes and reconcile the unit. A remote update
 // replaces only the child, so an installed protocol-3 launcher stays until a local update or
@@ -59,10 +60,7 @@ export const disabledServiceTask = (taskXml: string): string =>
     ? taskXml
     : taskXml.replace("  </Settings>", "    <Enabled>false</Enabled>\n  </Settings>");
 
-export function serviceUnitEnvironmentValueOf(
-  contents: string,
-  name: "PAPILOT_HOME" | "PAPILOT_INSTALL_BIN_DIR",
-): string | undefined {
+export function serviceUnitEnvironmentValueOf(contents: string, name: string): string | undefined {
   const systemd = new RegExp(`^Environment=${name}=(.*)$`, "m").exec(contents)?.[1];
   if (systemd !== undefined) return unquoteSystemdValue(systemd.trim());
   const plist = new RegExp(`<key>${name}</key>\\s*<string>([^<]*)</string>`).exec(contents)?.[1];
@@ -74,6 +72,13 @@ export function serviceUnitBaseDirOf(contents: string): string | undefined {
   if (unix !== undefined) return unix;
   const task = /<Arguments>[^<]* "--base-dir" "([^"]*)"/.exec(contents)?.[1];
   return task === undefined ? undefined : unquoteWindowsArgument(task);
+}
+
+/** Reads a pre-rename upstream unit's home directory so uninstall can refuse to strand it. */
+export function legacyServiceUnitBaseDirOf(contents: string): string | undefined {
+  const current = serviceUnitBaseDirOf(contents);
+  if (current !== undefined) return current;
+  return serviceUnitEnvironmentValueOf(contents, `${DEFAULT_APP_BRANDING.envPrefix}HOME`);
 }
 
 /**

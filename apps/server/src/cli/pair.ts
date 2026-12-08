@@ -72,16 +72,14 @@ export class NoRunningServerError extends Schema.TaggedError<NoRunningServerErro
   },
 ) {
   override get message(): string {
-    return applyBrandProductNames(
-      [
-        "No running T3 Code server found.",
-        ...this.checkedStatePaths.map((statePath) => `  checked ${statePath}`),
-        ...(this.inLinkedWorktree
-          ? ["In a linked worktree, pass --base-dir to pair with a server outside it."]
-          : []),
-        `Start one with \`${this.serveCommand}\`, or connect this machine with T3 Connect: \`${this.connectCommand}\`.`,
-      ].join("\n"),
-    );
+    return [
+      applyBrandProductNames("No running T3 Code server found."),
+      ...this.checkedStatePaths.map((statePath) => `  checked ${statePath}`),
+      ...(this.inLinkedWorktree
+        ? ["In a linked worktree, pass --base-dir to pair with a server outside it."]
+        : []),
+      `Start one with \`${this.serveCommand}\`, or connect this machine with ${applyBrandProductNames("T3 Connect")}: \`${this.connectCommand}\`.`,
+    ].join("\n");
   }
 }
 

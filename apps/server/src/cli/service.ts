@@ -155,13 +155,9 @@ export function formatServiceChange(
   result: Extract<ServiceReconcileResult, { readonly changed: true }>,
 ): string {
   if (result.plan.handedOff === true) {
-    return applyBrandProductNames(
-      `Service update to t3@${packageJson.version} queued. This session will disconnect.\nLog: ${result.plan.logPath}`,
-    );
+    return `${applyBrandProductNames(`Service update to t3@${packageJson.version} queued. This session will disconnect.`)}\nLog: ${result.plan.logPath}`;
   }
-  return applyBrandProductNames(
-    `Service ${result.previouslyInstalled ? "updated" : "installed"} · t3@${packageJson.version}\nLog: ${result.plan.logPath}`,
-  );
+  return `${applyBrandProductNames(`Service ${result.previouslyInstalled ? "updated" : "installed"} · t3@${packageJson.version}`)}\nLog: ${result.plan.logPath}`;
 }
 
 const MEMORY_CONTROLLER_DISABLED =
@@ -197,19 +193,19 @@ function formatServiceStatus(
     );
   }
   if (!status.installed) {
-    return applyBrandProductNames(
-      `T3 Code service\n  Status: not installed\n  Next: Run \`${commands.install}\`.`,
-    );
+    return [
+      applyBrandProductNames("T3 Code service"),
+      "  Status: not installed",
+      `  Next: Run \`${commands.install}\`.`,
+    ].join("\n");
   }
   if (status.otherBaseDir !== undefined) {
-    return applyBrandProductNames(
-      [
-        "T3 Code service",
-        "  Status: installed for another T3 home",
-        `  Base dir: ${status.otherBaseDir}`,
-        `  Next: Pass \`${BootService.formatBootServiceBaseDirOption(status.otherBaseDir)}\` to manage it.`,
-      ].join("\n"),
-    );
+    return [
+      applyBrandProductNames("T3 Code service"),
+      applyBrandProductNames("  Status: installed for another T3 home"),
+      `  Base dir: ${status.otherBaseDir}`,
+      `  Next: Pass \`${BootService.formatBootServiceBaseDirOption(status.otherBaseDir)}\` to manage it.`,
+    ].join("\n");
   }
   const installedVersion = status.installedVersion ?? cliVersion;
   const problems = (status.problems ?? []).map(
@@ -220,29 +216,29 @@ function formatServiceStatus(
     status.installedVersion !== undefined &&
     compareExactServiceVersions(status.installedVersion, cliVersion) > 0
   ) {
-    return applyBrandProductNames(
-      [
-        "T3 Code service",
+    return [
+      applyBrandProductNames("T3 Code service"),
+      applyBrandProductNames(
         `  Status: installed · t3@${installedVersion} (newer than this t3@${cliVersion} CLI)`,
-        `  Unit: ${status.unitPath}`,
-        `  Logs: ${status.logPath}`,
-        ...formatProtection(protection),
-        ...problems,
-        `  Next: Run \`${commands.update}\` to match it, or pass \`--allow-downgrade\` to \`${commands.install}\` explicitly.`,
-      ].join("\n"),
-    );
-  }
-  return applyBrandProductNames(
-    [
-      "T3 Code service",
-      `  Status: ${status.current ? `installed · t3@${installedVersion}` : "needs an update or repair"}`,
+      ),
       `  Unit: ${status.unitPath}`,
       `  Logs: ${status.logPath}`,
       ...formatProtection(protection),
       ...problems,
-      ...(status.current ? [] : [`  Next: Run \`${commands.install}\` to repair it.`]),
-    ].join("\n"),
-  );
+      `  Next: Run \`${commands.update}\` to match it, or pass \`--allow-downgrade\` to \`${commands.install}\` explicitly.`,
+    ].join("\n");
+  }
+  return [
+    applyBrandProductNames("T3 Code service"),
+    status.current
+      ? applyBrandProductNames(`  Status: installed · t3@${installedVersion}`)
+      : "  Status: needs an update or repair",
+    `  Unit: ${status.unitPath}`,
+    `  Logs: ${status.logPath}`,
+    ...formatProtection(protection),
+    ...problems,
+    ...(status.current ? [] : [`  Next: Run \`${commands.install}\` to repair it.`]),
+  ].join("\n");
 }
 
 const runServiceCommand = Effect.fn("cli.service.run")(function* <A, E, R>(

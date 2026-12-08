@@ -1,6 +1,7 @@
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import { getAppBranding } from "@t3tools/shared/branding";
 
 import packageJson from "../../package.json" with { type: "json" };
 import { BUILD_MIGRATION_HEAD, recordedMigrations } from "../persistence/databaseMigrationHead.ts";
@@ -43,17 +44,23 @@ export function runServicePreflight(input: {
 }): ServicePreflightResult {
   const version = input.version ?? packageJson.version;
   const { launcherProtocol } = input;
+  const branding = getAppBranding();
+  const cli = branding.cliCommand;
+  const installScriptUrl =
+    branding.urls.website === "https://t3.codes"
+      ? "https://t3.codes/install.sh"
+      : `https://raw.githubusercontent.com/${branding.urls.desktopReleaseRepository}/main/scripts/install.sh`;
   if (!isSupportedLauncherProtocol(launcherProtocol)) {
     return {
       status: "blocked",
       version,
-      // A stale `t3` earlier on PATH (an old npm/nvm global) makes `t3 service install`
+      // A stale CLI earlier on PATH (an old npm/nvm global) makes `<cli> service install`
       // reinstall itself and report success, so name the exact install and the path check.
       reason: [
-        `The installed service launcher speaks protocol ${launcherProtocol}, but t3@${version} requires protocol ${SERVICE_LAUNCHER_PROTOCOL}.`,
-        `On the server machine, install this exact CLI: \`curl -fsSL https://t3.codes/install.sh | PAPILOT_VERSION=${version} sh\`.`,
-        `Check that \`t3 --version\` prints ${version} and that \`which -a t3\` lists no older t3 (such as an npm or nvm install) first, then run \`~/.local/bin/t3 service install\` (the installer's default path).`,
-        "Updating the desktop app does not update this CLI, and `t3 service update` only repairs the service with whichever CLI runs it.",
+        `The installed service launcher speaks protocol ${launcherProtocol}, but ${cli}@${version} requires protocol ${SERVICE_LAUNCHER_PROTOCOL}.`,
+        `On the server machine, install this exact CLI: \`curl -fsSL ${installScriptUrl} | PAPILOT_VERSION=${version} sh\`.`,
+        `Check that \`${cli} --version\` prints ${version} and that \`which -a ${cli}\` lists no older ${cli} (such as an npm or nvm install) first, then run \`~/.local/bin/${cli} service install\` (the installer's default path).`,
+        `Updating the desktop app does not update this CLI, and \`${cli} service update\` only repairs the service with whichever CLI runs it.`,
       ].join(" "),
     };
   }
@@ -63,7 +70,7 @@ export function runServicePreflight(input: {
     return {
       status: "blocked",
       version,
-      reason: `Could not read this database to confirm t3@${version} supports it.`,
+      reason: `Could not read this database to confirm ${cli}@${version} supports it.`,
     };
   }
   const newer = recorded
@@ -73,7 +80,7 @@ export function runServicePreflight(input: {
     return {
       status: "blocked",
       version,
-      reason: `This database has migrations that t3@${version} does not know: ${newer.join(", ")}. A newer build wrote them, and running t3@${version} on this database is not safe. Stay on the newer release, or wait for a release that includes these migrations.`,
+      reason: `This database has migrations that ${cli}@${version} does not know: ${newer.join(", ")}. A newer build wrote them, and running ${cli}@${version} on this database is not safe. Stay on the newer release, or wait for a release that includes these migrations.`,
     };
   }
 

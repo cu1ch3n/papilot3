@@ -88,6 +88,9 @@ jobs:
       - name: Check env-prefix rebrand
         run: node papilot/scripts/rebrand.ts --check
 
+      - name: Check generated install scripts
+        run: node papilot/scripts/generate-install-scripts.ts --check
+
       - name: Check upstream diff ledger
         run: node papilot/scripts/check-upstream-diff.ts
 

@@ -2,9 +2,19 @@ import * as NodeSqlite from "node:sqlite";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
+import {
+  DEFAULT_APP_BRANDING,
+  registerAppBranding,
+  resetAppBrandingForTests,
+} from "@t3tools/shared/branding";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import { afterEach } from "vite-plus/test";
+
+afterEach(() => {
+  resetAppBrandingForTests();
+});
 
 import {
   BUILD_MIGRATION_HEAD,
@@ -31,6 +41,40 @@ it.each([1])("blocks legacy launcher protocol %i with exact recovery steps", (la
   expect(reason).toContain("~/.local/bin/t3 service install");
   expect(reason).toContain("t3 --version");
   expect(reason).toContain("which -a t3");
+});
+
+it("generates branded recovery steps without upstream URLs or commands", () => {
+  registerAppBranding({
+    ...DEFAULT_APP_BRANDING,
+    baseName: "Papilot",
+    cliCommand: "papilot",
+    envPrefix: "PAPILOT_",
+    serviceName: "papilot",
+    urls: {
+      ...DEFAULT_APP_BRANDING.urls,
+      website: "https://github.com/cu1ch3n/papilot3",
+      desktopReleaseRepository: "cu1ch3n/papilot3",
+    },
+  });
+
+  const result = runServicePreflight({
+    databasePath: "/missing/state.sqlite",
+    launcherProtocol: 1,
+    version: "9.8.7",
+  });
+
+  expect(result).toMatchObject({ status: "blocked", version: "9.8.7" });
+  const reason = result.status === "blocked" ? result.reason : "";
+  expect(reason).toContain("papilot@9.8.7");
+  expect(reason).toContain(
+    "curl -fsSL https://raw.githubusercontent.com/cu1ch3n/papilot3/main/scripts/install.sh | PAPILOT_VERSION=9.8.7 sh",
+  );
+  expect(reason).toContain("~/.local/bin/papilot service install");
+  expect(reason).toContain("papilot --version");
+  expect(reason).toContain("which -a papilot");
+  expect(reason).toContain("papilot service update");
+  expect(reason).not.toContain("t3.codes");
+  expect(reason).not.toMatch(/\bt3\b/);
 });
 
 // regression: #34502 every installed launcher was protocol 3, so protocol 4 blocked every remote update

@@ -42,6 +42,8 @@ export interface UninstallPlan {
   readonly otherHomeService: string | undefined;
   /** The unit of an installed service whose T3 home could not be read. */
   readonly unknownHomeService: string | undefined;
+  /** Pre-rename upstream units still targeting this home that must be removed first. */
+  readonly legacyUnits: ReadonlyArray<BootService.LegacyBootServiceUnit>;
   readonly versionsDir: string;
   readonly launchers: ReadonlyArray<string>;
   readonly runtimeDir: string | undefined;
@@ -175,6 +177,10 @@ const planUninstall = Effect.fn("cli.uninstall.plan")(function* (input: {
   const runtimeDir = path.dirname(versionsDir);
   const launchedAs = (yield* HostProcess.IsExecutable) ? yield* resolveLauncherPath : undefined;
   const launchedFrom = yield* findOwnedLauncher({ launchedAs, versionsDir });
+  const legacyUnits = yield* BootService.findLegacyBootServiceUnits({
+    baseDir: input.baseDir,
+    currentUnitPath: status.supported ? status.unitPath : undefined,
+  });
   const plan: UninstallPlan = {
     service: servesThisHome,
     otherHomeService: servesThisHome ? undefined : installedBaseDir,
@@ -182,6 +188,7 @@ const planUninstall = Effect.fn("cli.uninstall.plan")(function* (input: {
       status.supported && status.installed && installedBaseDir === undefined
         ? status.unitPath
         : undefined,
+    legacyUnits,
     versionsDir,
     launchers: [
       ...new Set([
@@ -221,20 +228,18 @@ export const uninstallCommand = Command.make("uninstall", {
   ),
 );
 
-const logLeftService = (plan: UninstallPlan) =>
-  plan.unknownHomeService !== undefined
+const logLeftService = (plan: UninstallPlan) => {
+  const name = getAppBranding().baseName;
+  return plan.unknownHomeService !== undefined
     ? Console.log(
-        applyBrandProductNames(
-          `A T3 Code service definition was found, but its T3 home could not be determined, so it was not removed. Check ${plan.unknownHomeService}.`,
-        ),
+        `A ${name} service definition was found, but its ${name} home could not be determined, so it was not removed. Check ${plan.unknownHomeService}.`,
       )
     : plan.otherHomeService === undefined
       ? Effect.void
       : Console.log(
-          applyBrandProductNames(
-            `The T3 Code service serves ${plan.otherHomeService}, so it was not removed. Pass \`${BootService.formatBootServiceBaseDirOption(plan.otherHomeService)}\` to remove it.`,
-          ),
+          `The ${name} service serves ${plan.otherHomeService}, so it was not removed. Pass \`${BootService.formatBootServiceBaseDirOption(plan.otherHomeService)}\` to remove it.`,
         );
+};
 
 const runUninstall = Effect.fn("cli.uninstall.run")(function* (input: {
   readonly baseDir: string;
@@ -247,6 +252,15 @@ const runUninstall = Effect.fn("cli.uninstall.run")(function* (input: {
   const plan = yield* planUninstall({ baseDir: input.baseDir });
   const branding = getAppBranding();
   const cliCommand = branding.cliCommand;
+
+  if (plan.legacyUnits.length > 0) {
+    const details = plan.legacyUnits
+      .map((unit) => `  - ${unit.unitPath}\n    ${unit.removeHint}`)
+      .join("\n");
+    return yield* new CliUninstallError({
+      reason: `Refusing to remove ${input.baseDir} while a legacy background service still targets it:\n${details}\nRemove the legacy service first, then rerun \`${cliCommand} uninstall\`.`,
+    });
+  }
 
   if (!plan.service && plan.launchers.length === 0 && plan.runtimeDir === undefined) {
     yield* Console.log(`Nothing to remove: ${cliCommand} is not installed for ${input.baseDir}.`);

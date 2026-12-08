@@ -16,6 +16,7 @@ import { Command, Flag } from "effect/cli";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { getAppBranding } from "@t3tools/shared/branding";
 import { fromYaml } from "@t3tools/shared/schemaYaml";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import rootPackageJson from "../package.json" with { type: "json" };
@@ -95,8 +96,13 @@ export function cliArchivePlatformKey(platform: BuildPlatform, arch: BuildArch):
   return `${nodePlatform}-${arch}`;
 }
 
+export function cliArchiveExecutableName(platform: BuildPlatform): string {
+  const cli = getAppBranding().cliCommand;
+  return platform === "win" ? `${cli}.exe` : cli;
+}
+
 export function cliArchiveStem(version: string, platform: BuildPlatform, arch: BuildArch): string {
-  return `t3-${version}-${cliArchivePlatformKey(platform, arch)}`;
+  return `${getAppBranding().cliCommand}-${version}-${cliArchivePlatformKey(platform, arch)}`;
 }
 
 export function cliArchiveFileName(version: string, platform: BuildPlatform, arch: BuildArch) {
@@ -459,8 +465,9 @@ export const signMacArchiveContents = Effect.fn("signMacArchiveContents")(functi
     );
     return;
   }
+  const cli = getAppBranding().cliCommand;
   // notarytool requires an archive; bare executables rely on online tickets because they cannot be stapled.
-  const notarizeZip = path.join(path.dirname(input.executablePath), ".notarize-t3.zip");
+  const notarizeZip = path.join(path.dirname(input.executablePath), `.notarize-${cli}.zip`);
   yield* runCommand(
     ChildProcess.make("ditto", ["-c", "-k", "--keepParent", input.executablePath, notarizeZip]),
     "ditto (notarization zip)",
@@ -476,7 +483,7 @@ export const signMacArchiveContents = Effect.fn("signMacArchiveContents")(functi
   // The ticket lives with Apple, not in the archive, so the archive bytes are final before approval.
   yield* fs.writeFileString(deferred, submission.id);
   yield* Effect.log(
-    `[cli-archive] Submitted t3 for notarization (${submission.id}). Run await-notarization before publishing.`,
+    `[cli-archive] Submitted ${cli} for notarization (${submission.id}). Run await-notarization before publishing.`,
   );
 });
 
@@ -560,9 +567,12 @@ const signWindowsExecutable = Effect.fn("signWindowsExecutable")(function* (
     return;
   }
   yield* stripStaleAuthenticodeEntry(executablePath);
+  const executableFileName = cliArchiveExecutableName("win");
   if ((yield* HostProcess.Platform) !== "win32") {
     yield* signWithJsign(executablePath);
-    yield* Effect.log("[cli-archive] Signed t3.exe (Azure Trusted Signing via jsign).");
+    yield* Effect.log(
+      `[cli-archive] Signed ${executableFileName} (Azure Trusted Signing via jsign).`,
+    );
     return;
   }
   const quote = (value: string) => `'${value.replaceAll("'", "''")}'`;
@@ -579,9 +589,36 @@ const signWindowsExecutable = Effect.fn("signWindowsExecutable")(function* (
   ].join(" ");
   yield* runCommand(
     ChildProcess.make("pwsh", ["-NoProfile", "-NonInteractive", "-Command", script]),
-    "Invoke-TrustedSigning t3.exe",
+    `Invoke-TrustedSigning ${executableFileName}`,
   );
-  yield* Effect.log("[cli-archive] Signed t3.exe (Azure Trusted Signing).");
+  yield* Effect.log(`[cli-archive] Signed ${executableFileName} (Azure Trusted Signing).`);
+});
+
+export const resolveBuiltCliExecutable = Effect.fn("resolveBuiltCliExecutable")(function* (input: {
+  readonly serverDir: string;
+  readonly platform: BuildPlatform;
+  readonly arch: BuildArch;
+}) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const cli = getAppBranding().cliCommand;
+  const executableName = cliArchiveExecutableName(input.platform);
+  // tsdown suffixes cross-built executables; prefer the exact target over the plain host build.
+  const targetKey = `${input.platform === "mac" ? "darwin" : input.platform}-${input.arch}`;
+  const targetExecutable = path.join(
+    input.serverDir,
+    "dist-exe",
+    `${cli}-${targetKey}${input.platform === "win" ? ".exe" : ""}`,
+  );
+  // The unsuffixed executable is valid only for the host platform and architecture.
+  const hostPlatform = yield* HostProcess.Platform;
+  const hostKey = `${hostPlatform === "win32" ? "win" : hostPlatform}-${yield* HostProcess.Architecture}`;
+  const builtExecutable = (yield* fs.exists(targetExecutable))
+    ? targetExecutable
+    : targetKey === hostKey
+      ? path.join(input.serverDir, "dist-exe", executableName)
+      : targetExecutable;
+  return { executableName, targetKey, hostKey, builtExecutable } as const;
 });
 
 const buildCliArchive = Effect.fn("buildCliArchive")(function* (input: {
@@ -596,22 +633,12 @@ const buildCliArchive = Effect.fn("buildCliArchive")(function* (input: {
   const path = yield* Path.Path;
   const repoRoot = yield* RepoRoot;
   const serverDir = path.join(repoRoot, "apps/server");
-  const executableName = input.platform === "win" ? "t3.exe" : "t3";
-  // tsdown suffixes cross-built executables; prefer the exact target over the plain host build.
-  const targetKey = `${input.platform === "mac" ? "darwin" : input.platform}-${input.arch}`;
-  const targetExecutable = path.join(
-    serverDir,
-    "dist-exe",
-    `t3-${targetKey}${input.platform === "win" ? ".exe" : ""}`,
-  );
-  // The unsuffixed executable is valid only for the host platform and architecture.
   const hostPlatform = yield* HostProcess.Platform;
-  const hostKey = `${hostPlatform === "win32" ? "win" : hostPlatform}-${yield* HostProcess.Architecture}`;
-  const builtExecutable = (yield* fs.exists(targetExecutable))
-    ? targetExecutable
-    : targetKey === hostKey
-      ? path.join(serverDir, "dist-exe", executableName)
-      : targetExecutable;
+  const { executableName, targetKey, hostKey, builtExecutable } = yield* resolveBuiltCliExecutable({
+    serverDir,
+    platform: input.platform,
+    arch: input.arch,
+  });
   const webClient = path.join(serverDir, "dist/client");
   const resourceMonitorDir = Option.getOrElse(input.resourceMonitorDir, () =>
     path.join(serverDir, "dist/resource-monitor"),
@@ -748,6 +775,7 @@ const command = Command.make(
 );
 
 if (import.meta.main) {
+  await import("@papilot/branding/register");
   Command.run(command, { version: "0.0.0" }).pipe(
     Effect.provide(Layer.mergeAll(Logger.layer([Logger.consolePretty()]), NodeServices.layer)),
     NodeRuntime.runMain,
