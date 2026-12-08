@@ -8,6 +8,7 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   affectedTargets,
   auxiliaryDiagnostics,
+  BuildCancelledError,
   buildDate,
   collectBuildDependencies,
   compileLatex,
@@ -389,6 +390,157 @@ describe("@papilot/latex compiler", () => {
           synctex.close();
         }
       } finally {
+        NodeFS.rmSync(temp, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it("preserves in-workspace symlink leaf names in collectBuildDependencies so symlink retargets invalidate cache", () => {
+    const temp = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-symlink-leaf-"));
+    try {
+      const outDir = NodePath.join(temp, "out");
+      NodeFS.mkdirSync(outDir, { recursive: true });
+      NodeFS.writeFileSync(NodePath.join(temp, "main.tex"), "\\documentclass{article}\n");
+      NodeFS.writeFileSync(NodePath.join(temp, "target1.png"), "IMG-1");
+      NodeFS.symlinkSync(NodePath.join(temp, "target1.png"), NodePath.join(temp, "linked-fig.png"));
+      NodeFS.writeFileSync(
+        NodePath.join(outDir, "main.fls"),
+        [`PWD ${temp}`, "INPUT ./main.tex", "INPUT ./linked-fig.png", ""].join("\n"),
+      );
+
+      const deps = collectBuildDependencies({
+        flsPath: NodePath.join(outDir, "main.fls"),
+        fdbPath: NodePath.join(outDir, "main.fdb_latexmk"),
+        cwd: temp,
+        workspaceRoot: temp,
+        outDir,
+      });
+      expect(deps).toContain("linked-fig.png");
+      expect(deps).toContain("target1.png");
+    } finally {
+      NodeFS.rmSync(temp, { recursive: true, force: true });
+    }
+  });
+
+  it("retains dependencies and workspace containment across mixed-case paths on case-insensitive filesystems", () => {
+    const temp = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-case-path-"));
+    try {
+      const paperDir = NodePath.join(temp, "Paper");
+      const outDir = NodePath.join(temp, "out");
+      NodeFS.mkdirSync(paperDir, { recursive: true });
+      NodeFS.mkdirSync(outDir, { recursive: true });
+      NodeFS.writeFileSync(NodePath.join(paperDir, "main.tex"), "\\documentclass{article}\n");
+      NodeFS.writeFileSync(NodePath.join(paperDir, "a.png"), "PNG-BYTES");
+
+      const lowerPaperDir = NodePath.join(temp, "paper");
+      const isCaseInsensitiveFs = NodeFS.existsSync(NodePath.join(lowerPaperDir, "a.png"));
+      if (!isCaseInsensitiveFs) {
+        return;
+      }
+
+      const mixedCasePng = NodePath.join(lowerPaperDir, "a.png");
+      expect(canonicalInside(paperDir, mixedCasePng)?.relative).toBe("a.png");
+      expect(relativeInside(paperDir, mixedCasePng)).toBe("a.png");
+
+      NodeFS.writeFileSync(
+        NodePath.join(outDir, "main.fls"),
+        [`PWD ${paperDir}`, "INPUT ./main.tex", `INPUT ${mixedCasePng}`, ""].join("\n"),
+      );
+      const deps = collectBuildDependencies({
+        flsPath: NodePath.join(outDir, "main.fls"),
+        fdbPath: NodePath.join(outDir, "main.fdb_latexmk"),
+        cwd: paperDir,
+        workspaceRoot: paperDir,
+        outDir,
+      });
+      expect(deps).toContain("a.png");
+    } finally {
+      NodeFS.rmSync(temp, { recursive: true, force: true });
+    }
+  });
+
+  // oxlint-disable-next-line t3code/no-global-process-runtime -- POSIX process-group SIGKILL escalation test.
+  it.skipIf(process.platform === "win32")(
+    "keeps SIGKILL process-group escalation running after parent exits when a descendant traps SIGTERM and closes stdio",
+    async () => {
+      const temp = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-kill-tree-"));
+      const prevPath = process.env.PATH;
+      let descendantPid: number | null = null;
+      try {
+        const binDir = NodePath.join(temp, "bin");
+        const paperDir = NodePath.join(temp, "paper");
+        const outDir = NodePath.join(temp, "out");
+        NodeFS.mkdirSync(binDir, { recursive: true });
+        NodeFS.mkdirSync(paperDir, { recursive: true });
+        NodeFS.mkdirSync(outDir, { recursive: true });
+        NodeFS.writeFileSync(NodePath.join(paperDir, "main.tex"), "\\documentclass{article}\n");
+
+        const pidFile = NodePath.join(temp, "descendant.pid");
+        const shimPath = NodePath.join(binDir, "latexmk");
+        NodeFS.writeFileSync(
+          shimPath,
+          [
+            `#!${process.execPath}`,
+            'const cp = require("node:child_process");',
+            'const fs = require("node:fs");',
+            `const pidFile = ${JSON.stringify(pidFile)};`,
+            'const descScript = "process.on(\\"SIGTERM\\", () => {}); require(\\"node:fs\\").writeFileSync(" + JSON.stringify(pidFile) + ", String(process.pid)); setInterval(() => {}, 10000);";',
+            'const child = cp.spawn(process.execPath, ["-e", descScript], { stdio: "ignore" });',
+            "child.unref();",
+            'process.on("SIGTERM", () => { process.exit(0); });',
+            "const timer = setInterval(() => {",
+            "  if (fs.existsSync(pidFile)) {",
+            "    clearInterval(timer);",
+            "    process.stdout.write(\"Run number 1 of rule 'pdflatex'\\n[1]\\n\");",
+            "  }",
+            "}, 10);",
+            "setInterval(() => {}, 10000);",
+            "",
+          ].join("\n"),
+          { mode: 0o755 },
+        );
+
+        process.env.PATH = `${binDir}${NodePath.delimiter}${prevPath ?? ""}`;
+        const controller = new AbortController();
+
+        await expect(
+          compileLatex({
+            cwd: paperDir,
+            workspaceRoot: paperDir,
+            mainFile: "main.tex",
+            outDir,
+            engine: "pdflatex",
+            compiler: "latexmk",
+            signal: controller.signal,
+            killGraceMs: 120,
+            onProgress: (progress) => {
+              if (progress.pages >= 1 && !controller.signal.aborted) {
+                controller.abort();
+              }
+            },
+          }),
+        ).rejects.toBeInstanceOf(BuildCancelledError);
+
+        descendantPid = Number(NodeFS.readFileSync(pidFile, "utf8").trim());
+        expect(Number.isInteger(descendantPid) && descendantPid > 0).toBe(true);
+
+        let stillAlive = false;
+        try {
+          process.kill(descendantPid, 0);
+          stillAlive = true;
+        } catch (error) {
+          expect((error as NodeJS.ErrnoException).code).toBe("ESRCH");
+        }
+        expect(stillAlive).toBe(false);
+      } finally {
+        process.env.PATH = prevPath;
+        if (descendantPid !== null && descendantPid > 0) {
+          try {
+            process.kill(descendantPid, "SIGKILL");
+          } catch {
+            // Already dead.
+          }
+        }
         NodeFS.rmSync(temp, { recursive: true, force: true });
       }
     },

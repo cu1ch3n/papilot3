@@ -527,9 +527,43 @@ export function resolveSynctexInput(input: string, base: string): string {
 
 function tryRealpath(filePath: string): string | null {
   try {
-    return NodeFS.realpathSync(filePath);
+    return typeof NodeFS.realpathSync.native === "function"
+      ? NodeFS.realpathSync.native(filePath)
+      : NodeFS.realpathSync(filePath);
+  } catch {
+    try {
+      return NodeFS.realpathSync(filePath);
+    } catch {
+      return null;
+    }
+  }
+}
+
+function insideByDevIno(api: typeof NodePath, realRoot: string, realTarget: string): string | null {
+  let rootStat: NodeFS.Stats;
+  try {
+    rootStat = NodeFS.statSync(realRoot);
   } catch {
     return null;
+  }
+  const trailing: string[] = [];
+  let cursor = realTarget;
+  while (true) {
+    try {
+      const stat = NodeFS.statSync(cursor);
+      if (stat.dev === rootStat.dev && stat.ino === rootStat.ino) {
+        if (trailing.length === 0) return null;
+        return trailing.reverse().join("/");
+      }
+    } catch {
+      return null;
+    }
+    const parent = api.dirname(cursor);
+    if (parent === cursor) return null;
+    const base = api.basename(cursor);
+    if (base === "..") return null;
+    trailing.push(base);
+    cursor = parent;
   }
 }
 
@@ -547,8 +581,9 @@ function insideLexical(api: typeof NodePath, base: string, file: string): string
 }
 
 /**
- * Resolves `target` canonically via `realpathSync` and verifies it resides strictly inside
- * `realpathSync(root)`. Returns `null` if either path does not exist or if any symlink escapes `root`.
+ * Resolves `target` canonically via native realpath and verifies it resides strictly inside
+ * `root`, handling case-insensitive filesystems via native realpath and `(dev, ino)` fallback.
+ * Returns `null` if either path does not exist or if any symlink escapes `root`.
  */
 export function canonicalInside(
   root: string,
@@ -558,7 +593,8 @@ export function canonicalInside(
   const realRoot = tryRealpath(root);
   const realTarget = tryRealpath(target);
   if (realRoot === null || realTarget === null) return null;
-  const relative = insideLexical(api, realRoot, realTarget);
+  const relative =
+    insideLexical(api, realRoot, realTarget) ?? insideByDevIno(api, realRoot, realTarget);
   if (!relative) return null;
   return { relative, realPath: realTarget };
 }
@@ -569,7 +605,7 @@ export function relativeInside(root: string, target: string): string | null {
   if (realRoot !== null) {
     const realTarget = tryRealpath(target);
     if (realTarget !== null) {
-      return insideLexical(api, realRoot, realTarget);
+      return insideLexical(api, realRoot, realTarget) ?? insideByDevIno(api, realRoot, realTarget);
     }
     // Reject dangling symlinks at target.
     try {
@@ -578,16 +614,26 @@ export function relativeInside(root: string, target: string): string | null {
       // Target itself does not exist; verify its deepest existing ancestor stays inside realRoot.
     }
     let ancestor = api.dirname(target);
+    const trailing: string[] = [api.basename(target)];
     while (true) {
       const realAncestor = tryRealpath(ancestor);
       if (realAncestor !== null) {
-        if (realAncestor !== realRoot && !insideLexical(api, realRoot, realAncestor)) {
+        const ancestorRel =
+          realAncestor === realRoot
+            ? ""
+            : (insideLexical(api, realRoot, realAncestor) ??
+              insideByDevIno(api, realRoot, realAncestor));
+        if (ancestorRel === null) {
           return null;
         }
-        break;
+        const combined = ancestorRel
+          ? `${ancestorRel}/${trailing.reverse().join("/")}`
+          : trailing.reverse().join("/");
+        return insideLexical(NodePath.posix, "/", `/${combined}`);
       }
       const next = api.dirname(ancestor);
       if (next === ancestor) break;
+      trailing.push(api.basename(ancestor));
       ancestor = next;
     }
   }

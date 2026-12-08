@@ -89,7 +89,6 @@ import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
-import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
@@ -110,6 +109,10 @@ export interface ManuscriptServiceOptions {
   readonly maxRetainedBuildDirs?: number;
   readonly progressCoalesceMs?: number;
   readonly removeDir?: (targetDir: string) => Promise<void>;
+  readonly readFile?: (
+    filePath: string,
+    maxBytes?: number,
+  ) => Promise<{ readonly buffer: Buffer; readonly truncated: boolean }>;
 }
 
 interface PaperProjectRow {
@@ -147,6 +150,7 @@ interface ManuscriptBuildRow {
 interface DependencyDigest {
   readonly path: string;
   readonly sha256: string;
+  readonly linkTarget?: string;
 }
 
 export interface ResolvedBuildArtifact {
@@ -292,6 +296,18 @@ interface DependencyManifestBuild {
   readonly missingOrUnreadable: string[];
 }
 
+function readSymlinkTarget(workspaceRoot: string, cleanPath: string): string | undefined {
+  const absolute = NodePath.resolve(workspaceRoot, ...cleanPath.split("/"));
+  try {
+    if (NodeFS.lstatSync(absolute).isSymbolicLink()) {
+      return NodeFS.readlinkSync(absolute);
+    }
+  } catch {
+    // Missing or unreadable link; handled by canonical target resolution.
+  }
+  return undefined;
+}
+
 function buildDependencyManifest(
   workspaceRoot: string,
   files: ReadonlyArray<string>,
@@ -311,6 +327,7 @@ function buildDependencyManifest(
       missingOrUnreadable.push(relative);
       continue;
     }
+    const linkTarget = readSymlinkTarget(workspaceRoot, clean);
     // Follow in-workspace symlinks and reject dangling links, missing targets, or workspace escapes.
     const resolved = resolveCanonicalFileInside(workspaceRoot, clean);
     if (!resolved) {
@@ -322,7 +339,11 @@ function buildDependencyManifest(
       missingOrUnreadable.push(clean);
       continue;
     }
-    manifest.push({ path: clean, sha256 });
+    manifest.push({
+      path: clean,
+      sha256,
+      ...(linkTarget !== undefined ? { linkTarget } : {}),
+    });
   }
   return { manifest, missingOrUnreadable };
 }
@@ -343,6 +364,8 @@ function hashDependencyManifest(manifest: ReadonlyArray<DependencyDigest>): stri
     hash.update("\0");
     hash.update(entry.sha256);
     hash.update("\0");
+    hash.update(entry.linkTarget ?? "");
+    hash.update("\0");
   }
   return hash.digest("hex").slice(0, 16);
 }
@@ -354,12 +377,12 @@ function isDependencyManifestFresh(
 ): boolean {
   const manifest = parseJsonArray<DependencyDigest>(rawDepsJson);
   if (manifest.length === 0) return false;
-  const recorded = new Map<string, string>();
+  const recorded = new Map<string, DependencyDigest>();
   for (const entry of manifest) {
     if (typeof entry?.path !== "string" || typeof entry?.sha256 !== "string") {
       return false;
     }
-    recorded.set(entry.path, entry.sha256);
+    recorded.set(entry.path, entry);
   }
   for (const required of requiredFiles) {
     let cleanRequired: string;
@@ -373,11 +396,15 @@ function isDependencyManifestFresh(
       return false;
     }
   }
-  for (const [relative, expectedSha] of recorded) {
+  for (const [relative, expected] of recorded) {
+    const actualLinkTarget = readSymlinkTarget(workspaceRoot, relative);
+    if ((actualLinkTarget ?? null) !== (expected.linkTarget ?? null)) {
+      return false;
+    }
     const resolved = resolveCanonicalFileInside(workspaceRoot, relative);
     if (!resolved) return false;
     const actualSha = hashFileSha256(resolved.realPath);
-    if (actualSha === null || actualSha !== expectedSha) {
+    if (actualSha === null || actualSha !== expected.sha256) {
       return false;
     }
   }
@@ -491,6 +518,7 @@ function makePageGeometryLookup(pages: ReadonlyArray<PageDimensions>) {
 
 interface CompileFailureInfo {
   readonly cancelled: boolean;
+  readonly defect?: boolean;
   readonly message: string;
   readonly details: ReadonlyArray<string>;
   readonly log: string;
@@ -603,6 +631,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
   const removeDirImpl =
     options.removeDir ??
     ((targetDir: string) => NodeFS.promises.rm(targetDir, { recursive: true, force: true }));
+  const readFileImpl = options.readFile ?? readBoundedFile;
 
   const sql = yield* PapilotSqlite;
   const host = yield* ServerExtensions.ServerExtensionHost;
@@ -619,36 +648,75 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
     readonly force: boolean;
     readonly reply: Deferred.Deferred<ManuscriptBuild, PapilotRpcError>;
     readonly settled: Deferred.Deferred<void>;
-    cancelled: boolean;
   }
+
+  interface PostProcessResult {
+    readonly compiled: CompileResult;
+    readonly pages: ReadonlyArray<PageDimensions>;
+    readonly sortedProblems: ReadonlyArray<BuildProblem>;
+    readonly postBuild: {
+      readonly manifest: ReadonlyArray<DependencyDigest>;
+      readonly missingOrUnreadable: ReadonlyArray<string>;
+    };
+  }
+
+  type ProjectActorCommand =
+    | {
+        readonly _tag: "compile";
+        readonly job: CompileJob;
+      }
+    | {
+        readonly _tag: "cancel";
+        readonly reply: Deferred.Deferred<{ readonly cancelled: boolean }, PapilotRpcError>;
+      }
+    | {
+        readonly _tag: "interrupt_job";
+        readonly jobId: number;
+      }
+    | {
+        readonly _tag: "configure_paper";
+        readonly input: PaperProjectConfigureInput;
+        readonly reply: Deferred.Deferred<PaperProject, PapilotRpcError>;
+      }
+    | {
+        readonly _tag: "delete_project";
+        readonly done: Deferred.Deferred<void>;
+      }
+    | {
+        readonly _tag: "runner_progress";
+        readonly jobId: number;
+        readonly progress: BuildProgress;
+      }
+    | {
+        readonly _tag: "runner_exited";
+        readonly jobId: number;
+        readonly outcome: Result.Result<CompileResult, CompileFailureInfo>;
+      }
+    | {
+        readonly _tag: "runner_postprocessed";
+        readonly jobId: number;
+        readonly outcome: Result.Result<PostProcessResult, PapilotRpcError>;
+      }
+    | {
+        readonly _tag: "shutdown";
+      };
 
   interface ProjectCompileActor {
     readonly projectId: ProjectId;
-    running: {
-      readonly job: CompileJob;
-      readonly controller: AbortController;
-      progress: BuildProgress | null;
-    } | null;
-    pending: CompileJob | null;
-    buildingPublished: boolean;
-    readonly wake: Queue.Queue<void>;
-    closed: boolean;
+    readonly mailbox: Queue.Queue<ProjectActorCommand>;
     readonly exited: Deferred.Deferred<void>;
+    readonly getActiveProgress: (document?: string) => BuildProgress | undefined;
   }
 
   const projectActors = new Map<ProjectId, ProjectCompileActor>();
   const inFlightBuildKeys = new Set<string>();
   let nextJobId = 0;
+  let serviceClosed = false;
 
   const activeProgressForProject = (
     projectId: ProjectId,
     document?: string,
-  ): BuildProgress | undefined => {
-    const running = projectActors.get(projectId)?.running;
-    if (!running || !running.progress) return undefined;
-    if (document !== undefined && running.job.paper.main !== document) return undefined;
-    return running.progress;
-  };
+  ): BuildProgress | undefined => projectActors.get(projectId)?.getActiveProgress(document);
 
   const removeDirectoryWithRetry = Effect.fn("ManuscriptService.removeDirectoryWithRetry")(
     function* (targetDir: string) {
@@ -683,28 +751,10 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
   );
 
   yield* Effect.addFinalizer(() =>
-    Effect.gen(function* () {
+    Effect.sync(() => {
+      serviceClosed = true;
       for (const actor of projectActors.values()) {
-        actor.closed = true;
-        actor.buildingPublished = false;
-        if (actor.pending) {
-          const pending = actor.pending;
-          actor.pending = null;
-          pending.cancelled = true;
-          yield* Deferred.fail(
-            pending.reply,
-            new PapilotRpcError({
-              code: "conflict",
-              message: "Compilation was cancelled.",
-            }),
-          ).pipe(Effect.ignore);
-          yield* Deferred.succeed(pending.settled, undefined).pipe(Effect.ignore);
-        }
-        if (actor.running) {
-          actor.running.job.cancelled = true;
-          actor.running.controller.abort();
-        }
-        Queue.offerUnsafe(actor.wake, undefined);
+        Queue.offerUnsafe(actor.mailbox, { _tag: "shutdown" });
       }
       projectActors.clear();
       inFlightBuildKeys.clear();
@@ -816,14 +866,14 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
     return paper;
   });
 
-  const configurePaper = Effect.fn("ManuscriptService.configurePaper")(function* (
+  const performConfigurePaper = Effect.fn("ManuscriptService.performConfigurePaper")(function* (
     input: PaperProjectConfigureInput,
   ) {
     const project = yield* requireProject(input.projectId);
     const inspected = yield* Effect.sync(() => inspectPaper(project.workspaceRoot));
     const defaultCompiler = yield* settings.getCompiler();
 
-    const paper = yield* sql
+    return yield* sql
       .withTransaction(
         Effect.gen(function* () {
           const existingRow = yield* getPaperRow(input.projectId);
@@ -889,7 +939,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
 
           const now = yield* Clock.currentTimeMillis;
 
-          return yield* upsertPaper(
+          const paper = yield* upsertPaper(
             {
               projectId: input.projectId,
               main: resolved.relative,
@@ -907,12 +957,13 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
             },
             latexmkrcDisabled,
           );
+          return {
+            previousMain: existing?.main ?? null,
+            paper,
+          };
         }),
       )
       .pipe(Effect.mapError(mapSqlError("configure paper project")));
-
-    yield* events.publish(input.projectId, { type: "paper_updated", paper });
-    return paper;
   });
 
   const detectPaper = Effect.fn("ManuscriptService.detectPaper")(function* (projectId: ProjectId) {
@@ -1079,27 +1130,10 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
   ) {
     const actor = projectActors.get(projectId);
     if (actor) {
-      projectActors.delete(projectId);
-      actor.closed = true;
-      actor.buildingPublished = false;
-      if (actor.pending) {
-        const pending = actor.pending;
-        actor.pending = null;
-        pending.cancelled = true;
-        yield* Deferred.fail(
-          pending.reply,
-          new PapilotRpcError({
-            code: "conflict",
-            message: "Compilation was cancelled.",
-          }),
-        ).pipe(Effect.ignore);
-        yield* Deferred.succeed(pending.settled, undefined).pipe(Effect.ignore);
+      const done = yield* Deferred.make<void>();
+      if (Queue.offerUnsafe(actor.mailbox, { _tag: "delete_project", done })) {
+        yield* Deferred.await(done).pipe(Effect.ignore);
       }
-      if (actor.running) {
-        actor.running.job.cancelled = true;
-        actor.running.controller.abort();
-      }
-      Queue.offerUnsafe(actor.wake, undefined);
       yield* Deferred.await(actor.exited).pipe(Effect.ignore);
     }
 
@@ -1291,169 +1325,442 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
     return rowToManuscriptBuild(row, activeProgressForProject(projectId));
   });
 
-  const flushTerminalIfIdle = Effect.fn("ManuscriptService.flushTerminalIfIdle")(function* (
-    actor: ProjectCompileActor,
+  const failCommandOnExit = Effect.fn("ManuscriptService.failCommandOnExit")(function* (
+    cmd: ProjectActorCommand,
+    error: PapilotRpcError,
   ) {
-    if (actor.closed || !actor.buildingPublished || actor.pending !== null) return;
-    const terminalBuild = yield* readCurrentBuildState(actor.projectId);
-    // Re-check after reading SQLite: if a new job arrived while reading, leave
-    // buildingPublished = true so that job (including a cache hit) owns the terminal event.
-    if (actor.closed || actor.pending !== null) return;
-    actor.buildingPublished = false;
-    yield* events
-      .publish(actor.projectId, {
-        type: "build_updated",
-        build: terminalBuild,
-      })
-      .pipe(Effect.ignore);
+    switch (cmd._tag) {
+      case "compile":
+        yield* Deferred.fail(cmd.job.reply, error).pipe(Effect.ignore);
+        yield* Deferred.succeed(cmd.job.settled, undefined).pipe(Effect.ignore);
+        return;
+      case "cancel":
+        yield* Deferred.succeed(cmd.reply, { cancelled: false }).pipe(Effect.ignore);
+        return;
+      case "configure_paper":
+        yield* Deferred.fail(cmd.reply, error).pipe(Effect.ignore);
+        return;
+      case "delete_project":
+        yield* Deferred.succeed(cmd.done, undefined).pipe(Effect.ignore);
+        return;
+      default:
+        return;
+    }
   });
 
-  const executeCompileJob = Effect.fn("ManuscriptService.executeCompileJob")(function* (
-    actor: ProjectCompileActor,
-    job: CompileJob,
-  ) {
-    const { project, paper } = job;
-    const isCancelledOrSuperseded = () => actor.closed || job.cancelled || actor.pending !== null;
-
-    if (isCancelledOrSuperseded()) {
-      return yield* new PapilotRpcError({
-        code: "conflict",
-        message: "Compilation was superseded or cancelled.",
-      });
-    }
-
-    // Re-validate root document & latexmkrc canonically right before running the compiler.
-    const validatedMain = resolveCanonicalFileInside(project.workspaceRoot, paper.main);
-    if (!validatedMain || !/\.tex$/i.test(validatedMain.relative)) {
-      return yield* new PapilotRpcError({
-        code: "invalid_input",
-        message: `Root document '${paper.main}' is missing, not a regular .tex file, or outside the workspace.`,
-      });
-    }
-
-    let validatedRcRelative: string | null = null;
-    if (paper.latexmkrc) {
-      const resolvedRc = resolveCanonicalFileInside(project.workspaceRoot, paper.latexmkrc);
-      if (!resolvedRc) {
-        return yield* new PapilotRpcError({
-          code: "invalid_input",
-          message: `Configured latexmkrc '${paper.latexmkrc}' is missing or resolves outside the project workspace.`,
-        });
-      }
-      validatedRcRelative = resolvedRc.relative;
-    }
-
-    const outline = yield* Effect.sync(() =>
-      readOutlineForWorkspace(project.workspaceRoot, validatedMain.relative),
-    );
-    const baseInputFiles = [
-      ...outlineSourceFiles(outline, validatedMain.relative),
-      ...(validatedRcRelative ? [validatedRcRelative] : []),
-    ];
-    const allowShellEscape = false;
-    const configHash = computeCompilerConfigHash(paper, project.workspaceRoot, allowShellEscape);
-    const existingRow = yield* readBuildRow(actor.projectId, paper.main);
-
-    if (
-      !job.force &&
-      existingRow &&
-      existingRow.status === "ready" &&
-      existingRow.config_hash === configHash &&
-      existingRow.pdf_path &&
-      NodeFS.existsSync(existingRow.pdf_path) &&
-      isDependencyManifestFresh(project.workspaceRoot, existingRow.deps_json, baseInputFiles)
-    ) {
-      const cachedBuild = rowToManuscriptBuild(existingRow);
-      if (actor.buildingPublished && !actor.closed) {
-        actor.buildingPublished = false;
-        yield* events.publish(actor.projectId, {
-          type: "build_updated",
-          build: cachedBuild,
-        });
-      }
-      return cachedBuild;
-    }
-
-    if (isCancelledOrSuperseded()) {
-      return yield* new PapilotRpcError({
-        code: "conflict",
-        message: "Compilation was superseded or cancelled.",
-      });
-    }
-
-    // Snapshot known inputs BEFORE TeX starts so mid-build edits are detected and never cached against an old PDF.
-    const priorDepPaths = parseJsonArray<DependencyDigest>(existingRow?.deps_json ?? null).map(
-      (entry) => entry.path,
-    );
-    const preBuild = buildDependencyManifest(project.workspaceRoot, [
-      ...baseInputFiles,
-      ...priorDepPaths,
-    ]);
-    const preBuildHashes = new Map(
-      preBuild.manifest.map((entry) => [entry.path, entry.sha256] as const),
-    );
-    const buildStartWallMs = clock.currentTimeMillisUnsafe();
-    const initialTreeHash = hashDependencyManifest(preBuild.manifest);
-    const buildKey = computeFreshBuildKey(paper, configHash, initialTreeHash);
-
-    const startedAt = yield* Clock.currentTimeMillis;
-    const initialProgress: BuildProgress = {
-      step: "tex",
-      pass: 1,
-      pages: 0,
-      total: null,
-      startedAt,
-    };
-    const controller = new AbortController();
-    actor.running = { job, controller, progress: initialProgress };
-    actor.buildingPublished = true;
-    yield* events.publish(actor.projectId, {
-      type: "build_updated",
-      build: rowToManuscriptBuild(existingRow, initialProgress),
+  const makeConflictError = (message = "Compilation was superseded or cancelled.") =>
+    new PapilotRpcError({
+      code: "conflict",
+      message,
     });
 
-    const docRelDir = NodePath.posix.dirname(validatedMain.relative);
-    const cwd =
-      docRelDir === "." ? project.workspaceRoot : NodePath.join(project.workspaceRoot, docRelDir);
-    const mainFile = NodePath.posix.basename(validatedMain.relative);
-    const outDir = NodePath.join(
-      host.stateDir,
-      "papilot",
-      "builds",
-      safeSegment(actor.projectId),
-      buildKey,
+  const failJob = Effect.fn("ManuscriptService.failJob")(function* (
+    job: CompileJob,
+    error: PapilotRpcError,
+  ) {
+    yield* Deferred.fail(job.reply, error).pipe(Effect.ignore);
+    yield* Deferred.succeed(job.settled, undefined).pipe(Effect.ignore);
+  });
+
+  const succeedJob = Effect.fn("ManuscriptService.succeedJob")(function* (
+    job: CompileJob,
+    build: ManuscriptBuild,
+  ) {
+    yield* Deferred.succeed(job.reply, build).pipe(Effect.ignore);
+    yield* Deferred.succeed(job.settled, undefined).pipe(Effect.ignore);
+  });
+
+  const startProjectActor = Effect.fn("ManuscriptService.startProjectActor")(function* (
+    projectId: ProjectId,
+  ) {
+    const mailbox = yield* Queue.unbounded<ProjectActorCommand>();
+    const exited = yield* Deferred.make<void>();
+
+    // All mutable compile/config lifecycle state stays private to this actor fiber.
+    let activeProgress: { readonly document: string; readonly progress: BuildProgress } | null =
+      null;
+
+    interface RunningCompileState {
+      readonly job: CompileJob;
+      readonly paper: PaperProject;
+      readonly controller: AbortController;
+      readonly buildKey: string;
+      readonly outDir: string;
+      readonly cwd: string;
+      readonly mainFile: string;
+      readonly configHash: string;
+      readonly initialTreeHash: string;
+      readonly outline: OutlineResult;
+      readonly baseInputFiles: ReadonlyArray<string>;
+      readonly existingRow: ManuscriptBuildRow | undefined;
+      readonly preBuildEntries: ReadonlyMap<string, DependencyDigest>;
+      readonly buildStartWallMs: number;
+      phase: "compiling" | "postprocessing";
+      cancelled: boolean;
+      progress: BuildProgress;
+      lastPublishedStep: string | null;
+      lastPublishedPass: number;
+      lastPublishedPages: number;
+      lastPublishedAt: number;
+    }
+
+    let running: RunningCompileState | null = null;
+    let pending: CompileJob | null = null;
+    let buildingPublished = false;
+    let deleting = false;
+    let closed = false;
+    const pendingDeletes: Array<Deferred.Deferred<void>> = [];
+
+    const actor: ProjectCompileActor = {
+      projectId,
+      mailbox,
+      exited,
+      getActiveProgress: (document?: string) => {
+        if (!activeProgress) return undefined;
+        if (document !== undefined && activeProgress.document !== document) return undefined;
+        return activeProgress.progress;
+      },
+    };
+
+    const resolvePendingDeletes = Effect.fn("ManuscriptService.actor.resolvePendingDeletes")(
+      function* () {
+        while (pendingDeletes.length > 0) {
+          const done = pendingDeletes.shift()!;
+          yield* Deferred.succeed(done, undefined).pipe(Effect.ignore);
+        }
+      },
     );
-    const latexmkrcArg = validatedRcRelative
-      ? NodePath.posix.relative(docRelDir === "." ? "." : docRelDir, validatedRcRelative)
-      : null;
 
-    return yield* Effect.scoped(
-      Effect.gen(function* () {
-        const progressQueue = yield* Queue.sliding<BuildProgress, Cause.Done>(1);
-        const progressFiber = yield* Effect.forkScoped(
-          Stream.fromQueue(progressQueue).pipe(
-            Stream.runForEach((progress) =>
-              events.publish(actor.projectId, { type: "build_progress", progress }),
-            ),
-          ),
-        );
+    const flushTerminalIfIdle = Effect.fn("ManuscriptService.actor.flushTerminalIfIdle")(
+      function* () {
+        if (closed || deleting || !buildingPublished || running !== null || pending !== null) {
+          return;
+        }
+        buildingPublished = false;
+        const terminalBuild = yield* readCurrentBuildState(projectId);
+        yield* events
+          .publish(projectId, {
+            type: "build_updated",
+            build: terminalBuild,
+          })
+          .pipe(Effect.ignore);
+      },
+    );
 
-        let lastOfferedStep: string | null = null;
-        let lastOfferedPass = -1;
-        let lastOfferedPages = -1;
-        let lastOfferedAt = 0;
-
-        const handle = yield* Effect.acquireRelease(
-          Effect.sync(() => {
-            inFlightBuildKeys.add(buildKey);
-            // Re-check cancel/supersede synchronously right before spawning compileRunner.
-            if (isCancelledOrSuperseded()) {
-              controller.abort();
-              const cancelledPromise = Promise.reject(new BuildCancelledError());
-              cancelledPromise.catch(() => undefined);
-              return { controller, promise: cancelledPromise, settled: false };
+    const handleControlCommand = Effect.fn("ManuscriptService.actor.handleControlCommand")(
+      function* (cmd: ProjectActorCommand) {
+        switch (cmd._tag) {
+          case "compile": {
+            if (closed || deleting) {
+              yield* failJob(cmd.job, makeConflictError("Compilation was cancelled."));
+              return;
             }
-            const promise = compileRunner({
+            if (pending !== null) {
+              const superseded = pending;
+              pending = null;
+              yield* failJob(superseded, makeConflictError());
+            }
+            pending = cmd.job;
+            if (running !== null) {
+              running.cancelled = true;
+              running.controller.abort();
+            }
+            return;
+          }
+          case "cancel": {
+            let cancelled = false;
+            if (pending !== null) {
+              const superseded = pending;
+              pending = null;
+              cancelled = true;
+              yield* failJob(superseded, makeConflictError());
+            }
+            if (running !== null && !running.cancelled) {
+              running.cancelled = true;
+              running.controller.abort();
+              cancelled = true;
+            }
+            if (running === null && pending === null) {
+              yield* flushTerminalIfIdle();
+            }
+            yield* Deferred.succeed(cmd.reply, { cancelled }).pipe(Effect.ignore);
+            return;
+          }
+          case "interrupt_job": {
+            if (pending !== null && pending.id === cmd.jobId) {
+              const interrupted = pending;
+              pending = null;
+              yield* Deferred.succeed(interrupted.settled, undefined).pipe(Effect.ignore);
+              if (running === null) {
+                yield* flushTerminalIfIdle();
+              }
+            } else if (running !== null && running.job.id === cmd.jobId) {
+              running.cancelled = true;
+              running.controller.abort();
+            }
+            return;
+          }
+          case "configure_paper": {
+            if (closed || deleting) {
+              yield* Deferred.fail(
+                cmd.reply,
+                new PapilotRpcError({
+                  code: "unavailable",
+                  message: "Manuscript service is shutting down.",
+                }),
+              ).pipe(Effect.ignore);
+              return;
+            }
+            const outcome = yield* performConfigurePaper(cmd.input).pipe(Effect.result);
+            if (Result.isFailure(outcome)) {
+              yield* Deferred.fail(cmd.reply, outcome.failure).pipe(Effect.ignore);
+              return;
+            }
+            const { previousMain, paper } = outcome.success;
+            if (!closed && !deleting) {
+              yield* events
+                .publish(projectId, { type: "paper_updated", paper })
+                .pipe(Effect.ignore);
+            }
+            if (previousMain !== null && previousMain !== paper.main) {
+              if (pending !== null && pending.paper.main !== paper.main) {
+                const superseded = pending;
+                pending = null;
+                yield* failJob(superseded, makeConflictError());
+              }
+              if (running !== null && running.paper.main !== paper.main) {
+                running.cancelled = true;
+                running.controller.abort();
+                activeProgress = null;
+              }
+              buildingPublished = false;
+              if (!closed && !deleting) {
+                const currentBuild = yield* readCurrentBuildState(projectId);
+                yield* events
+                  .publish(projectId, { type: "build_updated", build: currentBuild })
+                  .pipe(Effect.ignore);
+              }
+            }
+            yield* Deferred.succeed(cmd.reply, paper).pipe(Effect.ignore);
+            return;
+          }
+          case "delete_project": {
+            deleting = true;
+            pendingDeletes.push(cmd.done);
+            if (pending !== null) {
+              const superseded = pending;
+              pending = null;
+              yield* failJob(superseded, makeConflictError("Compilation was cancelled."));
+            }
+            buildingPublished = false;
+            if (running !== null) {
+              running.cancelled = true;
+              running.controller.abort();
+              activeProgress = null;
+            } else {
+              closed = true;
+              yield* resolvePendingDeletes();
+            }
+            return;
+          }
+          case "shutdown": {
+            closed = true;
+            return;
+          }
+          default:
+            return;
+        }
+      },
+    );
+
+    const canStartPending = () => !closed && !deleting && running === null && pending !== null;
+    const isActorOpen = () => !closed;
+
+    const tryStartPending = Effect.fn("ManuscriptService.actor.tryStartPending")(function* () {
+      while (canStartPending()) {
+        const job = pending!;
+        pending = null;
+
+        const latestPaper = (yield* getPaper(projectId)) ?? job.paper;
+        if (latestPaper.main !== job.paper.main) {
+          yield* flushTerminalIfIdle();
+          yield* failJob(job, makeConflictError());
+          continue;
+        }
+        const paper = latestPaper;
+        const { project } = job;
+
+        // Re-validate root document & latexmkrc canonically right before running the compiler.
+        const validatedMain = resolveCanonicalFileInside(project.workspaceRoot, paper.main);
+        if (!validatedMain || !/\.tex$/i.test(validatedMain.relative)) {
+          yield* flushTerminalIfIdle();
+          yield* failJob(
+            job,
+            new PapilotRpcError({
+              code: "invalid_input",
+              message: `Root document '${paper.main}' is missing, not a regular .tex file, or outside the workspace.`,
+            }),
+          );
+          continue;
+        }
+
+        let validatedRcRelative: string | null = null;
+        if (paper.latexmkrc) {
+          const resolvedRc = resolveCanonicalFileInside(project.workspaceRoot, paper.latexmkrc);
+          if (!resolvedRc) {
+            yield* flushTerminalIfIdle();
+            yield* failJob(
+              job,
+              new PapilotRpcError({
+                code: "invalid_input",
+                message: `Configured latexmkrc '${paper.latexmkrc}' is missing or resolves outside the project workspace.`,
+              }),
+            );
+            continue;
+          }
+          validatedRcRelative = resolvedRc.relative;
+        }
+
+        const outline = yield* Effect.sync(() =>
+          readOutlineForWorkspace(project.workspaceRoot, validatedMain.relative),
+        );
+        const baseInputFiles = [
+          ...outlineSourceFiles(outline, validatedMain.relative),
+          ...(validatedRcRelative ? [validatedRcRelative] : []),
+        ];
+        const allowShellEscape = false;
+        const configHash = computeCompilerConfigHash(
+          paper,
+          project.workspaceRoot,
+          allowShellEscape,
+        );
+        const existingRow = yield* readBuildRow(projectId, paper.main);
+
+        if (
+          !job.force &&
+          existingRow &&
+          existingRow.status === "ready" &&
+          existingRow.config_hash === configHash &&
+          existingRow.pdf_path &&
+          NodeFS.existsSync(existingRow.pdf_path) &&
+          isDependencyManifestFresh(project.workspaceRoot, existingRow.deps_json, baseInputFiles)
+        ) {
+          const cachedBuild = rowToManuscriptBuild(existingRow);
+          if (buildingPublished && !closed && !deleting) {
+            buildingPublished = false;
+            const currentBuild = yield* readCurrentBuildState(projectId);
+            yield* events
+              .publish(projectId, {
+                type: "build_updated",
+                build: currentBuild,
+              })
+              .pipe(Effect.ignore);
+          }
+          yield* succeedJob(job, cachedBuild);
+          continue;
+        }
+
+        // Snapshot known inputs BEFORE TeX starts so mid-build edits or symlink retargets are detected.
+        const priorDepPaths = parseJsonArray<DependencyDigest>(existingRow?.deps_json ?? null).map(
+          (entry) => entry.path,
+        );
+        const preBuild = buildDependencyManifest(project.workspaceRoot, [
+          ...baseInputFiles,
+          ...priorDepPaths,
+        ]);
+        const preBuildEntries = new Map(
+          preBuild.manifest.map((entry) => [entry.path, entry] as const),
+        );
+        const buildStartWallMs = clock.currentTimeMillisUnsafe();
+        const initialTreeHash = hashDependencyManifest(preBuild.manifest);
+        const buildKey = computeFreshBuildKey(paper, configHash, initialTreeHash);
+
+        const startedAt = yield* Clock.currentTimeMillis;
+        const initialProgress: BuildProgress = {
+          step: "tex",
+          pass: 1,
+          pages: 0,
+          total: null,
+          startedAt,
+        };
+        const docRelDir = NodePath.posix.dirname(validatedMain.relative);
+        const cwd =
+          docRelDir === "."
+            ? project.workspaceRoot
+            : NodePath.join(project.workspaceRoot, docRelDir);
+        const mainFile = NodePath.posix.basename(validatedMain.relative);
+        const outDir = NodePath.join(
+          host.stateDir,
+          "papilot",
+          "builds",
+          safeSegment(projectId),
+          buildKey,
+        );
+        const latexmkrcArg = validatedRcRelative
+          ? NodePath.posix.relative(docRelDir === "." ? "." : docRelDir, validatedRcRelative)
+          : null;
+        const controller = new AbortController();
+
+        const nextRun: RunningCompileState = {
+          job,
+          paper,
+          controller,
+          buildKey,
+          outDir,
+          cwd,
+          mainFile,
+          configHash,
+          initialTreeHash,
+          outline,
+          baseInputFiles,
+          existingRow,
+          preBuildEntries,
+          buildStartWallMs,
+          phase: "compiling",
+          cancelled: false,
+          progress: initialProgress,
+          lastPublishedStep: null,
+          lastPublishedPass: -1,
+          lastPublishedPages: -1,
+          lastPublishedAt: 0,
+        };
+        running = nextRun;
+        activeProgress = { document: paper.main, progress: initialProgress };
+        buildingPublished = true;
+
+        yield* events
+          .publish(projectId, {
+            type: "build_updated",
+            build: rowToManuscriptBuild(existingRow, initialProgress),
+          })
+          .pipe(Effect.ignore);
+
+        // Drain any control commands that arrived during or before publishing `building`
+        // so a pre-spawn cancel/supersede/root-change prevents spawning TeX at all.
+        const queuedBeforeSpawn = yield* Queue.clear(mailbox);
+        for (const queuedCmd of queuedBeforeSpawn) {
+          yield* handleControlCommand(queuedCmd);
+        }
+
+        if (closed || deleting || nextRun.cancelled || pending !== null) {
+          running = null;
+          activeProgress = null;
+          yield* failJob(job, makeConflictError());
+          if (deleting) {
+            closed = true;
+            yield* resolvePendingDeletes();
+            return;
+          }
+          if (pending === null) {
+            yield* flushTerminalIfIdle();
+          }
+          continue;
+        }
+
+        const launchCompileRunner = () => {
+          let runnerPromise: Promise<CompileResult>;
+          try {
+            runnerPromise = compileRunner({
               cwd,
               workspaceRoot: project.workspaceRoot,
               mainFile,
@@ -1465,368 +1772,566 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
               latexmkrc: latexmkrcArg,
               signal: controller.signal,
               onProgress: (progress) => {
-                if (actor.running?.job === job) {
-                  actor.running.progress = progress;
-                }
-                const nowMs = clock.currentTimeMillisUnsafe();
-                const stepOrPassChanged =
-                  progress.step !== lastOfferedStep || progress.pass !== lastOfferedPass;
-                const pageChangedAfterInterval =
-                  progress.pages !== lastOfferedPages &&
-                  nowMs - lastOfferedAt >= progressCoalesceMs;
-                if (stepOrPassChanged || pageChangedAfterInterval) {
-                  lastOfferedStep = progress.step;
-                  lastOfferedPass = progress.pass;
-                  lastOfferedPages = progress.pages;
-                  lastOfferedAt = nowMs;
-                  Queue.offerUnsafe(progressQueue, progress);
-                }
+                Queue.offerUnsafe(mailbox, {
+                  _tag: "runner_progress",
+                  jobId: job.id,
+                  progress,
+                });
               },
             });
-            return { controller, promise, settled: false };
-          }),
-          (state) =>
-            Effect.gen(function* () {
-              if (!state.controller.signal.aborted) {
-                state.controller.abort();
-              }
-              // Wait for the child process to actually exit before running any subsequent job.
-              yield* Effect.promise(() => state.promise.catch(() => undefined));
-              yield* Queue.end(progressQueue).pipe(Effect.ignore);
-              yield* Fiber.await(progressFiber).pipe(Effect.ignore);
-              if (actor.running?.job === job) {
-                actor.running = null;
-              }
-              inFlightBuildKeys.delete(buildKey);
-
-              if (!state.settled) {
-                // Clean up partial artifacts from cancelled/interrupted builds as well.
-                yield* removeDirectoryWithRetry(outDir).pipe(Effect.ignore);
-                yield* pruneSupersededBuildDirs(actor.projectId).pipe(Effect.ignore);
-              }
-            }),
-        );
-
-        const compileAttempt = yield* Effect.callback<CompileResult, CompileFailureInfo>(
-          (resume) => {
-            handle.promise.then(
-              (result) => resume(Effect.succeed(result)),
-              (error) => resume(Effect.fail(classifyCompileError(error))),
-            );
-            return Effect.sync(() => {
-              if (!handle.controller.signal.aborted) {
-                handle.controller.abort();
-              }
+          } catch (error) {
+            Queue.offerUnsafe(mailbox, {
+              _tag: "runner_exited",
+              jobId: job.id,
+              outcome: Result.fail({
+                cancelled: false,
+                defect: true,
+                message: error instanceof Error ? error.message : String(error),
+                details: [],
+                log: "",
+              }),
             });
-          },
-        ).pipe(Effect.result);
-
-        const finalProgress = actor.running?.job === job ? actor.running.progress : null;
-        if (
-          finalProgress &&
-          (finalProgress.step !== lastOfferedStep ||
-            finalProgress.pass !== lastOfferedPass ||
-            finalProgress.pages !== lastOfferedPages)
-        ) {
-          Queue.offerUnsafe(progressQueue, finalProgress);
-        }
-        yield* Queue.end(progressQueue).pipe(Effect.ignore);
-        yield* Fiber.await(progressFiber).pipe(Effect.ignore);
-
-        if (Result.isFailure(compileAttempt)) {
-          const err = compileAttempt.failure;
-          if (err.cancelled) {
-            return yield* new PapilotRpcError({
-              code: "conflict",
-              message: "Compilation was cancelled.",
-            });
+            return;
           }
-          const failureId = nextId();
-          const details = err.details;
-          const logText = err.log;
-          const logPath = NodePath.join(outDir, `${NodePath.posix.basename(mainFile, ".tex")}.log`);
-          if (logText && !NodeFS.existsSync(logPath)) {
-            yield* Effect.promise(() =>
-              NodeFS.promises
-                .mkdir(outDir, { recursive: true })
-                .then(() => NodeFS.promises.writeFile(logPath, logText, "utf8"))
-                .catch(() => undefined),
-            );
-          }
-          const collected = logText
-            ? collectProblems(logText, {
-                cwd,
-                root: project.workspaceRoot,
-                sourceDir: paper.sourceDir,
-                outDir,
-              })
-            : [];
-          const rawProblems: BuildProblem[] = sortProblems(
-            collected.length > 0
-              ? collected.map(({ source: _source, occurrence: _occ, ...problem }) => problem)
-              : fallbackDiagnosticProblems(details.length > 0 ? details : [err.message]),
+          runnerPromise.then(
+            (result) => {
+              Queue.offerUnsafe(mailbox, {
+                _tag: "runner_exited",
+                jobId: job.id,
+                outcome: Result.succeed(result),
+              });
+            },
+            (error) => {
+              Queue.offerUnsafe(mailbox, {
+                _tag: "runner_exited",
+                jobId: job.id,
+                outcome: Result.fail(classifyCompileError(error)),
+              });
+            },
           );
-          const message = err.message;
-          const failedAt = yield* Clock.currentTimeMillis;
-          const failedRow: ManuscriptBuildRow = {
-            project_id: actor.projectId,
-            document: paper.main,
-            build_key: buildKey,
-            status: "failed",
-            tree_hash: initialTreeHash,
-            config_hash: configHash,
-            deps_json: null,
-            pdf_path: existingRow?.pdf_path ?? null,
-            synctex_path: existingRow?.synctex_path ?? null,
-            log_path: NodeFS.existsSync(logPath) ? logPath : null,
-            pages_json: existingRow?.pages_json ?? null,
-            problems_json: toJsonString(rawProblems),
-            error: message,
-            failure_id: failureId,
-            built_at: existingRow?.built_at ?? null,
-            updated_at: failedAt,
-          };
-          yield* saveBuildRow(failedRow);
-          handle.settled = true;
-          actor.running = null;
-          actor.buildingPublished = false;
-          const failedBuild = rowToManuscriptBuild(failedRow);
-          if (!actor.closed) {
-            yield* events.publish(actor.projectId, { type: "build_updated", build: failedBuild });
-            yield* events.publish(actor.projectId, {
-              type: "problems_updated",
-              problems: countProblems(rawProblems),
-            });
-          }
-          yield* pruneSupersededBuildDirs(actor.projectId);
-          return failedBuild;
-        }
-
-        const compiled = compileAttempt.success;
-        const pages = yield* Effect.sync(() => readPdfPageSizes(compiled.pdfPath));
-        const { buffer: logBuf } = yield* Effect.promise(() =>
-          readBoundedFile(compiled.logPath, MAX_LOG_BYTES),
-        );
-        const logText = logBuf.toString("latin1");
-        const parsedProblems = collectProblems(logText, {
-          cwd,
-          root: project.workspaceRoot,
-          sourceDir: paper.sourceDir,
-          outDir,
-        });
-
-        const locatedProblems: BuildProblem[] =
-          compiled.synctexPath && pages.length > 0 && parsedProblems.length > 0
-            ? yield* Effect.sync(() =>
-                locateProblems(
-                  parsedProblems,
-                  compiled.pdfPath,
-                  makePageGeometryLookup(pages),
-                  undefined,
-                  { root: project.workspaceRoot, cwd },
-                ),
-              )
-            : parsedProblems.map(({ source: _source, occurrence: _occ, ...problem }) => problem);
-
-        const sortedProblems = sortProblems(locatedProblems);
-        const postBuild = buildDependencyManifest(project.workspaceRoot, [
-          ...baseInputFiles,
-          ...compiled.dependencies,
-        ]);
-        const postBuildManifest = postBuild.manifest;
-
-        // Detect edits, deletions, dangling symlinks, or unreadable recorded dependencies while TeX ran.
-        let modifiedDuringBuild = postBuild.missingOrUnreadable.length > 0;
-        if (!modifiedDuringBuild) {
-          const postBuildPaths = new Set(postBuildManifest.map((entry) => entry.path));
-          for (const baseFile of baseInputFiles) {
-            if (preBuildHashes.has(baseFile) && !postBuildPaths.has(baseFile)) {
-              modifiedDuringBuild = true;
-              break;
-            }
-          }
-        }
-        if (!modifiedDuringBuild) {
-          for (const entry of postBuildManifest) {
-            const preSha = preBuildHashes.get(entry.path);
-            if (preSha !== undefined) {
-              if (entry.sha256 !== preSha) {
-                modifiedDuringBuild = true;
-                break;
-              }
-              continue;
-            }
-            if (buildStartWallMs > 0) {
-              const resolvedDep = resolveCanonicalFileInside(project.workspaceRoot, entry.path);
-              if (!resolvedDep || isFileModifiedAfter(resolvedDep.realPath, buildStartWallMs)) {
-                modifiedDuringBuild = true;
-                break;
-              }
-            }
-          }
-        }
-
-        const treeHash = modifiedDuringBuild ? null : hashDependencyManifest(postBuildManifest);
-        const depsJson = modifiedDuringBuild ? "[]" : toJsonString(postBuildManifest);
-        const builtAt = yield* Clock.currentTimeMillis;
-        const readyRow: ManuscriptBuildRow = {
-          project_id: actor.projectId,
-          document: paper.main,
-          build_key: buildKey,
-          status: "ready",
-          tree_hash: treeHash,
-          config_hash: configHash,
-          deps_json: depsJson,
-          pdf_path: compiled.pdfPath,
-          synctex_path: compiled.synctexPath,
-          log_path: compiled.logPath,
-          pages_json: toJsonString(pages),
-          problems_json: toJsonString(sortedProblems),
-          error: null,
-          failure_id: null,
-          built_at: builtAt,
-          updated_at: builtAt,
         };
-        yield* saveBuildRow(readyRow);
-        handle.settled = true;
-        actor.running = null;
-        actor.buildingPublished = false;
-        inFlightBuildKeys.delete(buildKey);
 
-        const readyBuild = rowToManuscriptBuild(readyRow);
-        if (!actor.closed) {
-          yield* events.publish(actor.projectId, { type: "build_updated", build: readyBuild });
-          yield* events.publish(actor.projectId, {
-            type: "problems_updated",
-            problems: countProblems(sortedProblems),
-          });
-          yield* events.publish(actor.projectId, { type: "outline_updated", outline });
-        }
-        yield* pruneSupersededBuildDirs(actor.projectId);
-        return readyBuild;
-      }),
-    );
-  });
+        inFlightBuildKeys.add(buildKey);
+        yield* Effect.sync(launchCompileRunner);
+        return;
+      }
+    });
 
-  const runProjectCompileActor = Effect.fn("ManuscriptService.runProjectCompileActor")(function* (
-    actor: ProjectCompileActor,
-  ) {
-    yield* Effect.gen(function* () {
-      while (!actor.closed) {
-        const job = actor.pending;
-        if (job === null) {
-          if (actor.buildingPublished) {
-            yield* flushTerminalIfIdle(actor);
-            if (actor.pending !== null || actor.closed) continue;
+    const cleanupAbandonedRun = Effect.fn("ManuscriptService.actor.cleanupAbandonedRun")(function* (
+      activeRun: RunningCompileState,
+      error: PapilotRpcError,
+    ) {
+      inFlightBuildKeys.delete(activeRun.buildKey);
+      running = null;
+      activeProgress = null;
+      yield* removeDirectoryWithRetry(activeRun.outDir).pipe(Effect.ignore);
+      yield* pruneSupersededBuildDirs(projectId).pipe(Effect.ignore);
+      if (deleting) {
+        yield* failJob(activeRun.job, error);
+        closed = true;
+        yield* resolvePendingDeletes();
+        return;
+      }
+      if (pending === null) {
+        yield* flushTerminalIfIdle();
+      }
+      yield* failJob(activeRun.job, error);
+      if (pending !== null) {
+        yield* tryStartPending();
+      }
+    });
+
+    const handleCommand = Effect.fn("ManuscriptService.actor.handleCommand")(function* (
+      cmd: ProjectActorCommand,
+    ) {
+      switch (cmd._tag) {
+        case "compile":
+        case "cancel":
+        case "interrupt_job":
+        case "configure_paper":
+        case "delete_project":
+        case "shutdown": {
+          yield* handleControlCommand(cmd);
+          if (!closed && !deleting && running === null && pending !== null) {
+            yield* tryStartPending();
           }
-          yield* Queue.take(actor.wake);
-          continue;
+          return;
         }
 
-        actor.pending = null;
-        if (job.cancelled) {
-          yield* flushTerminalIfIdle(actor);
-          yield* Deferred.fail(
-            job.reply,
-            new PapilotRpcError({
-              code: "conflict",
-              message: "Compilation was superseded or cancelled.",
-            }),
-          ).pipe(Effect.ignore);
-          yield* Deferred.succeed(job.settled, undefined).pipe(Effect.ignore);
-          continue;
+        case "runner_progress": {
+          if (
+            closed ||
+            deleting ||
+            running === null ||
+            running.job.id !== cmd.jobId ||
+            running.phase !== "compiling" ||
+            running.cancelled
+          ) {
+            return;
+          }
+          running.progress = cmd.progress;
+          activeProgress = { document: running.paper.main, progress: cmd.progress };
+          const nowMs = clock.currentTimeMillisUnsafe();
+          const stepOrPassChanged =
+            cmd.progress.step !== running.lastPublishedStep ||
+            cmd.progress.pass !== running.lastPublishedPass;
+          const pageChangedAfterInterval =
+            cmd.progress.pages !== running.lastPublishedPages &&
+            nowMs - running.lastPublishedAt >= progressCoalesceMs;
+          if (stepOrPassChanged || pageChangedAfterInterval) {
+            running.lastPublishedStep = cmd.progress.step;
+            running.lastPublishedPass = cmd.progress.pass;
+            running.lastPublishedPages = cmd.progress.pages;
+            running.lastPublishedAt = nowMs;
+            yield* events
+              .publish(projectId, { type: "build_progress", progress: cmd.progress })
+              .pipe(Effect.ignore);
+          }
+          return;
         }
 
-        const outcome = yield* executeCompileJob(actor, job).pipe(Effect.result);
-        // Ensure actor.running is cleared even if executeCompileJob returned early.
-        if (actor.running?.job === job) {
-          actor.running = null;
+        case "runner_exited": {
+          if (running === null || running.job.id !== cmd.jobId) {
+            return;
+          }
+          const activeRun = running;
+
+          if (
+            !closed &&
+            !deleting &&
+            !activeRun.cancelled &&
+            Result.isSuccess(cmd.outcome) &&
+            (activeRun.progress.step !== activeRun.lastPublishedStep ||
+              activeRun.progress.pass !== activeRun.lastPublishedPass ||
+              activeRun.progress.pages !== activeRun.lastPublishedPages)
+          ) {
+            activeRun.lastPublishedStep = activeRun.progress.step;
+            activeRun.lastPublishedPass = activeRun.progress.pass;
+            activeRun.lastPublishedPages = activeRun.progress.pages;
+            yield* events
+              .publish(projectId, { type: "build_progress", progress: activeRun.progress })
+              .pipe(Effect.ignore);
+          }
+
+          if (closed || deleting || activeRun.cancelled || pending !== null) {
+            yield* cleanupAbandonedRun(activeRun, makeConflictError());
+            return;
+          }
+
+          if (Result.isFailure(cmd.outcome)) {
+            const err = cmd.outcome.failure;
+            if (err.cancelled) {
+              yield* cleanupAbandonedRun(
+                activeRun,
+                makeConflictError("Compilation was cancelled."),
+              );
+              return;
+            }
+            if (err.defect) {
+              yield* cleanupAbandonedRun(
+                activeRun,
+                new PapilotRpcError({
+                  code: "internal_error",
+                  message: `LaTeX compiler runner failed: ${err.message}`,
+                }),
+              );
+              return;
+            }
+
+            const failureId = nextId();
+            const details = err.details;
+            const logText = err.log;
+            const logPath = NodePath.join(
+              activeRun.outDir,
+              `${NodePath.posix.basename(activeRun.mainFile, ".tex")}.log`,
+            );
+            if (logText && !NodeFS.existsSync(logPath)) {
+              yield* Effect.promise(() =>
+                NodeFS.promises
+                  .mkdir(activeRun.outDir, { recursive: true })
+                  .then(() => NodeFS.promises.writeFile(logPath, logText, "utf8"))
+                  .catch(() => undefined),
+              );
+            }
+            const collected = logText
+              ? collectProblems(logText, {
+                  cwd: activeRun.cwd,
+                  root: activeRun.job.project.workspaceRoot,
+                  sourceDir: activeRun.paper.sourceDir,
+                  outDir: activeRun.outDir,
+                })
+              : [];
+            const rawProblems: BuildProblem[] = sortProblems(
+              collected.length > 0
+                ? collected.map(({ source: _source, occurrence: _occ, ...problem }) => problem)
+                : fallbackDiagnosticProblems(details.length > 0 ? details : [err.message]),
+            );
+            const failedAt = yield* Clock.currentTimeMillis;
+            const failedRow: ManuscriptBuildRow = {
+              project_id: projectId,
+              document: activeRun.paper.main,
+              build_key: activeRun.buildKey,
+              status: "failed",
+              tree_hash: activeRun.initialTreeHash,
+              config_hash: activeRun.configHash,
+              deps_json: null,
+              pdf_path: activeRun.existingRow?.pdf_path ?? null,
+              synctex_path: activeRun.existingRow?.synctex_path ?? null,
+              log_path: NodeFS.existsSync(logPath) ? logPath : null,
+              pages_json: activeRun.existingRow?.pages_json ?? null,
+              problems_json: toJsonString(rawProblems),
+              error: err.message,
+              failure_id: failureId,
+              built_at: activeRun.existingRow?.built_at ?? null,
+              updated_at: failedAt,
+            };
+            yield* saveBuildRow(failedRow);
+            inFlightBuildKeys.delete(activeRun.buildKey);
+            running = null;
+            activeProgress = null;
+            buildingPublished = false;
+
+            const currentPaper = yield* getPaper(projectId).pipe(Effect.orElseSucceed(() => null));
+            const currentBuild = yield* readCurrentBuildState(projectId);
+            if (!closed && !deleting) {
+              yield* events
+                .publish(projectId, { type: "build_updated", build: currentBuild })
+                .pipe(Effect.ignore);
+              if (currentPaper?.main === activeRun.paper.main) {
+                yield* events
+                  .publish(projectId, {
+                    type: "problems_updated",
+                    problems: countProblems(rawProblems),
+                  })
+                  .pipe(Effect.ignore);
+              }
+            }
+            yield* pruneSupersededBuildDirs(projectId).pipe(Effect.ignore);
+            yield* succeedJob(activeRun.job, rowToManuscriptBuild(failedRow));
+            if (pending !== null) {
+              yield* tryStartPending();
+            }
+            return;
+          }
+
+          // Run post-processing off the actor loop so cancel/supersede/root-change can arrive
+          // before SQLite commit and abort committing `ready`.
+          activeRun.phase = "postprocessing";
+          const compiled = cmd.outcome.success;
+          yield* Effect.forkIn(
+            Effect.gen(function* () {
+              const pages = yield* Effect.sync(() => readPdfPageSizes(compiled.pdfPath));
+              const { buffer: logBuf } = yield* Effect.tryPromise({
+                try: () => readFileImpl(compiled.logPath, MAX_LOG_BYTES),
+                catch: (error) =>
+                  new PapilotRpcError({
+                    code: "internal_error",
+                    message: `Failed to read build log '${compiled.logPath}': ${error instanceof Error ? error.message : String(error)}`,
+                  }),
+              });
+              const logText = logBuf.toString("latin1");
+              const parsedProblems = collectProblems(logText, {
+                cwd: activeRun.cwd,
+                root: activeRun.job.project.workspaceRoot,
+                sourceDir: activeRun.paper.sourceDir,
+                outDir: activeRun.outDir,
+              });
+              const locatedProblems: BuildProblem[] =
+                compiled.synctexPath && pages.length > 0 && parsedProblems.length > 0
+                  ? yield* Effect.sync(() =>
+                      locateProblems(
+                        parsedProblems,
+                        compiled.pdfPath,
+                        makePageGeometryLookup(pages),
+                        undefined,
+                        { root: activeRun.job.project.workspaceRoot, cwd: activeRun.cwd },
+                      ),
+                    )
+                  : parsedProblems.map(
+                      ({ source: _source, occurrence: _occ, ...problem }) => problem,
+                    );
+              const sortedProblems = sortProblems(locatedProblems);
+              const postBuild = buildDependencyManifest(activeRun.job.project.workspaceRoot, [
+                ...activeRun.baseInputFiles,
+                ...compiled.dependencies,
+              ]);
+              return {
+                compiled,
+                pages,
+                sortedProblems,
+                postBuild,
+              } satisfies PostProcessResult;
+            }).pipe(
+              Effect.catchCause((cause) => {
+                const squashed = Cause.squash(cause);
+                return Effect.fail(
+                  isPapilotRpcError(squashed)
+                    ? squashed
+                    : new PapilotRpcError({
+                        code: "internal_error",
+                        message: `Build post-processing failed: ${Cause.pretty(cause)}`,
+                      }),
+                );
+              }),
+              Effect.result,
+              Effect.flatMap((postOutcome) =>
+                Effect.sync(() => {
+                  Queue.offerUnsafe(mailbox, {
+                    _tag: "runner_postprocessed",
+                    jobId: activeRun.job.id,
+                    outcome: postOutcome,
+                  });
+                }),
+              ),
+            ),
+            serviceScope,
+          );
+          return;
         }
-        // If this job ended without clearing buildingPublished (cancelled/invalid) and no replacement
-        // is waiting, emit the single terminal event BEFORE resolving the caller's reply.
-        yield* flushTerminalIfIdle(actor);
-        if (Result.isSuccess(outcome)) {
-          yield* Deferred.succeed(job.reply, outcome.success).pipe(Effect.ignore);
-        } else {
-          yield* Deferred.fail(job.reply, outcome.failure).pipe(Effect.ignore);
+
+        case "runner_postprocessed": {
+          if (running === null || running.job.id !== cmd.jobId) {
+            return;
+          }
+          const activeRun = running;
+
+          // Check cancel/supersede/delete/shutdown under the actor BEFORE committing `ready`.
+          if (closed || deleting || activeRun.cancelled || pending !== null) {
+            yield* cleanupAbandonedRun(activeRun, makeConflictError());
+            return;
+          }
+
+          if (Result.isFailure(cmd.outcome)) {
+            yield* cleanupAbandonedRun(activeRun, cmd.outcome.failure);
+            return;
+          }
+
+          const { compiled, pages, sortedProblems, postBuild } = cmd.outcome.success;
+          const postBuildManifest = postBuild.manifest;
+
+          // Detect edits, deletions, symlink retargets, or unreadable recorded dependencies while TeX ran.
+          let modifiedDuringBuild = postBuild.missingOrUnreadable.length > 0;
+          if (!modifiedDuringBuild) {
+            const postBuildPaths = new Set(postBuildManifest.map((entry) => entry.path));
+            for (const baseFile of activeRun.baseInputFiles) {
+              if (activeRun.preBuildEntries.has(baseFile) && !postBuildPaths.has(baseFile)) {
+                modifiedDuringBuild = true;
+                break;
+              }
+            }
+          }
+          if (!modifiedDuringBuild) {
+            for (const entry of postBuildManifest) {
+              const preEntry = activeRun.preBuildEntries.get(entry.path);
+              if (preEntry !== undefined) {
+                if (
+                  entry.sha256 !== preEntry.sha256 ||
+                  (entry.linkTarget ?? null) !== (preEntry.linkTarget ?? null)
+                ) {
+                  modifiedDuringBuild = true;
+                  break;
+                }
+                continue;
+              }
+              if (activeRun.buildStartWallMs > 0) {
+                const resolvedDep = resolveCanonicalFileInside(
+                  activeRun.job.project.workspaceRoot,
+                  entry.path,
+                );
+                if (
+                  !resolvedDep ||
+                  isFileModifiedAfter(resolvedDep.realPath, activeRun.buildStartWallMs)
+                ) {
+                  modifiedDuringBuild = true;
+                  break;
+                }
+              }
+            }
+          }
+
+          const treeHash = modifiedDuringBuild ? null : hashDependencyManifest(postBuildManifest);
+          const depsJson = modifiedDuringBuild ? "[]" : toJsonString(postBuildManifest);
+          const builtAt = yield* Clock.currentTimeMillis;
+          const readyRow: ManuscriptBuildRow = {
+            project_id: projectId,
+            document: activeRun.paper.main,
+            build_key: activeRun.buildKey,
+            status: "ready",
+            tree_hash: treeHash,
+            config_hash: activeRun.configHash,
+            deps_json: depsJson,
+            pdf_path: compiled.pdfPath,
+            synctex_path: compiled.synctexPath,
+            log_path: compiled.logPath,
+            pages_json: toJsonString(pages),
+            problems_json: toJsonString(sortedProblems),
+            error: null,
+            failure_id: null,
+            built_at: builtAt,
+            updated_at: builtAt,
+          };
+          yield* saveBuildRow(readyRow);
+          inFlightBuildKeys.delete(activeRun.buildKey);
+          running = null;
+          activeProgress = null;
+          buildingPublished = false;
+
+          const currentPaper = yield* getPaper(projectId).pipe(Effect.orElseSucceed(() => null));
+          const currentBuild = yield* readCurrentBuildState(projectId);
+          if (!closed && !deleting) {
+            yield* events
+              .publish(projectId, { type: "build_updated", build: currentBuild })
+              .pipe(Effect.ignore);
+            if (currentPaper?.main === activeRun.paper.main) {
+              yield* events
+                .publish(projectId, {
+                  type: "problems_updated",
+                  problems: countProblems(sortedProblems),
+                })
+                .pipe(Effect.ignore);
+              yield* events
+                .publish(projectId, { type: "outline_updated", outline: activeRun.outline })
+                .pipe(Effect.ignore);
+            }
+          }
+          yield* pruneSupersededBuildDirs(projectId).pipe(Effect.ignore);
+          yield* succeedJob(activeRun.job, rowToManuscriptBuild(readyRow));
+          if (pending !== null) {
+            yield* tryStartPending();
+          }
+          return;
         }
-        yield* Deferred.succeed(job.settled, undefined).pipe(Effect.ignore);
+      }
+    });
+
+    const actorProgram = Effect.gen(function* () {
+      while (isActorOpen()) {
+        const cmd = yield* Queue.take(mailbox);
+        yield* handleCommand(cmd).pipe(
+          Effect.catchCause((cause) => {
+            if (Cause.hasInterruptsOnly(cause)) {
+              return Effect.failCause(cause);
+            }
+            const err = new PapilotRpcError({
+              code: "internal_error",
+              message: `Manuscript actor command '${cmd._tag}' failed: ${Cause.pretty(cause)}`,
+            });
+            return Effect.gen(function* () {
+              yield* Effect.logError("Manuscript project actor caught unexpected cause", {
+                projectId,
+                command: cmd._tag,
+                cause: Cause.pretty(cause),
+              });
+              yield* failCommandOnExit(cmd, err);
+              if (running !== null) {
+                const activeRun = running;
+                activeRun.controller.abort();
+                inFlightBuildKeys.delete(activeRun.buildKey);
+                running = null;
+                activeProgress = null;
+                yield* failJob(activeRun.job, err);
+              }
+              yield* flushTerminalIfIdle();
+            });
+          }),
+        );
       }
     }).pipe(
       Effect.ensuring(
         Effect.gen(function* () {
-          if (actor.running) {
-            actor.running.controller.abort();
-            actor.running = null;
+          closed = true;
+          if (projectActors.get(projectId) === actor) {
+            projectActors.delete(projectId);
           }
-          if (actor.pending) {
-            const pending = actor.pending;
-            actor.pending = null;
-            pending.cancelled = true;
-            yield* Deferred.fail(
-              pending.reply,
-              new PapilotRpcError({
-                code: "conflict",
-                message: "Compilation was cancelled.",
-              }),
-            ).pipe(Effect.ignore);
-            yield* Deferred.succeed(pending.settled, undefined).pipe(Effect.ignore);
+          const exitError = makeConflictError("Compilation was cancelled.");
+          if (running !== null) {
+            const activeRun = running;
+            running = null;
+            activeProgress = null;
+            activeRun.controller.abort();
+            inFlightBuildKeys.delete(activeRun.buildKey);
+            yield* failJob(activeRun.job, exitError);
           }
-          yield* Deferred.succeed(actor.exited, undefined).pipe(Effect.ignore);
+          if (pending !== null) {
+            const superseded = pending;
+            pending = null;
+            yield* failJob(superseded, exitError);
+          }
+          const drained = yield* Queue.clear(mailbox).pipe(
+            Effect.catchCause(() => Effect.succeed([] as ProjectActorCommand[])),
+          );
+          yield* Queue.shutdown(mailbox).pipe(Effect.catchCause(() => Effect.void));
+          for (const leftover of drained) {
+            yield* failCommandOnExit(leftover, exitError);
+          }
+          yield* resolvePendingDeletes();
+          yield* Deferred.succeed(exited, undefined).pipe(Effect.ignore);
         }),
       ),
     );
+
+    projectActors.set(projectId, actor);
+    yield* Effect.forkIn(actorProgram, serviceScope);
+    return actor;
   });
 
   const getOrStartActor = Effect.fn("ManuscriptService.getOrStartActor")(function* (
     projectId: ProjectId,
   ) {
     const existing = projectActors.get(projectId);
-    if (existing && !existing.closed) {
+    if (existing) {
       return existing;
     }
-    const wake = yield* Queue.sliding<void>(1);
-    const exited = yield* Deferred.make<void>();
-    const actor: ProjectCompileActor = {
-      projectId,
-      running: null,
-      pending: null,
-      buildingPublished: false,
-      wake,
-      closed: false,
-      exited,
-    };
-    projectActors.set(projectId, actor);
-    yield* Effect.forkIn(runProjectCompileActor(actor), serviceScope);
-    return actor;
+    return yield* startProjectActor(projectId);
+  });
+
+  const enqueueCommand = Effect.fn("ManuscriptService.enqueueCommand")(function* (
+    projectId: ProjectId,
+    command: ProjectActorCommand,
+  ) {
+    if (serviceClosed) return false;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      if (serviceClosed) return false;
+      const actor = yield* getOrStartActor(projectId);
+      if (Queue.offerUnsafe(actor.mailbox, command)) {
+        return true;
+      }
+      yield* Deferred.await(actor.exited).pipe(Effect.ignore);
+    }
+    return false;
+  });
+
+  const configurePaper = Effect.fn("ManuscriptService.configurePaper")(function* (
+    input: PaperProjectConfigureInput,
+  ) {
+    yield* requireProject(input.projectId);
+    const reply = yield* Deferred.make<PaperProject, PapilotRpcError>();
+    const offered = yield* enqueueCommand(input.projectId, {
+      _tag: "configure_paper",
+      input,
+      reply,
+    });
+    if (!offered) {
+      return yield* new PapilotRpcError({
+        code: "unavailable",
+        message: "Manuscript service is shutting down.",
+      });
+    }
+    return yield* Deferred.await(reply);
   });
 
   const cancelCompile = Effect.fn("ManuscriptService.cancelCompile")(function* (
     projectId: ProjectId,
   ) {
     const actor = projectActors.get(projectId);
-    if (!actor || actor.closed || (actor.running === null && actor.pending === null)) {
+    if (!actor || serviceClosed) {
       return { cancelled: false };
     }
-    if (actor.pending) {
-      const pending = actor.pending;
-      actor.pending = null;
-      pending.cancelled = true;
-      yield* Deferred.fail(
-        pending.reply,
-        new PapilotRpcError({
-          code: "conflict",
-          message: "Compilation was superseded or cancelled.",
-        }),
-      ).pipe(Effect.ignore);
-      yield* Deferred.succeed(pending.settled, undefined).pipe(Effect.ignore);
+    const reply = yield* Deferred.make<{ readonly cancelled: boolean }, PapilotRpcError>();
+    if (!Queue.offerUnsafe(actor.mailbox, { _tag: "cancel", reply })) {
+      return { cancelled: false };
     }
-    if (actor.running) {
-      actor.running.job.cancelled = true;
-      actor.running.controller.abort();
-    }
-    Queue.offerUnsafe(actor.wake, undefined);
-    return { cancelled: true };
+    return yield* Deferred.await(reply);
   });
 
   const compile = Effect.fn("ManuscriptService.compile")(function* (input: ManuscriptCompileInput) {
@@ -1842,7 +2347,6 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
       });
     }
 
-    const actor = yield* getOrStartActor(input.projectId);
     const reply = yield* Deferred.make<ManuscriptBuild, PapilotRpcError>();
     const settled = yield* Deferred.make<void>();
     const job: CompileJob = {
@@ -1852,45 +2356,27 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
       force: Boolean(input.force),
       reply,
       settled,
-      cancelled: false,
     };
 
-    if (actor.pending) {
-      const superseded = actor.pending;
-      actor.pending = null;
-      superseded.cancelled = true;
-      yield* Deferred.fail(
-        superseded.reply,
-        new PapilotRpcError({
-          code: "conflict",
-          message: "Compilation was superseded or cancelled.",
-        }),
-      ).pipe(Effect.ignore);
-      yield* Deferred.succeed(superseded.settled, undefined).pipe(Effect.ignore);
+    const offered = yield* enqueueCommand(input.projectId, {
+      _tag: "compile",
+      job,
+    });
+    if (!offered) {
+      return yield* makeConflictError("Compilation was cancelled.");
     }
-    actor.pending = job;
-    if (actor.running) {
-      actor.running.job.cancelled = true;
-      actor.running.controller.abort();
-    }
-    Queue.offerUnsafe(actor.wake, undefined);
 
     return yield* Deferred.await(job.reply).pipe(
       Effect.onInterrupt(() =>
         Effect.gen(function* () {
-          let wasRunning = false;
-          job.cancelled = true;
-          if (actor.pending === job) {
-            actor.pending = null;
-            yield* Deferred.succeed(job.settled, undefined).pipe(Effect.ignore);
-            Queue.offerUnsafe(actor.wake, undefined);
-          } else if (actor.running?.job === job) {
-            wasRunning = true;
-            actor.running.controller.abort();
+          const actor = projectActors.get(input.projectId);
+          if (actor) {
+            Queue.offerUnsafe(actor.mailbox, {
+              _tag: "interrupt_job",
+              jobId: job.id,
+            });
           }
-          if (wasRunning) {
-            yield* Deferred.await(job.settled).pipe(Effect.ignore);
-          }
+          yield* Deferred.await(job.settled).pipe(Effect.ignore);
         }),
       ),
     );

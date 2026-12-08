@@ -336,6 +336,7 @@ export interface CompileOptions {
   allowShellEscape?: boolean;
   latexmkrc?: string | null;
   timeoutMs?: number;
+  killGraceMs?: number;
   maxTranscriptBytes?: number;
   maxLogBytes?: number;
   env?: NodeJS.ProcessEnv;
@@ -412,6 +413,71 @@ export function killProcessTree(
   }
 }
 
+export function isProcessGroupAlive(
+  pgid: number,
+  deps?: Pick<KillProcessTreeDeps, "platform" | "kill">,
+): boolean {
+  // oxlint-disable-next-line t3code/no-global-process-runtime -- Pure non-Effect process-group probe.
+  const platform = deps?.platform ?? process.platform;
+  if (platform === "win32") return false;
+  const killFn = deps?.kill ?? ((targetPid, sig) => process.kill(targetPid, sig));
+  try {
+    killFn(-pgid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code === "EPERM";
+  }
+}
+
+export function startProcessTreeTermination(
+  pid: number,
+  graceMs = 2_000,
+  deps?: KillProcessTreeDeps,
+): { readonly cancelIfGone: () => void; readonly settled: Promise<void> } {
+  killProcessTree(pid, "SIGTERM", deps);
+  // oxlint-disable-next-line t3code/no-global-process-runtime -- Pure non-Effect subprocess escalation.
+  const platform = deps?.platform ?? process.platform;
+  if (platform === "win32") {
+    return { cancelIfGone: () => undefined, settled: Promise.resolve() };
+  }
+  let done = false;
+  let resolveSettled: (() => void) | null = null;
+  const settled = new Promise<void>((resolve) => {
+    resolveSettled = resolve;
+  });
+  let killTimer: ReturnType<typeof setTimeout> | undefined;
+  let pollTimer: ReturnType<typeof setInterval> | undefined;
+  const finish = () => {
+    if (done) return;
+    done = true;
+    if (killTimer !== undefined) clearTimeout(killTimer);
+    if (pollTimer !== undefined) clearInterval(pollTimer);
+    resolveSettled?.();
+  };
+  const checkGone = () => {
+    if (!isProcessGroupAlive(pid, deps)) {
+      finish();
+    }
+  };
+  pollTimer = setInterval(checkGone, Math.min(50, Math.max(10, Math.floor(graceMs / 4))));
+  pollTimer.unref();
+  killTimer = setTimeout(
+    () => {
+      if (isProcessGroupAlive(pid, deps)) {
+        killProcessTree(pid, "SIGKILL", deps);
+      }
+      const reapTimer = setTimeout(finish, 25);
+      reapTimer.unref();
+    },
+    Math.max(0, graceMs),
+  );
+  killTimer.unref();
+  return {
+    cancelIfGone: checkGone,
+    settled,
+  };
+}
+
 export function createBoundedTailBuffer(maxBytes: number): {
   readonly push: (chunk: Buffer) => void;
   readonly toString: (encoding?: BufferEncoding) => string;
@@ -486,34 +552,89 @@ export async function readBoundedFile(
   }
 }
 
+function tryNativeRealpath(filePath: string): string | null {
+  try {
+    return typeof NodeFS.realpathSync.native === "function"
+      ? NodeFS.realpathSync.native(filePath)
+      : NodeFS.realpathSync(filePath);
+  } catch {
+    try {
+      return NodeFS.realpathSync(filePath);
+    } catch {
+      return null;
+    }
+  }
+}
+
 function isRelativePathInside(rel: string): boolean {
   if (!rel || NodePath.isAbsolute(rel)) return false;
   return rel !== ".." && !rel.startsWith(`..${NodePath.sep}`);
 }
 
-function resolveWorkspaceRelativeLexical(rootDir: string, absolutePath: string): string | null {
-  let realRoot: string;
+function relativeToRootWithDevIno(realRoot: string, resolved: string): string | null {
+  const rel = NodePath.relative(realRoot, resolved);
+  if (isRelativePathInside(rel)) {
+    return rel.split(NodePath.sep).join("/");
+  }
+  let rootStat: NodeFS.Stats;
   try {
-    realRoot = NodeFS.realpathSync(rootDir);
+    rootStat = NodeFS.statSync(realRoot);
   } catch {
     return null;
   }
   const trailing: string[] = [];
-  let cursor = NodePath.resolve(absolutePath);
+  let cursor = resolved;
   while (true) {
     try {
-      const realAncestor = NodeFS.realpathSync(cursor);
+      const stat = NodeFS.statSync(cursor);
+      if (stat.dev === rootStat.dev && stat.ino === rootStat.ino) {
+        return trailing.length > 0 ? trailing.reverse().join("/") : null;
+      }
+    } catch {
+      // Missing leaf segment; walk up until an existing ancestor matches root (dev, ino).
+    }
+    const parent = NodePath.dirname(cursor);
+    if (parent === cursor) return null;
+    const base = NodePath.basename(cursor);
+    if (base === "..") return null;
+    trailing.push(base);
+    cursor = parent;
+  }
+}
+
+/**
+ * Resolves the workspace-relative path of `absolutePath` WITHOUT dereferencing a symlink leaf,
+ * handling missing leaves and case-insensitive roots via native realpath + `(dev, ino)` matching.
+ */
+function resolveWorkspaceRelativeLexical(rootDir: string, absolutePath: string): string | null {
+  const realRoot = tryNativeRealpath(rootDir);
+  if (realRoot === null) return null;
+  const normalizedAbs = NodePath.resolve(absolutePath);
+  // Start from parent directory when the leaf is a symlink so the link name itself is preserved.
+  const trailing: string[] = [];
+  let cursor = normalizedAbs;
+  try {
+    if (NodeFS.lstatSync(normalizedAbs).isSymbolicLink()) {
+      const parent = NodePath.dirname(normalizedAbs);
+      if (parent !== normalizedAbs) {
+        trailing.push(NodePath.basename(normalizedAbs));
+        cursor = parent;
+      }
+    }
+  } catch {
+    // Missing leaf: loop below walks up to the deepest existing ancestor.
+  }
+  while (true) {
+    const realAncestor = tryNativeRealpath(cursor);
+    if (realAncestor !== null) {
       const resolved =
         trailing.length > 0 ? NodePath.resolve(realAncestor, ...trailing.reverse()) : realAncestor;
-      const rel = NodePath.relative(realRoot, resolved);
-      if (!isRelativePathInside(rel)) return null;
-      return rel.split(NodePath.sep).join("/");
-    } catch {
-      const parent = NodePath.dirname(cursor);
-      if (parent === cursor) return null;
-      trailing.push(NodePath.basename(cursor));
-      cursor = parent;
+      return relativeToRootWithDevIno(realRoot, resolved);
     }
+    const parent = NodePath.dirname(cursor);
+    if (parent === cursor) return null;
+    trailing.push(NodePath.basename(cursor));
+    cursor = parent;
   }
 }
 
@@ -649,6 +770,7 @@ export async function compileLatex(options: CompileOptions): Promise<CompileResu
     allowShellEscape = false,
     latexmkrc = null,
     timeoutMs = 300_000,
+    killGraceMs = 2_000,
     maxTranscriptBytes = MAX_TRANSCRIPT_BYTES,
     maxLogBytes = MAX_LOG_BYTES,
     signal,
@@ -722,13 +844,11 @@ export async function compileLatex(options: CompileOptions): Promise<CompileResu
       windowsHide: true,
     });
 
-    let forceKillTimer: ReturnType<typeof setTimeout> | undefined;
+    let termination: ReturnType<typeof startProcessTreeTermination> | null = null;
     const onAbort = () => {
-      if (child.pid) killProcessTree(child.pid, "SIGTERM");
-      forceKillTimer = setTimeout(() => {
-        if (child.pid) killProcessTree(child.pid, "SIGKILL");
-      }, 2_000);
-      forceKillTimer.unref();
+      if (termination === null && child.pid) {
+        termination = startProcessTreeTermination(child.pid, killGraceMs);
+      }
     };
 
     const timer = setTimeout(() => {
@@ -749,14 +869,14 @@ export async function compileLatex(options: CompileOptions): Promise<CompileResu
     child.stdout?.on("data", onData);
     child.stderr?.on("data", onData);
 
-    const cleanupTimers = () => {
+    const cleanupMainTimer = () => {
       clearTimeout(timer);
-      if (forceKillTimer !== undefined) clearTimeout(forceKillTimer);
       signal?.removeEventListener("abort", onAbort);
     };
 
     child.once("error", (error: NodeJS.ErrnoException) => {
-      cleanupTimers();
+      cleanupMainTimer();
+      termination?.cancelIfGone();
       if (error.code === "ENOENT") {
         reject(
           new BuildError(
@@ -771,7 +891,13 @@ export async function compileLatex(options: CompileOptions): Promise<CompileResu
     });
 
     child.once("close", (code) => {
-      cleanupTimers();
+      cleanupMainTimer();
+      if (termination !== null) {
+        // Keep group SIGKILL escalation alive until the entire process group is gone.
+        termination.cancelIfGone();
+        void termination.settled.then(() => resolve(code));
+        return;
+      }
       resolve(code);
     });
   });
