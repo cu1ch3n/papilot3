@@ -1,20 +1,99 @@
 import { registerPapilotBranding } from "@papilot/branding";
+import { PAPILOT_RPC_SCOPES, PapilotRpcGroup } from "@papilot/contracts";
+import { registerClientGuardedRpcScopes } from "@t3tools/contracts";
+import * as ServerExtensions from "@t3tools/shared/serverExtensions";
 import {
   PULL_REQUESTS_AND_ISSUES_FLAG_ID,
   registerServerFeatureFlag,
 } from "@t3tools/shared/serverFeatureFlags";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+
+import { layerManuscriptRoutes } from "./http/manuscriptRoutes.ts";
+import * as PapilotSqlite from "./persistence/PapilotSqlite.ts";
+import { layerPapilotRpcHandlers } from "./rpc/papilotRpc.ts";
+import * as AnnotationService from "./services/AnnotationService.ts";
+import * as ManuscriptEvents from "./services/ManuscriptEvents.ts";
+import * as ManuscriptService from "./services/ManuscriptService.ts";
+import * as PapilotSettingsService from "./services/PapilotSettingsService.ts";
+
+export { handleManuscriptArtifactRequest, layerManuscriptRoutes } from "./http/manuscriptRoutes.ts";
+export * as PapilotMigrations from "./persistence/PapilotMigrations.ts";
+export * as PapilotSqlite from "./persistence/PapilotSqlite.ts";
+export { layerPapilotRpcHandlers } from "./rpc/papilotRpc.ts";
+export * as AnnotationService from "./services/AnnotationService.ts";
+export * as ManuscriptEvents from "./services/ManuscriptEvents.ts";
+export * as ManuscriptService from "./services/ManuscriptService.ts";
+export * as PapilotSettingsService from "./services/PapilotSettingsService.ts";
 
 export const PAPILOT_SERVER_PULL_REQUESTS_AND_ISSUES_FLAG = {
   id: PULL_REQUESTS_AND_ISSUES_FLAG_ID,
   defaultEnabled: false,
 } as const;
 
+export const layerPapilotProjectHooks = Layer.effectDiscard(
+  Effect.gen(function* () {
+    const hooks = yield* ServerExtensions.ProjectLifecycleHooks;
+    const manuscripts = yield* ManuscriptService.ManuscriptService;
+    yield* hooks.register({
+      onProjectCreated: (project) =>
+        manuscripts.ensurePaperForProject(project).pipe(
+          Effect.asVoid,
+          Effect.catchCause((cause) =>
+            Effect.logWarning("Papilot failed to detect paper for newly registered project", {
+              projectId: project.projectId,
+              cause,
+            }),
+          ),
+        ),
+      onProjectDeleted: (projectId) =>
+        manuscripts.deletePaperForProject(projectId).pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("Papilot failed to clean up deleted project state", {
+              projectId,
+              cause,
+            }),
+          ),
+        ),
+    });
+  }),
+);
+
+const layerBaseServices = Layer.mergeAll(
+  AnnotationService.layer,
+  PapilotSettingsService.layer,
+).pipe(Layer.provideMerge(ManuscriptEvents.layer));
+
+export const layerPapilotServices = ManuscriptService.layer.pipe(
+  Layer.provideMerge(layerBaseServices),
+);
+
+export const layerPapilotRuntime = Layer.provideMerge(
+  layerPapilotProjectHooks,
+  layerPapilotServices,
+).pipe(Layer.provide(PapilotSqlite.layerFromHost));
+
 export function registerPapilotServer(): () => void {
   const unregisterBranding = registerPapilotBranding();
   const unregisterFlag = registerServerFeatureFlag(PAPILOT_SERVER_PULL_REQUESTS_AND_ISSUES_FLAG);
+  const unregisterScopes = registerClientGuardedRpcScopes(PAPILOT_RPC_SCOPES);
+  const unregisterExtension = ServerExtensions.registerServerExtension({
+    id: "papilot",
+    runtimeLayer: layerPapilotRuntime,
+    rpcGroup: PapilotRpcGroup,
+    rpcHandlersLayer: layerPapilotRpcHandlers,
+    rpcScopes: PAPILOT_RPC_SCOPES,
+    httpRoutesLayer: layerManuscriptRoutes,
+    capabilities: {
+      papilot: true,
+      "papilot.manuscript": true,
+    },
+  });
   return () => {
-    unregisterBranding();
+    unregisterExtension();
+    unregisterScopes();
     unregisterFlag();
+    unregisterBranding();
   };
 }
 
