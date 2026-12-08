@@ -33,6 +33,30 @@ Tasks only the maintainer can do. Agents append to this list; the integrator kee
       minutes count 10x. Options: upgrade the organization plan, or build desktop/mobile releases
       locally.
 
+## Decisions with proposed defaults
+
+Collected from the open questions in `parity.md` and `architecture.md`. Work proceeds on the
+proposed default unless the maintainer changes it.
+
+| #   | Question                                                                        | Proposed default                                                                                                               |
+| --- | ------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| 1   | Papers vs. code projects                                                        | A project is a paper when a `.tex` root is detected on add; toggle in project settings. Papilot surfaces appear only on papers |
+| 2   | Extra agents (GLM, Z Code, DeepSeek harness, Qwen, Qoder, CodeBuddy, WorkBuddy) | Port all for parity, through ACP where possible and `papilot/packages/provider-*` otherwise, after the core paper loop         |
+| 3   | ChatGPT Pro (web) manual relay                                                  | Port for parity, in a late phase                                                                                               |
+| 4   | Writer agent and Collaboration Mode v2                                          | Port: Writer as a provider package, collaboration as a Papilot server feature                                                  |
+| 5   | Panel docking and pop-out windows                                               | Port for parity, through a layout and pop-out seam, after the main surfaces work                                               |
+| 6   | Windows WSL environment wizard                                                  | Port the Papilot setup checks; reuse T3 environments for the runtime where possible                                            |
+| 7   | macOS Typeless dictation                                                        | Port as an optional `papilot/desktop` feature next to T3's built-in voice input                                                |
+| 8   | Remote access auth                                                              | Keep T3 pairing and add a Tailscale Serve header auth seam for existing self-hosted users                                      |
+| 9   | Self-hosted / institutional single-paper mode                                   | Port for parity                                                                                                                |
+| 10  | Locales                                                                         | Keep all 11 Papilot locales (add `zh-Hant` and `it`) plus upstream's extra locales                                             |
+| 11  | Old data                                                                        | One-click, non-destructive importer; old task chats become archived threads                                                    |
+| 12  | VS Code extension                                                               | Port onto the new server after web, desktop and mobile reach parity                                                            |
+| 13  | Website, docs hub and `/demo` playground                                        | Keep them in the old repo until cutover, then move under `papilot/site`                                                        |
+| 14  | `apps/mobile-nitro`                                                             | Leave untouched; ship `apps/mobile` only                                                                                       |
+| 15  | Mobile v1 surfaces                                                              | Manuscript PDF with annotations, task review accept/reject/comment, AI review, library and citations, Overleaf status          |
+| 16  | Distribution channels and updater                                               | Take over Homebrew, Scoop, WinGet, APT, AUR, Nix and npm; use T3's Electron updater instead of Papilot's tarball layer updater |
+
 ## Product decisions
 
 - [ ] Remote access and push notifications: T3 Connect and its relay are T3's hosted services and are
