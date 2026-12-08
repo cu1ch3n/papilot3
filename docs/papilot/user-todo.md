@@ -51,30 +51,33 @@ Tasks only the maintainer can do. Agents append to this list; the integrator kee
       `papilot.workers.dev` registered, `alchemy-state-store` bootstrapped, and all `prod`
       Cloudflare base resources created (zones adopted, `mail.papilot.ai`, R2 bucket, 4 queues, 2
       runtime API tokens).
-- [x] PlanetScale spend alerts ($20) enabled on org `papilot` and Clerk Native API enabled on dev
-      instance `ins_3NBwmY0aRXZYvASWj65j51OMp9E`.
-- [ ] **Blocker 1 — PlanetScale credit card verification (org `papilot`):** `alchemy deploy --stage prod`
-      failed creating `t3coderelay` (`PS_5`, `ap-northeast`, `replicas: 0`) with:
-      `UnprocessableEntity: We were unable to verify your credit card. Please add your payment information.`
-      Open PlanetScale Dashboard → org `papilot` → Settings → Billing, verify/re-save the card (or
-      complete 3DS/card verification) so PlanetScale accepts database creation.
-- [ ] **Blocker 2 — Axiom Personal Access Token (org `papilot-zskz`):** `alchemy deploy --stage prod`
-      created the 3 Axiom datasets, then failed creating the 4 ingest tokens and spans view with:
+- [x] PlanetScale `PS_5` single-node database provisioned & verified (done 2026-12-08): org
+      `papilot`, database `t3coderelay` (`otlq4ohxt49h`), branch `main` (`zn0h44igy2rw`,
+      `PS_5_AWS_X86`, `replicas: 0`, `ap-northeast`, `0` dedicated PgBouncers, PostgreSQL `18.7`,
+      `SHOW max_connections = 25`), all 13 relay tables migrated, runtime role `ywx1q47hoqri`, and
+      Cloudflare Hyperdrive `f913051bda984cec8f469504669abfee` (`origin_connection_limit: 10`,
+      port `6432`, caching disabled). Spend alerts ($20) enabled; Clerk Native API enabled.
+- [ ] **Blocker — Axiom Personal Access Token (org `papilot-zskz`):** the remaining `prod`
+      resources (4 Axiom ingest tokens, `RelayRecentSpansView`, `Api` Worker + its 2 queue
+      consumers, and `PublishClientConfig`) are blocked because the current `AXIOM_TOKEN` returns
       `Forbidden: token does not have access to resource: apiTokens with action: create` and
       `Forbidden: token does not have access to resource: views with action: read`.
       Per `infra/relay/README.md`, create an Axiom **Personal Access Token** (`xpat-...`, under
       Axiom → Profile → Personal Access Tokens), update 1Password `Agent` → `Axiom - Papilot relay`
       → `api_token`, and update GitHub secret `PAPILOT_RELAY_AXIOM_TOKEN` on `relay-prod` and
       `relay-staging`.
-- [ ] **Clerk Dashboard → Webhooks** (dev instance `ins_3NBwmY0aRXZYvASWj65j51OMp9E`): add
-      `user.deleted` webhook endpoints for: - `prod`: `https://relay.papilot.ai/v1/webhooks/clerk` - `staging`: `https://relay-staging.papilot.ai/v1/webhooks/clerk`
-      Store each `whsec_...` signing secret in 1Password (`Clerk - Papilot relay`) and set GitHub
-      secret `PAPILOT_RELAY_CLERK_WEBHOOK_SIGNING_SECRET` on `relay-prod` and `relay-staging`.
-- [ ] **Finish `prod` & `staging` deploy + post-provisioning checks** (once Blockers 1 & 2 clear): 1. Re-run `alchemy deploy --stage prod` (resumes cleanly from the 16 saved resources in
-      `alchemy-state-store`). 2. Run `SHOW max_connections;` on `t3coderelay` and record the observed value in
-      `docs/papilot/relay.md`. 3. Run `CREATE DATABASE relay_staging;` on `main`, apply the Drizzle migrations against
-      `relay_staging`, and run `alchemy deploy --stage staging`. 4. Verify `/health`, Clerk JWT verification, and Hyperdrive connectivity on both
-      `https://relay.papilot.ai` and `https://relay-staging.papilot.ai`.
+- [ ] **Clerk Dashboard → Webhooks** (dev instance `ins_3NBwmY0aRXZYvASWj65j51OMp9E`; optional for
+      deploy, required to activate `/v1/webhooks/clerk`): add `user.deleted` webhook endpoints for
+      `https://relay.papilot.ai/v1/webhooks/clerk` (`prod`) and
+      `https://relay-staging.papilot.ai/v1/webhooks/clerk` (`staging`), store each signing secret in
+      1Password (`Clerk - Papilot relay`), and set GitHub secret
+      `PAPILOT_RELAY_CLERK_WEBHOOK_SIGNING_SECRET` on `relay-prod` and `relay-staging`.
+- [ ] **Finish `prod` & `staging` deploy + live checks** (once the Axiom PAT is in place): re-run
+      `alchemy deploy --stage prod` (resumes cleanly from the 19 saved resources in
+      `alchemy-state-store`), verify `https://relay.papilot.ai/health`, Clerk JWT verification, and
+      Hyperdrive connectivity, then create `CREATE DATABASE relay_staging;` on `main`, apply the
+      Drizzle migrations against `relay_staging`, deploy `staging`, and verify
+      `https://relay-staging.papilot.ai/health`.
 - [ ] APNs key from the Apple Developer account for `ai.papilot.app`, and a Firebase project with an
       FCM service account for Android (currently `APNS_ENABLED=false`, no FCM).
 
