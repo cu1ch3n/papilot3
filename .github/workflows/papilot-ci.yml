@@ -285,7 +285,7 @@ jobs:
         working-directory: papilot/web
         env:
           PAPILOT_BROWSER: webkit
-        run: vp test run --passWithNoTests --project papilot-web-browser
+        run: vp test run --project papilot-web-browser
 
   # Server tests (550 files, serial per file) run only when apps/server or its workspace deps
   # change, or when explicitly requested. Caching node_modules/.vite/task-cache and .vitest-cache

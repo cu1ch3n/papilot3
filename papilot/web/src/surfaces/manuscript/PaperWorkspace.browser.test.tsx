@@ -3225,13 +3225,25 @@ describe("PaperWorkspaceLayout", () => {
       .poll(() => screen.container.querySelector('[data-pdf-page="1"] .border-dashed'))
       .not.toBeNull();
 
-    // Resting palm (touch) lands, moves away from the pen, and lifts while pen stays down.
+    // Two palm/touch contacts land and spread apart (which would pinch-zoom without palm
+    // rejection) while the pen stays down, then both touches lift.
     overlay.dispatchEvent(
       new PointerEvent("pointerdown", {
         pointerId: 72,
         pointerType: "touch",
         button: 0,
-        clientX: box.left + box.width * 0.7,
+        clientX: box.left + box.width * 0.65,
+        clientY: box.top + box.height * 0.55,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    overlay.dispatchEvent(
+      new PointerEvent("pointerdown", {
+        pointerId: 73,
+        pointerType: "touch",
+        button: 0,
+        clientX: box.left + box.width * 0.72,
         clientY: box.top + box.height * 0.65,
         bubbles: true,
         cancelable: true,
@@ -3240,6 +3252,17 @@ describe("PaperWorkspaceLayout", () => {
     overlay.dispatchEvent(
       new PointerEvent("pointermove", {
         pointerId: 72,
+        pointerType: "touch",
+        button: 0,
+        clientX: box.left + box.width * 0.55,
+        clientY: box.top + box.height * 0.4,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    overlay.dispatchEvent(
+      new PointerEvent("pointermove", {
+        pointerId: 73,
         pointerType: "touch",
         button: 0,
         clientX: box.left + box.width * 0.9,
@@ -3253,6 +3276,17 @@ describe("PaperWorkspaceLayout", () => {
         pointerId: 72,
         pointerType: "touch",
         button: 0,
+        clientX: box.left + box.width * 0.55,
+        clientY: box.top + box.height * 0.4,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    overlay.dispatchEvent(
+      new PointerEvent("pointerup", {
+        pointerId: 73,
+        pointerType: "touch",
+        button: 0,
         clientX: box.left + box.width * 0.9,
         clientY: box.top + box.height * 0.85,
         bubbles: true,
@@ -3260,7 +3294,7 @@ describe("PaperWorkspaceLayout", () => {
       }),
     );
 
-    // Palm contact must NOT zoom and must NOT cancel the active pen region draft.
+    // Dual touch contacts must NOT pinch-zoom and must NOT cancel the active pen region draft.
     expect(Math.abs(page1.getBoundingClientRect().width - widthBefore)).toBeLessThan(2);
     expect(screen.container.querySelector('[data-pdf-page="1"] .border-dashed')).not.toBeNull();
 
@@ -3374,5 +3408,310 @@ describe("PaperWorkspaceLayout", () => {
     // Must match the glyph rect (<= 2px tolerance), not the 0.8% page-width annotation minimum.
     expect(activeHitRect.width).toBeLessThanOrEqual(glyphRect.width + 2);
     expect(activeHitRect.width).toBeLessThan(pageRect.width * 0.006);
+  });
+
+  it("keeps native gutter scrolling enabled in Region mode while restricting touch-none to page overlays", async () => {
+    await page.viewport(390, 844);
+    const storageKey = "papilot:test:panels:region-gutter-native-scroll";
+    window.localStorage.removeItem(storageKey);
+    const client = createFixtureManuscriptClient({ compileDelayMs: 0 });
+    const container = document.createElement("div");
+    container.style.width = "100vw";
+    container.style.height = "100vh";
+
+    await using screen = await render(
+      <PaperWorkspaceLayout
+        chat={<div data-testid="docked-chat">Chat</div>}
+        target={makeTarget()}
+        chatInstanceKey="thread-paper-1"
+        projectId={ProjectId.make("project-gutter-scroll")}
+        threadTitle="Native gutter scroll in Region mode"
+        client={client}
+        storageKey={storageKey}
+      />,
+      { container },
+    );
+
+    await expect
+      .poll(() => screen.container.querySelector('[data-pdf-page="1"] canvas'), { timeout: 10_000 })
+      .not.toBeNull();
+
+    await userEvent.click(screen.getByRole("button", { name: "Region" }));
+    const scrollHost = screen.container.querySelector("[data-pdf-scroll-host]") as HTMLElement;
+    const page1 = screen.container.querySelector('[data-pdf-page="1"]') as HTMLElement;
+    const overlay1 = screen.container.querySelector(
+      '[data-pdf-page="1"] [data-pdf-capture-overlay]',
+    ) as HTMLElement;
+
+    // Drawing surface disables browser panning, while scroll host / gutters preserve native scroll.
+    expect(window.getComputedStyle(overlay1).touchAction).toBe("none");
+    expect(window.getComputedStyle(scrollHost).touchAction).not.toBe("none");
+
+    const useCdp = await commands.supportsCdpTouch();
+    if (useCdp) {
+      // At 390x844 and scrollTop=0, both page 1 and the inter-page gutter are visible with
+      // room to scroll down. Swipe upward starting in the gutter so native touch panning scrolls.
+      scrollHost.scrollTop = 0;
+      scrollHost.dispatchEvent(new Event("scroll"));
+      await expect.poll(() => screen.container.querySelector('[data-pdf-page="2"]')).not.toBeNull();
+      const box1 = page1.getBoundingClientRect();
+      const box2 = screen.container.querySelector('[data-pdf-page="2"]')!.getBoundingClientRect();
+      expect(box2.top).toBeGreaterThan(box1.bottom);
+      const gutterY = (box1.bottom + box2.top) / 2;
+      const midX = box1.left + box1.width * 0.5;
+
+      await commands.dispatchTouch("touchStart", [{ id: 1, x: midX, y: gutterY }]);
+      for (let step = 1; step <= 6; step += 1) {
+        await commands.dispatchTouch("touchMove", [{ id: 1, x: midX, y: gutterY - step * 24 }]);
+      }
+      await commands.dispatchTouch("touchEnd", []);
+
+      await expect.poll(() => scrollHost.scrollTop).toBeGreaterThan(50);
+    }
+  });
+
+  it("re-baselines pinch scale when a third finger lands and an original finger lifts", async () => {
+    await page.viewport(390, 844);
+    const storageKey = "papilot:test:panels:region-pinch-rebaseline";
+    window.localStorage.removeItem(storageKey);
+    const client = createFixtureManuscriptClient({ compileDelayMs: 0 });
+    const container = document.createElement("div");
+    container.style.width = "100vw";
+    container.style.height = "100vh";
+
+    await using screen = await render(
+      <PaperWorkspaceLayout
+        chat={<div data-testid="docked-chat">Chat</div>}
+        target={makeTarget()}
+        chatInstanceKey="thread-paper-1"
+        projectId={ProjectId.make("project-pinch-rebaseline")}
+        threadTitle="Pinch re-baseline"
+        client={client}
+        storageKey={storageKey}
+      />,
+      { container },
+    );
+
+    await expect
+      .poll(() => screen.container.querySelector('[data-pdf-page="1"] canvas'), { timeout: 10_000 })
+      .not.toBeNull();
+
+    await userEvent.click(screen.getByRole("button", { name: "Region" }));
+    const scrollHost = screen.container.querySelector("[data-pdf-scroll-host]") as HTMLElement;
+    const page1 = screen.container.querySelector('[data-pdf-page="1"]') as HTMLElement;
+    const box = page1.getBoundingClientRect();
+    const widthBefore = box.width;
+    const cx = box.left + box.width * 0.5;
+    const yBase = box.top + 120;
+
+    // Two-finger pinch starts 100px apart and spreads to 180px apart.
+    scrollHost.dispatchEvent(
+      new PointerEvent("pointerdown", {
+        pointerId: 81,
+        pointerType: "touch",
+        button: 0,
+        clientX: cx,
+        clientY: yBase,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    scrollHost.dispatchEvent(
+      new PointerEvent("pointerdown", {
+        pointerId: 82,
+        pointerType: "touch",
+        button: 0,
+        clientX: cx,
+        clientY: yBase + 100,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    scrollHost.dispatchEvent(
+      new PointerEvent("pointermove", {
+        pointerId: 82,
+        pointerType: "touch",
+        button: 0,
+        clientX: cx,
+        clientY: yBase + 180,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    await expect.poll(() => page1.getBoundingClientRect().width).toBeGreaterThan(widthBefore + 80);
+    const widthAfterSpread = page1.getBoundingClientRect().width;
+
+    // A third finger lands far away, original finger 81 lifts, and finger 83 moves 1px.
+    scrollHost.dispatchEvent(
+      new PointerEvent("pointerdown", {
+        pointerId: 83,
+        pointerType: "touch",
+        button: 0,
+        clientX: cx,
+        clientY: yBase + 480,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    scrollHost.dispatchEvent(
+      new PointerEvent("pointerup", {
+        pointerId: 81,
+        pointerType: "touch",
+        button: 0,
+        clientX: cx,
+        clientY: yBase,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    scrollHost.dispatchEvent(
+      new PointerEvent("pointermove", {
+        pointerId: 83,
+        pointerType: "touch",
+        button: 0,
+        clientX: cx,
+        clientY: yBase + 481,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+
+    // Re-baselining prevents a sudden jump from the stale 100px initialDistance.
+    expect(Math.abs(page1.getBoundingClientRect().width - widthAfterSpread)).toBeLessThan(40);
+
+    scrollHost.dispatchEvent(
+      new PointerEvent("pointerup", {
+        pointerId: 82,
+        pointerType: "touch",
+        button: 0,
+        clientX: cx,
+        clientY: yBase + 180,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    scrollHost.dispatchEvent(
+      new PointerEvent("pointerup", {
+        pointerId: 83,
+        pointerType: "touch",
+        button: 0,
+        clientX: cx,
+        clientY: yBase + 481,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+  });
+
+  it("cancels destination scroll retry on user scroll and syncs page number on scrollend", async () => {
+    await page.viewport(1280, 800);
+    const storageKey = "papilot:test:panels:destination-user-scroll";
+    window.localStorage.removeItem(storageKey);
+    const client = createFixtureManuscriptClient({ compileDelayMs: 0 });
+    const container = document.createElement("div");
+    container.style.width = "1280px";
+    container.style.height = "800px";
+
+    await using screen = await render(
+      <PaperWorkspaceLayout
+        chat={<div data-testid="docked-chat">Chat</div>}
+        target={makeTarget()}
+        chatInstanceKey="thread-paper-1"
+        projectId={ProjectId.make("project-dest-user-scroll")}
+        threadTitle="Destination retry cancellation"
+        client={client}
+        storageKey={storageKey}
+        initialMode="changes"
+      />,
+      { container },
+    );
+
+    // Hold rAF callbacks scheduled once pendingDestination writes scrollTop > 200 so we can
+    // deterministically inject a user scroll before the settle rAF runs (without stalling PDF.js).
+    const queuedRafs = new Map<number, FrameRequestCallback>();
+    let nextFakeRafId = 1_000_000;
+    const origRaf = window.requestAnimationFrame.bind(window);
+    const origCancelRaf = window.cancelAnimationFrame.bind(window);
+    const rafSpy = vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      const host = screen.container.querySelector("[data-pdf-scroll-host]") as HTMLElement | null;
+      if (host && host.scrollTop > 200) {
+        const id = nextFakeRafId++;
+        queuedRafs.set(id, cb);
+        return id;
+      }
+      return origRaf(cb);
+    });
+    const cancelSpy = vi.spyOn(window, "cancelAnimationFrame").mockImplementation((id) => {
+      if (queuedRafs.delete(id)) return;
+      origCancelRaf(id);
+    });
+
+    try {
+      await userEvent.click(screen.getByRole("button", { name: "Contents" }));
+      await userEvent.click(
+        page.getByRole("menuitem", { name: /2 A note has a precise address/i }),
+      );
+
+      await expect
+        .poll(
+          () => {
+            const host = screen.container.querySelector(
+              "[data-pdf-scroll-host]",
+            ) as HTMLElement | null;
+            return host?.scrollTop ?? 0;
+          },
+          { timeout: 10_000 },
+        )
+        .toBeGreaterThan(200);
+
+      const scrollHost = screen.container.querySelector("[data-pdf-scroll-host]") as HTMLElement;
+      const targetTop = scrollHost.scrollTop;
+      const userTop = Math.max(50, Math.round(targetTop - 70));
+
+      // User scrolls upward before the destination settle rAF runs.
+      scrollHost.dispatchEvent(new WheelEvent("wheel", { deltaY: -70, bubbles: true }));
+      scrollHost.scrollTop = userTop;
+      scrollHost.dispatchEvent(new Event("scroll"));
+
+      // Flush any still-queued rAF callbacks; the cancelled retry must NOT snap scrollTop back.
+      for (const [id, cb] of Array.from(queuedRafs.entries())) {
+        queuedRafs.delete(id);
+        cb(0);
+      }
+      for (const [id, cb] of Array.from(queuedRafs.entries())) {
+        queuedRafs.delete(id);
+        cb(0);
+      }
+
+      expect(Math.abs(scrollHost.scrollTop - userTop)).toBeLessThanOrEqual(2);
+    } finally {
+      cancelSpy.mockRestore();
+      rafSpy.mockRestore();
+    }
+
+    // Verify scrollend syncs activePageNumber when supported (without any native scroll event).
+    if ("onscrollend" in window) {
+      const scrollHost = screen.container.querySelector("[data-pdf-scroll-host]") as HTMLElement;
+      const pageInput = screen.container.querySelector(
+        'input[aria-label="Page number"]',
+      ) as HTMLInputElement;
+      scrollHost.scrollTop = 0;
+      scrollHost.dispatchEvent(new Event("scroll"));
+      await expect.poll(() => pageInput.value).toBe("1");
+
+      const page2Top = Math.round(scrollHost.scrollHeight * 0.55);
+      Object.defineProperty(scrollHost, "scrollTop", {
+        configurable: true,
+        get: () => page2Top,
+      });
+      try {
+        scrollHost.dispatchEvent(new Event("scrollend"));
+        await expect.poll(() => pageInput.value).toBe("2");
+      } finally {
+        Reflect.deleteProperty(scrollHost, "scrollTop");
+      }
+    }
+    await new Promise((resolve) => origRaf(resolve));
   });
 });

@@ -34,6 +34,7 @@ import {
   stepPdfZoom,
   visiblePdfPages,
 } from "~/components/files/pdfLayout";
+import "../../styles.css";
 import "~/components/files/pdfViewer.css";
 import {
   countPdfFindOccurrencesInRuns,
@@ -889,7 +890,7 @@ function ManuscriptPdfPage(props: {
         ref={textRef}
         data-pdf-text-layer
         className={cn(
-          "absolute inset-0 overflow-clip",
+          "absolute inset-0 overflow-clip [&_span]:absolute [&_br]:absolute [&_span]:whitespace-pre [&_span]:origin-top-left [&_span]:text-transparent",
           (props.tool === "hand" || props.tool === "point" || props.tool === "region") &&
             "pointer-events-none",
         )}
@@ -1163,6 +1164,7 @@ export function ManuscriptPdfViewer(props: {
     readonly top: number;
   } | null>(null);
   const pinchStateRef = useRef<{
+    readonly pointerIds: readonly [number, number];
     readonly initialDistance: number;
     readonly initialScale: number;
     lastMidX: number;
@@ -1329,6 +1331,10 @@ export function ManuscriptPdfViewer(props: {
       ? Math.min(940, Math.max(240, viewport.width - 104))
       : Math.max(240, viewport.width - 16);
   const { scale, width } = pdfPageWidth(fitWidthBudget, pageWidth, numericZoom);
+  const latestScaleRef = useRef(scale);
+  useLayoutEffect(() => {
+    latestScaleRef.current = scale;
+  });
   const offsets = pdfPageOffsets(ratios, width);
   const offsetsRef = useRef(offsets);
   useLayoutEffect(() => {
@@ -1364,22 +1370,14 @@ export function ManuscriptPdfViewer(props: {
   const pendingScrollSettleRef = useRef<{
     raf1: number | null;
     raf2: number | null;
-  }>({ raf1: null, raf2: null });
+    targetPageIndex: number | null;
+    lastWrittenTop: number | null;
+  }>({ raf1: null, raf2: null, targetPageIndex: null, lastWrittenTop: null });
   useEffect(() => {
     const host = scrollRef.current;
     if (!host) return;
     let settleTimer: ReturnType<typeof setTimeout> | null = null;
-    const syncScroll = () => {
-      setScrollTop(host.scrollTop);
-    };
-    const handleScroll = () => {
-      syncScroll();
-      if (settleTimer !== null) clearTimeout(settleTimer);
-      settleTimer = setTimeout(syncScroll, 150);
-    };
-    host.addEventListener("scroll", handleScroll, { passive: true });
-    host.addEventListener("scrollend", syncScroll, { passive: true });
-    return () => {
+    const cancelDestinationRetry = () => {
       const pending = pendingScrollSettleRef.current;
       if (pending.raf1 !== null) {
         cancelAnimationFrame(pending.raf1);
@@ -1389,9 +1387,62 @@ export function ManuscriptPdfViewer(props: {
         cancelAnimationFrame(pending.raf2);
         pending.raf2 = null;
       }
+      pending.targetPageIndex = null;
+      pending.lastWrittenTop = null;
+    };
+    const syncScroll = () => {
+      setScrollTop(host.scrollTop);
+    };
+    const supportsScrollEnd = "onscrollend" in window;
+    const handleScroll = () => {
+      const pending = pendingScrollSettleRef.current;
+      if (pending.targetPageIndex !== null) {
+        const expectedTop = pdfPageScrollTop(offsetsRef.current, pending.targetPageIndex);
+        const matchesExpected = Math.abs(host.scrollTop - expectedTop) <= 2;
+        const matchesLastWrite =
+          pending.lastWrittenTop !== null && Math.abs(host.scrollTop - pending.lastWrittenTop) <= 2;
+        if (!matchesExpected && !matchesLastWrite) {
+          cancelDestinationRetry();
+        }
+      }
+      syncScroll();
+      if (!supportsScrollEnd) {
+        if (settleTimer !== null) clearTimeout(settleTimer);
+        settleTimer = setTimeout(syncScroll, 150);
+      }
+    };
+    const handleNavKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.key === "ArrowUp" ||
+        event.key === "ArrowDown" ||
+        event.key === "PageUp" ||
+        event.key === "PageDown" ||
+        event.key === "Home" ||
+        event.key === "End" ||
+        event.key === " "
+      ) {
+        cancelDestinationRetry();
+      }
+    };
+    host.addEventListener("scroll", handleScroll, { passive: true });
+    if (supportsScrollEnd) {
+      host.addEventListener("scrollend", syncScroll, { passive: true });
+    }
+    host.addEventListener("wheel", cancelDestinationRetry, { passive: true });
+    host.addEventListener("touchstart", cancelDestinationRetry, { passive: true });
+    host.addEventListener("pointerdown", cancelDestinationRetry, { passive: true });
+    host.addEventListener("keydown", handleNavKeyDown);
+    return () => {
+      cancelDestinationRetry();
       if (settleTimer !== null) clearTimeout(settleTimer);
       host.removeEventListener("scroll", handleScroll);
-      host.removeEventListener("scrollend", syncScroll);
+      if (supportsScrollEnd) {
+        host.removeEventListener("scrollend", syncScroll);
+      }
+      host.removeEventListener("wheel", cancelDestinationRetry);
+      host.removeEventListener("touchstart", cancelDestinationRetry);
+      host.removeEventListener("pointerdown", cancelDestinationRetry);
+      host.removeEventListener("keydown", handleNavKeyDown);
     };
   }, []);
 
@@ -1402,11 +1453,13 @@ export function ManuscriptPdfViewer(props: {
     if (appliedDestinationIdRef.current === pendingDestination.id) return;
     appliedDestinationIdRef.current = pendingDestination.id;
     const clamped = Math.max(1, Math.min(pageCount, pendingDestination.page));
-    const targetTop = pdfPageScrollTop(offsets, clamped - 1);
+    const targetPageIndex = clamped - 1;
+    const targetTop = pdfPageScrollTop(offsets, targetPageIndex);
     host.scrollTop = targetTop;
     onDestinationAppliedRef.current?.(pendingDestination.id);
     // WebKit can clamp scrollTop before first-paint overflow layout settles or suppress
-    // the scroll event on initial layout writes, so settle across two animation frames.
+    // the scroll event on initial layout writes, so settle across two animation frames
+    // using the latest page offsets unless the user initiates a scroll first.
     const pending = pendingScrollSettleRef.current;
     if (pending.raf1 !== null) {
       cancelAnimationFrame(pending.raf1);
@@ -1416,17 +1469,26 @@ export function ManuscriptPdfViewer(props: {
       cancelAnimationFrame(pending.raf2);
       pending.raf2 = null;
     }
+    pending.targetPageIndex = targetPageIndex;
+    pending.lastWrittenTop = host.scrollTop;
     pending.raf1 = requestAnimationFrame(() => {
       pending.raf1 = null;
-      if (Math.abs(host.scrollTop - targetTop) > 1) {
-        host.scrollTop = targetTop;
+      if (pending.targetPageIndex !== targetPageIndex) return;
+      const freshTargetTop = pdfPageScrollTop(offsetsRef.current, targetPageIndex);
+      if (Math.abs(host.scrollTop - freshTargetTop) > 1) {
+        host.scrollTop = freshTargetTop;
       }
+      pending.lastWrittenTop = host.scrollTop;
       setScrollTop(host.scrollTop);
       pending.raf2 = requestAnimationFrame(() => {
         pending.raf2 = null;
-        if (Math.abs(host.scrollTop - targetTop) > 1) {
-          host.scrollTop = targetTop;
+        if (pending.targetPageIndex !== targetPageIndex) return;
+        const settledTargetTop = pdfPageScrollTop(offsetsRef.current, targetPageIndex);
+        if (Math.abs(host.scrollTop - settledTargetTop) > 1) {
+          host.scrollTop = settledTargetTop;
         }
+        pending.targetPageIndex = null;
+        pending.lastWrittenTop = null;
         setScrollTop(host.scrollTop);
       });
     });
@@ -1499,7 +1561,7 @@ export function ManuscriptPdfViewer(props: {
 
   useEffect(() => {
     if (findOpen) {
-      findInputRef.current?.focus();
+      findInputRef.current?.focus({ preventScroll: true });
       findInputRef.current?.select();
     }
   }, [findOpen]);
@@ -1549,20 +1611,38 @@ export function ManuscriptPdfViewer(props: {
     const nextTop = needsVertical
       ? Math.max(0, host.scrollTop + elRect.top - hostRect.top - host.clientHeight / 3)
       : host.scrollTop;
+    const maxLeft = Math.max(0, host.scrollWidth - host.clientWidth);
     const nextLeft = needsHorizontal
-      ? Math.max(
-          0,
-          host.scrollLeft +
-            elRect.left -
-            hostRect.left -
-            Math.max(marginX, (host.clientWidth - elRect.width) / 2),
+      ? Math.min(
+          maxLeft,
+          Math.max(
+            0,
+            host.scrollLeft +
+              elRect.left -
+              hostRect.left -
+              Math.max(marginX, (host.clientWidth - elRect.width) / 2),
+          ),
         )
       : host.scrollLeft;
-    host.scrollTo({
-      top: nextTop,
-      left: nextLeft,
-      behavior: "smooth",
-    });
+    if (needsHorizontal) {
+      host.scrollTo({
+        top: nextTop,
+        left: nextLeft,
+        behavior: "instant",
+      });
+      if (Math.abs(host.scrollLeft - nextLeft) > 1) {
+        host.scrollLeft = nextLeft;
+      }
+      if (needsVertical && Math.abs(host.scrollTop - nextTop) > 1) {
+        host.scrollTop = nextTop;
+      }
+    } else {
+      host.scrollTo({
+        top: nextTop,
+        left: nextLeft,
+        behavior: "smooth",
+      });
+    }
   };
 
   const stepMatch = (direction: 1 | -1) => {
@@ -1711,15 +1791,46 @@ export function ManuscriptPdfViewer(props: {
     return false;
   };
 
-  const activeTouchPointers = () =>
-    Array.from(activeRegionPointersRef.current.values()).filter(
-      (entry) => entry.pointerType === "touch",
+  const activeTouchEntries = () =>
+    Array.from(activeRegionPointersRef.current.entries()).filter(
+      ([, entry]) => entry.pointerType === "touch",
     );
 
-  const resetAllRegionGestures = () => {
-    for (const pointerId of activeRegionPointersRef.current.keys()) {
-      releaseRegionCaptureQuietly(pointerId);
+  const syncPinchBaseline = (currentScale: number) => {
+    const touches = activeTouchEntries();
+    if (touches.length < 2) {
+      pinchStateRef.current = null;
+      return;
     }
+    const [id1, p1] = touches[touches.length - 2]!;
+    const [id2, p2] = touches[touches.length - 1]!;
+    const current = pinchStateRef.current;
+    if (current && current.pointerIds[0] === id1 && current.pointerIds[1] === id2) {
+      return;
+    }
+    pinchStateRef.current = {
+      pointerIds: [id1, id2],
+      initialDistance: Math.hypot(p2.x - p1.x, p2.y - p1.y),
+      initialScale: currentScale,
+      lastMidX: (p1.x + p2.x) / 2,
+      lastMidY: (p1.y + p2.y) / 2,
+    };
+  };
+
+  const resetAllRegionGestures = () => {
+    const host = scrollRef.current;
+    if (host) {
+      for (const pointerId of activeRegionPointersRef.current.keys()) {
+        try {
+          if (host.hasPointerCapture(pointerId)) {
+            host.releasePointerCapture(pointerId);
+          }
+        } catch {
+          // Synthetic pointer events may not support capture.
+        }
+      }
+    }
+    releasingRegionPointersRef.current.clear();
     activeRegionPointersRef.current.clear();
     regionMultiTouchRef.current = false;
     pinchStateRef.current = null;
@@ -1737,9 +1848,11 @@ export function ManuscriptPdfViewer(props: {
     if (options.releaseCapture !== false) {
       releaseRegionCaptureQuietly(pointerId);
     }
-    const remainingTouches = activeTouchPointers();
+    const remainingTouches = activeTouchEntries();
     if (remainingTouches.length < 2) {
       pinchStateRef.current = null;
+    } else if (entry?.pointerType === "touch") {
+      syncPinchBaseline(latestScaleRef.current);
     }
     if (regionMultiTouchRef.current && entry?.pointerType === "touch") {
       clearRegionDraft();
@@ -1782,31 +1895,25 @@ export function ManuscriptPdfViewer(props: {
       y: event.clientY,
       pointerType: event.pointerType,
     });
-    // Capture every active gesture contact on the viewer scroll host without releasing
-    // prior captures on pinch entry, so multi-spread pinches never trigger lostpointercapture.
-    try {
-      event.currentTarget.setPointerCapture(event.pointerId);
-    } catch {
-      // Synthetic pointer events may not support capture.
-    }
 
     if (event.pointerType === "touch") {
-      const touches = activeTouchPointers();
+      const touches = activeTouchEntries();
       if (touches.length >= 2) {
         event.preventDefault();
         clearRegionDraft();
         regionMultiTouchRef.current = true;
-        if (touches.length === 2) {
-          const [p1, p2] = touches;
-          if (p1 && p2) {
-            pinchStateRef.current = {
-              initialDistance: Math.hypot(p2.x - p1.x, p2.y - p1.y),
-              initialScale: scale,
-              lastMidX: (p1.x + p2.x) / 2,
-              lastMidY: (p1.y + p2.y) / 2,
-            };
+        // Capture all active touch contacts on the viewer scroll host without releasing
+        // prior captures, so multi-spread pinches never trigger lostpointercapture.
+        for (const [touchId] of touches) {
+          try {
+            if (!event.currentTarget.hasPointerCapture(touchId)) {
+              event.currentTarget.setPointerCapture(touchId);
+            }
+          } catch {
+            // Synthetic pointer events may not support capture.
           }
         }
+        syncPinchBaseline(latestScaleRef.current);
         return;
       }
       if (regionMultiTouchRef.current) return;
@@ -1814,6 +1921,8 @@ export function ManuscriptPdfViewer(props: {
 
     if (regionDragRef.current) return;
     const pageEl = target?.closest<HTMLElement>("[data-pdf-page]") ?? null;
+    // A single finger starting in an inter-page gutter is left uncaptured so native
+    // touch scrolling and momentum stay intact while still counting if a 2nd finger lands.
     if (!pageEl) return;
     const pageNumber = Number.parseInt(pageEl.dataset.pdfPage ?? "", 10);
     if (!Number.isFinite(pageNumber) || pageNumber < 1) return;
@@ -1821,6 +1930,11 @@ export function ManuscriptPdfViewer(props: {
     const box = pageEl.getBoundingClientRect();
     if (box.width <= 0 || box.height <= 0) return;
     event.preventDefault();
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      // Synthetic pointer events may not support capture.
+    }
     const x = clampUnit((event.clientX - box.left) / box.width);
     const y = clampUnit((event.clientY - box.top) / box.height);
     const initialRect: ManuscriptRect = [x, y, x, y];
@@ -1845,10 +1959,12 @@ export function ManuscriptPdfViewer(props: {
       tracked.x = event.clientX;
       tracked.y = event.clientY;
       if (tracked.pointerType === "touch") {
-        const touches = activeTouchPointers();
+        const touches = activeTouchEntries();
         if (touches.length >= 2) {
-          const [p1, p2] = touches;
+          syncPinchBaseline(latestScaleRef.current);
           const pinch = pinchStateRef.current;
+          const p1 = pinch ? activeRegionPointersRef.current.get(pinch.pointerIds[0]) : undefined;
+          const p2 = pinch ? activeRegionPointersRef.current.get(pinch.pointerIds[1]) : undefined;
           if (p1 && p2 && pinch) {
             const distance = Math.hypot(p2.x - p1.x, p2.y - p1.y);
             const midX = (p1.x + p2.x) / 2;
@@ -1861,6 +1977,7 @@ export function ManuscriptPdfViewer(props: {
                     Math.min(PDF_MAX_ZOOM, pinch.initialScale * (distance / pinch.initialDistance)),
                   ) * 100,
                 ) / 100;
+              latestScaleRef.current = nextScale;
               setZoomMode(String(nextScale));
             }
             const host = scrollRef.current;
@@ -2028,7 +2145,6 @@ export function ManuscriptPdfViewer(props: {
         className={cn(
           "scrollbar-gutter-both relative min-h-0 min-w-0 flex-1 overflow-auto outline-none",
           effectiveTool === "hand" && (panning ? "cursor-grabbing" : "cursor-grab"),
-          effectiveTool === "region" && "touch-none",
         )}
       >
         {buildState.status === "building" && buildState.progress ? (
@@ -2060,86 +2176,6 @@ export function ManuscriptPdfViewer(props: {
             </span>
             <Button type="button" variant="ghost" size="xs" onClick={onOpenProblems}>
               <T>Show problems</T>
-            </Button>
-          </div>
-        ) : null}
-
-        {findOpen ? (
-          <div
-            data-pdf-find-bar
-            className="sticky top-3 right-3 z-20 ml-auto mr-3 flex w-fit items-center gap-1 rounded-lg border border-border bg-card/95 p-1.5 shadow-md backdrop-blur-xs"
-          >
-            <InputGroup className="w-48">
-              <InputGroupAddon align="inline-start">
-                <SearchIcon className="size-3.5 text-muted-foreground" />
-              </InputGroupAddon>
-              <InputGroupInput
-                ref={findInputRef}
-                aria-label={gt`Search the PDF`}
-                placeholder={gt`Find in PDF`}
-                value={query}
-                onChange={(event) => {
-                  setQuery(event.target.value);
-                  setMatchIndex(0);
-                }}
-                onKeyDown={(event) => {
-                  if (
-                    event.defaultPrevented ||
-                    event.nativeEvent.isComposing ||
-                    event.keyCode === 229 ||
-                    event.nativeEvent.keyCode === 229
-                  ) {
-                    return;
-                  }
-                  if (event.key === "Enter") {
-                    event.preventDefault();
-                    stepMatch(event.shiftKey ? -1 : 1);
-                  } else if (event.key === "Escape") {
-                    event.preventDefault();
-                    onFindOpenChange(false);
-                  }
-                }}
-              />
-            </InputGroup>
-            <span
-              aria-live="polite"
-              data-pdf-find-count
-              className="min-w-14 px-1 text-center text-xs tabular-nums text-muted-foreground"
-            >
-              {query.trim()
-                ? matches.length > 0
-                  ? gt`${{ current: String(clampedMatchIndex + 1) }} of ${{ total: String(matches.length) }}`
-                  : gt`No matches`
-                : ""}
-            </span>
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon-xs"
-              aria-label={gt`Previous match`}
-              disabled={matches.length === 0}
-              onClick={() => stepMatch(-1)}
-            >
-              <ChevronUpIcon className="size-3.5" />
-            </Button>
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon-xs"
-              aria-label={gt`Next match`}
-              disabled={matches.length === 0}
-              onClick={() => stepMatch(1)}
-            >
-              <ChevronDownIcon className="size-3.5" />
-            </Button>
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon-xs"
-              aria-label={gt`Close search`}
-              onClick={() => onFindOpenChange(false)}
-            >
-              <XIcon className="size-3.5" />
             </Button>
           </div>
         ) : null}
@@ -2213,6 +2249,86 @@ export function ManuscriptPdfViewer(props: {
           </div>
         ) : null}
       </div>
+
+      {findOpen ? (
+        <div
+          data-pdf-find-bar
+          className="pointer-events-auto absolute top-3 right-3 z-20 flex w-fit max-w-[calc(100%-24px)] items-center gap-1 rounded-lg border border-border bg-card/95 p-1.5 shadow-md backdrop-blur-xs"
+        >
+          <InputGroup className="w-48">
+            <InputGroupAddon align="inline-start">
+              <SearchIcon className="size-3.5 text-muted-foreground" />
+            </InputGroupAddon>
+            <InputGroupInput
+              ref={findInputRef}
+              aria-label={gt`Search the PDF`}
+              placeholder={gt`Find in PDF`}
+              value={query}
+              onChange={(event) => {
+                setQuery(event.target.value);
+                setMatchIndex(0);
+              }}
+              onKeyDown={(event) => {
+                if (
+                  event.defaultPrevented ||
+                  event.nativeEvent.isComposing ||
+                  event.keyCode === 229 ||
+                  event.nativeEvent.keyCode === 229
+                ) {
+                  return;
+                }
+                if (event.key === "Enter") {
+                  event.preventDefault();
+                  stepMatch(event.shiftKey ? -1 : 1);
+                } else if (event.key === "Escape") {
+                  event.preventDefault();
+                  onFindOpenChange(false);
+                }
+              }}
+            />
+          </InputGroup>
+          <span
+            aria-live="polite"
+            data-pdf-find-count
+            className="min-w-14 px-1 text-center text-xs tabular-nums text-muted-foreground"
+          >
+            {query.trim()
+              ? matches.length > 0
+                ? gt`${{ current: String(clampedMatchIndex + 1) }} of ${{ total: String(matches.length) }}`
+                : gt`No matches`
+              : ""}
+          </span>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-xs"
+            aria-label={gt`Previous match`}
+            disabled={matches.length === 0}
+            onClick={() => stepMatch(-1)}
+          >
+            <ChevronUpIcon className="size-3.5" />
+          </Button>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-xs"
+            aria-label={gt`Next match`}
+            disabled={matches.length === 0}
+            onClick={() => stepMatch(1)}
+          >
+            <ChevronDownIcon className="size-3.5" />
+          </Button>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-xs"
+            aria-label={gt`Close search`}
+            onClick={() => onFindOpenChange(false)}
+          >
+            <XIcon className="size-3.5" />
+          </Button>
+        </div>
+      ) : null}
 
       {pageCount > 0 ? (
         <div

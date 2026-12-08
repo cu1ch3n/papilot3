@@ -247,8 +247,10 @@ describe("ThreadRouteView Seam W9 integration", () => {
         .poll(() => document.querySelector('[data-stub-thread-layout="true"]'))
         .not.toBeNull();
 
-      // Focus on document.body: 'q' advertised via data-active-surface-keyshortcuts must reach
-      // the sibling surface and NOT type into the live ChatComposer.
+      // Wait for ChatComposer's initial mount auto-focus to finish before blurring to body so
+      // it cannot steal focus mid-keystroke; 'q' advertised via data-active-surface-keyshortcuts
+      // must reach the sibling surface and NOT type into ChatComposer.
+      await expect.element(page.getByTestId("composer-editor")).toHaveFocus();
       if (document.activeElement instanceof HTMLElement) {
         document.activeElement.blur();
       }
@@ -313,6 +315,9 @@ describe("ThreadRouteView Seam W9 integration", () => {
       // Hide chat while ThreadFindBar is open: pressing Escape over the visible sibling surface
       // must NOT close the hidden chat's Find bar or prevent Escape from reaching the sibling.
       await userEvent.click(page.getByTestId("stub-toggle-chat"));
+      await expect
+        .poll(() => document.querySelector('[data-stub-chat-slot="true"]')?.hasAttribute("hidden"))
+        .toBe(true);
       sibling.focus();
       const escOverSibling = new KeyboardEvent("keydown", {
         key: "Escape",
