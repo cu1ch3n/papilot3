@@ -45,8 +45,20 @@ Tasks only the maintainer can do. Agents append to this list; the integrator kee
 
 ## CI
 
-- [ ] Enable GitHub Actions on `PapilotAI/papilot-next` after the trimmed workflows land (the CI agent
-      lists the exact commands).
+- [ ] Enable GitHub Actions on `PapilotAI/papilot-next`, then **before pushing anything else**
+      disable every upstream workflow except `agent-context-budget.yml` (29 files; see
+      "CI policy" in `development.md`). Claude can run this step once Actions is on:
+
+      ```sh
+      for f in $(ls .github/workflows | grep -v '^papilot-' | grep -v '^agent-context-budget.yml$'); do
+        gh workflow disable "$f" -R PapilotAI/papilot-next
+      done
+      gh workflow list --all -R PapilotAI/papilot-next
+      ```
+
+- [ ] Add the `PAPILOT_SYNC_TOKEN` repository secret (fine-grained token with contents, pull
+      requests and workflows write) so the weekly upstream sync can push workflow changes and
+      trigger CI on its PR.
 - [ ] Decide on the Actions budget: the Free plan's private-repo minutes are limited and macOS
       minutes count 10x. Options: upgrade the organization plan, or build desktop/mobile releases
       locally.
