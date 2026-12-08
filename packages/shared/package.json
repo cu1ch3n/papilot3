@@ -450,7 +450,8 @@
     },
     "./branding": {
       "types": "./src/branding.ts",
-      "import": "./src/branding.ts"
+      "import": "./src/branding.ts",
+      "default": "./src/branding.ts"
     },
     "./HostProcess": {
       "types": "./src/HostProcess.ts",

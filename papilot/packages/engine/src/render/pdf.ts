@@ -346,6 +346,49 @@ function countWordsInItems(
   return words;
 }
 
+interface LineSpanGap {
+  readonly lineIndex: number;
+  readonly gapStart: number;
+  readonly gapEnd: number;
+  readonly gapWidth: number;
+  readonly yMid: number;
+}
+
+/** Shared page-level two-column prose classifier used by gutter splitting and `PdfPage.twoColumns`. */
+function isTwoColumnLayout(
+  lines: ReadonlyArray<{ readonly text: string; readonly rect: Rect }>,
+  boundsLeft: number,
+  pageWidth: number,
+): boolean {
+  if (pageWidth <= 0) return false;
+  const middle = boundsLeft + pageWidth / 2;
+  const prose = lines.filter(
+    (l) => l.text.trim().split(/\s+/).length >= 5 && l.rect[2] - l.rect[0] > pageWidth * 0.25,
+  );
+  const left = prose.filter((l) => l.rect[2] < middle);
+  const right = prose.filter((l) => l.rect[0] > middle);
+  return (
+    left.filter((a) =>
+      right.some((b) => Math.min(a.rect[3], b.rect[3]) - Math.max(a.rect[1], b.rect[1]) > 3),
+    ).length >= 3 && 2 * (left.length + right.length) > prose.length
+  );
+}
+
+function hasAlignedInternalGutter(gaps: ReadonlyArray<LineSpanGap>, minRows: number): boolean {
+  if (gaps.length < minRows) return false;
+  for (const cand of gaps) {
+    const x = (cand.gapStart + cand.gapEnd) / 2;
+    const rows = new Set<number>();
+    for (const other of gaps) {
+      if (other.gapStart <= x && other.gapEnd >= x) {
+        rows.add(Math.round(other.yMid / 3));
+      }
+    }
+    if (rows.size >= minRows) return true;
+  }
+  return false;
+}
+
 // Split merged two-column prose lines using column-scale evidence so single-column tables stay intact.
 // Three-column layouts are a pre-existing limitation matching `PdfPage.twoColumns`.
 function splitLinesByAlignedGutters(
@@ -363,6 +406,8 @@ function splitLinesByAlignedGutters(
   }
   const textHeight = Math.max(1, textMaxY - textMinY);
 
+  const allWideGaps: LineSpanGap[] = [];
+  const lineMedianWordGap = new Map<number, number>();
   const candidates: LineGapCandidate[] = [];
   for (let lineIndex = 0; lineIndex < rawLines.length; lineIndex++) {
     const line = rawLines[lineIndex]!;
@@ -376,6 +421,7 @@ function splitLinesByAlignedGutters(
     }
     if (nonSpaceIndices.length < 12) continue;
 
+    const wordGaps: number[] = [];
     for (let k = 0; k < nonSpaceIndices.length - 1; k++) {
       const leftIdx = nonSpaceIndices[k]!;
       const rightIdx = nonSpaceIndices[k + 1]!;
@@ -384,19 +430,24 @@ function splitLinesByAlignedGutters(
       const gapStart = leftItem.char.rect[2];
       const gapEnd = rightItem.char.rect[0];
       const gapWidth = gapEnd - gapStart;
+      if (gapWidth >= Math.max(line.fontSize * 0.18, 1.5)) {
+        wordGaps.push(gapWidth);
+      }
       if (gapWidth < minGap) continue;
+
+      allWideGaps.push({ lineIndex, gapStart, gapEnd, gapWidth, yMid });
 
       const center = (gapStart + gapEnd) / 2;
       if (center < pageWidth * 0.3 || center > pageWidth * 0.7) continue;
 
-      // Both sides of a two-column gutter must be prose columns, not short table cells.
+      // Both sides of a two-column gutter must match `isTwoColumnLayout` prose criteria.
       const leftSpan = gapStart - line.rect[0];
       const rightSpan = line.rect[2] - gapEnd;
-      if (leftSpan < pageWidth * 0.22 || rightSpan < pageWidth * 0.22) continue;
+      if (leftSpan <= pageWidth * 0.25 || rightSpan <= pageWidth * 0.25) continue;
 
       const leftWords = countWordsInItems(line.items, 0, leftIdx + 1);
       const rightWords = countWordsInItems(line.items, rightIdx, line.items.length);
-      if (leftWords < 3 || rightWords < 3) continue;
+      if (leftWords < 5 || rightWords < 5) continue;
 
       candidates.push({
         lineIndex,
@@ -409,6 +460,10 @@ function splitLinesByAlignedGutters(
         leftEndX: gapStart,
         rightStartX: gapEnd,
       });
+    }
+    if (wordGaps.length > 0) {
+      wordGaps.sort((a, b) => a - b);
+      lineMedianWordGap.set(lineIndex, wordGaps[Math.floor(wordGaps.length / 2)]!);
     }
   }
 
@@ -446,6 +501,28 @@ function splitLinesByAlignedGutters(
     const bandRight = Math.min(...matching.map((c) => c.gapEnd));
     const gx = (bandLeft + bandRight) / 2;
     const matchingLineIndices = new Set(matching.map((c) => c.lineIndex));
+
+    // Reject multi-column tables (e.g. 4-column rows with multi-word cells) whose left or right
+    // half itself contains vertically aligned internal column gutters wider than normal word spaces.
+    const internalMinRows = Math.max(3, Math.ceil(distinctRows.size * 0.5));
+    const isTableGutterGap = (g: LineSpanGap): boolean => {
+      const wordGap = lineMedianWordGap.get(g.lineIndex) ?? 0;
+      return g.gapWidth >= Math.max(medianGap * 0.75, wordGap * 1.45);
+    };
+    const leftInternalGaps = allWideGaps.filter(
+      (g) => matchingLineIndices.has(g.lineIndex) && g.gapEnd < bandLeft - 4 && isTableGutterGap(g),
+    );
+    const rightInternalGaps = allWideGaps.filter(
+      (g) =>
+        matchingLineIndices.has(g.lineIndex) && g.gapStart > bandRight + 4 && isTableGutterGap(g),
+    );
+    if (
+      hasAlignedInternalGutter(leftInternalGaps, internalMinRows) ||
+      hasAlignedInternalGutter(rightInternalGaps, internalMinRows)
+    ) {
+      continue;
+    }
+
     let leftLines = matchingLineIndices.size;
     let rightLines = matchingLineIndices.size;
     let crossingLines = 0;
@@ -531,7 +608,12 @@ function splitLinesByAlignedGutters(
     const tail = buildRawLine(line.items.slice(start), true);
     if (tail) result.push(tail);
   }
-  return result;
+
+  const tentativeLines = result.map((raw) => ({
+    text: raw.items.map((item) => item.char.text).join(""),
+    rect: raw.rect,
+  }));
+  return isTwoColumnLayout(tentativeLines, 0, pageWidth) ? result : rawLines;
 }
 
 function finalizeRawLine(raw: RawExtractedLine): {
@@ -1104,16 +1186,7 @@ export class PdfPage implements PdfPageAdapter {
 
   get twoColumns() {
     if (this.columns === undefined) {
-      const middle = this.bounds[0] + this.width / 2;
-      const prose = this.lines.filter(
-        (l) => l.text.trim().split(/\s+/).length >= 5 && l.rect[2] - l.rect[0] > this.width * 0.25,
-      );
-      const left = prose.filter((l) => l.rect[2] < middle);
-      const right = prose.filter((l) => l.rect[0] > middle);
-      this.columns =
-        left.filter((a) =>
-          right.some((b) => Math.min(a.rect[3], b.rect[3]) - Math.max(a.rect[1], b.rect[1]) > 3),
-        ).length >= 3 && 2 * (left.length + right.length) > prose.length;
+      this.columns = isTwoColumnLayout(this.lines, this.bounds[0], this.width);
     }
     return this.columns;
   }

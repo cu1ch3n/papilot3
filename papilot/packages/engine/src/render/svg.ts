@@ -30,7 +30,6 @@ import {
   getDouble,
   getFloat,
   getInt32,
-  isolatePageObject,
   malloc,
   pdfRectToDisplay,
   pdfium,
@@ -236,13 +235,18 @@ export function renderPageSvg(
     topLevelObjects.push(pdfium.FPDFPage_GetObject(pageHandle, i));
   }
 
+  interface ObjectTreeFrame {
+    readonly siblings: ReadonlyArray<number>;
+    readonly index: number;
+    readonly handle: number;
+  }
+
   interface PendingFallback {
     readonly mode: "isolated" | "backdrop";
     readonly clipKey: string;
     readonly clipIds: ReadonlyArray<string>;
-    readonly objHandles: Set<number>;
-    readonly topIndices: Set<number>;
-    lastTopObjIndex: number;
+    readonly objectPaths: Array<ReadonlyArray<ObjectTreeFrame>>;
+    lastObjectPath: ReadonlyArray<ObjectTreeFrame>;
     region: PdfRect;
   }
 
@@ -265,6 +269,44 @@ export function renderPageSvg(
     Math.min(viewRect[3], Math.ceil(r[3] * 2) / 2),
   ];
 
+  const collectInactiveForIsolated = (
+    objectPaths: ReadonlyArray<ReadonlyArray<ObjectTreeFrame>>,
+  ): number[] => {
+    const keepHandles = new Set<number>();
+    for (const path of objectPaths) {
+      for (const frame of path) {
+        keepHandles.add(frame.handle);
+      }
+    }
+    const seen = new Set<number>();
+    const inactive: number[] = [];
+    const addInactiveSiblings = (siblings: ReadonlyArray<number>): void => {
+      for (const h of siblings) {
+        if (!keepHandles.has(h) && !seen.has(h)) {
+          seen.add(h);
+          inactive.push(h);
+        }
+      }
+    };
+    addInactiveSiblings(topLevelObjects);
+    for (const path of objectPaths) {
+      for (let level = 1; level < path.length; level++) {
+        addInactiveSiblings(path[level]!.siblings);
+      }
+    }
+    return inactive;
+  };
+
+  const collectInactiveAfterPath = (path: ReadonlyArray<ObjectTreeFrame>): number[] => {
+    const inactive: number[] = [];
+    for (const frame of path) {
+      for (let i = frame.index + 1; i < frame.siblings.length; i++) {
+        inactive.push(frame.siblings[i]!);
+      }
+    }
+    return inactive;
+  };
+
   const flushPendingFallback = (): void => {
     const pending = pendingFallback;
     if (!pending) return;
@@ -277,18 +319,12 @@ export function renderPageSvg(
     if (region[2] <= region[0] || region[3] <= region[1]) return;
 
     if (pending.mode === "isolated") {
-      // Render only the target object(s) with backdrop removed so alpha is composited once.
-      const singleTop = pending.topIndices.size === 1 && pending.objHandles.size === 1;
-      const singleHandle = singleTop ? [...pending.objHandles][0]! : 0;
-      const render = () =>
-        renderPageRegion(pageHandle, region, { scale: 2, alpha: true, origin: true, flags: 0 });
-      const raster =
-        singleTop && topLevelObjects.includes(singleHandle)
-          ? isolatePageObject(pageHandle, singleHandle, render)
-          : withInactiveObjects(
-              topLevelObjects.filter((_, idx) => !pending.topIndices.has(idx)),
-              render,
-            );
+      // Deactivate non-target siblings at every Form nesting level so parent Form siblings
+      // emitted as vectors are never double-painted inside an isolated descendant raster.
+      const inactive = collectInactiveForIsolated(pending.objectPaths);
+      const raster = withInactiveObjects(inactive, () =>
+        renderPageRegion(pageHandle, region, { scale: 2, alpha: true, origin: true, flags: 0 }),
+      );
       if (raster.width <= 0 || raster.height <= 0 || !hasVisibleAlpha(raster.pixels)) return;
       const href = encodeRasterDataUri(raster.pixels, raster.width, raster.height, 4);
       const img = `<image href="${href}" x="${fmt(region[0] - left)}" y="${fmt(region[1] - top)}" width="${fmt(region[2] - region[0])}" height="${fmt(region[3] - region[1])}" preserveAspectRatio="none"/>`;
@@ -297,9 +333,9 @@ export function renderPageSvg(
       return;
     }
 
-    // Backdrop-blended fallback: render 0..lastTopObjIndex over white page backdrop, and punch a
-    // mask hole in earlier SVG elements covering this region so the backdrop is never painted twice.
-    const raster = withInactiveObjects(topLevelObjects.slice(pending.lastTopObjIndex + 1), () =>
+    // Backdrop-blended fallback: render everything up to `lastObjectPath` (deactivating later
+    // siblings at every nesting level) over white backdrop, masking out prior SVG under `region`.
+    const raster = withInactiveObjects(collectInactiveAfterPath(pending.lastObjectPath), () =>
       renderPageRegion(pageHandle, region, { scale: 2, alpha: false, origin: true, flags: 0 }),
     );
     if (raster.width <= 0 || raster.height <= 0) return;
@@ -379,8 +415,7 @@ export function renderPageSvg(
   };
 
   const rasterFallbackForObject = (
-    targetObj: number,
-    topObjIndex: number,
+    objectPath: ReadonlyArray<ObjectTreeFrame>,
     clipRect: PdfRect,
     clipIds: ReadonlyArray<string>,
     compositeOverBackdrop: boolean,
@@ -396,9 +431,8 @@ export function renderPageSvg(
       pendingFallback.clipKey === clipKey &&
       canMergeFallbackRects(pendingFallback.region, region)
     ) {
-      pendingFallback.objHandles.add(targetObj);
-      pendingFallback.topIndices.add(topObjIndex);
-      pendingFallback.lastTopObjIndex = Math.max(pendingFallback.lastTopObjIndex, topObjIndex);
+      pendingFallback.objectPaths.push(objectPath);
+      pendingFallback.lastObjectPath = objectPath;
       pendingFallback.region = unionRect(pendingFallback.region, region);
       return;
     }
@@ -408,9 +442,8 @@ export function renderPageSvg(
       mode,
       clipKey,
       clipIds,
-      objHandles: new Set([targetObj]),
-      topIndices: new Set([topObjIndex]),
-      lastTopObjIndex: topObjIndex,
+      objectPaths: [objectPath],
+      lastObjectPath: objectPath,
       region,
     };
   };
@@ -470,7 +503,7 @@ export function renderPageSvg(
   const emitTextObject = (
     objHandle: number,
     parentMatrix: PdfMatrix,
-    topObjIndex: number,
+    objectPath: ReadonlyArray<ObjectTreeFrame>,
     topDownRect: PdfRect,
     ancestorClipIds: ReadonlyArray<string>,
   ): void => {
@@ -480,7 +513,7 @@ export function renderPageSvg(
     }
     const clipIds = [...ancestorClipIds, ...getClipIds(objHandle, parentMatrix)];
     if (hasBlendModes && pdfium.FPDFPageObj_HasTransparency(objHandle)) {
-      rasterFallbackForObject(objHandle, topObjIndex, topDownRect, clipIds, true);
+      rasterFallbackForObject(objectPath, topDownRect, clipIds, true);
       return;
     }
 
@@ -614,7 +647,7 @@ export function renderPageSvg(
   const emitPathObject = (
     objHandle: number,
     parentMatrix: PdfMatrix,
-    topObjIndex: number,
+    objectPath: ReadonlyArray<ObjectTreeFrame>,
     topDownRect: PdfRect,
     ancestorClipIds: ReadonlyArray<string>,
   ): void => {
@@ -652,7 +685,7 @@ export function renderPageSvg(
     const opaqueColors =
       (fillRgba === null || fillRgba[3] === 255) && (strokeRgba === null || strokeRgba[3] === 255);
     if (objHasTransparency && (opaqueColors || hasBlendModes)) {
-      rasterFallbackForObject(objHandle, topObjIndex, topDownRect, clipIds, hasBlendModes);
+      rasterFallbackForObject(objectPath, topDownRect, clipIds, hasBlendModes);
       return;
     }
 
@@ -688,7 +721,7 @@ export function renderPageSvg(
   const emitImageObject = (
     objHandle: number,
     parentMatrix: PdfMatrix,
-    topObjIndex: number,
+    objectPath: ReadonlyArray<ObjectTreeFrame>,
     ancestorClipIds: ReadonlyArray<string>,
   ): void => {
     const pdfBounds = readPageObjectBoundsPdf(objHandle);
@@ -703,8 +736,7 @@ export function renderPageSvg(
       (hasBlendModes && pdfium.FPDFPageObj_HasTransparency(objHandle))
     ) {
       rasterFallbackForObject(
-        objHandle,
-        topObjIndex,
+        objectPath,
         rect,
         clipIds,
         hasBlendModes && pdfium.FPDFPageObj_HasTransparency(objHandle),
@@ -734,7 +766,7 @@ export function renderPageSvg(
   const walkObject = (
     objHandle: number,
     parentMatrix: PdfMatrix,
-    topObjIndex: number,
+    objectPath: ReadonlyArray<ObjectTreeFrame>,
     ancestorClipIds: ReadonlyArray<string>,
   ): void => {
     const type = pdfium.FPDFPageObj_GetType(objHandle);
@@ -747,29 +779,34 @@ export function renderPageSvg(
     }
 
     if (type === FPDF_PAGEOBJ_TEXT) {
-      emitTextObject(objHandle, parentMatrix, topObjIndex, topDownRect, ancestorClipIds);
+      emitTextObject(objHandle, parentMatrix, objectPath, topDownRect, ancestorClipIds);
     } else if (type === FPDF_PAGEOBJ_PATH) {
-      emitPathObject(objHandle, parentMatrix, topObjIndex, topDownRect, ancestorClipIds);
+      emitPathObject(objHandle, parentMatrix, objectPath, topDownRect, ancestorClipIds);
     } else if (type === FPDF_PAGEOBJ_IMAGE) {
-      emitImageObject(objHandle, parentMatrix, topObjIndex, ancestorClipIds);
+      emitImageObject(objHandle, parentMatrix, objectPath, ancestorClipIds);
     } else if (type === FPDF_PAGEOBJ_SHADING) {
       const clipIds = [...ancestorClipIds, ...getClipIds(objHandle, parentMatrix)];
-      rasterFallbackForObject(objHandle, topObjIndex, topDownRect, clipIds, hasBlendModes);
+      rasterFallbackForObject(objectPath, topDownRect, clipIds, hasBlendModes);
     } else if (type === FPDF_PAGEOBJ_FORM) {
       const formClipIds = [...ancestorClipIds, ...getClipIds(objHandle, parentMatrix)];
       // Form XObjects with group opacity, transparency groups, soft masks, or blend modes
       // cannot be flattened child-by-child because children report their own local opaque colors.
       if (pdfium.FPDFPageObj_HasTransparency(objHandle)) {
-        rasterFallbackForObject(objHandle, topObjIndex, topDownRect, formClipIds, hasBlendModes);
+        rasterFallbackForObject(objectPath, topDownRect, formClipIds, hasBlendModes);
         return;
       }
       const formMatrix = concatMatrix(readPageObjectMatrix(objHandle), parentMatrix);
       const count = pdfium.FPDFFormObj_CountObjects(objHandle);
+      const formChildren: number[] = [];
       for (let i = 0; i < count; i++) {
+        formChildren.push(pdfium.FPDFFormObj_GetObject(objHandle, i));
+      }
+      for (let i = 0; i < formChildren.length; i++) {
+        const childHandle = formChildren[i]!;
         walkObject(
-          pdfium.FPDFFormObj_GetObject(objHandle, i),
+          childHandle,
           formMatrix,
-          topObjIndex,
+          [...objectPath, { siblings: formChildren, index: i, handle: childHandle }],
           formClipIds,
         );
       }
@@ -777,7 +814,8 @@ export function renderPageSvg(
   };
 
   for (let i = 0; i < topLevelObjects.length; i++) {
-    walkObject(topLevelObjects[i]!, IDENTITY, i, []);
+    const handle = topLevelObjects[i]!;
+    walkObject(handle, IDENTITY, [{ siblings: topLevelObjects, index: i, handle }], []);
   }
   flushPendingFallback();
 

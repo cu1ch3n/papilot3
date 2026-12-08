@@ -9,6 +9,7 @@ import { PdfDocument } from "../src/render/pdf.ts";
 import {
   MAX_METADATA_STREAM_DECODED_BYTES,
   PdfInspector,
+  collectCMapCollisions,
   decodePdfStreamBytes,
 } from "../src/render/pdfInspect.ts";
 import { paintChanges } from "../src/render/paint.ts";
@@ -953,5 +954,392 @@ end`;
 
     const colorChangedEffects = paintChanges(withBlueSquare, withGreenSquare);
     expect(colorChangedEffects.length).toBeGreaterThan(0);
+  });
+
+  it("decodes #xx PDF name escapes in dictionary keys and fails closed on structural lookup failures (HIGH 2)", () => {
+    const cmap = `/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+/CMapType 2 def
+1 begincodespacerange
+<00> <FF>
+endcodespacerange
+2 beginbfchar
+<41> <0058>
+<42> <0058>
+endbfchar
+endcmap
+CMapName currentdict /CMap defineresource pop
+end
+end`;
+    const content = "BT /F1 20 Tf 20 100 Td (A B) Tj ET";
+    const escapedPdf = buildRawPdf([
+      `1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj`,
+      `2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj`,
+      `3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /R#65sources << /F#6fnt << /F1 4 0 R >> >> /Contents 6 0 R >> endobj`,
+      `4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /To#55nicode 5 0 R >> endobj`,
+      `5 0 obj << /Length ${cmap.length} >>\nstream\n${cmap}\nendstream\nendobj`,
+      `6 0 obj << /Length ${content.length} >>\nstream\n${content}\nendstream\nendobj`,
+    ]);
+
+    const inspector = new PdfInspector(escapedPdf);
+    const meta = inspector.inspectPage(0);
+    expect(meta.ambiguousUnicodes.has(0x58)).toBe(true);
+
+    const doc = openPdf(escapedPdf);
+    const page = doc.page(0);
+    const xChars = page.lines.flatMap((l) => l.chars).filter((c) => c.text === "X");
+    expect(xChars).toHaveLength(2);
+    expect(xChars[0]!.appearance).not.toBe(xChars[1]!.appearance);
+    const svg = page.svg(0, page.height, 0, page.width);
+    const images = [...svg.matchAll(/<image href="data:image\/png;base64,([^"]+)"/g)];
+    expect(images).toHaveLength(2);
+    expect(images[0]![1]).not.toBe(images[1]![1]);
+
+    // Structural lookup failures (corrupt xref or unresolvable page tree) must fail CLOSED.
+    const brokenMeta = new PdfInspector(new TextEncoder().encode("not a pdf")).inspectPage(0);
+    expect(brokenMeta.allUnicodesAmbiguous).toBe(true);
+    expect(brokenMeta.hasBlendModes).toBe(true);
+
+    const missingPagesPdf = buildRawPdf([`1 0 obj << /Type /Catalog /Pages 99 0 R >> endobj`]);
+    const missingPagesMeta = new PdfInspector(missingPagesPdf).inspectPage(0);
+    expect(missingPagesMeta.allUnicodesAmbiguous).toBe(true);
+    expect(missingPagesMeta.hasBlendModes).toBe(true);
+  });
+
+  it("charges all filter stages to budget, bounds CMap ranges, rejects truncated PNG predictors, enforces deadlines, and survives fuzzing (HIGH 3)", () => {
+    // 1. Intermediate AND failed filter stages must both deduct from budget.remaining.
+    const invalidHexPayload = NodeZlib.deflateSync(Buffer.from("Z".repeat(8192), "ascii"));
+    const failBudget = { remaining: 16384 };
+    const failRes = decodePdfStreamBytes(
+      invalidHexPayload,
+      new Map([["Filter", "[/FlateDecode /ASCIIHexDecode]"]]),
+      16384,
+      failBudget,
+    );
+    expect(failRes.ok).toBe(false);
+    expect(failBudget.remaining).toBeLessThanOrEqual(8192);
+
+    const validHexPayload = NodeZlib.deflateSync(Buffer.from("41".repeat(2048), "ascii"));
+    const chainBudget = { remaining: 16384 };
+    const chainRes = decodePdfStreamBytes(
+      validHexPayload,
+      new Map([["Filter", "[/FlateDecode /ASCIIHexDecode]"]]),
+      16384,
+      chainBudget,
+    );
+    expect(chainRes.ok).toBe(true);
+    // Stage 1 inflated 4096 bytes + Stage 2 decoded 2048 bytes = 6144 bytes charged.
+    expect(chainBudget.remaining).toBeLessThanOrEqual(16384 - 6144);
+
+    // 2. Huge/unsafe-integer CMap beginbfrange must terminate immediately and report failure.
+    const unsafeCmap = `begincmap\n1 beginbfrange\n<10000000000000000> <10000000000000001> <0041>\nendbfrange\nendcmap`;
+    expect(collectCMapCollisions(unsafeCmap, new Set())).toBe(false);
+    const hugeRangeCmap = `begincmap\n${"1 beginbfrange\n<0000> <FFFF> <0041>\nendbfrange\n".repeat(4)}endcmap`;
+    expect(collectCMapCollisions(hugeRangeCmap, new Set())).toBe(false);
+
+    // 3. Truncated / misaligned PNG predictor input must return decode-error (not ok: true with empty bytes).
+    for (const truncated of [Uint8Array.of(0, 1, 2), Uint8Array.of(0, 1, 2, 3, 4, 0, 5)]) {
+      const predBudget = { remaining: 4096 };
+      const predRes = decodePdfStreamBytes(
+        NodeZlib.deflateSync(truncated),
+        new Map([
+          ["Filter", "/FlateDecode"],
+          ["DecodeParms", "<< /Predictor 12 /Columns 4 /Colors 1 /BitsPerComponent 8 >>"],
+        ]),
+        4096,
+        predBudget,
+      );
+      expect(predRes.ok).toBe(false);
+      expect(predRes.reason).toBe("decode-error");
+    }
+
+    // 4. Tail-bounded startxref scan ignores startxref at byte 0 of a 16 MiB buffer and fails closed.
+    const bigBuf = new Uint8Array(16 * 1024 * 1024);
+    bigBuf.set(new TextEncoder().encode("startxref\n0\n%%EOF"), 0);
+    const bigInsp = new PdfInspector(bigBuf);
+    const bigMeta = bigInsp.inspectPage(0);
+    expect(bigInsp.decodedStreamCount).toBe(0);
+    expect(bigMeta.allUnicodesAmbiguous).toBe(true);
+    expect(bigMeta.hasBlendModes).toBe(true);
+
+    // 5. Step deadline fails closed cleanly.
+    const simplePdf = buildRawPdf([
+      `1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj`,
+      `2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj`,
+      `3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >> endobj`,
+    ]);
+    const timedOut = new PdfInspector(simplePdf, { maxSteps: 2 }).inspectPage(0);
+    expect(timedOut.allUnicodesAmbiguous).toBe(true);
+    expect(timedOut.hasBlendModes).toBe(true);
+
+    // 6. Deterministic fuzz/property check across adversarial payloads: always terminates within budget.
+    let seed = 0x1337c0de;
+    const nextRand = () => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return seed;
+    };
+    const filters = [
+      "/FlateDecode",
+      "/ASCIIHexDecode",
+      "/ASCII85Decode",
+      "/RunLengthDecode",
+      "/LZWDecode",
+      "[/ASCIIHexDecode /FlateDecode]",
+    ];
+    for (let i = 0; i < 60; i++) {
+      const len = 32 + (nextRand() % 512);
+      const raw = new Uint8Array(len);
+      for (let k = 0; k < len; k++) raw[k] = nextRand() & 0xff;
+      const b = { remaining: 2048 };
+      decodePdfStreamBytes(
+        raw,
+        new Map([
+          ["Filter", filters[i % filters.length]!],
+          ["DecodeParms", `<< /Predictor ${(i % 6) + 10} /Columns ${(i % 7) + 1} >>`],
+        ]),
+        1024,
+        b,
+      );
+      expect(b.remaining).toBeGreaterThanOrEqual(0);
+
+      const insp = new PdfInspector(raw, {
+        maxTotalDecodedBytes: 4096,
+        maxInspectMs: 50,
+        maxSteps: 5000,
+      });
+      const meta = insp.inspectPage(0);
+      expect(typeof meta.allUnicodesAmbiguous).toBe("boolean");
+    }
+  });
+
+  it("isolates nested Form transparency descendants without double-painting siblings across all 3 variants (HIGH 4)", () => {
+    const parseHexRgb = (hex: string): [number, number, number] => [
+      Number.parseInt(hex.slice(1, 3), 16),
+      Number.parseInt(hex.slice(3, 5), 16),
+      Number.parseInt(hex.slice(5, 7), 16),
+    ];
+
+    // Minimal deterministic Porter-Duff source-over compositor for axis-aligned SVG paths,
+    // embedded PNG images, and mask holes over white background.
+    const compositeSvgRgb = (svg: string, width: number, height: number): Uint8Array => {
+      const canvas = new Uint8Array(width * height * 3);
+      canvas.fill(255);
+
+      const masks = new Map<string, [number, number, number, number]>();
+      for (const m of svg.matchAll(
+        /<mask id="(m\d+)"[^>]*>[\s\S]*?<rect x="([^"]+)" y="([^"]+)" width="([^"]+)" height="([^"]+)" fill="black"\/>[\s\S]*?<\/mask>/g,
+      )) {
+        const x = Number.parseFloat(m[2]!);
+        const y = Number.parseFloat(m[3]!);
+        const w = Number.parseFloat(m[4]!);
+        const h = Number.parseFloat(m[5]!);
+        masks.set(m[1]!, [x, y, x + w, y + h]);
+      }
+
+      const blendOver = (
+        x: number,
+        y: number,
+        sr: number,
+        sg: number,
+        sb: number,
+        sa: number,
+        hole: [number, number, number, number] | null,
+      ) => {
+        if (x < 0 || x >= width || y < 0 || y >= height || sa <= 0) return;
+        if (
+          hole &&
+          x + 0.5 >= hole[0] &&
+          x + 0.5 <= hole[2] &&
+          y + 0.5 >= hole[1] &&
+          y + 0.5 <= hole[3]
+        ) {
+          return;
+        }
+        const idx = (y * width + x) * 3;
+        const a = sa / 255;
+        canvas[idx] = Math.round(sr * a + canvas[idx]! * (1 - a));
+        canvas[idx + 1] = Math.round(sg * a + canvas[idx + 1]! * (1 - a));
+        canvas[idx + 2] = Math.round(sb * a + canvas[idx + 2]! * (1 - a));
+      };
+
+      // Extract body markup outside <defs>...</defs>.
+      const bodyMarkup = svg.replace(/<defs>[\s\S]*?<\/defs>/, "");
+      const renderMarkup = (markup: string, hole: [number, number, number, number] | null) => {
+        const maskMatch = /^<g mask="url\(#(m\d+)\)">([\s\S]*)<\/g>([\s\S]*)$/.exec(
+          markup.replace(/^<svg[^>]*>/, "").replace(/<\/svg>$/, ""),
+        );
+        if (maskMatch) {
+          const nextHole = masks.get(maskMatch[1]!) ?? hole;
+          renderMarkup(maskMatch[2]!, nextHole);
+          renderMarkup(maskMatch[3]!, hole);
+          return;
+        }
+        const tokenRe =
+          /<path d="([^"]+)"[^>]*fill="(#[0-9a-fA-F]{6})"[^>]*?(?:fill-opacity="([^"]+)")?[^>]*\/>|<image href="data:image\/png;base64,([^"]+)" x="([^"]+)" y="([^"]+)" width="([^"]+)" height="([^"]+)"[^>]*\/>/g;
+        for (const tok of markup.matchAll(tokenRe)) {
+          if (tok[1]) {
+            const nums = [...tok[1].matchAll(/-?\d+(?:\.\d+)?/g)].map((n) =>
+              Number.parseFloat(n[0]!),
+            );
+            const xs = nums.filter((_, idx) => idx % 2 === 0);
+            const ys = nums.filter((_, idx) => idx % 2 === 1);
+            const [x0, x1] = [Math.min(...xs), Math.max(...xs)];
+            const [y0, y1] = [Math.min(...ys), Math.max(...ys)];
+            const [r, g, b] = parseHexRgb(tok[2]!);
+            const alpha = Math.round((tok[3] ? Number.parseFloat(tok[3]) : 1) * 255);
+            for (let py = Math.floor(y0); py < Math.ceil(y1); py++) {
+              for (let px = Math.floor(x0); px < Math.ceil(x1); px++) {
+                blendOver(px, py, r, g, b, alpha, hole);
+              }
+            }
+          } else if (tok[4]) {
+            const img = decodePngRgba(Buffer.from(tok[4], "base64"));
+            const ix = Number.parseFloat(tok[5]!);
+            const iy = Number.parseFloat(tok[6]!);
+            const iw = Number.parseFloat(tok[7]!);
+            const ih = Number.parseFloat(tok[8]!);
+            for (let py = Math.floor(iy); py < Math.ceil(iy + ih); py++) {
+              for (let px = Math.floor(ix); px < Math.ceil(ix + iw); px++) {
+                const sx = Math.min(
+                  img.width - 1,
+                  Math.max(0, Math.floor(((px + 0.5 - ix) / iw) * img.width)),
+                );
+                const sy = Math.min(
+                  img.height - 1,
+                  Math.max(0, Math.floor(((py + 0.5 - iy) / ih) * img.height)),
+                );
+                const si = (sy * img.width + sx) * 4;
+                blendOver(
+                  px,
+                  py,
+                  img.pixels[si]!,
+                  img.pixels[si + 1]!,
+                  img.pixels[si + 2]!,
+                  img.pixels[si + 3]!,
+                  hole,
+                );
+              }
+            }
+          }
+        }
+      };
+
+      renderMarkup(bodyMarkup, null);
+      return canvas;
+    };
+
+    const assertMatchesPdfiumAt = (
+      pdfBytes: Uint8Array,
+      points: ReadonlyArray<readonly [string, number, number]>,
+    ) => {
+      const doc = openPdf(pdfBytes);
+      const page = doc.page(0);
+      const refPng = decodePngRgba(page.renderPng(1).bytes);
+      const svg = page.svg(0, 200, 0, 200);
+      const svgRgb = compositeSvgRgb(svg, 200, 200);
+      for (const [label, x, y] of points) {
+        const idx = (y * 200 + x) * 3;
+        const ref = [refPng.pixels[idx]!, refPng.pixels[idx + 1]!, refPng.pixels[idx + 2]!];
+        const got = [svgRgb[idx]!, svgRgb[idx + 1]!, svgRgb[idx + 2]!];
+        const maxDiff = Math.max(
+          Math.abs(ref[0]! - got[0]!),
+          Math.abs(ref[1]! - got[1]!),
+          Math.abs(ref[2]! - got[2]!),
+        );
+        expect(
+          maxDiff,
+          `${label} at (${x},${y}): ref=${ref.join(",")} got=${got.join(",")}`,
+        ).toBeLessThanOrEqual(4);
+      }
+    };
+
+    // Variant 1: Plain outer Form containing opaque green sibling + nested transparent Form (/ca 0.5 blue).
+    const innerForm1 = "0 0 1 rg 50 50 100 100 re f\n";
+    const outerForm1 = "0 0.8 0 rg 20 20 100 100 re f\nq /GS1 gs /Inner Do Q\n";
+    const page1 = "/Outer Do\n";
+    assertMatchesPdfiumAt(
+      buildRawPdf([
+        `1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj`,
+        `2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj`,
+        `3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /XObject << /Outer 4 0 R >> >> /Contents 6 0 R >> endobj`,
+        `4 0 obj << /Type /XObject /Subtype /Form /BBox [0 0 200 200] /Resources << /ExtGState << /GS1 << /Type /ExtGState /ca 0.5 /CA 0.5 >> >> /XObject << /Inner 5 0 R >> >> /Length ${outerForm1.length} >>\nstream\n${outerForm1}\nendstream\nendobj`,
+        `5 0 obj << /Type /XObject /Subtype /Form /BBox [0 0 200 200] /Group << /S /Transparency /CS /DeviceRGB >> /Length ${innerForm1.length} >>\nstream\n${innerForm1}\nendstream\nendobj`,
+        `6 0 obj << /Length ${page1.length} >>\nstream\n${page1}\nendstream\nendobj`,
+      ]),
+      [
+        ["variant1-sibling-only", 35, 165],
+        ["variant1-overlap", 85, 115],
+        ["variant1-inner-only", 135, 65],
+      ],
+    );
+
+    // Variant 2: Plain outer Form containing opaque red sibling + soft-masked green path (/SMask).
+    const smaskForm = "0.5 g 50 50 100 100 re f\n";
+    const outerForm2 = "1 0 0 rg 20 20 100 100 re f\nq /SM1 gs 0 1 0 rg 50 50 100 100 re f Q\n";
+    assertMatchesPdfiumAt(
+      buildRawPdf([
+        `1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj`,
+        `2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj`,
+        `3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /XObject << /Outer 4 0 R >> >> /Contents 6 0 R >> endobj`,
+        `4 0 obj << /Type /XObject /Subtype /Form /BBox [0 0 200 200] /Resources << /ExtGState << /SM1 << /Type /ExtGState /SMask << /Type /Mask /S /Luminosity /G 5 0 R >> >> >> >> /Length ${outerForm2.length} >>\nstream\n${outerForm2}\nendstream\nendobj`,
+        `5 0 obj << /Type /XObject /Subtype /Form /BBox [0 0 200 200] /Group << /S /Transparency /CS /DeviceGray >> /Length ${smaskForm.length} >>\nstream\n${smaskForm}\nendstream\nendobj`,
+        `6 0 obj << /Length ${page1.length} >>\nstream\n${page1}\nendstream\nendobj`,
+      ]),
+      [
+        ["variant2-sibling-only", 35, 165],
+        ["variant2-overlap", 85, 115],
+        ["variant2-smask-only", 135, 65],
+      ],
+    );
+
+    // Variant 3: Plain outer Form with [opaque red sibling, /BM /Multiply green path, trailing semi-transparent blue sibling].
+    const outerForm3 =
+      "1 0 0 rg 20 20 100 100 re f\nq /BM1 gs 0 1 0 rg 50 50 100 100 re f Q\nq /A1 gs 0 0 1 rg 80 80 100 100 re f Q\n";
+    assertMatchesPdfiumAt(
+      buildRawPdf([
+        `1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj`,
+        `2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj`,
+        `3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /XObject << /Outer 4 0 R >> >> /Contents 5 0 R >> endobj`,
+        `4 0 obj << /Type /XObject /Subtype /Form /BBox [0 0 200 200] /Resources << /ExtGState << /BM1 << /Type /ExtGState /BM /Multiply >> /A1 << /Type /ExtGState /ca 0.5 /CA 0.5 >> >> >> /Length ${outerForm3.length} >>\nstream\n${outerForm3}\nendstream\nendobj`,
+        `5 0 obj << /Length ${page1.length} >>\nstream\n${page1}\nendstream\nendobj`,
+      ]),
+      [
+        ["variant3-red-only", 35, 165],
+        ["variant3-red-multiply-green", 65, 135],
+        ["variant3-all-three-overlap", 100, 100],
+        ["variant3-green-plus-trailing-blue", 135, 65],
+        ["variant3-blue-only", 165, 35],
+      ],
+    );
+  });
+
+  it("does not split an 8x4 table with multi-word cell labels into cell lines (MEDIUM 7)", () => {
+    const doc = buildPdfFixture((builder) => {
+      const font = builder.standardFont("Helvetica");
+      const mono = builder.standardFont("Courier");
+      const ops: string[] = [
+        "BT /F1 11 Tf 72 720 Td (Experimental results across eight configurations are summarized below.) Tj ET",
+      ];
+      for (let row = 0; row < 8; row++) {
+        const y = 690 - row * 16;
+        // Same 8x4 table geometry (90pt Courier cells, 15pt gutters), now with multi-word cells
+        // so both left and right halves exceed 5 words per row.
+        ops.push(
+          `BT /F2 10 Tf 72 ${y} Td (Control group ${row + 1}) Tj 105 0 Td (Baseline run 0${row}) Tj 105 0 Td (Pass with notes) Tj 105 0 Td (Delta 0.${row + 1}2 sec) Tj ET`,
+        );
+      }
+      builder.addPage({
+        bounds: [0, 0, 612, 792],
+        resources: { Font: { F1: font, F2: mono } },
+        content: ops.join("\n"),
+      });
+    });
+    docs.push(doc);
+
+    const page = doc.page(0);
+    expect(page.twoColumns).toBe(false);
+    // 1 intro line + 8 table rows = 9 lines (must NOT split into 17 half-row lines).
+    expect(page.lines.length).toBe(9);
   });
 });

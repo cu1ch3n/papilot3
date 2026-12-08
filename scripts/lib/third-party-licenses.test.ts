@@ -1,21 +1,38 @@
 // @effect-diagnostics nodeBuiltinImport:off - Tests exercise the Node filesystem build boundary.
 
+import * as NodeChildProcess from "node:child_process";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import * as NodeURL from "node:url";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Sink from "effect/Sink";
+import * as Stream from "effect/Stream";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
+import { it as effectIt } from "@effect/vitest";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 
 import {
   auditShippedArtifactDir,
   auditShippedLicenses,
   classifySpdxLicenseExpression,
+  createMobileBundleLicenseGuard,
   generateThirdPartyLicenseManifest,
   isCopyleftLicenseExpression,
+  isPinnedLgplSourceUrl,
   readCopyleftAllowlist,
   thirdPartyLicensesPlugin,
 } from "./third-party-licenses.js";
 import { isRuntimeExternalCliDependency } from "./cli-external-packages.js";
+import { buildCliArchive } from "../build-cli-archive.ts";
+import {
+  installAndAuditDesktopStage,
+  stageWindowsServerSidecar,
+} from "../build-desktop-artifact.ts";
 
 const tempDirectories: string[] = [];
 
@@ -449,7 +466,8 @@ describe("third-party license generation", () => {
 
     const lamejs = audited.manifest.entries.find((entry) => entry.name === "@breezystack/lamejs");
     expect(lamejs?.version).toBe("1.2.7");
-    expect(lamejs?.sourceUrl).toContain("1.2.7");
+    expect(lamejs?.sourceUrl).toMatch(/\/tree\/[0-9a-f]{40}\//);
+    expect(lamejs?.sourceUrl).not.toContain("registry.npmjs.org");
     expect(lamejs?.sourceUrl).not.toBe("https://github.com/shijinyu/lamejs#readme");
     expect(lamejs?.noticeText).toContain("GNU LESSER GENERAL PUBLIC LICENSE");
     expect(isRuntimeExternalCliDependency("@breezystack/lamejs")).toBe(true);
@@ -563,17 +581,62 @@ describe("third-party license generation", () => {
       );
     };
 
+    const makeValidServerWasm = async (dir: string) => {
+      await NodeFSP.mkdir(dir, { recursive: true });
+      for (const wasm of ["pdfium.wasm", "synctex.wasm"]) {
+        await NodeFSP.writeFile(
+          NodePath.join(dir, wasm),
+          Uint8Array.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]),
+        );
+        await NodeFSP.writeFile(
+          NodePath.join(dir, `${wasm}.LICENSE`),
+          "SPDX-License-Identifier: MIT\nMIT License\n",
+          "utf8",
+        );
+      }
+    };
+
+    const makeValidNodeModules = async (nmDir: string) => {
+      const pkgDir = NodePath.join(nmDir, "mit-runtime-dep");
+      await writeJson(NodePath.join(pkgDir, "package.json"), {
+        name: "mit-runtime-dep",
+        version: "1.0.0",
+        license: "MIT",
+      });
+    };
+
+    const makeValidBundleDir = async (
+      root: string,
+      bundle: "web" | "server" | "sea" | "cli-archive" | "desktop",
+    ) => {
+      if (bundle === "web") {
+        await makeValidWebDir(root);
+      } else if (bundle === "server") {
+        await makeValidServerWasm(root);
+        await NodeFSP.writeFile(NodePath.join(root, "bin.mjs"), "export {};\n", "utf8");
+      } else if (bundle === "sea") {
+        await makeValidServerWasm(root);
+        await NodeFSP.writeFile(NodePath.join(root, "binMain.mjs"), "export {};\n", "utf8");
+      } else if (bundle === "cli-archive") {
+        await makeValidWebDir(NodePath.join(root, "client"));
+        await makeValidNodeModules(NodePath.join(root, "node_modules"));
+        await NodeFSP.writeFile(NodePath.join(root, "t3"), "#!/bin/sh\n", "utf8");
+      } else if (bundle === "desktop") {
+        await makeValidWebDir(NodePath.join(root, "apps/web/dist"));
+        await makeValidServerWasm(NodePath.join(root, "apps/server/dist"));
+        await NodeFSP.writeFile(
+          NodePath.join(root, "apps/server/dist/bin.mjs"),
+          "export {};\n",
+          "utf8",
+        );
+        await makeValidNodeModules(NodePath.join(root, "node_modules"));
+      }
+    };
+
     for (const bundle of ["web", "server", "sea", "cli-archive", "desktop"] as const) {
       const root = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), `t3-audit-${bundle}-`));
       tempDirectories.push(root);
-      if (bundle === "web") {
-        await makeValidWebDir(root);
-      } else if (bundle === "cli-archive") {
-        await makeValidWebDir(NodePath.join(root, "client"));
-      } else if (bundle === "desktop") {
-        await makeValidWebDir(NodePath.join(root, "apps/web/dist"));
-        await NodeFSP.mkdir(NodePath.join(root, "apps/server/dist"), { recursive: true });
-      }
+      await makeValidBundleDir(root, bundle);
       // Baseline passes before planting the unlisted copyleft WASM.
       await expect(
         auditShippedArtifactDir({ artifactDir: root, bundle, repoRoot }),
@@ -592,46 +655,728 @@ describe("third-party license generation", () => {
       ).rejects.toThrow(/copyleft|Unlisted WASM|no matching notice/i);
     }
 
-    // Verify thirdPartyLicensesPlugin closeBundle runs the web artifact audit on production builds.
-    const pluginRoot = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-plugin-audit-"));
-    tempDirectories.push(pluginRoot);
-    const outDir = NodePath.join(pluginRoot, "dist");
-    await makeValidWebDir(outDir);
-    await plantUnlistedCopyleftWasm(NodePath.join(outDir, "assets"));
-    const plugin = thirdPartyLicensesPlugin({
-      bundleName: "web",
-      configFile: NodePath.join(repoRoot, "third-party-licenses.config.json"),
-      copyleftAllowlistFile: NodePath.join(repoRoot, "third-party-copyleft-allowlist.json"),
-      disallowCopyleftLicenses: true,
-      packageManifests: [],
-    });
-    const configResolved =
-      typeof plugin.configResolved === "function"
-        ? plugin.configResolved
-        : plugin.configResolved?.handler;
-    const closeBundle =
-      typeof plugin.closeBundle === "function" ? plugin.closeBundle : plugin.closeBundle?.handler;
-    expect(closeBundle).toBeDefined();
-    configResolved?.call(
-      {} as never,
-      {
-        command: "build",
-        root: pluginRoot,
-        build: { outDir: "dist" },
-      } as never,
-    );
-    await expect(closeBundle?.call({} as never)).rejects.toThrow(/copyleft|Unlisted WASM/i);
-
-    // Verify all production build scripts invoke auditShippedArtifactDir.
-    for (const relScript of [
-      "apps/server/vite.config.ts",
-      "apps/server/scripts/cli.ts",
-      "scripts/build-cli-archive.ts",
-      "scripts/build-desktop-artifact.ts",
-    ]) {
-      const source = await NodeFSP.readFile(NodePath.join(repoRoot, relScript), "utf8");
-      expect(source, relScript).toContain("auditShippedArtifactDir");
+    // Reject empty directories in ALL modes (never pass an empty staging dir).
+    for (const bundle of ["web", "server", "sea", "cli-archive", "desktop", "mobile"] as const) {
+      const emptyDir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), `t3-empty-${bundle}-`));
+      tempDirectories.push(emptyDir);
+      await expect(
+        auditShippedArtifactDir({ artifactDir: emptyDir, bundle, repoRoot }),
+        `empty dir must fail for bundle=${bundle}`,
+      ).rejects.toThrow(/empty|missing/i);
     }
+
+    // Reject an embedded client/ dir missing third-party-licenses.json (never silently skip).
+    const missingManifestServer = await NodeFSP.mkdtemp(
+      NodePath.join(NodeOS.tmpdir(), "t3-missing-web-manifest-"),
+    );
+    tempDirectories.push(missingManifestServer);
+    await makeValidBundleDir(missingManifestServer, "server");
+    await NodeFSP.mkdir(NodePath.join(missingManifestServer, "client"), { recursive: true });
+    await NodeFSP.writeFile(
+      NodePath.join(missingManifestServer, "client/index.html"),
+      "<html></html>",
+      "utf8",
+    );
+    await expect(
+      auditShippedArtifactDir({
+        artifactDir: missingManifestServer,
+        bundle: "server",
+        repoRoot,
+      }),
+    ).rejects.toThrow(/missing third-party-licenses\.json/i);
+
+    // Reject nested node_modules copyleft child inside an MIT parent in all 4 non-web modes.
+    for (const bundle of ["server", "sea", "cli-archive", "desktop"] as const) {
+      const nestedRoot = await NodeFSP.mkdtemp(
+        NodePath.join(NodeOS.tmpdir(), `t3-nested-mpl-${bundle}-`),
+      );
+      tempDirectories.push(nestedRoot);
+      await makeValidBundleDir(nestedRoot, bundle);
+      const nestedChildDir = NodePath.join(
+        nestedRoot,
+        "node_modules",
+        "mit-parent",
+        "node_modules",
+        "mpl-only-child",
+      );
+      await writeJson(NodePath.join(nestedRoot, "node_modules/mit-parent/package.json"), {
+        name: "mit-parent",
+        version: "1.0.0",
+        license: "MIT",
+      });
+      await writeJson(NodePath.join(nestedChildDir, "package.json"), {
+        name: "mpl-only-child",
+        version: "2.0.0",
+        license: "MPL-2.0",
+      });
+      await expect(
+        auditShippedArtifactDir({ artifactDir: nestedRoot, bundle, repoRoot }),
+        `nested MPL child must fail for bundle=${bundle}`,
+      ).rejects.toThrow(/Disallowed copyleft.*mpl-only-child/i);
+    }
+
+    // Reject allowlisted copyleft packages with missing/null version in both staged node_modules
+    // and manifest generation.
+    const nullVerRoot = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-null-ver-"));
+    tempDirectories.push(nullVerRoot);
+    await makeValidBundleDir(nullVerRoot, "cli-archive");
+    await writeJson(NodePath.join(nullVerRoot, "node_modules/@breezystack/lamejs/package.json"), {
+      name: "@breezystack/lamejs",
+      license: "LGPL-3.0",
+      module: "dist/lamejs.js",
+    });
+    await NodeFSP.mkdir(NodePath.join(nullVerRoot, "node_modules/@breezystack/lamejs/dist"), {
+      recursive: true,
+    });
+    await NodeFSP.writeFile(
+      NodePath.join(nullVerRoot, "node_modules/@breezystack/lamejs/dist/lamejs.js"),
+      "// line\n".repeat(1200),
+      "utf8",
+    );
+    await expect(
+      auditShippedArtifactDir({ artifactDir: nullVerRoot, bundle: "cli-archive", repoRoot }),
+    ).rejects.toThrow(/Disallowed copyleft.*@breezystack\/lamejs/i);
+
+    const nullManifestDir = await NodeFSP.mkdtemp(
+      NodePath.join(NodeOS.tmpdir(), "t3-null-manifest-"),
+    );
+    tempDirectories.push(nullManifestDir);
+    await makeValidWebDir(nullManifestDir);
+    await writeJson(NodePath.join(nullManifestDir, "third-party-licenses.json"), {
+      schemaVersion: 1,
+      entries: [
+        {
+          bundles: ["web"],
+          kind: "package",
+          license: "LGPL-3.0",
+          name: "heic-to",
+          noticeText: "GNU LESSER GENERAL PUBLIC LICENSE Version 3",
+          sourceUrl: "https://registry.npmjs.org/heic-to/-/heic-to-1.5.2.tgz",
+          version: null,
+        },
+      ],
+    });
+    await expect(
+      auditShippedArtifactDir({ artifactDir: nullManifestDir, bundle: "web", repoRoot }),
+    ).rejects.toThrow(/Disallowed copyleft.*heic-to/is);
+  });
+
+  effectIt.effect(
+    "behaviourally enforces shipped license audits across web, server, SEA, CLI archive, and desktop build entry points (HIGH 1)",
+    () =>
+      Effect.gen(function* () {
+        const repoRoot = NodePath.resolve(import.meta.dirname, "../..");
+
+        const makeFakeSpawnerLayer = (
+          handler: (
+            cmd: string,
+            args: ReadonlyArray<string>,
+            cwd?: string,
+            env?: Readonly<Record<string, unknown>>,
+          ) => Promise<void> | void,
+        ) => {
+          const invokedCommands: Array<ReadonlyArray<string>> = [];
+          const spawner = ChildProcessSpawner.make((command) => {
+            const argv = ChildProcess.isStandardCommand(command)
+              ? [command.command, ...command.args.map(String)]
+              : [];
+            const cwd = ChildProcess.isStandardCommand(command) ? command.options.cwd : undefined;
+            const env = ChildProcess.isStandardCommand(command)
+              ? (command.options.env as Readonly<Record<string, unknown>> | undefined)
+              : undefined;
+            invokedCommands.push(argv);
+            return Effect.promise(async () => {
+              await handler(argv[0] ?? "", argv.slice(1), cwd, env);
+              return ChildProcessSpawner.makeHandle({
+                pid: ChildProcessSpawner.ProcessId(1),
+                exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+                exitStatus: Effect.succeed({
+                  _tag: "Exited",
+                  code: ChildProcessSpawner.ExitCode(0),
+                }),
+                isRunning: Effect.succeed(false),
+                kill: () => Effect.void,
+                unref: Effect.succeed(Effect.void),
+                stdin: Sink.drain,
+                stdout: Stream.empty,
+                stderr: Stream.empty,
+                all: Stream.empty,
+                getInputFd: () => Sink.drain,
+                getOutputFd: () => Stream.empty,
+              });
+            });
+          });
+          return {
+            invokedCommands,
+            layer: Layer.mergeAll(
+              NodeServices.layer,
+              Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner),
+            ),
+          };
+        };
+
+        const writeValidWeb = async (dir: string) => {
+          await NodeFSP.mkdir(NodePath.join(dir, "assets"), { recursive: true });
+          await NodeFSP.writeFile(NodePath.join(dir, "index.html"), "<html></html>", "utf8");
+          await writeJson(NodePath.join(dir, "third-party-licenses.json"), {
+            schemaVersion: 1,
+            entries: [
+              {
+                bundles: ["web"],
+                kind: "package",
+                license: "LGPL-3.0",
+                name: "heic-to",
+                noticeText: "GNU LESSER GENERAL PUBLIC LICENSE Version 3",
+                sourceUrl: "https://registry.npmjs.org/heic-to/-/heic-to-1.5.2.tgz",
+                version: "1.5.2",
+              },
+            ],
+          });
+          await NodeFSP.writeFile(
+            NodePath.join(dir, "assets/heic-to-1.5.2.js"),
+            `${"const isHeic = async () => false;\nconst heicTo = async () => null;\n"}${"// line\n".repeat(60)}`,
+            "utf8",
+          );
+        };
+
+        const plantBadWasm = async (dir: string) => {
+          await NodeFSP.mkdir(dir, { recursive: true });
+          await NodeFSP.writeFile(
+            NodePath.join(dir, "evil.wasm"),
+            Uint8Array.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]),
+          );
+          await NodeFSP.writeFile(
+            NodePath.join(dir, "evil.wasm.LICENSE"),
+            "SPDX-License-Identifier: GPL-3.0-only\nGNU GENERAL PUBLIC LICENSE Version 3\n",
+            "utf8",
+          );
+        };
+
+        const plantNestedMplNodeModules = async (nmDir: string) => {
+          await writeJson(NodePath.join(nmDir, "mit-parent/package.json"), {
+            name: "mit-parent",
+            version: "1.0.0",
+            license: "MIT",
+          });
+          await writeJson(NodePath.join(nmDir, "mit-parent/node_modules/nested-mpl/package.json"), {
+            name: "nested-mpl",
+            version: "1.0.0",
+            license: "MPL-2.0",
+          });
+        };
+
+        const writeValidServerWasm = async (dir: string) => {
+          await NodeFSP.mkdir(dir, { recursive: true });
+          for (const wasm of ["pdfium.wasm", "synctex.wasm"]) {
+            await NodeFSP.writeFile(
+              NodePath.join(dir, wasm),
+              Uint8Array.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]),
+            );
+            await NodeFSP.writeFile(
+              NodePath.join(dir, `${wasm}.LICENSE`),
+              "SPDX-License-Identifier: MIT\nMIT License\n",
+              "utf8",
+            );
+          }
+        };
+
+        // 1. Web plugin: real thirdPartyLicensesPlugin closeBundle rejects planted copyleft WASM.
+        yield* Effect.promise(async () => {
+          const webRoot = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-wire-web-"));
+          tempDirectories.push(webRoot);
+          await writeValidWeb(NodePath.join(webRoot, "dist"));
+          await plantBadWasm(NodePath.join(webRoot, "dist/assets"));
+          const webPlugin = thirdPartyLicensesPlugin({
+            bundleName: "web",
+            configFile: NodePath.join(repoRoot, "third-party-licenses.config.json"),
+            copyleftAllowlistFile: NodePath.join(repoRoot, "third-party-copyleft-allowlist.json"),
+            disallowCopyleftLicenses: true,
+            packageManifests: [],
+          });
+          const configResolved =
+            typeof webPlugin.configResolved === "function"
+              ? webPlugin.configResolved
+              : webPlugin.configResolved?.handler;
+          const closeBundle =
+            typeof webPlugin.closeBundle === "function"
+              ? webPlugin.closeBundle
+              : webPlugin.closeBundle?.handler;
+          configResolved?.call(
+            {} as never,
+            { command: "build", root: webRoot, build: { outDir: "dist" } } as never,
+          );
+          await expect(closeBundle?.call({} as never)).rejects.toThrow(/copyleft|Unlisted WASM/i);
+
+          // 2. Server Vite config: actually invokes apps/server/vite.config.ts's writeBundle hook.
+          const viteSeaDir = await NodeFSP.mkdtemp(
+            NodePath.join(NodeOS.tmpdir(), "t3-wire-vite-sea-"),
+          );
+          tempDirectories.push(viteSeaDir);
+          await NodeFSP.writeFile(NodePath.join(viteSeaDir, "binMain.mjs"), "export {};\n", "utf8");
+          await plantBadWasm(viteSeaDir);
+          const viteRes = NodeChildProcess.spawnSync(
+            process.execPath,
+            [
+              "--input-type=module",
+              "-e",
+              `const mod = await import(${JSON.stringify(NodePath.join(repoRoot, "apps/server/vite.config.ts"))});
+const plugins = mod.default.pack?.plugins ?? [];
+const stage = plugins.find((p) => p && p.name === "t3code:stage-runtime-assets");
+if (!stage || typeof stage.writeBundle !== "function") throw new Error("missing stage-runtime-assets");
+await stage.writeBundle();`,
+            ],
+            {
+              cwd: repoRoot,
+              env: {
+                ...process.env,
+                T3CODE_PACK_EXE: "bundle",
+                T3CODE_CLI_ASSET_DIR: viteSeaDir,
+              },
+              encoding: "utf8",
+            },
+          );
+          expect(viteRes.status, viteRes.stderr).not.toBe(0);
+          expect(`${viteRes.stdout}\n${viteRes.stderr}`).toMatch(
+            /copyleft|Unlisted WASM|evil\.wasm/i,
+          );
+        });
+
+        // 3. Server CLI `build`: actually invokes runServerBuild against a planted bad server dist.
+        const serverCliMod = (yield* Effect.promise(
+          () =>
+            import(
+              NodeURL.pathToFileURL(NodePath.join(repoRoot, "apps/server/scripts/cli.ts")).href
+            ),
+        )) as {
+          readonly runServerBuild: (config: {
+            readonly verbose: boolean;
+            readonly repoRootOverride?: string;
+          }) => Effect.Effect<void, Error, never>;
+          readonly runServerBuildExe: (config: {
+            readonly verbose: boolean;
+            readonly target: Option.Option<string>;
+            readonly repoRootOverride?: string;
+          }) => Effect.Effect<void, Error, never>;
+        };
+        const fakeServerRepo = yield* Effect.promise(async () => {
+          const dir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-wire-srv-"));
+          tempDirectories.push(dir);
+          await NodeFSP.copyFile(
+            NodePath.join(repoRoot, "third-party-licenses.config.json"),
+            NodePath.join(dir, "third-party-licenses.config.json"),
+          );
+          await NodeFSP.copyFile(
+            NodePath.join(repoRoot, "third-party-copyleft-allowlist.json"),
+            NodePath.join(dir, "third-party-copyleft-allowlist.json"),
+          );
+          return dir;
+        });
+        const srvSpawner = makeFakeSpawnerLayer(async (_cmd, _args, cwd) => {
+          if (!cwd) return;
+          const distDir = NodePath.join(cwd, "dist");
+          await writeValidServerWasm(distDir);
+          await NodeFSP.writeFile(NodePath.join(distDir, "bin.mjs"), "export {};\n", "utf8");
+          await plantBadWasm(distDir);
+        });
+        const srvExit = yield* Effect.exit(
+          serverCliMod
+            .runServerBuild({ verbose: false, repoRootOverride: fakeServerRepo })
+            .pipe(Effect.scoped, Effect.provide(srvSpawner.layer)),
+        );
+        expect(srvExit._tag).toBe("Failure");
+        expect(String(srvExit)).toMatch(/ServerCliLicenseAuditError|copyleft|evil\.wasm/i);
+
+        // 4. Server SEA `build-exe`: actually invokes runServerBuildExe and fails BEFORE pack("1").
+        const seaSpawner = makeFakeSpawnerLayer(async (_cmd, _args, _cwd, env) => {
+          const assetDir = env?.T3CODE_CLI_ASSET_DIR;
+          if (env?.T3CODE_PACK_EXE === "bundle" && typeof assetDir === "string") {
+            await writeValidServerWasm(assetDir);
+            await NodeFSP.writeFile(NodePath.join(assetDir, "binMain.mjs"), "export {};\n", "utf8");
+            await plantBadWasm(assetDir);
+          }
+        });
+        const seaExit = yield* Effect.exit(
+          serverCliMod
+            .runServerBuildExe({
+              verbose: false,
+              target: Option.none(),
+              repoRootOverride: fakeServerRepo,
+            })
+            .pipe(Effect.scoped, Effect.provide(seaSpawner.layer)),
+        );
+        expect(seaExit._tag).toBe("Failure");
+        expect(String(seaExit)).toMatch(/ServerCliLicenseAuditError|copyleft|evil\.wasm/i);
+        // Must fail during audit after pack("bundle"), never reaching pack("1").
+        expect(seaSpawner.invokedCommands).toHaveLength(1);
+
+        // 5. CLI archive (`scripts/build-cli-archive.ts`): actually invokes buildCliArchive and fails
+        //    on a nested MPL dependency BEFORE `tar` is ever invoked.
+        const fakeCliRepo = yield* Effect.promise(async () => {
+          const dir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-wire-cli-arch-"));
+          tempDirectories.push(dir);
+          await NodeFSP.copyFile(
+            NodePath.join(repoRoot, "pnpm-workspace.yaml"),
+            NodePath.join(dir, "pnpm-workspace.yaml"),
+          );
+          await NodeFSP.copyFile(
+            NodePath.join(repoRoot, "third-party-licenses.config.json"),
+            NodePath.join(dir, "third-party-licenses.config.json"),
+          );
+          await NodeFSP.copyFile(
+            NodePath.join(repoRoot, "third-party-copyleft-allowlist.json"),
+            NodePath.join(dir, "third-party-copyleft-allowlist.json"),
+          );
+          await NodeFSP.mkdir(NodePath.join(dir, "patches"), { recursive: true });
+          await NodeFSP.mkdir(NodePath.join(dir, "apps/server/dist-exe"), { recursive: true });
+          await NodeFSP.writeFile(
+            NodePath.join(dir, "apps/server/dist-exe/t3-darwin-arm64"),
+            "#!/bin/sh\n",
+            "utf8",
+          );
+          await writeValidWeb(NodePath.join(dir, "apps/server/dist/client"));
+          await NodeFSP.mkdir(NodePath.join(dir, "apps/server/dist/resource-monitor"), {
+            recursive: true,
+          });
+          return dir;
+        });
+        const cliArchSpawner = makeFakeSpawnerLayer(async (cmd, args, cwd) => {
+          if (cwd && (cmd.includes("vp") || args.includes("install"))) {
+            await plantNestedMplNodeModules(NodePath.join(cwd, "node_modules"));
+          }
+        });
+        const cliArchExit = yield* Effect.exit(
+          buildCliArchive({
+            platform: "mac",
+            arch: "arm64",
+            version: "0.0.1-test",
+            outputDir: NodePath.join(fakeCliRepo, "out"),
+            resourceMonitorDir: Option.none(),
+            notarySubmissionFile: Option.none(),
+            repoRootOverride: fakeCliRepo,
+          }).pipe(Effect.scoped, Effect.provide(cliArchSpawner.layer)),
+        );
+        expect(cliArchExit._tag).toBe("Failure");
+        expect(String(cliArchExit)).toMatch(/CliArchiveLicenseAuditError|nested-mpl|copyleft/i);
+        expect(
+          cliArchSpawner.invokedCommands.some((argv) => argv[0] === "tar" || argv[0] === "zip"),
+        ).toBe(false);
+
+        // 6. Desktop Windows server sidecar (`stageWindowsServerSidecar`): actually invokes it and
+        //    fails on nested MPL dependency BEFORE packing server.asar.
+        const { deskSidecarStage, fakeServerDist } = yield* Effect.promise(async () => {
+          const stage = await NodeFSP.mkdtemp(
+            NodePath.join(NodeOS.tmpdir(), "t3-wire-win-sidecar-"),
+          );
+          tempDirectories.push(stage);
+          const srvDist = NodePath.join(stage, "src-server-dist");
+          await writeValidServerWasm(srvDist);
+          await NodeFSP.writeFile(NodePath.join(srvDist, "bin.mjs"), "export {};\n", "utf8");
+          return { deskSidecarStage: stage, fakeServerDist: srvDist };
+        });
+        const sidecarSpawner = makeFakeSpawnerLayer(async (_cmd, _args, cwd) => {
+          if (cwd) await plantNestedMplNodeModules(NodePath.join(cwd, "node_modules"));
+        });
+        const sidecarExit = yield* Effect.exit(
+          stageWindowsServerSidecar({
+            stageRoot: deskSidecarStage,
+            repoRoot,
+            serverDistDir: fakeServerDist,
+            arch: "x64",
+            appVersion: "0.0.1-test",
+            runtimeExternalDependencies: { "mit-parent": "1.0.0" },
+            fffNodeVersion: "1.0.0",
+            allowBuilds: {},
+            patchedDependencies: {},
+            overrides: {},
+            asarPath: NodePath.join(deskSidecarStage, "server.asar"),
+            verbose: false,
+          }).pipe(Effect.scoped, Effect.provide(sidecarSpawner.layer)),
+        );
+        expect(sidecarExit._tag).toBe("Failure");
+        expect(String(sidecarExit)).toMatch(/DesktopBuildLicenseAuditError|nested-mpl|copyleft/i);
+
+        // 7. Desktop app staging (`installAndAuditDesktopStage`): actually invokes the desktop stage
+        //    install + audit step and fails on nested MPL dependency.
+        const { deskStageRoot, deskAppDir, deskProdResDir } = yield* Effect.promise(async () => {
+          const root = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-wire-desk-"));
+          tempDirectories.push(root);
+          const appDir = NodePath.join(root, "app");
+          const prodRes = NodePath.join(appDir, "apps/desktop/prod-resources");
+          await writeValidWeb(NodePath.join(appDir, "apps/web/dist"));
+          await writeValidServerWasm(NodePath.join(appDir, "apps/server/dist"));
+          await NodeFSP.writeFile(
+            NodePath.join(appDir, "apps/server/dist/bin.mjs"),
+            "export {};\n",
+            "utf8",
+          );
+          await NodeFSP.mkdir(prodRes, { recursive: true });
+          return { deskStageRoot: root, deskAppDir: appDir, deskProdResDir: prodRes };
+        });
+        const deskSpawner = makeFakeSpawnerLayer(async (_cmd, _args, cwd) => {
+          if (!cwd) return;
+          const nm = NodePath.join(cwd, "node_modules");
+          await plantNestedMplNodeModules(nm);
+          await writeJson(NodePath.join(nm, "@clerk/electron-passkeys/package.json"), {
+            name: "@clerk/electron-passkeys",
+            version: "1.0.0",
+            license: "MIT",
+            main: "index.js",
+          });
+          await NodeFSP.writeFile(
+            NodePath.join(nm, "@clerk/electron-passkeys/index.js"),
+            "module.exports = {};\n",
+            "utf8",
+          );
+          await writeJson(NodePath.join(nm, "@napi-rs/keyring/package.json"), {
+            name: "@napi-rs/keyring",
+            version: "1.0.0",
+            license: "MIT",
+            main: "index.js",
+          });
+          await NodeFSP.writeFile(
+            NodePath.join(nm, "@napi-rs/keyring/index.js"),
+            "module.exports = {};\n",
+            "utf8",
+          );
+          await writeJson(NodePath.join(nm, "@napi-rs/keyring-linux-x64-gnu/package.json"), {
+            name: "@napi-rs/keyring-linux-x64-gnu",
+            version: "1.0.0",
+            license: "MIT",
+          });
+          await NodeFSP.writeFile(
+            NodePath.join(nm, "@napi-rs/keyring-linux-x64-gnu/keyring.linux-x64-gnu.node"),
+            "",
+            "utf8",
+          );
+        });
+        const deskExit = yield* Effect.exit(
+          installAndAuditDesktopStage({
+            repoRoot,
+            stageAppDir: deskAppDir,
+            stageRoot: deskStageRoot,
+            stageProdResourcesDir: deskProdResDir,
+            platform: "linux",
+            arch: "x64",
+            appVersion: "0.0.1-test",
+            serverDistDir: fakeServerDist,
+            resolvedServerRuntimeExternalDependencies: {},
+            fffNodeVersion: "1.0.0",
+            workspaceAllowBuilds: {},
+            workspacePatchedDependencies: {},
+            resolvedOverrides: {},
+            windowsServerAsarPath: undefined,
+            wslRuntime: undefined,
+            verbose: false,
+          }).pipe(Effect.scoped, Effect.provide(deskSpawner.layer)),
+        );
+        expect(deskExit._tag).toBe("Failure");
+        expect(String(deskExit)).toMatch(/DesktopBuildLicenseAuditError|nested-mpl|copyleft/i);
+      }),
+  );
+
+  it("audits shipped Expo mobile exports without allowlisting build-time lightningcss and guards Metro bundling (HIGH 5)", async () => {
+    const repoRoot = NodePath.resolve(import.meta.dirname, "../..");
+
+    // Allowlist must stay strictly at the 4 approved entries (no lightningcss entry).
+    const allowlist = await readCopyleftAllowlist(
+      NodePath.join(repoRoot, "third-party-copyleft-allowlist.json"),
+    );
+    expect(allowlist.entries.map((e) => e.id).sort()).toEqual([
+      "@breezystack/lamejs",
+      "heic-to",
+      "libatomic",
+      "libffmpeg",
+    ]);
+
+    const mobileFixture = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-mobile-audit-"));
+    tempDirectories.push(mobileFixture);
+    const mobileProj = NodePath.join(mobileFixture, "mobile-proj");
+    const exportDir = NodePath.join(mobileFixture, "dist");
+    await writeJson(NodePath.join(mobileProj, "package.json"), {
+      name: "fixture-mobile",
+      dependencies: {
+        "mit-runtime-ui": "1.0.0",
+        // Build-time CSS compiler present in node_modules but NOT bundled into shipped JS.
+        lightningcss: "1.33.0",
+      },
+    });
+    await writeJson(NodePath.join(mobileProj, "node_modules/mit-runtime-ui/package.json"), {
+      name: "mit-runtime-ui",
+      version: "1.0.0",
+      license: "MIT",
+    });
+    await NodeFSP.writeFile(
+      NodePath.join(mobileProj, "node_modules/mit-runtime-ui/index.js"),
+      "export const ui = 1;\n",
+      "utf8",
+    );
+    await writeJson(NodePath.join(mobileProj, "node_modules/lightningcss/package.json"), {
+      name: "lightningcss",
+      version: "1.33.0",
+      license: "MPL-2.0",
+    });
+    await NodeFSP.writeFile(
+      NodePath.join(mobileProj, "node_modules/lightningcss/index.js"),
+      "export const css = 1;\n",
+      "utf8",
+    );
+
+    const jsDir = NodePath.join(exportDir, "_expo/static/js/ios");
+    await NodeFSP.mkdir(jsDir, { recursive: true });
+    await NodeFSP.writeFile(NodePath.join(jsDir, "entry-abc.hbc"), "hermes-bytecode", "utf8");
+
+    // Export missing source maps must fail closed.
+    await expect(
+      auditShippedArtifactDir({
+        artifactDir: exportDir,
+        bundle: "mobile",
+        repoRoot,
+        mobileProjectDir: mobileProj,
+      }),
+    ).rejects.toThrow(/missing bundle source maps/i);
+
+    // Export whose source map only bundles permissive runtime packages PASSES even with lightningcss installed.
+    await writeJson(NodePath.join(jsDir, "entry-abc.hbc.map"), {
+      version: 3,
+      sources: [NodePath.join(mobileProj, "node_modules/mit-runtime-ui/index.js")],
+      names: [],
+      mappings: "AAAA",
+    });
+    await expect(
+      auditShippedArtifactDir({
+        artifactDir: exportDir,
+        bundle: "mobile",
+        repoRoot,
+        mobileProjectDir: mobileProj,
+      }),
+    ).resolves.toBeDefined();
+
+    // If lightningcss (or any copyleft package) enters the shipped bundle source map, audit MUST FAIL.
+    await writeJson(NodePath.join(jsDir, "entry-abc.hbc.map"), {
+      version: 3,
+      sources: [
+        NodePath.join(mobileProj, "node_modules/mit-runtime-ui/index.js"),
+        NodePath.join(mobileProj, "node_modules/lightningcss/index.js"),
+      ],
+      names: [],
+      mappings: "AAAA",
+    });
+    await expect(
+      auditShippedArtifactDir({
+        artifactDir: exportDir,
+        bundle: "mobile",
+        repoRoot,
+        mobileProjectDir: mobileProj,
+      }),
+    ).rejects.toThrow(/Disallowed copyleft.*lightningcss/i);
+
+    // Metro per-module guard allows permissive runtime modules and rejects bundled copyleft modules.
+    const guard = await createMobileBundleLicenseGuard({ repoRoot });
+    expect(() =>
+      guard.checkModulePath(NodePath.join(mobileProj, "node_modules/mit-runtime-ui/index.js")),
+    ).not.toThrow();
+    expect(() =>
+      guard.checkModulePath(NodePath.join(mobileProj, "node_modules/lightningcss/index.js")),
+    ).toThrow(/Disallowed copyleft.*lightningcss/i);
+
+    // Behavioural CLI check: apps/mobile/scripts/audit-mobile-export.mts fails on the bad export.
+    const cliAuditRes = NodeChildProcess.spawnSync(
+      process.execPath,
+      [NodePath.join(repoRoot, "apps/mobile/scripts/audit-mobile-export.mts"), exportDir],
+      { cwd: NodePath.join(repoRoot, "apps/mobile"), encoding: "utf8" },
+    );
+    expect(cliAuditRes.status).not.toBe(0);
+    expect(`${cliAuditRes.stdout}\n${cliAuditRes.stderr}`).toMatch(
+      /Disallowed copyleft.*lightningcss/i,
+    );
+  });
+
+  it("pins @breezystack/lamejs notice to an upstream commit matching pnpm-lock.yaml and enforces readable dist/lamejs.js (HIGH 6)", async () => {
+    const repoRoot = NodePath.resolve(import.meta.dirname, "../..");
+    const lockfile = await NodeFSP.readFile(NodePath.join(repoRoot, "pnpm-lock.yaml"), "utf8");
+    const lockMatch = /'@breezystack\/lamejs@([^']+)':/.exec(lockfile);
+    expect(lockMatch).not.toBeNull();
+    const lockVersion = lockMatch![1]!;
+
+    const licenseText = await NodeFSP.readFile(
+      NodePath.join(repoRoot, "scripts/licenses/lamejs.LICENSE"),
+      "utf8",
+    );
+    const sourceLine = /^Source:\s*(\S+)/m.exec(licenseText);
+    expect(sourceLine).not.toBeNull();
+    const sourceUrl = sourceLine![1]!;
+    expect(isPinnedLgplSourceUrl(sourceUrl, lockVersion, { allowNpmTarball: false })).toBe(true);
+    expect(sourceUrl).not.toContain("registry.npmjs.org");
+    expect(licenseText).toContain(`@breezystack/lamejs ${lockVersion}`);
+
+    // Verify source-less npm tarball and bare branch/homepage URLs are rejected for lamejs.
+    expect(
+      isPinnedLgplSourceUrl(
+        `https://registry.npmjs.org/@breezystack/lamejs/-/lamejs-${lockVersion}.tgz`,
+        lockVersion,
+        { allowNpmTarball: false },
+      ),
+    ).toBe(false);
+    expect(
+      isPinnedLgplSourceUrl("https://github.com/shijinyu/lamejs/tree/main/src/js", lockVersion, {
+        allowNpmTarball: false,
+      }),
+    ).toBe(false);
+    expect(
+      isPinnedLgplSourceUrl("https://github.com/shijinyu/lamejs#readme", lockVersion, {
+        allowNpmTarball: false,
+      }),
+    ).toBe(false);
+
+    // Staged @breezystack/lamejs must ship readable unminified dist/lamejs.js (not minified 15-line IIFE).
+    const lameStage = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-lame-read-"));
+    tempDirectories.push(lameStage);
+    await NodeFSP.mkdir(NodePath.join(lameStage, "client/assets"), { recursive: true });
+    await writeJson(NodePath.join(lameStage, "client/third-party-licenses.json"), {
+      schemaVersion: 1,
+      entries: [
+        {
+          bundles: ["web"],
+          kind: "package",
+          license: "LGPL-3.0",
+          name: "heic-to",
+          noticeText: "GNU LESSER GENERAL PUBLIC LICENSE Version 3",
+          sourceUrl: "https://registry.npmjs.org/heic-to/-/heic-to-1.5.2.tgz",
+          version: "1.5.2",
+        },
+      ],
+    });
+    await NodeFSP.writeFile(
+      NodePath.join(lameStage, "client/assets/heic-to-1.5.2.js"),
+      `${"const isHeic = async () => false;\nconst heicTo = async () => null;\n"}${"// line\n".repeat(60)}`,
+      "utf8",
+    );
+    await NodeFSP.writeFile(NodePath.join(lameStage, "t3"), "#!/bin/sh\n", "utf8");
+    const lameDir = NodePath.join(lameStage, "node_modules/@breezystack/lamejs");
+    await writeJson(NodePath.join(lameDir, "package.json"), {
+      name: "@breezystack/lamejs",
+      version: lockVersion,
+      license: "LGPL-3.0",
+      module: "dist/lamejs.js",
+    });
+    await NodeFSP.mkdir(NodePath.join(lameDir, "dist"), { recursive: true });
+    await NodeFSP.writeFile(
+      NodePath.join(lameDir, "dist/lamejs.js"),
+      "/* minified 15-line bundle */\n".repeat(15),
+      "utf8",
+    );
+    await expect(
+      auditShippedArtifactDir({ artifactDir: lameStage, bundle: "cli-archive", repoRoot }),
+    ).rejects.toThrow(/unminified\/readable/i);
+
+    await NodeFSP.writeFile(
+      NodePath.join(lameDir, "dist/lamejs.js"),
+      "// readable encoder line\n".repeat(1200),
+      "utf8",
+    );
+    await expect(
+      auditShippedArtifactDir({ artifactDir: lameStage, bundle: "cli-archive", repoRoot }),
+    ).resolves.toBeDefined();
   });
 
   it("rejects duplicate minified heic-to worker copies and incomplete source maps (HIGH 5)", async () => {

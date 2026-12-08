@@ -3848,6 +3848,86 @@ export const validateLinuxPackagedPayload = Effect.fn(
   );
 });
 
+export const installAndAuditDesktopStage = Effect.fn("installAndAuditDesktopStage")(
+  function* (input: {
+    readonly repoRoot: string;
+    readonly stageAppDir: string;
+    readonly stageRoot: string;
+    readonly stageProdResourcesDir: string;
+    readonly platform: typeof BuildPlatform.Type;
+    readonly arch: typeof BuildArch.Type;
+    readonly appVersion: string;
+    readonly serverDistDir: string;
+    readonly resolvedServerRuntimeExternalDependencies: Record<string, string>;
+    readonly fffNodeVersion: string;
+    readonly workspaceAllowBuilds: Record<string, boolean>;
+    readonly workspacePatchedDependencies: Record<string, string>;
+    readonly resolvedOverrides: Record<string, string>;
+    readonly windowsServerAsarPath: string | undefined;
+    readonly wslRuntime: string | undefined;
+    readonly verbose: boolean;
+  }) {
+    const path = yield* Path.Path;
+    yield* Effect.log("[desktop-artifact] Installing staged production dependencies...");
+    const installCommand = yield* resolveSpawnCommand("vp", [...STAGE_INSTALL_ARGS]);
+    yield* runCommand(
+      ChildProcess.make(installCommand.command, installCommand.args, {
+        cwd: input.stageAppDir,
+        shell: installCommand.shell,
+      }),
+      { label: "vp install --prod", verbose: input.verbose },
+    );
+    yield* stageClerkPasskeyNativeBinaries(input.stageAppDir, input.platform, input.arch);
+    yield* stageKeyringNativeBinaries(input.stageAppDir, input.platform, input.arch);
+
+    if (input.platform === "win" && input.windowsServerAsarPath) {
+      yield* stageWindowsServerSidecar({
+        stageRoot: input.stageRoot,
+        repoRoot: input.repoRoot,
+        serverDistDir: input.serverDistDir,
+        arch: input.arch,
+        appVersion: input.appVersion,
+        runtimeExternalDependencies: input.resolvedServerRuntimeExternalDependencies,
+        fffNodeVersion: input.fffNodeVersion,
+        allowBuilds: input.workspaceAllowBuilds,
+        patchedDependencies: input.workspacePatchedDependencies,
+        overrides: input.resolvedOverrides,
+        asarPath: input.windowsServerAsarPath,
+        verbose: input.verbose,
+      });
+    }
+    yield* stageCursorSdkPlatformPackages(
+      path.join(
+        input.platform === "win" ? path.join(input.stageRoot, "server") : input.stageAppDir,
+        "node_modules",
+      ),
+      path.join(input.stageProdResourcesDir, "cursor-sdk"),
+    );
+    if (
+      input.wslRuntime !== undefined &&
+      bundlesWslRuntime({ platform: input.platform, runtimeArchivePath: input.wslRuntime })
+    ) {
+      yield* stageWslRuntimeArchive({
+        sourceArchivePath: input.wslRuntime,
+        archivePath: path.join(input.stageAppDir, WSL_RUNTIME_ARCHIVE_EXTRA_RESOURCE.from),
+        hashPath: path.join(input.stageAppDir, WSL_RUNTIME_ARCHIVE_HASH_EXTRA_RESOURCE.from),
+      });
+    }
+
+    yield* Effect.log("[desktop-artifact] Auditing staged desktop licenses and assets...");
+    yield* Effect.tryPromise({
+      try: () =>
+        auditShippedArtifactDir({
+          artifactDir: input.stageAppDir,
+          bundle: "desktop",
+          repoRoot: input.repoRoot,
+        }),
+      catch: (cause) =>
+        new DesktopBuildLicenseAuditError({ artifactDir: input.stageAppDir, cause }),
+    });
+  },
+);
+
 const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(function* (
   options: ResolvedBuildOptions,
 ) {
@@ -4209,61 +4289,23 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
     yield* fs.copy(path.join(repoRoot, "patches"), path.join(stageAppDir, "patches"));
   }
 
-  yield* Effect.log("[desktop-artifact] Installing staged production dependencies...");
-  const installCommand = yield* resolveSpawnCommand("vp", [...STAGE_INSTALL_ARGS]);
-  yield* runCommand(
-    ChildProcess.make(installCommand.command, installCommand.args, {
-      cwd: stageAppDir,
-      shell: installCommand.shell,
-    }),
-    { label: "vp install --prod", verbose: options.verbose },
-  );
-  yield* stageClerkPasskeyNativeBinaries(stageAppDir, options.platform, options.arch);
-  yield* stageKeyringNativeBinaries(stageAppDir, options.platform, options.arch);
-
-  if (options.platform === "win" && windowsServerAsarPath) {
-    yield* stageWindowsServerSidecar({
-      stageRoot,
-      repoRoot,
-      serverDistDir: distDirs.serverDist,
-      arch: options.arch,
-      appVersion,
-      runtimeExternalDependencies: resolvedServerRuntimeExternalDependencies,
-      fffNodeVersion: serverPackageJson.dependencies["@ff-labs/fff-node"],
-      allowBuilds: workspaceAllowBuilds,
-      patchedDependencies: workspacePatchedDependencies,
-      overrides: resolvedOverrides,
-      asarPath: windowsServerAsarPath,
-      verbose: options.verbose,
-    });
-  }
-  yield* stageCursorSdkPlatformPackages(
-    path.join(
-      options.platform === "win" ? path.join(stageRoot, "server") : stageAppDir,
-      "node_modules",
-    ),
-    path.join(stageProdResourcesDir, "cursor-sdk"),
-  );
-  if (
-    options.wslRuntime !== undefined &&
-    bundlesWslRuntime({ platform: options.platform, runtimeArchivePath: options.wslRuntime })
-  ) {
-    yield* stageWslRuntimeArchive({
-      sourceArchivePath: options.wslRuntime,
-      archivePath: path.join(stageAppDir, WSL_RUNTIME_ARCHIVE_EXTRA_RESOURCE.from),
-      hashPath: path.join(stageAppDir, WSL_RUNTIME_ARCHIVE_HASH_EXTRA_RESOURCE.from),
-    });
-  }
-
-  yield* Effect.log("[desktop-artifact] Auditing staged desktop licenses and assets...");
-  yield* Effect.tryPromise({
-    try: () =>
-      auditShippedArtifactDir({
-        artifactDir: stageAppDir,
-        bundle: "desktop",
-        repoRoot,
-      }),
-    catch: (cause) => new DesktopBuildLicenseAuditError({ artifactDir: stageAppDir, cause }),
+  yield* installAndAuditDesktopStage({
+    repoRoot,
+    stageAppDir,
+    stageRoot,
+    stageProdResourcesDir,
+    platform: options.platform,
+    arch: options.arch,
+    appVersion,
+    serverDistDir: distDirs.serverDist,
+    resolvedServerRuntimeExternalDependencies,
+    fffNodeVersion: serverPackageJson.dependencies["@ff-labs/fff-node"],
+    workspaceAllowBuilds,
+    workspacePatchedDependencies,
+    resolvedOverrides,
+    windowsServerAsarPath,
+    wslRuntime: options.wslRuntime,
+    verbose: options.verbose,
   });
 
   // electron-builder treats empty signing variables as enabled; scrub them before spawning.

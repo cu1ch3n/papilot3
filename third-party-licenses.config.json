@@ -852,7 +852,7 @@
       "version": "1.2.7",
       "license": "LGPL-3.0",
       "noticeFile": "scripts/licenses/lamejs.LICENSE",
-      "sourceUrl": "https://registry.npmjs.org/@breezystack/lamejs/-/lamejs-1.2.7.tgz"
+      "sourceUrl": "https://github.com/shijinyu/lamejs/tree/1fb0ef5fa177413107e2e107d054a9b994e3f79c/src/js"
     },
     {
       "name": "@nornagon/put",

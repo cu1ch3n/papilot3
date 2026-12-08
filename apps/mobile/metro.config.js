@@ -50,13 +50,20 @@ async function writeFileIfChanged(filePath, contents) {
 async function generateMobileThirdPartyLicenses() {
   await fs.promises.mkdir(generatedLicenseModuleRoot, { recursive: true });
   const generatorVersion = (await fs.promises.stat(licenseGeneratorSource)).mtimeMs;
-  const { generateThirdPartyLicenseManifest } = await import(
+  const { createMobileBundleLicenseGuard, generateThirdPartyLicenseManifest } = await import(
     `${pathToFileURL(licenseGeneratorSource).href}?version=${String(generatorVersion)}`
   );
-  const manifest = await generateThirdPartyLicenseManifest({
-    configFile: path.join(workspaceRoot, "third-party-licenses.config.json"),
-    packageManifests: [{ bundle: "mobile", path: path.join(__dirname, "package.json") }],
-  });
+  const [manifest, bundleLicenseGuard] = await Promise.all([
+    generateThirdPartyLicenseManifest({
+      configFile: path.join(workspaceRoot, "third-party-licenses.config.json"),
+      packageManifests: [{ bundle: "mobile", path: path.join(__dirname, "package.json") }],
+    }),
+    createMobileBundleLicenseGuard({
+      repoRoot: workspaceRoot,
+      configFile: path.join(workspaceRoot, "third-party-licenses.config.json"),
+      copyleftAllowlistFile: path.join(workspaceRoot, "third-party-copyleft-allowlist.json"),
+    }),
+  ]);
 
   await Promise.all([
     writeFileIfChanged(
@@ -68,6 +75,8 @@ async function generateMobileThirdPartyLicenses() {
       '{"main":"index.js"}\n',
     ),
   ]);
+
+  return bundleLicenseGuard;
 }
 
 async function prepareStreamScripts() {
@@ -111,10 +120,22 @@ async function prepareStreamScripts() {
 }
 
 module.exports = Promise.all([generateMobileThirdPartyLicenses(), prepareStreamScripts()]).then(
-  () =>
-    withUniwindConfig(config, {
+  ([bundleLicenseGuard]) => {
+    const uniwindConfig = withUniwindConfig(config, {
       cssEntryFile: "./global.css",
       extraThemes,
       polyfills: { rem: 14 },
-    }),
+    });
+    const prevProcessModuleFilter = uniwindConfig.serializer?.processModuleFilter;
+    uniwindConfig.serializer = {
+      ...uniwindConfig.serializer,
+      processModuleFilter(module) {
+        if (module && typeof module.path === "string") {
+          bundleLicenseGuard.checkModulePath(module.path);
+        }
+        return prevProcessModuleFilter ? prevProcessModuleFilter(module) : true;
+      },
+    };
+    return uniwindConfig;
+  },
 );

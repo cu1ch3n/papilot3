@@ -16,8 +16,8 @@
       "version": "1.2.7",
       "license": "LGPL-3.0",
       "bundles": ["server"],
-      "sourceUrl": "https://registry.npmjs.org/@breezystack/lamejs/-/lamejs-1.2.7.tgz",
-      "reason": "Upstream T3 Code MP3 speech encoder (LGPL-3.0), kept unmodified as an external replaceable runtime dependency in CLI_RUNTIME_EXTERNAL_PREFIXES with license notice and exact versioned source link."
+      "sourceUrl": "https://github.com/shijinyu/lamejs/tree/1fb0ef5fa177413107e2e107d054a9b994e3f79c/src/js",
+      "reason": "Upstream T3 Code MP3 speech encoder (LGPL-3.0), kept unmodified as an external replaceable runtime dependency in CLI_RUNTIME_EXTERNAL_PREFIXES loaded via readable dist/lamejs.js with license notice and pinned upstream commit source link."
     },
     {
       "id": "libatomic",

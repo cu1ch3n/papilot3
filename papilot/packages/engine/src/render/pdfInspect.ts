@@ -4,6 +4,10 @@ import * as NodeZlib from "node:zlib";
 export const MAX_METADATA_STREAM_DECODED_BYTES = 256 * 1024;
 export const MAX_STRUCTURAL_STREAM_DECODED_BYTES = 2 * 1024 * 1024;
 export const MAX_TOTAL_DECODED_BYTES = 4 * 1024 * 1024;
+export const DEFAULT_MAX_INSPECT_MS = 250;
+export const DEFAULT_MAX_INSPECT_STEPS = 100_000;
+const MAX_FILTER_CHAIN = 16;
+const MAX_CMAP_MAPPINGS = 131_072;
 
 export interface PagePdfMetadata {
   readonly ambiguousUnicodes: ReadonlySet<number>;
@@ -31,7 +35,8 @@ interface PdfStream {
 interface DecodedStreamResult {
   readonly ok: boolean;
   readonly bytes?: Uint8Array;
-  readonly reason?: "budget-exceeded" | "unsupported-filter" | "decode-error";
+  readonly bytesProcessed?: number;
+  readonly reason?: "budget-exceeded" | "unsupported-filter" | "decode-error" | "deadline-exceeded";
 }
 
 interface CachedCMapResult {
@@ -41,6 +46,34 @@ interface CachedCMapResult {
 
 interface Budget {
   remaining: number;
+}
+
+interface ExecutionGuard {
+  steps: number;
+  readonly maxSteps: number;
+  readonly deadlineAt: number;
+  exceeded: boolean;
+}
+
+function tickGuard(guard: ExecutionGuard | undefined, weight = 1): boolean {
+  if (!guard) return true;
+  if (guard.exceeded) return false;
+  guard.steps += weight;
+  if (guard.steps > guard.maxSteps) {
+    guard.exceeded = true;
+    return false;
+  }
+  if ((guard.steps & 1023) === 0 && performance.now() > guard.deadlineAt) {
+    guard.exceeded = true;
+    return false;
+  }
+  return true;
+}
+
+function chargeBudget(budget: Budget, bytes: number): void {
+  if (bytes > 0) {
+    budget.remaining = Math.max(0, budget.remaining - bytes);
+  }
 }
 
 const DELIM_BYTES = new Set([0x28, 0x29, 0x3c, 0x3e, 0x5b, 0x5d, 0x7b, 0x7d, 0x2f, 0x25]);
@@ -90,11 +123,17 @@ function indexOfAscii(
   return -1;
 }
 
-function lastIndexOfAscii(haystack: Uint8Array, needle: string, from = haystack.length): number {
+function lastIndexOfAscii(
+  haystack: Uint8Array,
+  needle: string,
+  from = haystack.length,
+  minIndex = 0,
+): number {
   const nLen = needle.length;
   if (nLen === 0) return from;
   const first = needle.charCodeAt(0);
-  for (let i = Math.min(from, haystack.length - nLen); i >= 0; i--) {
+  const floor = Math.max(0, minIndex);
+  for (let i = Math.min(from, haystack.length - nLen); i >= floor; i--) {
     if (haystack[i] !== first) continue;
     let matched = true;
     for (let j = 1; j < nLen; j++) {
@@ -284,7 +323,7 @@ function parseDictEntries(dictText: string): Map<string, string> {
     if (!keyTok) break;
     const valTok = readTokenOrComposite(inner, keyTok.end);
     if (!valTok) break;
-    entries.set(keyTok.value.slice(1), valTok.value);
+    entries.set(decodePdfName(keyTok.value), valTok.value);
     pos = valTok.end;
   }
   return entries;
@@ -325,10 +364,17 @@ function decodePdfName(name: string): string {
   );
 }
 
-function decodeAsciiHex(input: Uint8Array, limit: number): DecodedStreamResult {
+function decodeAsciiHex(
+  input: Uint8Array,
+  limit: number,
+  guard?: ExecutionGuard,
+): DecodedStreamResult {
   const out: number[] = [];
   let hi = -1;
   for (let i = 0; i < input.length; i++) {
+    if ((i & 255) === 0 && !tickGuard(guard, 1)) {
+      return { ok: false, reason: "deadline-exceeded", bytesProcessed: out.length };
+    }
     const b = input[i]!;
     if (b === 0x3e /* > */) break;
     if (isWs(b)) continue;
@@ -336,88 +382,136 @@ function decodeAsciiHex(input: Uint8Array, limit: number): DecodedStreamResult {
     if (b >= 0x30 && b <= 0x39) nibble = b - 0x30;
     else if (b >= 0x41 && b <= 0x46) nibble = b - 0x41 + 10;
     else if (b >= 0x61 && b <= 0x66) nibble = b - 0x61 + 10;
-    else return { ok: false, reason: "decode-error" };
+    else return { ok: false, reason: "decode-error", bytesProcessed: Math.max(out.length, 1) };
     if (hi === -1) {
       hi = nibble;
     } else {
-      if (out.length >= limit) return { ok: false, reason: "budget-exceeded" };
+      if (out.length >= limit) {
+        return { ok: false, reason: "budget-exceeded", bytesProcessed: limit };
+      }
       out.push((hi << 4) | nibble);
       hi = -1;
     }
   }
   if (hi !== -1) {
-    if (out.length >= limit) return { ok: false, reason: "budget-exceeded" };
+    if (out.length >= limit) {
+      return { ok: false, reason: "budget-exceeded", bytesProcessed: limit };
+    }
     out.push(hi << 4);
   }
-  return { ok: true, bytes: Uint8Array.from(out) };
+  return { ok: true, bytes: Uint8Array.from(out), bytesProcessed: out.length };
 }
 
-function decodeAscii85(input: Uint8Array, limit: number): DecodedStreamResult {
+function decodeAscii85(
+  input: Uint8Array,
+  limit: number,
+  guard?: ExecutionGuard,
+): DecodedStreamResult {
   const out: number[] = [];
   const tuple: number[] = [];
   for (let i = 0; i < input.length; i++) {
+    if ((i & 255) === 0 && !tickGuard(guard, 1)) {
+      return { ok: false, reason: "deadline-exceeded", bytesProcessed: out.length };
+    }
     const b = input[i]!;
     if (isWs(b)) continue;
     if (b === 0x7e /* ~ */) {
       if (input[i + 1] === 0x3e /* > */) break;
-      return { ok: false, reason: "decode-error" };
+      return { ok: false, reason: "decode-error", bytesProcessed: Math.max(out.length, 1) };
     }
     if (b === 0x7a /* z */) {
-      if (tuple.length !== 0) return { ok: false, reason: "decode-error" };
-      if (out.length + 4 > limit) return { ok: false, reason: "budget-exceeded" };
+      if (tuple.length !== 0) {
+        return { ok: false, reason: "decode-error", bytesProcessed: Math.max(out.length, 1) };
+      }
+      if (out.length + 4 > limit) {
+        return { ok: false, reason: "budget-exceeded", bytesProcessed: limit };
+      }
       out.push(0, 0, 0, 0);
       continue;
     }
-    if (b < 0x21 || b > 0x75) return { ok: false, reason: "decode-error" };
+    if (b < 0x21 || b > 0x75) {
+      return { ok: false, reason: "decode-error", bytesProcessed: Math.max(out.length, 1) };
+    }
     tuple.push(b - 0x21);
     if (tuple.length === 5) {
       let val = 0;
       for (const d of tuple) val = val * 85 + d;
-      if (val > 0xffffffff) return { ok: false, reason: "decode-error" };
-      if (out.length + 4 > limit) return { ok: false, reason: "budget-exceeded" };
+      if (val > 0xffffffff) {
+        return { ok: false, reason: "decode-error", bytesProcessed: Math.max(out.length, 1) };
+      }
+      if (out.length + 4 > limit) {
+        return { ok: false, reason: "budget-exceeded", bytesProcessed: limit };
+      }
       out.push((val >>> 24) & 0xff, (val >>> 16) & 0xff, (val >>> 8) & 0xff, val & 0xff);
       tuple.length = 0;
     }
   }
-  if (tuple.length === 1) return { ok: false, reason: "decode-error" };
+  if (tuple.length === 1) {
+    return { ok: false, reason: "decode-error", bytesProcessed: Math.max(out.length, 1) };
+  }
   if (tuple.length > 1) {
     const count = tuple.length;
     while (tuple.length < 5) tuple.push(84);
     let val = 0;
     for (const d of tuple) val = val * 85 + d;
-    if (val > 0xffffffff) return { ok: false, reason: "decode-error" };
+    if (val > 0xffffffff) {
+      return { ok: false, reason: "decode-error", bytesProcessed: Math.max(out.length, 1) };
+    }
     const emit = count - 1;
-    if (out.length + emit > limit) return { ok: false, reason: "budget-exceeded" };
+    if (out.length + emit > limit) {
+      return { ok: false, reason: "budget-exceeded", bytesProcessed: limit };
+    }
     if (emit >= 1) out.push((val >>> 24) & 0xff);
     if (emit >= 2) out.push((val >>> 16) & 0xff);
     if (emit >= 3) out.push((val >>> 8) & 0xff);
   }
-  return { ok: true, bytes: Uint8Array.from(out) };
+  return { ok: true, bytes: Uint8Array.from(out), bytesProcessed: out.length };
 }
 
-function decodeRunLength(input: Uint8Array, limit: number): DecodedStreamResult {
+function decodeRunLength(
+  input: Uint8Array,
+  limit: number,
+  guard?: ExecutionGuard,
+): DecodedStreamResult {
   const out: number[] = [];
   let i = 0;
+  let iter = 0;
   while (i < input.length) {
+    if ((iter++ & 255) === 0 && !tickGuard(guard, 1)) {
+      return { ok: false, reason: "deadline-exceeded", bytesProcessed: out.length };
+    }
     const length = input[i++]!;
     if (length === 128) break;
     if (length < 128) {
       const count = length + 1;
-      if (i + count > input.length) return { ok: false, reason: "decode-error" };
-      if (out.length + count > limit) return { ok: false, reason: "budget-exceeded" };
+      if (i + count > input.length) {
+        return { ok: false, reason: "decode-error", bytesProcessed: Math.max(out.length, 1) };
+      }
+      if (out.length + count > limit) {
+        return { ok: false, reason: "budget-exceeded", bytesProcessed: limit };
+      }
       for (let k = 0; k < count; k++) out.push(input[i++]!);
     } else {
       const count = 257 - length;
-      if (i >= input.length) return { ok: false, reason: "decode-error" };
-      if (out.length + count > limit) return { ok: false, reason: "budget-exceeded" };
+      if (i >= input.length) {
+        return { ok: false, reason: "decode-error", bytesProcessed: Math.max(out.length, 1) };
+      }
+      if (out.length + count > limit) {
+        return { ok: false, reason: "budget-exceeded", bytesProcessed: limit };
+      }
       const byte = input[i++]!;
       for (let k = 0; k < count; k++) out.push(byte);
     }
   }
-  return { ok: true, bytes: Uint8Array.from(out) };
+  return { ok: true, bytes: Uint8Array.from(out), bytesProcessed: out.length };
 }
 
-function decodeLzw(input: Uint8Array, earlyChange: number, limit: number): DecodedStreamResult {
+function decodeLzw(
+  input: Uint8Array,
+  earlyChange: number,
+  limit: number,
+  guard?: ExecutionGuard,
+): DecodedStreamResult {
   let bitPos = 0;
   const totalBits = input.length * 8;
   const readBits = (n: number): number => {
@@ -444,8 +538,12 @@ function decodeLzw(input: Uint8Array, earlyChange: number, limit: number): Decod
   let prev: Uint8Array | null = null;
   const chunks: Uint8Array[] = [];
   let outLen = 0;
+  let iter = 0;
 
   while (true) {
+    if ((iter++ & 255) === 0 && !tickGuard(guard, 1)) {
+      return { ok: false, reason: "deadline-exceeded", bytesProcessed: outLen };
+    }
     const code = readBits(codeLen);
     if (code === -1 || code === 257) break;
     if (code === 256) {
@@ -462,10 +560,10 @@ function decodeLzw(input: Uint8Array, earlyChange: number, limit: number): Decod
       entry.set(prev);
       entry[prev.length] = prev[0]!;
     } else {
-      return { ok: false, reason: "decode-error" };
+      return { ok: false, reason: "decode-error", bytesProcessed: Math.max(outLen, 1) };
     }
     outLen += entry.length;
-    if (outLen > limit) return { ok: false, reason: "budget-exceeded" };
+    if (outLen > limit) return { ok: false, reason: "budget-exceeded", bytesProcessed: limit };
     chunks.push(entry);
     if (prev !== null && dict.length < 4096) {
       const next = new Uint8Array(prev.length + 1);
@@ -486,7 +584,7 @@ function decodeLzw(input: Uint8Array, earlyChange: number, limit: number): Decod
     out.set(chunk, offset);
     offset += chunk.length;
   }
-  return { ok: true, bytes: out };
+  return { ok: true, bytes: out, bytesProcessed: outLen };
 }
 
 function paeth(a: number, b: number, c: number): number {
@@ -503,40 +601,78 @@ function applyPredictor(
   data: Uint8Array,
   parmsDict: Map<string, string> | null,
   limit: number,
+  guard?: ExecutionGuard,
 ): DecodedStreamResult {
-  if (!parmsDict) return { ok: true, bytes: data };
+  if (!parmsDict) return { ok: true, bytes: data, bytesProcessed: 0 };
   const predictor = parseIntValue(parmsDict.get("Predictor")) ?? 1;
-  if (predictor === 1) return { ok: true, bytes: data };
+  if (predictor === 1) return { ok: true, bytes: data, bytesProcessed: 0 };
   const columns = parseIntValue(parmsDict.get("Columns")) ?? 1;
   const colors = parseIntValue(parmsDict.get("Colors")) ?? 1;
   const bpc = parseIntValue(parmsDict.get("BitsPerComponent")) ?? 8;
-  if (columns <= 0 || colors <= 0 || bpc <= 0) return { ok: false, reason: "decode-error" };
+  if (
+    !Number.isSafeInteger(columns) ||
+    !Number.isSafeInteger(colors) ||
+    !Number.isSafeInteger(bpc) ||
+    columns <= 0 ||
+    colors <= 0 ||
+    bpc <= 0 ||
+    bpc > 32
+  ) {
+    return { ok: false, reason: "decode-error", bytesProcessed: Math.min(data.length, limit) };
+  }
 
   const bytesPerPixel = Math.max(1, Math.ceil((colors * bpc) / 8));
-  const rowBytes = Math.ceil((columns * colors * bpc) / 8);
-  if (rowBytes <= 0) return { ok: false, reason: "decode-error" };
+  const rowBits = columns * colors * bpc;
+  const rowBytes = Math.ceil(rowBits / 8);
+  if (!Number.isSafeInteger(rowBits) || !Number.isSafeInteger(rowBytes) || rowBytes <= 0) {
+    return { ok: false, reason: "decode-error", bytesProcessed: Math.min(data.length, limit) };
+  }
 
   if (predictor === 2) {
     // TIFF Predictor 2 (horizontal differencing, 8-bit components).
-    if (bpc !== 8) return { ok: false, reason: "unsupported-filter" };
-    if (data.length > limit) return { ok: false, reason: "budget-exceeded" };
+    if (bpc !== 8) {
+      return {
+        ok: false,
+        reason: "unsupported-filter",
+        bytesProcessed: Math.min(data.length, limit),
+      };
+    }
+    if (data.length > limit) {
+      return { ok: false, reason: "budget-exceeded", bytesProcessed: limit };
+    }
     const out = new Uint8Array(data);
     for (let rowStart = 0; rowStart < out.length; rowStart += rowBytes) {
+      if ((rowStart & 4095) === 0 && !tickGuard(guard, 1)) {
+        return { ok: false, reason: "deadline-exceeded", bytesProcessed: rowStart };
+      }
       const rowEnd = Math.min(rowStart + rowBytes, out.length);
       for (let i = rowStart + bytesPerPixel; i < rowEnd; i++) {
         out[i] = (out[i]! + out[i - bytesPerPixel]!) & 0xff;
       }
     }
-    return { ok: true, bytes: out };
+    return { ok: true, bytes: out, bytesProcessed: out.length };
   }
 
   if (predictor >= 10 && predictor <= 15) {
     const stride = rowBytes + 1;
-    const rows = Math.floor(data.length / stride);
+    if (!Number.isSafeInteger(stride) || stride <= 1) {
+      return { ok: false, reason: "decode-error", bytesProcessed: Math.min(data.length, limit) };
+    }
+    if (data.length > 0 && data.length % stride !== 0) {
+      return {
+        ok: false,
+        reason: "decode-error",
+        bytesProcessed: Math.max(1, Math.min(data.length, limit)),
+      };
+    }
+    const rows = data.length / stride;
     const outLen = rows * rowBytes;
-    if (outLen > limit) return { ok: false, reason: "budget-exceeded" };
+    if (outLen > limit) return { ok: false, reason: "budget-exceeded", bytesProcessed: limit };
     const out = new Uint8Array(outLen);
     for (let r = 0; r < rows; r++) {
+      if ((r & 63) === 0 && !tickGuard(guard, 1)) {
+        return { ok: false, reason: "deadline-exceeded", bytesProcessed: r * rowBytes };
+      }
       const srcRow = r * stride;
       const dstRow = r * rowBytes;
       const filterType = data[srcRow]!;
@@ -552,14 +688,24 @@ function applyPredictor(
         else if (filterType === 2) val = (raw + up) & 0xff;
         else if (filterType === 3) val = (raw + ((left + up) >> 1)) & 0xff;
         else if (filterType === 4) val = (raw + paeth(left, up, upLeft)) & 0xff;
-        else return { ok: false, reason: "decode-error" };
+        else {
+          return {
+            ok: false,
+            reason: "decode-error",
+            bytesProcessed: Math.max(1, dstRow + x),
+          };
+        }
         out[dstRow + x] = val;
       }
     }
-    return { ok: true, bytes: out };
+    return { ok: true, bytes: out, bytesProcessed: out.length };
   }
 
-  return { ok: false, reason: "unsupported-filter" };
+  return {
+    ok: false,
+    reason: "unsupported-filter",
+    bytesProcessed: Math.min(data.length, limit),
+  };
 }
 
 export function decodePdfStreamBytes(
@@ -567,20 +713,27 @@ export function decodePdfStreamBytes(
   dictEntries: Map<string, string>,
   perStreamLimit: number,
   budget: Budget,
+  guard?: ExecutionGuard,
 ): DecodedStreamResult {
   const effectiveLimit = Math.min(perStreamLimit, budget.remaining);
-  if (effectiveLimit <= 0) return { ok: false, reason: "budget-exceeded" };
+  if (effectiveLimit <= 0) return { ok: false, reason: "budget-exceeded", bytesProcessed: 0 };
 
   const filterRaw = dictEntries.get("Filter")?.trim();
   if (!filterRaw) {
-    if (rawBytes.length > effectiveLimit) return { ok: false, reason: "budget-exceeded" };
-    budget.remaining -= rawBytes.length;
-    return { ok: true, bytes: rawBytes };
+    if (rawBytes.length > effectiveLimit) {
+      chargeBudget(budget, effectiveLimit);
+      return { ok: false, reason: "budget-exceeded", bytesProcessed: effectiveLimit };
+    }
+    chargeBudget(budget, rawBytes.length);
+    return { ok: true, bytes: rawBytes, bytesProcessed: rawBytes.length };
   }
 
   const filters = filterRaw.startsWith("[")
     ? parseArrayItems(filterRaw).map(decodePdfName)
     : [decodePdfName(filterRaw)];
+  if (filters.length > MAX_FILTER_CHAIN) {
+    return { ok: false, reason: "unsupported-filter", bytesProcessed: 0 };
+  }
 
   const parmsRaw = dictEntries.get("DecodeParms")?.trim();
   const parmsList: Array<Map<string, string> | null> = [];
@@ -595,55 +748,91 @@ export function decodePdfStreamBytes(
   }
 
   let current = rawBytes;
+  let totalCharged = 0;
   for (let idx = 0; idx < filters.length; idx++) {
+    if (!tickGuard(guard, 1)) {
+      return { ok: false, reason: "deadline-exceeded", bytesProcessed: totalCharged };
+    }
     const name = filters[idx]!;
     const parms = parmsList[idx] ?? null;
     const stepLimit = Math.min(perStreamLimit, budget.remaining);
-    if (stepLimit <= 0) return { ok: false, reason: "budget-exceeded" };
+    if (stepLimit <= 0) {
+      return { ok: false, reason: "budget-exceeded", bytesProcessed: totalCharged };
+    }
 
     if (name === "ASCIIHexDecode" || name === "AHx") {
-      const res = decodeAsciiHex(current, stepLimit);
-      if (!res.ok || !res.bytes) return res;
+      const res = decodeAsciiHex(current, stepLimit, guard);
+      const charged = res.bytesProcessed ?? res.bytes?.length ?? 0;
+      chargeBudget(budget, charged);
+      totalCharged += charged;
+      if (!res.ok || !res.bytes) return { ...res, bytesProcessed: totalCharged };
       current = res.bytes;
     } else if (name === "ASCII85Decode" || name === "A85") {
-      const res = decodeAscii85(current, stepLimit);
-      if (!res.ok || !res.bytes) return res;
+      const res = decodeAscii85(current, stepLimit, guard);
+      const charged = res.bytesProcessed ?? res.bytes?.length ?? 0;
+      chargeBudget(budget, charged);
+      totalCharged += charged;
+      if (!res.ok || !res.bytes) return { ...res, bytesProcessed: totalCharged };
       current = res.bytes;
     } else if (name === "RunLengthDecode" || name === "RL") {
-      const res = decodeRunLength(current, stepLimit);
-      if (!res.ok || !res.bytes) return res;
+      const res = decodeRunLength(current, stepLimit, guard);
+      const charged = res.bytesProcessed ?? res.bytes?.length ?? 0;
+      chargeBudget(budget, charged);
+      totalCharged += charged;
+      if (!res.ok || !res.bytes) return { ...res, bytesProcessed: totalCharged };
       current = res.bytes;
     } else if (name === "LZWDecode" || name === "LZW") {
       const earlyChange = parseIntValue(parms?.get("EarlyChange")) ?? 1;
-      const res = decodeLzw(current, earlyChange, stepLimit);
-      if (!res.ok || !res.bytes) return res;
-      const pred = applyPredictor(res.bytes, parms, stepLimit);
-      if (!pred.ok || !pred.bytes) return pred;
+      const res = decodeLzw(current, earlyChange, stepLimit, guard);
+      const lzwCharged = res.bytesProcessed ?? res.bytes?.length ?? 0;
+      chargeBudget(budget, lzwCharged);
+      totalCharged += lzwCharged;
+      if (!res.ok || !res.bytes) return { ...res, bytesProcessed: totalCharged };
+      const predLimit = Math.min(perStreamLimit, budget.remaining);
+      const pred = applyPredictor(res.bytes, parms, predLimit, guard);
+      const predCharged = pred.bytesProcessed ?? 0;
+      chargeBudget(budget, predCharged);
+      totalCharged += predCharged;
+      if (!pred.ok || !pred.bytes) return { ...pred, bytesProcessed: totalCharged };
       current = pred.bytes;
     } else if (name === "FlateDecode" || name === "Fl") {
       let inflated: Uint8Array;
       try {
         // Bound native zlib output allocation so decompression bombs fail immediately.
         const buf = NodeZlib.inflateSync(current, { maxOutputLength: stepLimit + 1 });
-        if (buf.length > stepLimit) return { ok: false, reason: "budget-exceeded" };
+        if (buf.length > stepLimit) {
+          chargeBudget(budget, stepLimit);
+          totalCharged += stepLimit;
+          return { ok: false, reason: "budget-exceeded", bytesProcessed: totalCharged };
+        }
         inflated = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+        chargeBudget(budget, inflated.length);
+        totalCharged += inflated.length;
       } catch (error) {
         const code = (error as NodeJS.ErrnoException | null)?.code;
         if (code === "ERR_BUFFER_TOO_LARGE" || code === "ERR_OUT_OF_RANGE") {
-          return { ok: false, reason: "budget-exceeded" };
+          chargeBudget(budget, stepLimit);
+          totalCharged += stepLimit;
+          return { ok: false, reason: "budget-exceeded", bytesProcessed: totalCharged };
         }
-        return { ok: false, reason: "decode-error" };
+        const errCharge = Math.max(1, Math.min(current.length, stepLimit));
+        chargeBudget(budget, errCharge);
+        totalCharged += errCharge;
+        return { ok: false, reason: "decode-error", bytesProcessed: totalCharged };
       }
-      const pred = applyPredictor(inflated, parms, stepLimit);
-      if (!pred.ok || !pred.bytes) return pred;
+      const predLimit = Math.min(perStreamLimit, budget.remaining);
+      const pred = applyPredictor(inflated, parms, predLimit, guard);
+      const predCharged = pred.bytesProcessed ?? 0;
+      chargeBudget(budget, predCharged);
+      totalCharged += predCharged;
+      if (!pred.ok || !pred.bytes) return { ...pred, bytesProcessed: totalCharged };
       current = pred.bytes;
     } else {
-      return { ok: false, reason: "unsupported-filter" };
+      return { ok: false, reason: "unsupported-filter", bytesProcessed: totalCharged };
     }
   }
 
-  budget.remaining -= current.length;
-  return { ok: true, bytes: current };
+  return { ok: true, bytes: current, bytesProcessed: totalCharged };
 }
 
 function decodeHexToSingleCodePoint(hex: string): number | null {
@@ -663,55 +852,87 @@ function decodeHexToSingleCodePoint(hex: string): number | null {
   return null;
 }
 
-export function collectCMapCollisions(cmapText: string, ambiguous: Set<number>): void {
+export function collectCMapCollisions(
+  cmapText: string,
+  ambiguous: Set<number>,
+  guard?: ExecutionGuard,
+): boolean {
   const seenUnicode = new Map<number, string>();
-  const record = (srcKey: string, cp: number | null) => {
-    if (cp === null) return;
+  let mappingCount = 0;
+  const record = (srcKey: string, cp: number | null): boolean => {
+    mappingCount += 1;
+    if (mappingCount > MAX_CMAP_MAPPINGS) return false;
+    if ((mappingCount & 255) === 0 && !tickGuard(guard, 1)) return false;
+    if (cp === null) return true;
     const prev = seenUnicode.get(cp);
     if (prev !== undefined && prev !== srcKey) {
       ambiguous.add(cp);
     } else {
       seenUnicode.set(cp, srcKey);
     }
+    return true;
   };
 
   for (const match of cmapText.matchAll(/beginbfchar([\s\S]*?)endbfchar/g)) {
+    if (!tickGuard(guard, 1)) return false;
     const body = match[1] ?? "";
     for (const pair of body.matchAll(/<([0-9A-Fa-f\s]+)>\s*<([0-9A-Fa-f\s]+)>/g)) {
       const src = (pair[1] ?? "").replace(/\s+/g, "").toUpperCase();
       const dst = pair[2] ?? "";
-      record(src, decodeHexToSingleCodePoint(dst));
+      if (!record(src, decodeHexToSingleCodePoint(dst))) return false;
     }
   }
 
   for (const match of cmapText.matchAll(/beginbfrange([\s\S]*?)endbfrange/g)) {
+    if (!tickGuard(guard, 1)) return false;
     const body = match[1] ?? "";
     for (const entry of body.matchAll(
       /<([0-9A-Fa-f\s]+)>\s*<([0-9A-Fa-f\s]+)>\s*(?:<([0-9A-Fa-f\s]+)>|\[([\s\S]*?)\])/g,
     )) {
+      if (!tickGuard(guard, 1)) return false;
       const loHex = (entry[1] ?? "").replace(/\s+/g, "");
       const hiHex = (entry[2] ?? "").replace(/\s+/g, "");
+      if (loHex.length === 0 || hiHex.length === 0 || loHex.length > 8 || hiHex.length > 8) {
+        return false;
+      }
       const lo = Number.parseInt(loHex, 16);
       const hi = Number.parseInt(hiHex, 16);
-      if (!Number.isFinite(lo) || !Number.isFinite(hi) || hi < lo || hi - lo > 0xffff) continue;
+      if (
+        !Number.isSafeInteger(lo) ||
+        !Number.isSafeInteger(hi) ||
+        lo < 0 ||
+        hi < lo ||
+        hi - lo > 0xffff
+      ) {
+        return false;
+      }
       if (entry[3] !== undefined) {
         const base = decodeHexToSingleCodePoint(entry[3]);
         if (base === null) continue;
         for (let code = lo; code <= hi; code++) {
-          record(code.toString(16).toUpperCase().padStart(loHex.length, "0"), base + (code - lo));
+          if (
+            !record(code.toString(16).toUpperCase().padStart(loHex.length, "0"), base + (code - lo))
+          ) {
+            return false;
+          }
         }
       } else if (entry[4] !== undefined) {
         const items = [...entry[4].matchAll(/<([0-9A-Fa-f\s]+)>/g)];
         for (let k = 0; k < items.length && lo + k <= hi; k++) {
           const code = lo + k;
-          record(
-            code.toString(16).toUpperCase().padStart(loHex.length, "0"),
-            decodeHexToSingleCodePoint(items[k]![1] ?? ""),
-          );
+          if (
+            !record(
+              code.toString(16).toUpperCase().padStart(loHex.length, "0"),
+              decodeHexToSingleCodePoint(items[k]![1] ?? ""),
+            )
+          ) {
+            return false;
+          }
         }
       }
     }
   }
+  return true;
 }
 
 function readBigEndianUInt(bytes: Uint8Array, offset: number, width: number): number {
@@ -742,10 +963,22 @@ function findInvokedGStateNames(contentText: string, candidates: ReadonlySet<str
   return invoked;
 }
 
+function failClosedMetadata(): PagePdfMetadata {
+  return {
+    ambiguousUnicodes: new Set(),
+    allUnicodesAmbiguous: true,
+    hasBlendModes: true,
+    blendModesInvoked: new Set(),
+  };
+}
+
 export class PdfInspector {
   private readonly bytes: Uint8Array;
   private readonly maxPerStreamBytes: number;
+  private readonly maxInspectMs: number;
+  private readonly maxSteps: number;
   private readonly budget: Budget;
+  private activeGuard: ExecutionGuard | undefined;
   private xrefLoaded = false;
   private xrefValid = false;
   private rootRef: PdfRef | null = null;
@@ -759,10 +992,17 @@ export class PdfInspector {
 
   constructor(
     bytes: Uint8Array,
-    options?: { readonly maxPerStreamBytes?: number; readonly maxTotalDecodedBytes?: number },
+    options?: {
+      readonly maxPerStreamBytes?: number;
+      readonly maxTotalDecodedBytes?: number;
+      readonly maxInspectMs?: number;
+      readonly maxSteps?: number;
+    },
   ) {
     this.bytes = bytes;
     this.maxPerStreamBytes = options?.maxPerStreamBytes ?? MAX_METADATA_STREAM_DECODED_BYTES;
+    this.maxInspectMs = options?.maxInspectMs ?? DEFAULT_MAX_INSPECT_MS;
+    this.maxSteps = options?.maxSteps ?? DEFAULT_MAX_INSPECT_STEPS;
     this.budget = { remaining: options?.maxTotalDecodedBytes ?? MAX_TOTAL_DECODED_BYTES };
   }
 
@@ -771,21 +1011,22 @@ export class PdfInspector {
     this.xrefLoaded = true;
 
     const tailStart = Math.max(0, this.bytes.length - 4096);
-    const startXrefPos = lastIndexOfAscii(this.bytes, "startxref", this.bytes.length);
-    if (startXrefPos < tailStart) {
+    const startXrefPos = lastIndexOfAscii(this.bytes, "startxref", this.bytes.length, tailStart);
+    if (startXrefPos === -1) {
       return false;
     }
     const tailText = bytesToLatin1(this.bytes, startXrefPos, this.bytes.length);
     const m = /^startxref\s+(\d+)/.exec(tailText);
     if (!m) return false;
     const firstOffset = Number.parseInt(m[1]!, 10);
-    if (!Number.isFinite(firstOffset) || firstOffset < 0 || firstOffset >= this.bytes.length) {
+    if (!Number.isSafeInteger(firstOffset) || firstOffset < 0 || firstOffset >= this.bytes.length) {
       return false;
     }
 
     const visitedOffsets = new Set<number>();
     const queue: number[] = [firstOffset];
     while (queue.length > 0) {
+      if (!tickGuard(this.activeGuard, 1)) return false;
       const offset = queue.shift()!;
       if (visitedOffsets.has(offset) || offset < 0 || offset >= this.bytes.length) continue;
       visitedOffsets.add(offset);
@@ -802,7 +1043,7 @@ export class PdfInspector {
       }
     }
 
-    this.xrefValid = this.rootRef !== null && this.xref.size > 0;
+    this.xrefValid = !this.activeGuard?.exceeded && this.rootRef !== null && this.xref.size > 0;
     return this.xrefValid;
   }
 
@@ -810,7 +1051,12 @@ export class PdfInspector {
     prevOffset: number | null;
     xrefStmOffset: number | null;
   } {
-    const trailerPos = indexOfAscii(this.bytes, "trailer", offset);
+    const trailerPos = indexOfAscii(
+      this.bytes,
+      "trailer",
+      offset,
+      Math.min(this.bytes.length, offset + MAX_TOTAL_DECODED_BYTES),
+    );
     if (trailerPos === -1) return { prevOffset: null, xrefStmOffset: null };
 
     const tableText = bytesToLatin1(this.bytes, offset, trailerPos);
@@ -820,6 +1066,7 @@ export class PdfInspector {
     lineIdx += 1;
 
     while (lineIdx < lines.length) {
+      if (!tickGuard(this.activeGuard, 1)) return { prevOffset: null, xrefStmOffset: null };
       const header = lines[lineIdx]!.trim();
       lineIdx += 1;
       if (!header) continue;
@@ -828,6 +1075,9 @@ export class PdfInspector {
       const startObj = Number.parseInt(hm[1]!, 10);
       const count = Number.parseInt(hm[2]!, 10);
       for (let k = 0; k < count && lineIdx < lines.length; k++, lineIdx++) {
+        if ((k & 255) === 0 && !tickGuard(this.activeGuard, 1)) {
+          return { prevOffset: null, xrefStmOffset: null };
+        }
         const row = lines[lineIdx]!.trim();
         const rm = /^(\d{10})\s+(\d{5})\s+([nf])$/.exec(row);
         if (!rm || rm[3] !== "n") continue;
@@ -869,6 +1119,7 @@ export class PdfInspector {
     const wItems = parseArrayItems(wRaw).map((v) => parseIntValue(v) ?? 0);
     if (wItems.length !== 3) return parseIntValue(entries.get("Prev"));
     const [w1, w2, w3] = wItems as [number, number, number];
+    if (w1 < 0 || w2 < 0 || w3 < 0 || w1 > 8 || w2 > 8 || w3 > 8) return null;
     const rowLen = w1 + w2 + w3;
     if (rowLen <= 0) return parseIntValue(entries.get("Prev"));
 
@@ -877,6 +1128,7 @@ export class PdfInspector {
       entries,
       MAX_STRUCTURAL_STREAM_DECODED_BYTES,
       this.budget,
+      this.activeGuard,
     );
     this.decodedStreamCount += 1;
     if (!decoded.ok || !decoded.bytes) return parseIntValue(entries.get("Prev"));
@@ -896,6 +1148,7 @@ export class PdfInspector {
     let pos = 0;
     for (const [startObj, count] of ranges) {
       for (let k = 0; k < count && pos + rowLen <= decoded.bytes.length; k++) {
+        if ((k & 255) === 0 && !tickGuard(this.activeGuard, 1)) return null;
         const type = w1 === 0 ? 1 : readBigEndianUInt(decoded.bytes, pos, w1);
         const f2 = w2 === 0 ? 0 : readBigEndianUInt(decoded.bytes, pos + w1, w2);
         const f3 = w3 === 0 ? 0 : readBigEndianUInt(decoded.bytes, pos + w1 + w2, w3);
@@ -944,7 +1197,12 @@ export class PdfInspector {
     if (length !== null && length >= 0 && dataStart + length <= this.bytes.length) {
       dataEnd = dataStart + length;
     } else {
-      const endPos = indexOfAscii(this.bytes, "endstream", dataStart);
+      const endPos = indexOfAscii(
+        this.bytes,
+        "endstream",
+        dataStart,
+        Math.min(this.bytes.length, dataStart + MAX_STRUCTURAL_STREAM_DECODED_BYTES + 65536),
+      );
       if (endPos === -1) return null;
       dataEnd = endPos;
       if (dataEnd > dataStart && this.bytes[dataEnd - 1] === 0x0a) dataEnd -= 1;
@@ -974,6 +1232,7 @@ export class PdfInspector {
       dict,
       MAX_STRUCTURAL_STREAM_DECODED_BYTES,
       this.budget,
+      this.activeGuard,
     );
     this.decodedStreamCount += 1;
     if (!decoded.ok || !decoded.bytes || first > decoded.bytes.length) return null;
@@ -987,6 +1246,7 @@ export class PdfInspector {
 
     const map = new Map<number, string>();
     for (let i = 0; i < n; i++) {
+      if ((i & 255) === 0 && !tickGuard(this.activeGuard, 1)) return null;
       const objNum = nums[i * 2]!;
       const relOff = nums[i * 2 + 1]!;
       const start = first + relOff;
@@ -1069,6 +1329,7 @@ export class PdfInspector {
     const visited = new Set<number>();
 
     for (let depth = 0; depth < 64; depth++) {
+      if (!tickGuard(this.activeGuard, 1)) return null;
       if (visited.has(currentRef.objNum)) return null;
       visited.add(currentRef.objNum);
       const node = this.readObjectDict(`${currentRef.objNum} ${currentRef.genNum} R`);
@@ -1086,6 +1347,7 @@ export class PdfInspector {
       const kids = parseArrayItems(kidsRaw);
       let advanced = false;
       for (const kidStr of kids) {
+        if (!tickGuard(this.activeGuard, 1)) return null;
         const kidRef = parseRef(kidStr);
         if (!kidRef) continue;
         const kidDict = this.readObjectDict(kidStr);
@@ -1162,6 +1424,7 @@ export class PdfInspector {
       dict,
       this.maxPerStreamBytes,
       this.budget,
+      this.activeGuard,
     );
     this.decodedStreamCount += 1;
     if (!decoded.ok || !decoded.bytes) {
@@ -1170,8 +1433,12 @@ export class PdfInspector {
       return failed;
     }
     const ambiguous = new Set<number>();
-    collectCMapCollisions(bytesToLatin1(decoded.bytes), ambiguous);
-    const result: CachedCMapResult = { ambiguous, failed: false };
+    const completed = collectCMapCollisions(
+      bytesToLatin1(decoded.bytes),
+      ambiguous,
+      this.activeGuard,
+    );
+    const result: CachedCMapResult = { ambiguous, failed: !completed };
     this.cmapCache.set(objNum, result);
     return result;
   }
@@ -1183,14 +1450,16 @@ export class PdfInspector {
     const invoked = new Set<string>();
     if (blendGStateNames.size === 0) return { invoked, exceededBudget: false };
     for (const ref of streamRefs) {
+      if (!tickGuard(this.activeGuard, 1)) return { invoked, exceededBudget: true };
       const stream = this.readStreamByObjNum(ref.objNum);
       if (!stream) return { invoked, exceededBudget: true };
-      const dict = parseDictEntries(stream.dictText);
+      const dict = this.resolveStreamDecodeParms(parseDictEntries(stream.dictText));
       const decoded = decodePdfStreamBytes(
         stream.rawBytes,
         dict,
         this.maxPerStreamBytes,
         this.budget,
+        this.activeGuard,
       );
       this.decodedStreamCount += 1;
       if (!decoded.ok || !decoded.bytes) {
@@ -1206,110 +1475,179 @@ export class PdfInspector {
     const cached = this.pageCache.get(pageIndex);
     if (cached) return cached;
 
-    const empty: PagePdfMetadata = {
-      ambiguousUnicodes: new Set(),
-      allUnicodesAmbiguous: false,
-      hasBlendModes: false,
-      blendModesInvoked: new Set(),
+    const guard: ExecutionGuard = {
+      steps: 0,
+      maxSteps: this.maxSteps,
+      deadlineAt: performance.now() + this.maxInspectMs,
+      exceeded: false,
     };
+    this.activeGuard = guard;
 
-    if (!this.ensureXref()) {
-      this.pageCache.set(pageIndex, empty);
-      return empty;
-    }
+    try {
+      if (!this.ensureXref() || guard.exceeded) {
+        const closed = failClosedMetadata();
+        this.pageCache.set(pageIndex, closed);
+        return closed;
+      }
 
-    const resolved = this.resolvePageDict(pageIndex);
-    if (!resolved) {
-      this.pageCache.set(pageIndex, empty);
-      return empty;
-    }
+      const resolved = this.resolvePageDict(pageIndex);
+      if (!resolved || guard.exceeded) {
+        const closed = failClosedMetadata();
+        this.pageCache.set(pageIndex, closed);
+        return closed;
+      }
 
-    const ambiguousUnicodes = new Set<number>();
-    let allUnicodesAmbiguous = false;
-    const blendModesInvoked = new Set<string>();
-    let hasBlendModes = false;
-    const visitedXObjects = new Set<number>();
+      const ambiguousUnicodes = new Set<number>();
+      let allUnicodesAmbiguous = false;
+      const blendModesInvoked = new Set<string>();
+      let hasBlendModes = false;
+      const visitedXObjects = new Set<number>();
 
-    const inspectResources = (
-      resourcesVal: string | undefined,
-      ownerContentRefs: ReadonlyArray<PdfRef>,
-      depth: number,
-    ): void => {
-      if (!resourcesVal || depth > 8) return;
-      const resDict = this.readObjectDict(resourcesVal);
-      if (!resDict) return;
+      const inspectResources = (
+        resourcesVal: string | undefined,
+        ownerContentRefs: ReadonlyArray<PdfRef>,
+        depth: number,
+      ): void => {
+        if (!resourcesVal || resourcesVal.trim() === "null") return;
+        if (!tickGuard(guard, 1) || depth > 8) {
+          allUnicodesAmbiguous = true;
+          hasBlendModes = true;
+          return;
+        }
+        const resDict = this.readObjectDict(resourcesVal);
+        if (!resDict) {
+          allUnicodesAmbiguous = true;
+          hasBlendModes = true;
+          return;
+        }
 
-      // 1. Inspect ONLY /ToUnicode streams referenced by fonts in this page's /Resources.
-      const fontDict = this.readObjectDict(resDict.get("Font"));
-      if (fontDict) {
-        for (const fontVal of fontDict.values()) {
-          const fDict = this.readObjectDict(fontVal);
-          if (!fDict) continue;
-          const toUnicodeRef = parseRef(fDict.get("ToUnicode"));
-          if (!toUnicodeRef) continue;
-          const cmapResult = this.inspectToUnicodeStream(toUnicodeRef.objNum);
-          if (cmapResult.failed) {
+        // 1. Inspect ONLY /ToUnicode streams referenced by fonts in this page's /Resources.
+        const fontValRaw = resDict.get("Font");
+        if (fontValRaw && fontValRaw.trim() !== "null") {
+          const fontDict = this.readObjectDict(fontValRaw);
+          if (!fontDict) {
             allUnicodesAmbiguous = true;
           } else {
-            for (const cp of cmapResult.ambiguous) ambiguousUnicodes.add(cp);
+            for (const fontVal of fontDict.values()) {
+              if (!tickGuard(guard, 1)) {
+                allUnicodesAmbiguous = true;
+                hasBlendModes = true;
+                return;
+              }
+              const fDict = this.readObjectDict(fontVal);
+              if (!fDict) {
+                allUnicodesAmbiguous = true;
+                continue;
+              }
+              const toUnicodeVal = fDict.get("ToUnicode");
+              if (!toUnicodeVal || toUnicodeVal.trim() === "null") continue;
+              const toUnicodeRef = parseRef(toUnicodeVal);
+              if (!toUnicodeRef) {
+                allUnicodesAmbiguous = true;
+                continue;
+              }
+              const cmapResult = this.inspectToUnicodeStream(toUnicodeRef.objNum);
+              if (cmapResult.failed) {
+                allUnicodesAmbiguous = true;
+              } else {
+                for (const cp of cmapResult.ambiguous) ambiguousUnicodes.add(cp);
+              }
+            }
           }
         }
-      }
 
-      // 2. Inspect /ExtGState for non-Normal /BM. Only decode owner content streams if a
-      //    non-Normal /BM ExtGState is actually present in /Resources.
-      const gsDict = this.readObjectDict(resDict.get("ExtGState"));
-      if (gsDict) {
-        const candidateBlendNames = new Set<string>();
-        for (const [gsName, gsVal] of gsDict.entries()) {
-          const entryDict = this.readObjectDict(gsVal);
-          const bmVal = entryDict?.get("BM");
-          if (bmVal && isNonNormalBlendModeValue(bmVal)) {
-            candidateBlendNames.add(decodePdfName(gsName));
-          }
-        }
-        if (candidateBlendNames.size > 0) {
-          const checked = this.checkBlendInvocationsInStreams(
-            ownerContentRefs,
-            candidateBlendNames,
-          );
-          if (checked.exceededBudget || checked.invoked.size > 0) {
+        // 2. Inspect /ExtGState for non-Normal /BM. Only decode owner content streams if a
+        //    non-Normal /BM ExtGState is actually present in /Resources.
+        const gsValRaw = resDict.get("ExtGState");
+        if (gsValRaw && gsValRaw.trim() !== "null") {
+          const gsDict = this.readObjectDict(gsValRaw);
+          if (!gsDict) {
             hasBlendModes = true;
-            for (const name of checked.invoked) blendModesInvoked.add(name);
+          } else {
+            const candidateBlendNames = new Set<string>();
+            for (const [gsName, gsVal] of gsDict.entries()) {
+              if (!tickGuard(guard, 1)) {
+                allUnicodesAmbiguous = true;
+                hasBlendModes = true;
+                return;
+              }
+              const entryDict = this.readObjectDict(gsVal);
+              if (!entryDict) {
+                hasBlendModes = true;
+                continue;
+              }
+              const bmVal = entryDict.get("BM");
+              if (bmVal && isNonNormalBlendModeValue(bmVal)) {
+                candidateBlendNames.add(gsName);
+              }
+            }
+            if (candidateBlendNames.size > 0) {
+              const checked = this.checkBlendInvocationsInStreams(
+                ownerContentRefs,
+                candidateBlendNames,
+              );
+              if (checked.exceededBudget || checked.invoked.size > 0) {
+                hasBlendModes = true;
+                for (const name of checked.invoked) blendModesInvoked.add(name);
+              }
+            }
           }
         }
-      }
 
-      // 3. Recurse into Form XObjects (never Image XObjects).
-      const xobjDict = this.readObjectDict(resDict.get("XObject"));
-      if (xobjDict) {
-        for (const xobjVal of xobjDict.values()) {
-          const xRef = parseRef(xobjVal);
-          if (!xRef || visitedXObjects.has(xRef.objNum)) continue;
-          visitedXObjects.add(xRef.objNum);
-          const xDict = this.readObjectDict(xobjVal);
-          if (!xDict) continue;
-          if (decodePdfName(xDict.get("Subtype") ?? "") !== "Form") continue;
-          inspectResources(xDict.get("Resources"), [xRef], depth + 1);
+        // 3. Recurse into Form XObjects (never Image XObjects).
+        const xobjValRaw = resDict.get("XObject");
+        if (xobjValRaw && xobjValRaw.trim() !== "null") {
+          const xobjDict = this.readObjectDict(xobjValRaw);
+          if (!xobjDict) {
+            allUnicodesAmbiguous = true;
+            hasBlendModes = true;
+          } else {
+            for (const xobjVal of xobjDict.values()) {
+              if (!tickGuard(guard, 1)) {
+                allUnicodesAmbiguous = true;
+                hasBlendModes = true;
+                return;
+              }
+              const xRef = parseRef(xobjVal);
+              if (!xRef || visitedXObjects.has(xRef.objNum)) continue;
+              visitedXObjects.add(xRef.objNum);
+              const xDict = this.readObjectDict(xobjVal);
+              if (!xDict) {
+                allUnicodesAmbiguous = true;
+                hasBlendModes = true;
+                continue;
+              }
+              if (decodePdfName(xDict.get("Subtype") ?? "") !== "Form") continue;
+              inspectResources(xDict.get("Resources"), [xRef], depth + 1);
+            }
+          }
         }
+      };
+
+      const contentRefs = this.resolveContentRefs(resolved.pageDict.get("Contents"));
+
+      inspectResources(
+        resolved.pageDict.get("Resources") ?? resolved.inheritedResources,
+        contentRefs,
+        0,
+      );
+
+      if (guard.exceeded) {
+        const closed = failClosedMetadata();
+        this.pageCache.set(pageIndex, closed);
+        return closed;
       }
-    };
 
-    const contentRefs = this.resolveContentRefs(resolved.pageDict.get("Contents"));
-
-    inspectResources(
-      resolved.pageDict.get("Resources") ?? resolved.inheritedResources,
-      contentRefs,
-      0,
-    );
-
-    const metadata: PagePdfMetadata = {
-      ambiguousUnicodes,
-      allUnicodesAmbiguous,
-      hasBlendModes,
-      blendModesInvoked,
-    };
-    this.pageCache.set(pageIndex, metadata);
-    return metadata;
+      const metadata: PagePdfMetadata = {
+        ambiguousUnicodes,
+        allUnicodesAmbiguous,
+        hasBlendModes,
+        blendModesInvoked,
+      };
+      this.pageCache.set(pageIndex, metadata);
+      return metadata;
+    } finally {
+      this.activeGuard = undefined;
+    }
   }
 }

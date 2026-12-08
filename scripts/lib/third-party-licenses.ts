@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off globalFetch:off - Vite's build plugin runs before an Effect runtime exists.
 
+import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
@@ -509,8 +510,8 @@ async function findPackageRoot(
 async function resolveDependencyPackage(
   dependencyName: string,
   fromPackageJsonPath: string,
+  requireFromPackage: NodeRequire = NodeModule.createRequire(fromPackageJsonPath),
 ): Promise<{ readonly packageJson: PackageJson; readonly packageRoot: string } | null> {
-  const requireFromPackage = NodeModule.createRequire(fromPackageJsonPath);
   const candidates = [`${dependencyName}/package.json`, dependencyName];
   for (const candidate of candidates) {
     try {
@@ -625,9 +626,33 @@ async function collectProductionDependencyPackages(
   };
   const visited = new Set<string>();
   const unresolvedKeys = new Set<string>();
+  const pkgJsonCache = new Map<string, Promise<PackageJson>>();
+  const typeOnlyCache = new Map<string, Promise<boolean>>();
+  const resolvedDepCache = new Map<
+    string,
+    Promise<{ readonly packageJson: PackageJson; readonly packageRoot: string } | null>
+  >();
+
+  const readCachedPkgJson = (path: string): Promise<PackageJson> => {
+    let cached = pkgJsonCache.get(path);
+    if (!cached) {
+      cached = readPackageJson(path);
+      pkgJsonCache.set(path, cached);
+    }
+    return cached;
+  };
+
+  const isCachedTypeOnly = (pkgJson: PackageJson, pkgRoot: string): Promise<boolean> => {
+    let cached = typeOnlyCache.get(pkgRoot);
+    if (!cached) {
+      cached = isTypeOnlyPackage(pkgJson, pkgRoot);
+      typeOnlyCache.set(pkgRoot, cached);
+    }
+    return cached;
+  };
 
   const visitManifest = async (packageJsonPath: string, bundle: string): Promise<void> => {
-    const packageJson = await readPackageJson(packageJsonPath);
+    const packageJson = await readCachedPkgJson(packageJsonPath);
     const optionalSet = new Set(Object.keys(packageJson.optionalDependencies ?? {}));
     const allSpecs: Record<string, string> = {
       ...packageJson.optionalDependencies,
@@ -639,9 +664,23 @@ async function collectProductionDependencyPackages(
         : NodePath.basename(NodePath.dirname(packageJsonPath));
     const fromVersion = typeof packageJson.version === "string" ? packageJson.version : null;
     const fromLicense = normalizeLicense(packageJson);
+    const requireFromPackage = NodeModule.createRequire(packageJsonPath);
+    const deps = dependencyNames(packageJson);
 
-    for (const dependencyName of dependencyNames(packageJson)) {
-      const resolved = await resolveDependencyPackage(dependencyName, packageJsonPath);
+    const resolvedList = await Promise.all(
+      deps.map((dependencyName) => {
+        const cacheKey = `${packageJsonPath}\0${dependencyName}`;
+        let pending = resolvedDepCache.get(cacheKey);
+        if (!pending) {
+          pending = resolveDependencyPackage(dependencyName, packageJsonPath, requireFromPackage);
+          resolvedDepCache.set(cacheKey, pending);
+        }
+        return pending.then((resolved) => ({ dependencyName, resolved }));
+      }),
+    );
+
+    const nextVisits: Array<Promise<void>> = [];
+    for (const { dependencyName, resolved } of resolvedList) {
       if (!resolved) {
         const key = `${bundle}:${fromName}:${dependencyName}`;
         if (!unresolvedKeys.has(key)) {
@@ -668,7 +707,7 @@ async function collectProductionDependencyPackages(
       // Type-only packages ship nothing, but what they depend on may, so the walk goes on below.
       if (
         !name.startsWith(FIRST_PARTY_PACKAGE_PREFIX) &&
-        !(await isTypeOnlyPackage(resolved.packageJson, resolved.packageRoot))
+        !(await isCachedTypeOnly(resolved.packageJson, resolved.packageRoot))
       ) {
         const identity = packageIdentity(resolved.packageJson, resolved.packageRoot);
         const existing = collection.byIdentity.get(identity);
@@ -683,13 +722,14 @@ async function collectProductionDependencyPackages(
         }
       }
 
-      await visitManifest(dependencyPackageJsonPath, bundle);
+      nextVisits.push(visitManifest(dependencyPackageJsonPath, bundle));
     }
+    await Promise.all(nextVisits);
   };
 
-  for (const manifest of packageManifests) {
-    await visitManifest(asPath(manifest.path), manifest.bundle);
-  }
+  await Promise.all(
+    packageManifests.map((manifest) => visitManifest(asPath(manifest.path), manifest.bundle)),
+  );
   return collection;
 }
 
@@ -1436,7 +1476,7 @@ function isAllowlistedCopyleftEntry(
   return allowlistEntries.some((allowed) => {
     if (allowed.kind !== entry.kind || allowed.id !== entry.name) return false;
     if (allowed.license.toLowerCase() !== entry.license.toLowerCase()) return false;
-    if (entry.kind === "package" && entry.version !== null && allowed.version !== entry.version) {
+    if (entry.kind === "package" && (!entry.version || allowed.version !== entry.version)) {
       return false;
     }
     const allowedBundles = new Set(allowed.bundles);
@@ -1735,7 +1775,15 @@ async function listFilesRecursive(dir: string): Promise<string[]> {
   return results;
 }
 
-export type ShippedArtifactBundle = "web" | "server" | "sea" | "cli-archive" | "desktop";
+async function dirExists(path: string): Promise<boolean> {
+  try {
+    return (await NodeFSP.stat(path)).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+export type ShippedArtifactBundle = "web" | "server" | "sea" | "cli-archive" | "desktop" | "mobile";
 
 export interface AuditShippedArtifactOptions {
   readonly artifactDir: string;
@@ -1743,6 +1791,43 @@ export interface AuditShippedArtifactOptions {
   readonly repoRoot: string;
   readonly configFile?: string | URL;
   readonly copyleftAllowlistFile?: string | URL;
+  readonly mobileProjectDir?: string;
+}
+
+export function isPinnedLgplSourceUrl(
+  sourceUrl: string | null | undefined,
+  version: string | null | undefined,
+  options?: { readonly allowNpmTarball?: boolean },
+): boolean {
+  if (!sourceUrl || !version) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(sourceUrl);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "https:") return false;
+  const escapedVersion = version.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+  if (parsed.hostname === "registry.npmjs.org") {
+    if (!options?.allowNpmTarball) return false;
+    return new RegExp(`-${escapedVersion}\\.tgz$`).test(parsed.pathname);
+  }
+
+  // Reject bare homepages, README anchors, or floating default branch links.
+  if (parsed.hash.toLowerCase() === "#readme") return false;
+  if (/\/(?:tree|blob)\/(?:main|master|head)(?:\/|$)/i.test(parsed.pathname)) return false;
+
+  // Require an immutable 40-char git commit SHA or versioned tag/release path.
+  if (/\/(?:tree|blob|commit)\/[0-9a-fA-F]{40}(?:\/|$)/.test(parsed.pathname)) return true;
+  if (
+    new RegExp(
+      `\\/(?:releases\\/tag|tree|blob|archive\\/refs\\/tags)\\/v?${escapedVersion}(?:\\/|\\.tar\\.gz|\\.zip|$)`,
+    ).test(parsed.pathname)
+  ) {
+    return true;
+  }
+  return false;
 }
 
 const LICENSE_FILE_NAME_PATTERN =
@@ -1981,27 +2066,162 @@ async function auditWebArtifactDir(
   return wasmFiles;
 }
 
+async function auditSingleStagedPackage(
+  realRoot: string,
+  sourceLabel: string,
+  allowedBundles: ReadonlySet<string>,
+  config: ThirdPartyLicensesConfig,
+  allowlist: CopyleftAllowlist,
+): Promise<boolean> {
+  const pkgJson = await readPackageJson(NodePath.join(realRoot, "package.json"));
+  const name = typeof pkgJson.name === "string" ? pkgJson.name.trim() : null;
+  if (!name || name.startsWith("@t3tools/") || name.startsWith("@papilot/")) return false;
+  const version =
+    typeof pkgJson.version === "string" && pkgJson.version.trim().length > 0
+      ? pkgJson.version.trim()
+      : null;
+
+  const override = findPackageOverride(
+    config.packageOverrides,
+    name,
+    version ?? "unknown",
+    pkgJson,
+  );
+  const license = override?.license ?? normalizeLicense(pkgJson);
+  if (!license) {
+    throw new Error(
+      `Staged production dependency "${name}${version ? `@${version}` : ""}" in "${sourceLabel}" has no declared license.`,
+    );
+  }
+
+  const classified = classifySpdxLicenseExpression(license);
+  if (classified.status === "invalid") {
+    throw new Error(
+      `Staged production dependency "${name}${version ? `@${version}` : ""}" has invalid license "${license}": ${classified.reason ?? "invalid SPDX expression"}.`,
+    );
+  }
+  if (classified.status === "copyleft") {
+    const allowed = allowlist.entries.some(
+      (entry) =>
+        entry.kind === "package" &&
+        entry.id === name &&
+        entry.license.toLowerCase() === license.toLowerCase() &&
+        version !== null &&
+        entry.version === version &&
+        entry.bundles.some((b) => allowedBundles.has(b)),
+    );
+    if (!allowed) {
+      throw new Error(
+        `Disallowed copyleft production dependency "${name}${version ? `@${version}` : ""}" (${license}) staged in "${sourceLabel}" for bundle(s) [${[...allowedBundles].join(", ")}].`,
+      );
+    }
+  }
+
+  // Enforce LGPL readability for @breezystack/lamejs: runtime loads `pkgJson.module` (`dist/lamejs.js`).
+  if (name === "@breezystack/lamejs") {
+    const moduleRel = typeof pkgJson.module === "string" ? pkgJson.module.trim() : "";
+    const modulePath = moduleRel ? NodePath.join(realRoot, moduleRel) : "";
+    if (!modulePath || !(await fileExists(modulePath))) {
+      throw new Error(
+        `Staged LGPL package "@breezystack/lamejs" is missing readable ESM module "${moduleRel || "(unset)"}".`,
+      );
+    }
+    const moduleSource = await NodeFSP.readFile(modulePath, "utf8");
+    const lineCount = moduleSource.split("\n").length;
+    if (lineCount < 1000) {
+      throw new Error(
+        `Staged LGPL package "@breezystack/lamejs" module "${moduleRel}" must be unminified/readable (found ${lineCount} lines).`,
+      );
+    }
+  }
+
+  return true;
+}
+
 async function auditStagedNodeModules(
   nodeModulesDir: string,
   allowedBundles: ReadonlySet<string>,
   config: ThirdPartyLicensesConfig,
   allowlist: CopyleftAllowlist,
-): Promise<void> {
-  if (!(await fileExists(nodeModulesDir))) return;
+): Promise<number> {
+  if (!(await dirExists(nodeModulesDir))) return 0;
+  const visitedContainers = new Set<string>();
   const visitedRoots = new Set<string>();
-  const packageDirs: string[] = [];
+  let auditedCount = 0;
+
+  const visitPackage = async (pkgDir: string): Promise<void> => {
+    let realRoot: string;
+    try {
+      realRoot = await NodeFSP.realpath(pkgDir);
+    } catch {
+      return;
+    }
+    if (visitedRoots.has(realRoot)) return;
+    visitedRoots.add(realRoot);
+
+    const counted = await auditSingleStagedPackage(
+      realRoot,
+      nodeModulesDir,
+      allowedBundles,
+      config,
+      allowlist,
+    );
+    if (counted) auditedCount += 1;
+
+    // Walk inside the package to catch both nested `node_modules` trees and WASM + sibling notices.
+    const scanPackageTree = async (dir: string): Promise<void> => {
+      const entries = await NodeFSP.readdir(dir, { withFileTypes: true }).catch(() => []);
+      for (const entry of entries) {
+        const full = NodePath.join(dir, entry.name);
+        if (entry.name === "node_modules") {
+          if (await dirExists(full)) {
+            await scanContainer(full);
+          }
+          continue;
+        }
+        if (entry.isDirectory()) {
+          await scanPackageTree(full);
+          continue;
+        }
+        if (entry.isFile() && entry.name.endsWith(".wasm")) {
+          for (const suffix of [".LICENSE", ".license"]) {
+            const sibling = `${full}${suffix}`;
+            if (await fileExists(sibling)) {
+              const text = await NodeFSP.readFile(sibling, "utf8");
+              if (isCopyleftNoticeText(text)) {
+                throw new Error(
+                  `Staged package at "${realRoot}" ships WASM asset "${entry.name}" with disallowed copyleft sibling notice.`,
+                );
+              }
+            }
+          }
+        }
+      }
+    };
+
+    await scanPackageTree(realRoot);
+  };
 
   const scanContainer = async (containerDir: string): Promise<void> => {
-    const entries = await NodeFSP.readdir(containerDir, { withFileTypes: true }).catch(() => []);
+    let realContainer: string;
+    try {
+      realContainer = await NodeFSP.realpath(containerDir);
+    } catch {
+      return;
+    }
+    if (visitedContainers.has(realContainer)) return;
+    visitedContainers.add(realContainer);
+
+    const entries = await NodeFSP.readdir(realContainer, { withFileTypes: true }).catch(() => []);
     for (const entry of entries) {
       if (entry.name === ".bin" || entry.name === ".cache") continue;
-      const full = NodePath.join(containerDir, entry.name);
+      const full = NodePath.join(realContainer, entry.name);
       if (entry.name === ".pnpm") {
         const pnpmEntries = await NodeFSP.readdir(full, { withFileTypes: true }).catch(() => []);
         for (const pEntry of pnpmEntries) {
           if (!pEntry.isDirectory()) continue;
           const nestedNm = NodePath.join(full, pEntry.name, "node_modules");
-          if (await fileExists(nestedNm)) {
+          if (await dirExists(nestedNm)) {
             await scanContainer(nestedNm);
           }
         }
@@ -2012,33 +2232,298 @@ async function auditStagedNodeModules(
         for (const sEntry of scoped) {
           const pkgDir = NodePath.join(full, sEntry.name);
           if (await fileExists(NodePath.join(pkgDir, "package.json"))) {
-            packageDirs.push(pkgDir);
+            await visitPackage(pkgDir);
           }
         }
         continue;
       }
       if (await fileExists(NodePath.join(full, "package.json"))) {
-        packageDirs.push(full);
+        await visitPackage(full);
       }
     }
   };
 
   await scanContainer(nodeModulesDir);
+  return auditedCount;
+}
 
-  for (const pkgDir of packageDirs) {
-    let realRoot: string;
-    try {
-      realRoot = await NodeFSP.realpath(pkgDir);
-    } catch {
-      continue;
+async function resolvePackageRootFromSourceMapPath(
+  sourcePath: string,
+  mapDir: string,
+  repoRoot: string,
+  mobileProjectDir: string,
+): Promise<string | null> {
+  const normalized = sourcePath.replace(/^file:\/\//, "").replaceAll("\\", "/");
+  const nmMarker = "/node_modules/";
+  const lastIdx = normalized.lastIndexOf(nmMarker);
+  const startsWithNm = normalized.startsWith("node_modules/");
+  if (lastIdx === -1 && !startsWithNm) return null;
+
+  const afterNm = startsWithNm
+    ? normalized.slice("node_modules/".length)
+    : normalized.slice(lastIdx + nmMarker.length);
+  const segments = afterNm.split("/").filter(Boolean);
+  if (segments.length === 0) return null;
+  const pkgName =
+    segments[0]!.startsWith("@") && segments.length >= 2
+      ? `${segments[0]}/${segments[1]}`
+      : segments[0]!;
+  if (pkgName === ".pnpm" || pkgName === ".bin" || pkgName === ".cache") return null;
+
+  const candidates: string[] = [];
+  if (NodePath.isAbsolute(normalized) && lastIdx !== -1) {
+    candidates.push(NodePath.join(normalized.slice(0, lastIdx + nmMarker.length), pkgName));
+  }
+  const relResolved = NodePath.resolve(mapDir, normalized);
+  const relNorm = relResolved.replaceAll("\\", "/");
+  const relLastIdx = relNorm.lastIndexOf(nmMarker);
+  if (relLastIdx !== -1) {
+    candidates.push(NodePath.join(relNorm.slice(0, relLastIdx + nmMarker.length), pkgName));
+  }
+  candidates.push(NodePath.join(mobileProjectDir, "node_modules", pkgName));
+  candidates.push(NodePath.join(repoRoot, "node_modules", pkgName));
+
+  for (const candidate of candidates) {
+    if (await fileExists(NodePath.join(candidate, "package.json"))) {
+      return NodeFSP.realpath(candidate).catch(() => candidate);
     }
-    if (visitedRoots.has(realRoot)) continue;
-    visitedRoots.add(realRoot);
+  }
+  return null;
+}
 
-    const pkgJson = await readPackageJson(NodePath.join(realRoot, "package.json"));
+async function isNativeMobilePackage(pkgRoot: string): Promise<boolean> {
+  if (
+    (await fileExists(NodePath.join(pkgRoot, "expo-module.config.json"))) ||
+    (await fileExists(NodePath.join(pkgRoot, "react-native.config.js"))) ||
+    (await fileExists(NodePath.join(pkgRoot, "android", "build.gradle"))) ||
+    (await fileExists(NodePath.join(pkgRoot, "android", "build.gradle.kts")))
+  ) {
+    return true;
+  }
+  const entries = await NodeFSP.readdir(pkgRoot, { withFileTypes: true }).catch(() => []);
+  return entries.some((entry) => entry.isFile() && entry.name.endsWith(".podspec"));
+}
+
+async function auditMobileExportDir(
+  exportDir: string,
+  repoRoot: string,
+  mobileProjectDir: string,
+  config: ThirdPartyLicensesConfig,
+  allowlist: CopyleftAllowlist,
+): Promise<ReadonlyArray<string>> {
+  const allFiles = await listFilesRecursive(exportDir);
+  if (allFiles.length === 0) {
+    throw new Error(`Mobile export artifact directory "${exportDir}" is empty.`);
+  }
+
+  const bundleFiles = allFiles.filter((f) => /\.(?:m?js|cjs|hbc)$/i.test(f));
+  const mapFiles = allFiles.filter((f) => f.endsWith(".map"));
+  if (bundleFiles.length === 0) {
+    throw new Error(`Mobile export directory "${exportDir}" contains no JS/Hermes bundle files.`);
+  }
+  if (mapFiles.length === 0) {
+    throw new Error(
+      `Mobile export directory "${exportDir}" is missing bundle source maps (*.map); run expo export with --source-maps so shipped modules can be audited.`,
+    );
+  }
+
+  const mobileBundles = new Set(["mobile"]);
+  const auditedPkgRoots = new Set<string>();
+
+  // 1. Audit every npm package actually bundled into shipped mobile JS/Hermes bundles.
+  for (const mapFile of mapFiles) {
+    const parsed = JSON.parse(await NodeFSP.readFile(mapFile, "utf8")) as {
+      sources?: unknown;
+    };
+    const sources = Array.isArray(parsed.sources) ? parsed.sources.map(String) : [];
+    const mapDir = NodePath.dirname(mapFile);
+    for (const sourcePath of sources) {
+      if (!sourcePath.includes("node_modules")) continue;
+      const pkgRoot = await resolvePackageRootFromSourceMapPath(
+        sourcePath,
+        mapDir,
+        repoRoot,
+        mobileProjectDir,
+      );
+      if (!pkgRoot) {
+        throw new Error(
+          `Mobile bundle source map "${NodePath.relative(exportDir, mapFile)}" references unresolvable node_modules source "${sourcePath}".`,
+        );
+      }
+      if (auditedPkgRoots.has(pkgRoot)) continue;
+      auditedPkgRoots.add(pkgRoot);
+      await auditSingleStagedPackage(pkgRoot, mapFile, mobileBundles, config, allowlist);
+    }
+  }
+
+  // 2. Audit native autolinked Expo/React Native modules declared by the mobile project.
+  const mobilePkgPath = NodePath.join(mobileProjectDir, "package.json");
+  if (await fileExists(mobilePkgPath)) {
+    const mobilePkg = await readPackageJson(mobilePkgPath);
+    const depNames = Object.keys(mobilePkg.dependencies ?? {});
+    const mobileNmDir = NodePath.join(mobileProjectDir, "node_modules");
+    for (const depName of depNames) {
+      if (depName.startsWith("@t3tools/") || depName.startsWith("@papilot/")) continue;
+      const candidate = NodePath.join(mobileNmDir, depName);
+      if (!(await fileExists(NodePath.join(candidate, "package.json")))) continue;
+      const realRoot = await NodeFSP.realpath(candidate).catch(() => candidate);
+      if (auditedPkgRoots.has(realRoot)) continue;
+      if (await isNativeMobilePackage(realRoot)) {
+        auditedPkgRoots.add(realRoot);
+        await auditSingleStagedPackage(realRoot, mobilePkgPath, mobileBundles, config, allowlist);
+      }
+    }
+  }
+
+  // 3. Audit local native modules under apps/mobile/modules for copyleft notices/WASM.
+  const localModulesDir = NodePath.join(mobileProjectDir, "modules");
+  if (await dirExists(localModulesDir)) {
+    for (const file of await listFilesRecursive(localModulesDir)) {
+      const rel = NodePath.relative(mobileProjectDir, file).replaceAll("\\", "/");
+      if (file.endsWith(".wasm")) {
+        throw new Error(`Unexpected WASM asset "${rel}" in mobile native modules.`);
+      }
+      if (LICENSE_FILE_NAME_PATTERN.test(rel)) {
+        const text = await NodeFSP.readFile(file, "utf8");
+        if (
+          isCopyleftNoticeText(text) &&
+          !isAllowlistedCustomNoticeFile(rel, text, allowlist, mobileBundles)
+        ) {
+          throw new Error(
+            `Disallowed copyleft license notice "${rel}" found in mobile native modules.`,
+          );
+        }
+      }
+    }
+  }
+
+  // 4. Audit every emitted file in exportDir (WASM, notices, disallowed chunks, native libs).
+  const wasmFiles: string[] = [];
+  for (const file of allFiles) {
+    const rel = NodePath.relative(exportDir, file).replaceAll("\\", "/");
+    const base = NodePath.basename(file);
+    if (file.endsWith(".wasm")) {
+      wasmFiles.push(file);
+      const siblingNotice = `${file}.LICENSE`;
+      if (!(await fileExists(siblingNotice))) {
+        throw new Error(
+          `Shipped mobile WASM asset "${rel}" is missing sibling license notice "${NodePath.basename(siblingNotice)}".`,
+        );
+      }
+      const siblingText = await NodeFSP.readFile(siblingNotice, "utf8");
+      if (
+        isCopyleftNoticeText(siblingText) &&
+        !isAllowlistedCustomNoticeFile(rel, siblingText, allowlist, mobileBundles)
+      ) {
+        throw new Error(
+          `Shipped mobile WASM asset "${rel}" has disallowed copyleft sibling license "${NodePath.basename(siblingNotice)}".`,
+        );
+      }
+      const matchingNotice = config.customNotices.find(
+        (notice) =>
+          notice.name.includes(base) ||
+          (notice.noticeFiles ?? []).some((n) => n.endsWith(base) || n.endsWith(`${base}.LICENSE`)),
+      );
+      if (
+        !matchingNotice ||
+        !isCustomNoticeAllowedForBundles(matchingNotice, allowlist, mobileBundles)
+      ) {
+        throw new Error(
+          `Shipped mobile WASM asset "${rel}" has no allowed license notice for mobile.`,
+        );
+      }
+    }
+    if (LICENSE_FILE_NAME_PATTERN.test(rel)) {
+      const text = await NodeFSP.readFile(file, "utf8");
+      if (
+        isCopyleftNoticeText(text) &&
+        !isAllowlistedCustomNoticeFile(rel, text, allowlist, mobileBundles)
+      ) {
+        throw new Error(`Disallowed copyleft license notice "${rel}" found in mobile export.`);
+      }
+    }
+    if (/\.(?:m?js|cjs)$/i.test(file)) {
+      const code = await NodeFSP.readFile(file, "utf8");
+      if (/node_modules\/mupdf\/|from\s+["']mupdf["']|require\(["']mupdf["']\)/.test(code)) {
+        throw new Error(`Built mobile bundle "${rel}" references disallowed AGPL package "mupdf".`);
+      }
+    }
+    if (/libatomic\.so|libffmpeg|ffmpeg\.dll/i.test(base)) {
+      throw new Error(`Disallowed copyleft native library "${rel}" found in mobile export.`);
+    }
+  }
+
+  return wasmFiles;
+}
+
+/**
+ * Synchronous per-module license guard for Metro's `serializer.processModuleFilter`.
+ * Enforces the copyleft policy on every npm package actually bundled into mobile JS/Hermes
+ * output without falsely flagging host-only build plugins (such as `lightningcss`).
+ */
+export async function createMobileBundleLicenseGuard(options: {
+  readonly repoRoot: string;
+  readonly configFile?: string | URL;
+  readonly copyleftAllowlistFile?: string | URL;
+}): Promise<{
+  readonly checkModulePath: (modulePath: string) => void;
+  readonly auditedPackages: ReadonlySet<string>;
+}> {
+  const configFile =
+    options.configFile ?? NodePath.join(options.repoRoot, "third-party-licenses.config.json");
+  const allowlistFile =
+    options.copyleftAllowlistFile ??
+    NodePath.join(options.repoRoot, "third-party-copyleft-allowlist.json");
+  const { config } = await readConfig(configFile);
+  const allowlist = await readCopyleftAllowlist(allowlistFile);
+  const auditedRoots = new Set<string>();
+  const auditedPackages = new Set<string>();
+
+  const findEnclosingNodeModulesPackageRoot = (filePath: string): string | null => {
+    let dir = NodePath.dirname(filePath);
+    while (dir.includes("node_modules")) {
+      const pkgPath = NodePath.join(dir, "package.json");
+      if (NodeFS.existsSync(pkgPath)) {
+        try {
+          const parsed = JSON.parse(NodeFS.readFileSync(pkgPath, "utf8")) as { name?: unknown };
+          if (typeof parsed.name === "string" && parsed.name.trim().length > 0) {
+            return dir;
+          }
+        } catch {
+          // Keep walking up if an inner package.json only declares {"type":"module"}.
+        }
+      }
+      const parent = NodePath.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+    return null;
+  };
+
+  const checkModulePath = (modulePath: string): void => {
+    const normalized = modulePath.replaceAll("\\", "/");
+    if (!normalized.includes("/node_modules/")) return;
+    const pkgRoot = findEnclosingNodeModulesPackageRoot(modulePath);
+    if (!pkgRoot) return;
+    let realRoot = pkgRoot;
+    try {
+      realRoot = NodeFS.realpathSync(pkgRoot);
+    } catch {
+      // Keep original path if realpath fails.
+    }
+    if (auditedRoots.has(realRoot)) return;
+    auditedRoots.add(realRoot);
+
+    const pkgJson = JSON.parse(
+      NodeFS.readFileSync(NodePath.join(realRoot, "package.json"), "utf8"),
+    ) as PackageJson;
     const name = typeof pkgJson.name === "string" ? pkgJson.name.trim() : null;
-    if (!name || name.startsWith("@t3tools/") || name.startsWith("@papilot/")) continue;
-    const version = typeof pkgJson.version === "string" ? pkgJson.version.trim() : null;
+    if (!name || name.startsWith("@t3tools/") || name.startsWith("@papilot/")) return;
+    const version =
+      typeof pkgJson.version === "string" && pkgJson.version.trim().length > 0
+        ? pkgJson.version.trim()
+        : null;
+    auditedPackages.add(version ? `${name}@${version}` : name);
 
     const override = findPackageOverride(
       config.packageOverrides,
@@ -2049,14 +2534,13 @@ async function auditStagedNodeModules(
     const license = override?.license ?? normalizeLicense(pkgJson);
     if (!license) {
       throw new Error(
-        `Staged production dependency "${name}${version ? `@${version}` : ""}" in "${nodeModulesDir}" has no declared license.`,
+        `Mobile bundled package "${name}${version ? `@${version}` : ""}" (${modulePath}) has no declared license.`,
       );
     }
-
     const classified = classifySpdxLicenseExpression(license);
     if (classified.status === "invalid") {
       throw new Error(
-        `Staged production dependency "${name}${version ? `@${version}` : ""}" has invalid license "${license}": ${classified.reason ?? "invalid SPDX expression"}.`,
+        `Mobile bundled package "${name}${version ? `@${version}` : ""}" has invalid license "${license}": ${classified.reason ?? "invalid SPDX expression"}.`,
       );
     }
     if (classified.status === "copyleft") {
@@ -2065,40 +2549,24 @@ async function auditStagedNodeModules(
           entry.kind === "package" &&
           entry.id === name &&
           entry.license.toLowerCase() === license.toLowerCase() &&
-          (version === null || entry.version === version) &&
-          entry.bundles.some((b) => allowedBundles.has(b)),
+          version !== null &&
+          entry.version === version &&
+          entry.bundles.includes("mobile"),
       );
       if (!allowed) {
         throw new Error(
-          `Disallowed copyleft production dependency "${name}${version ? `@${version}` : ""}" (${license}) staged in "${nodeModulesDir}" for bundle(s) [${[...allowedBundles].join(", ")}].`,
+          `Disallowed copyleft package "${name}${version ? `@${version}` : ""}" (${license}) bundled into mobile runtime (${modulePath}).`,
         );
       }
     }
+  };
 
-    // Check any nested WASM + sibling license files inside staged package.
-    const pkgFiles = await listFilesRecursive(realRoot);
-    for (const file of pkgFiles) {
-      if (!file.endsWith(".wasm")) continue;
-      for (const suffix of [".LICENSE", ".license"]) {
-        const sibling = `${file}${suffix}`;
-        if (await fileExists(sibling)) {
-          const text = await NodeFSP.readFile(sibling, "utf8");
-          if (isCopyleftNoticeText(text)) {
-            throw new Error(
-              `Staged package "${name}" ships WASM asset "${NodePath.basename(file)}" with disallowed copyleft sibling notice.`,
-            );
-          }
-        }
-      }
-    }
-  }
+  return { checkModulePath, auditedPackages };
 }
 
 /**
- * Audits a concrete built/staged artifact directory (web dist, server dist, SEA asset dir,
- * CLI archive staging dir, or desktop staging dir after `vp install --prod`) and throws if
- * any unlisted WASM asset, disallowed copyleft file/notice, disallowed dependency, or
- * duplicate minified LGPL copy is present.
+ * Audits a built/staged artifact directory (web, server, SEA, CLI archive, desktop, or mobile)
+ * and throws if empty, missing required outputs/manifests, or shipping disallowed copyleft assets.
  */
 export async function auditShippedArtifactDir(options: AuditShippedArtifactOptions): Promise<{
   readonly wasmFiles: ReadonlyArray<string>;
@@ -2111,7 +2579,7 @@ export async function auditShippedArtifactDir(options: AuditShippedArtifactOptio
   const { config } = await readConfig(configFile);
   const allowlist = await readCopyleftAllowlist(allowlistFile);
 
-  if (!(await fileExists(options.artifactDir))) {
+  if (!(await dirExists(options.artifactDir))) {
     throw new Error(`Artifact directory does not exist: ${options.artifactDir}`);
   }
 
@@ -2120,34 +2588,135 @@ export async function auditShippedArtifactDir(options: AuditShippedArtifactOptio
     return { wasmFiles };
   }
 
+  if (options.bundle === "mobile") {
+    const mobileProjectDir =
+      options.mobileProjectDir ?? NodePath.join(options.repoRoot, "apps/mobile");
+    const wasmFiles = await auditMobileExportDir(
+      options.artifactDir,
+      options.repoRoot,
+      mobileProjectDir,
+      config,
+      allowlist,
+    );
+    return { wasmFiles };
+  }
+
+  const allFiles = await listFilesRecursive(options.artifactDir);
+  if (allFiles.length === 0) {
+    throw new Error(
+      `Artifact directory "${options.artifactDir}" for "${options.bundle}" is empty.`,
+    );
+  }
+
   const allowedBundles = new Set<string>(
     options.bundle === "desktop" ? ["desktop", "server"] : ["server"],
   );
   const wasmFiles: string[] = [];
   const skipPrefixes: string[] = [];
+  let auditedWebDirs = 0;
 
-  // 1. Audit embedded web client directories when present.
+  // 1. Audit EVERY embedded web client directory that exists — never silently skip when
+  //    `third-party-licenses.json` is missing.
   const webSubdirCandidates = [
     NodePath.join(options.artifactDir, "client"),
     NodePath.join(options.artifactDir, "apps/web/dist"),
     NodePath.join(options.artifactDir, "apps/server/dist/client"),
   ];
   for (const candidate of webSubdirCandidates) {
-    if (await fileExists(NodePath.join(candidate, THIRD_PARTY_LICENSES_FILE_NAME))) {
+    if (await dirExists(candidate)) {
       wasmFiles.push(...(await auditWebArtifactDir(candidate, config, allowlist)));
       skipPrefixes.push(`${NodePath.resolve(candidate)}${NodePath.sep}`);
+      auditedWebDirs += 1;
     }
   }
 
-  // 2. Audit staged production node_modules (CLI archive / desktop staging after `vp install --prod`).
-  const nodeModulesDir = NodePath.join(options.artifactDir, "node_modules");
-  if (await fileExists(nodeModulesDir)) {
-    await auditStagedNodeModules(nodeModulesDir, allowedBundles, config, allowlist);
-    skipPrefixes.push(`${NodePath.resolve(nodeModulesDir)}${NodePath.sep}`);
+  // 2. Audit staged production node_modules recursively (including nested node_modules).
+  let auditedNodeModulePackages = 0;
+  for (const nmCandidate of [
+    NodePath.join(options.artifactDir, "node_modules"),
+    NodePath.join(options.artifactDir, "apps/server/node_modules"),
+  ]) {
+    if (await dirExists(nmCandidate)) {
+      auditedNodeModulePackages += await auditStagedNodeModules(
+        nmCandidate,
+        allowedBundles,
+        config,
+        allowlist,
+      );
+      skipPrefixes.push(`${NodePath.resolve(nmCandidate)}${NodePath.sep}`);
+    }
   }
 
-  // 3. Audit all remaining shipped files (WASM assets, notices, bundles, native libs).
-  const allFiles = await listFilesRecursive(options.artifactDir);
+  // 3. Verify required expected outputs/manifests exist for each bundle type.
+  const relFiles = new Set(
+    allFiles.map((file) => NodePath.relative(options.artifactDir, file).replaceAll("\\", "/")),
+  );
+  const hasAnyRel = (candidates: ReadonlyArray<string>): boolean =>
+    candidates.some((c) => relFiles.has(c));
+
+  if (options.bundle === "server") {
+    if (!hasAnyRel(["bin.mjs", "apps/server/dist/bin.mjs"])) {
+      throw new Error(
+        `Server artifact "${options.artifactDir}" is missing required entry bundle (bin.mjs).`,
+      );
+    }
+    if (
+      !hasAnyRel(["pdfium.wasm", "apps/server/dist/pdfium.wasm"]) ||
+      !hasAnyRel(["synctex.wasm", "apps/server/dist/synctex.wasm"])
+    ) {
+      throw new Error(
+        `Server artifact "${options.artifactDir}" is missing required runtime WASM assets (pdfium.wasm, synctex.wasm).`,
+      );
+    }
+  } else if (options.bundle === "sea") {
+    if (!hasAnyRel(["binMain.mjs", "bin.mjs"])) {
+      throw new Error(
+        `SEA artifact "${options.artifactDir}" is missing required entry bundle (binMain.mjs).`,
+      );
+    }
+    if (!hasAnyRel(["pdfium.wasm"]) || !hasAnyRel(["synctex.wasm"])) {
+      throw new Error(
+        `SEA artifact "${options.artifactDir}" is missing required runtime WASM assets (pdfium.wasm, synctex.wasm).`,
+      );
+    }
+  } else if (options.bundle === "cli-archive") {
+    if (!hasAnyRel(["t3", "t3.exe", "papilot", "papilot.exe"])) {
+      throw new Error(
+        `CLI archive artifact "${options.artifactDir}" is missing the packaged CLI executable.`,
+      );
+    }
+    if (auditedWebDirs === 0) {
+      throw new Error(
+        `CLI archive artifact "${options.artifactDir}" is missing embedded web client directory (client/third-party-licenses.json).`,
+      );
+    }
+    if (auditedNodeModulePackages === 0) {
+      throw new Error(
+        `CLI archive artifact "${options.artifactDir}" is missing staged production node_modules.`,
+      );
+    }
+  } else if (options.bundle === "desktop") {
+    if (auditedWebDirs === 0) {
+      throw new Error(
+        `Desktop artifact "${options.artifactDir}" is missing embedded web dist (apps/web/dist/third-party-licenses.json).`,
+      );
+    }
+    if (
+      !hasAnyRel(["apps/server/dist/bin.mjs", "server.asar", "prod-resources/server.asar"]) &&
+      ![...relFiles].some((rel) => rel.endsWith("/server.asar"))
+    ) {
+      throw new Error(
+        `Desktop artifact "${options.artifactDir}" is missing staged server runtime (apps/server/dist/bin.mjs or server.asar).`,
+      );
+    }
+    if (auditedNodeModulePackages === 0) {
+      throw new Error(
+        `Desktop artifact "${options.artifactDir}" is missing staged production node_modules.`,
+      );
+    }
+  }
+
+  // 4. Audit all remaining shipped files (WASM assets, notices, bundles, native libs).
   for (const file of allFiles) {
     const resolved = NodePath.resolve(file);
     if (skipPrefixes.some((prefix) => resolved.startsWith(prefix))) continue;
@@ -2348,19 +2917,28 @@ export async function auditShippedLicenses(options: {
     }
   }
 
-  // 4. Verify LGPL compliance for @breezystack/lamejs and heic-to notices (exact versioned source URLs).
-  for (const lgplName of ["heic-to", "@breezystack/lamejs"]) {
-    const entry = manifest.entries.find((e) => e.kind === "package" && e.name === lgplName);
+  // 4. Verify LGPL compliance for @breezystack/lamejs and heic-to notices (pinned source URLs).
+  for (const lgplSpec of [
+    { name: "heic-to", allowNpmTarball: true },
+    { name: "@breezystack/lamejs", allowNpmTarball: false },
+  ]) {
+    const entry = manifest.entries.find((e) => e.kind === "package" && e.name === lgplSpec.name);
     if (!entry) {
-      throw new Error(`Expected allowlisted LGPL package "${lgplName}" in third-party manifest.`);
-    }
-    if (!entry.version || !entry.sourceUrl || !entry.sourceUrl.includes(entry.version)) {
       throw new Error(
-        `LGPL package "${lgplName}@${entry.version ?? "unknown"}" must link to an exact versioned source URL (got "${entry.sourceUrl ?? "null"}").`,
+        `Expected allowlisted LGPL package "${lgplSpec.name}" in third-party manifest.`,
+      );
+    }
+    if (
+      !isPinnedLgplSourceUrl(entry.sourceUrl, entry.version, {
+        allowNpmTarball: lgplSpec.allowNpmTarball,
+      })
+    ) {
+      throw new Error(
+        `LGPL package "${lgplSpec.name}@${entry.version ?? "unknown"}" must link to a pinned source commit/tag URL${lgplSpec.allowNpmTarball ? " or versioned tarball" : " (not a source-less npm tarball)"} (got "${entry.sourceUrl ?? "null"}").`,
       );
     }
     if (!/GNU LESSER GENERAL PUBLIC LICENSE/i.test(entry.noticeText)) {
-      throw new Error(`LGPL package "${lgplName}" notice is missing the LGPL license text.`);
+      throw new Error(`LGPL package "${lgplSpec.name}" notice is missing the LGPL license text.`);
     }
   }
 
