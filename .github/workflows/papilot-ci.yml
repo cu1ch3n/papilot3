@@ -5,6 +5,9 @@ on:
   push:
     branches:
       - main
+  schedule:
+    # Weekly on Monday at 07:17 UTC to catch drift in PapilotAI/papilot main.
+    - cron: "17 7 * * 1"
   workflow_dispatch:
     inputs:
       run_browser_tests:
@@ -26,6 +29,7 @@ concurrency:
 jobs:
   changes:
     name: Changes
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -293,3 +297,36 @@ jobs:
       - name: Test web browser suite
         working-directory: apps/web
         run: vp test run --passWithNoTests --project browser
+
+  parity:
+    name: Check Parity Coverage (PapilotAI/papilot main)
+    if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout papilot3
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          sparse-checkout: |
+            /package.json
+            /pnpm-workspace.yaml
+            /docs/papilot/parity.md
+            /papilot/scripts/
+            /.github/actions/setup-ci-deps/
+          sparse-checkout-cone-mode: false
+
+      - name: Checkout PapilotAI/papilot main
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          repository: PapilotAI/papilot
+          ref: main
+          path: .legacy-papilot
+          fetch-depth: 1
+
+      - name: Setup Node.js via Vite+
+        uses: ./.github/actions/setup-ci-deps
+        with:
+          install: "false"
+
+      - name: Run parity coverage checker
+        run: node papilot/scripts/check-parity.ts .legacy-papilot

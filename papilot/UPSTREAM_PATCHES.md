@@ -12,16 +12,16 @@ against the merge base with `upstream/main`.
 
 ## Workspace and extension wiring
 
-| File                                  | Seam                                   | Why                                                                                    |
-| ------------------------------------- | -------------------------------------- | -------------------------------------------------------------------------------------- |
-| `pnpm-workspace.yaml`                 | Workspace glob (`papilot/*`)           | Include `@papilot/*` packages in pnpm workspace resolution, typecheck, lint, and tests |
-| `pnpm-lock.yaml`                      | Workspace lockfile                     | Record workspace links for `@papilot/web` and `@papilot/server`                        |
-| `package.json`                        | Root script (`check:upstream-diff`)    | Expose the upstream-diff ledger guard as a repo script                                 |
-| `apps/web/package.json`               | `@papilot/web` workspace dependency    | Allow the web app entry point to import Papilot's web registrations                    |
-| `apps/web/src/main.tsx`               | Extension entry import                 | Load `@papilot/web` registrations before app boot                                      |
-| `apps/web/src/i18n/initializeI18n.ts` | Extension translation loader merge     | Merge registered extension locale catalogs into `gt-react`'s `loadTranslations`        |
-| `apps/server/package.json`            | `@papilot/server` workspace dependency | Allow the server CLI entry point to import Papilot's server registrations              |
-| `apps/server/src/binCli.ts`           | Extension entry import                 | Load `@papilot/server` registrations before server commands start                      |
+| File                                  | Seam                                                 | Why                                                                                    |
+| ------------------------------------- | ---------------------------------------------------- | -------------------------------------------------------------------------------------- |
+| `pnpm-workspace.yaml`                 | Workspace glob (`papilot/*`)                         | Include `@papilot/*` packages in pnpm workspace resolution, typecheck, lint, and tests |
+| `pnpm-lock.yaml`                      | Workspace lockfile                                   | Record workspace links for `@papilot/web` and `@papilot/server`                        |
+| `package.json`                        | Root scripts (`check:upstream-diff`, `check:parity`) | Expose the upstream-diff guard and the parity coverage checker as repo scripts         |
+| `apps/web/package.json`               | `@papilot/web` workspace dependency                  | Allow the web app entry point to import Papilot's web registrations                    |
+| `apps/web/src/main.tsx`               | Extension entry import                               | Load `@papilot/web` registrations before app boot                                      |
+| `apps/web/src/i18n/initializeI18n.ts` | Extension translation loader merge                   | Merge registered extension locale catalogs into `gt-react`'s `loadTranslations`        |
+| `apps/server/package.json`            | `@papilot/server` workspace dependency               | Allow the server CLI entry point to import Papilot's server registrations              |
+| `apps/server/src/binCli.ts`           | Extension entry import                               | Load `@papilot/server` registrations before server commands start                      |
 
 ## Generic feature-flag seam
 

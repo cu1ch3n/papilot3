@@ -12,6 +12,8 @@ Tasks only the maintainer can do. Agents append to this list; the integrator kee
 - [ ] Commit or branch the uncommitted workspace redesign in `~/papilot` (command palette,
       sidebar tree, context menu, task unread, composer queue, locale updates). It is input to the
       parity inventory and is easy to lose.
+- [x] Review the **"Proposed replacements and drops"** table in `docs/papilot/parity.md`
+      (done 2026-12-08: replacements accepted, four drops approved, panel docking kept).
 - [ ] Review `docs/papilot/parity.md` and `docs/papilot/architecture.md` once they land, and answer
       their open questions.
 
@@ -55,6 +57,15 @@ Tasks only the maintainer can do. Agents append to this list; the integrator kee
 Collected from the open questions in `parity.md` and `architecture.md`. Work proceeds on the
 proposed default unless the maintainer changes it.
 
+Decided by the maintainer:
+
+- **2026-12-08:** the PDF workspace is the main view for paper projects, with Papilot 0.15's top bar and
+  floating tool rail kept as they are; the chat docks on the right. See "Workspace layout" in
+  `architecture.md` section 7.1.
+- **2026-12-08:** parity sign-off. All `replaced-by-T3` proposals accepted. Dropped: ChatGPT Pro manual
+  relay, the commit graph, the WSL2 setup wizard and the VS Code extension. Kept: multi-group panel
+  docking (left/right/bottom/floating) around the PDF-first workspace.
+
 | #   | Question                                                                        | Proposed default                                                                                                               |
 | --- | ------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
 | 1   | Papers vs. code projects                                                        | A project is a paper when a `.tex` root is detected on add; toggle in project settings. Papilot surfaces appear only on papers |
@@ -64,7 +75,7 @@ proposed default unless the maintainer changes it.
 | 5   | Panel docking and pop-out windows                                               | Port for parity, through a layout and pop-out seam, after the main surfaces work                                               |
 | 6   | Windows WSL environment wizard                                                  | Port the Papilot setup checks; reuse T3 environments for the runtime where possible                                            |
 | 7   | macOS Typeless dictation                                                        | Port as an optional `papilot/desktop` feature next to T3's built-in voice input                                                |
-| 8   | Remote access auth                                                              | Keep T3 pairing and add a Tailscale Serve header auth seam for existing self-hosted users                                      |
+| 8   | Remote access auth                                                              | **Decided 2026-12-08:** T3 pairing only (QR/code); no Tailscale header auth seam                                               |
 | 9   | Self-hosted / institutional single-paper mode                                   | Port for parity                                                                                                                |
 | 10  | Locales                                                                         | Keep all 11 Papilot locales (add `zh-Hant` and `it`) plus upstream's extra locales                                             |
 | 11  | Old data                                                                        | One-click, non-destructive importer; old task chats become archived threads                                                    |
