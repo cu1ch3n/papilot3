@@ -37,8 +37,14 @@ export interface UpdateAnnotationInput {
 
 export type BuildStatusKind = "idle" | "building" | "ready" | "failed" | "unknown";
 
+export type BuildProgressPhase = "compiling" | "running-latex" | "bibliography" | "finalizing";
+
 export interface BuildProgress {
   readonly phase: string;
+  readonly phaseCode?: BuildProgressPhase | undefined;
+  readonly engine?: string | undefined;
+  readonly pass?: number | undefined;
+  readonly totalPasses?: number | undefined;
   readonly detail?: string | undefined;
   readonly progress?: number | undefined;
   readonly startedAt: number;

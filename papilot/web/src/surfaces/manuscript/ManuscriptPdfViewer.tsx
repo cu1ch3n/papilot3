@@ -29,7 +29,6 @@ import {
   PDF_MIN_ZOOM,
   pdfPageOffsets,
   pdfPageScrollTop,
-  pdfPageText,
   pdfPageWidth,
   pdfResizedScrollTop,
   stepPdfZoom,
@@ -37,7 +36,7 @@ import {
 } from "~/components/files/pdfLayout";
 import "~/components/files/pdfViewer.css";
 import {
-  countPdfFindOccurrences,
+  countPdfFindOccurrencesInRuns,
   findPdfPageMatchSlices,
   type PdfFindRunSlice,
 } from "./pdfFindLogic";
@@ -56,6 +55,7 @@ import { observeResize } from "~/lib/observeResize";
 import { cn } from "~/lib/utils";
 import type {
   AnnotationColorGroup,
+  BuildProgress,
   CreateAnnotationInput,
   ManuscriptAnnotation,
   ManuscriptBuildState,
@@ -157,6 +157,7 @@ function groupHighlightClass(group?: AnnotationColorGroup, active?: boolean): st
 const FIND_MATCH_FILL = "rgba(250, 204, 21, 0.42)";
 const FIND_MEASURE_BUDGET_MS = 6;
 const FIND_VIEWPORT_OVERSCAN_PX = 240;
+const MAX_FIND_CANVAS_DIM = 2048;
 
 interface ActiveFindBox {
   readonly id: string;
@@ -167,7 +168,41 @@ interface PageFindIndex {
   readonly query: string;
   readonly elements: ReadonlyArray<Element>;
   readonly occurrences: ReadonlyArray<ReadonlyArray<PdfFindRunSlice>>;
-  readonly pageBox: DOMRect;
+}
+
+function pdfTextContentRuns(
+  items: ReadonlyArray<{ str: string; hasEOL: boolean } | { type: string }>,
+): ReadonlyArray<string> {
+  const runs: string[] = [];
+  for (const item of items) {
+    if (!("str" in item)) continue;
+    runs.push(item.str);
+    if (item.hasEOL) {
+      runs.push("\n");
+    }
+  }
+  return runs;
+}
+
+function formatBuildProgressPhase(progress: BuildProgress, gt: ReturnType<typeof useGT>): string {
+  switch (progress.phaseCode) {
+    case "running-latex":
+      if (progress.engine && progress.pass !== undefined && progress.totalPasses !== undefined) {
+        return gt`Running ${{ engine: progress.engine }} (pass ${{ pass: String(progress.pass) }} of ${{ total: String(progress.totalPasses) }})`;
+      }
+      if (progress.engine) {
+        return gt`Running ${{ engine: progress.engine }}`;
+      }
+      return gt`Running LaTeX`;
+    case "bibliography":
+      return gt`Updating bibliography`;
+    case "finalizing":
+      return gt`Finalizing PDF`;
+    case "compiling":
+      return gt`Compiling manuscript`;
+    default:
+      return progress.phase;
+  }
 }
 
 function measureSlicesOnPage(
@@ -175,6 +210,7 @@ function measureSlicesOnPage(
   slices: ReadonlyArray<PdfFindRunSlice>,
   pageBox: DOMRect,
 ): ReadonlyArray<ManuscriptRect> {
+  if (pageBox.width <= 0 || pageBox.height <= 0) return [];
   const rects: ManuscriptRect[] = [];
   for (const slice of slices) {
     const element = elements[slice.run];
@@ -196,38 +232,89 @@ function measureSlicesOnPage(
   return rects;
 }
 
-function paintFindCanvas(
+function releaseFindCanvas(canvas: HTMLCanvasElement): void {
+  if (canvas.width !== 0) canvas.width = 0;
+  if (canvas.height !== 0) canvas.height = 0;
+  canvas.dataset.pdfFindHits = "0";
+}
+
+function computeFindCanvasDimensions(
+  pageWidth: number,
+  pageHeight: number,
+): { readonly pixelWidth: number; readonly pixelHeight: number } {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const rawW = Math.max(1, Math.round(pageWidth * dpr));
+  const rawH = Math.max(1, Math.round(pageHeight * dpr));
+  const downscale = Math.min(1, MAX_FIND_CANVAS_DIM / Math.max(rawW, rawH));
+  return {
+    pixelWidth: Math.max(1, Math.round(rawW * downscale)),
+    pixelHeight: Math.max(1, Math.round(rawH * downscale)),
+  };
+}
+
+function drawFindRects(
+  ctx: CanvasRenderingContext2D,
+  pixelWidth: number,
+  pixelHeight: number,
+  rects: ReadonlyArray<ManuscriptRect>,
+): void {
+  ctx.fillStyle = FIND_MATCH_FILL;
+  for (const [x0, y0, x1, y1] of rects) {
+    const rx = x0 * pixelWidth;
+    const ry = y0 * pixelHeight;
+    const rw = (x1 - x0) * pixelWidth;
+    const rh = (y1 - y0) * pixelHeight;
+    if (rw <= 0 || rh <= 0) continue;
+    ctx.fillRect(rx, ry, rw, rh);
+  }
+}
+
+function repaintFindCanvas(
   canvas: HTMLCanvasElement,
   pageWidth: number,
   pageHeight: number,
   measured: ReadonlyMap<number, ReadonlyArray<ManuscriptRect>>,
-  activeOccurrence: number | null,
-): number {
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  const pixelWidth = Math.max(1, Math.min(4096, Math.round(pageWidth * dpr)));
-  const pixelHeight = Math.max(1, Math.min(4096, Math.round(pageHeight * dpr)));
+  totalHits: number,
+): void {
+  if (totalHits === 0 || pageWidth <= 0 || pageHeight <= 0) {
+    releaseFindCanvas(canvas);
+    return;
+  }
+  const { pixelWidth, pixelHeight } = computeFindCanvasDimensions(pageWidth, pageHeight);
   if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
     canvas.width = pixelWidth;
     canvas.height = pixelHeight;
   }
   const ctx = canvas.getContext("2d");
-  if (!ctx) return 0;
+  if (!ctx) return;
   ctx.clearRect(0, 0, pixelWidth, pixelHeight);
-  ctx.fillStyle = FIND_MATCH_FILL;
-  let drawn = 0;
-  for (const [occurrence, rects] of measured) {
-    if (occurrence === activeOccurrence) continue;
-    for (const [x0, y0, x1, y1] of rects) {
-      const rx = x0 * pixelWidth;
-      const ry = y0 * pixelHeight;
-      const rw = (x1 - x0) * pixelWidth;
-      const rh = (y1 - y0) * pixelHeight;
-      if (rw <= 0 || rh <= 0) continue;
-      ctx.fillRect(rx, ry, rw, rh);
-      drawn += 1;
-    }
+  for (const rects of measured.values()) {
+    drawFindRects(ctx, pixelWidth, pixelHeight, rects);
   }
-  return drawn;
+  canvas.dataset.pdfFindHits = String(totalHits);
+}
+
+function appendFindCanvasRects(
+  canvas: HTMLCanvasElement,
+  pageWidth: number,
+  pageHeight: number,
+  newRects: ReadonlyArray<ManuscriptRect>,
+  allMeasured: ReadonlyMap<number, ReadonlyArray<ManuscriptRect>>,
+  totalHits: number,
+): void {
+  if (totalHits === 0 || pageWidth <= 0 || pageHeight <= 0) {
+    releaseFindCanvas(canvas);
+    return;
+  }
+  const { pixelWidth, pixelHeight } = computeFindCanvasDimensions(pageWidth, pageHeight);
+  if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
+    repaintFindCanvas(canvas, pageWidth, pageHeight, allMeasured, totalHits);
+    return;
+  }
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  drawFindRects(ctx, pixelWidth, pixelHeight, newRects);
+  canvas.dataset.pdfFindHits = String(totalHits);
 }
 
 function ManuscriptPdfPage(props: {
@@ -237,12 +324,17 @@ function ManuscriptPdfPage(props: {
   readonly query: string;
   readonly activeMatchOccurrence: number | null;
   readonly onRevealMatchElement?: ((element: HTMLElement) => void) | undefined;
-  readonly onPinchStart?: ((distance: number, midX: number, midY: number) => void) | undefined;
-  readonly onPinchMove?: ((distance: number, midX: number, midY: number) => void) | undefined;
-  readonly onPinchEnd?: (() => void) | undefined;
+  readonly regionDraft: ManuscriptRect | null;
+  readonly onRegionPointerDown?:
+    | ((pageIndex: number, pageEl: HTMLElement, event: ReactPointerEvent<HTMLDivElement>) => void)
+    | undefined;
+  readonly onRegionPointerMove?: ((event: ReactPointerEvent<HTMLDivElement>) => void) | undefined;
+  readonly onRegionPointerUp?: ((event: ReactPointerEvent<HTMLDivElement>) => void) | undefined;
+  readonly onRegionPointerCancel?: ((event: ReactPointerEvent<HTMLDivElement>) => void) | undefined;
+  readonly onRegionLostPointerCapture?:
+    | ((event: ReactPointerEvent<HTMLDivElement>) => void)
+    | undefined;
   readonly tool: PdfTool;
-  readonly scopeClient: unknown;
-  readonly scopeProjectId: string | null;
   readonly annotations: ReadonlyArray<{
     readonly annotation: ManuscriptAnnotation;
     readonly number: number;
@@ -269,20 +361,6 @@ function ManuscriptPdfPage(props: {
   const findIndexRef = useRef<PageFindIndex | null>(null);
   const measuredHitsRef = useRef(new Map<number, ReadonlyArray<ManuscriptRect>>());
   const [activeHitBoxes, setActiveHitBoxes] = useState<ReadonlyArray<ActiveFindBox>>([]);
-  const [regionDraftState, setRegionDraftState] = useState<{
-    readonly scopeClient: unknown;
-    readonly scopeProjectId: string | null;
-    readonly rect: ManuscriptRect;
-  } | null>(null);
-  const dragStartRef = useRef<{
-    readonly pointerId: number;
-    readonly scopeClient: unknown;
-    readonly scopeProjectId: string | null;
-    readonly x: number;
-    readonly y: number;
-  } | null>(null);
-  const activePointersRef = useRef(new Map<number, { x: number; y: number }>());
-  const multiTouchActiveRef = useRef(false);
 
   const {
     document: pdf,
@@ -292,25 +370,8 @@ function ManuscriptPdfPage(props: {
     activeMatchOccurrence,
     onRevealMatchElement,
     onSize,
-    scopeClient,
-    scopeProjectId,
-    tool,
+    regionDraft,
   } = props;
-  useEffect(() => {
-    if (tool === "region") return;
-    activePointersRef.current.clear();
-    multiTouchActiveRef.current = false;
-    dragStartRef.current = null;
-  }, [tool]);
-  const regionDraft =
-    regionDraftState !== null &&
-    regionDraftState.scopeClient === scopeClient &&
-    regionDraftState.scopeProjectId === scopeProjectId
-      ? regionDraftState.rect
-      : null;
-  if (regionDraftState !== null && regionDraft === null) {
-    setRegionDraftState(null);
-  }
 
   useEffect(() => {
     let cancelled = false;
@@ -396,8 +457,7 @@ function ManuscriptPdfPage(props: {
       measuredHitsRef.current.clear();
       const canvas = findCanvasRef.current;
       if (canvas) {
-        canvas.getContext("2d")?.clearRect(0, 0, canvas.width, canvas.height);
-        canvas.dataset.pdfFindHits = "0";
+        releaseFindCanvas(canvas);
       }
       return;
     }
@@ -406,6 +466,8 @@ function ManuscriptPdfPage(props: {
     let rebuildRafId: number | null = null;
     let scrollRafId: number | null = null;
     let sliceRafId: number | null = null;
+    let dprRafId: number | null = null;
+    let dprMql: MediaQueryList | null = null;
 
     const cancelSlice = () => {
       if (sliceRafId !== null) {
@@ -414,20 +476,7 @@ function ManuscriptPdfPage(props: {
       }
     };
 
-    const paintCurrent = (indexState: PageFindIndex) => {
-      const canvas = findCanvasRef.current;
-      if (!canvas) return;
-      paintFindCanvas(
-        canvas,
-        indexState.pageBox.width,
-        indexState.pageBox.height,
-        measuredHitsRef.current,
-        activeMatchOccurrenceRef.current,
-      );
-      canvas.dataset.pdfFindHits = String(indexState.occurrences.length);
-    };
-
-    const syncActiveHit = (indexState: PageFindIndex) => {
+    const syncActiveHit = (indexState: PageFindIndex, pageBox: DOMRect) => {
       const activeOcc = activeMatchOccurrenceRef.current;
       if (activeOcc === null || activeOcc < 0 || activeOcc >= indexState.occurrences.length) {
         setActiveHitBoxes([]);
@@ -438,9 +487,20 @@ function ManuscriptPdfPage(props: {
         rects = measureSlicesOnPage(
           indexState.elements,
           indexState.occurrences[activeOcc]!,
-          indexState.pageBox,
+          pageBox,
         );
         measuredHitsRef.current.set(activeOcc, rects);
+        const canvas = findCanvasRef.current;
+        if (canvas && rects.length > 0) {
+          appendFindCanvasRects(
+            canvas,
+            pageBox.width,
+            pageBox.height,
+            rects,
+            measuredHitsRef.current,
+            indexState.occurrences.length,
+          );
+        }
       }
       setActiveHitBoxes(
         rects.map((rect, part) => ({
@@ -485,6 +545,14 @@ function ManuscriptPdfPage(props: {
       visibleRuns: ReadonlySet<number>,
     ) => {
       if (cancelled || findIndexRef.current !== indexState) return;
+      const pageEl = pageBoxRef.current;
+      if (!pageEl) return;
+      // Read the page's current viewport rect in the same frame as range.getClientRects()
+      // so scrolling between slices never shifts newly measured highlights.
+      const pageBox = pageEl.getBoundingClientRect();
+      if (pageBox.width <= 0 || pageBox.height <= 0) return;
+
+      const batchRects: ManuscriptRect[] = [];
       const frameStart = performance.now();
       for (let i = startIdx; i < indexState.occurrences.length; i += 1) {
         if (measuredHitsRef.current.has(i)) continue;
@@ -499,10 +567,23 @@ function ManuscriptPdfPage(props: {
           }
         }
         if (!inViewport) continue;
-        const rects = measureSlicesOnPage(indexState.elements, slices, indexState.pageBox);
+        const rects = measureSlicesOnPage(indexState.elements, slices, pageBox);
         measuredHitsRef.current.set(i, rects);
+        for (const rect of rects) {
+          batchRects.push(rect);
+        }
         if (performance.now() - frameStart >= FIND_MEASURE_BUDGET_MS) {
-          paintCurrent(indexState);
+          const canvas = findCanvasRef.current;
+          if (canvas && batchRects.length > 0) {
+            appendFindCanvasRects(
+              canvas,
+              pageBox.width,
+              pageBox.height,
+              batchRects,
+              measuredHitsRef.current,
+              indexState.occurrences.length,
+            );
+          }
           sliceRafId = requestAnimationFrame(() => {
             sliceRafId = null;
             measureVisibleSlice(indexState, i + 1, visibleRuns);
@@ -510,7 +591,21 @@ function ManuscriptPdfPage(props: {
           return;
         }
       }
-      paintCurrent(indexState);
+      const canvas = findCanvasRef.current;
+      if (canvas) {
+        if (batchRects.length > 0) {
+          appendFindCanvasRects(
+            canvas,
+            pageBox.width,
+            pageBox.height,
+            batchRects,
+            measuredHitsRef.current,
+            indexState.occurrences.length,
+          );
+        } else if (indexState.occurrences.length > 0) {
+          canvas.dataset.pdfFindHits = String(indexState.occurrences.length);
+        }
+      }
     };
 
     const rebuildIndexAndMeasure = () => {
@@ -527,13 +622,26 @@ function ManuscriptPdfPage(props: {
         trimmed,
       );
       measuredHitsRef.current.clear();
-      const indexState: PageFindIndex = { query: trimmed, elements, occurrences, pageBox };
+      const indexState: PageFindIndex = { query: trimmed, elements, occurrences };
       findIndexRef.current = indexState;
-      syncActiveHit(indexState);
+      const canvas = findCanvasRef.current;
       if (occurrences.length === 0) {
-        paintCurrent(indexState);
+        setActiveHitBoxes([]);
+        if (canvas) {
+          releaseFindCanvas(canvas);
+        }
         return;
       }
+      if (canvas) {
+        repaintFindCanvas(
+          canvas,
+          pageBox.width,
+          pageBox.height,
+          measuredHitsRef.current,
+          occurrences.length,
+        );
+      }
+      syncActiveHit(indexState, pageBox);
       const visibleRuns = computeVisibleRuns(indexState);
       measureVisibleSlice(indexState, 0, visibleRuns);
     };
@@ -557,11 +665,53 @@ function ManuscriptPdfPage(props: {
       });
     };
 
+    const handleDprChange = () => {
+      subscribeDpr();
+      if (cancelled || dprRafId !== null) return;
+      dprRafId = requestAnimationFrame(() => {
+        dprRafId = null;
+        if (cancelled) return;
+        const indexState = findIndexRef.current;
+        const pageEl = pageBoxRef.current;
+        const canvas = findCanvasRef.current;
+        if (!indexState || !pageEl || !canvas) return;
+        const pageBox = pageEl.getBoundingClientRect();
+        repaintFindCanvas(
+          canvas,
+          pageBox.width,
+          pageBox.height,
+          measuredHitsRef.current,
+          indexState.occurrences.length,
+        );
+      });
+    };
+
+    const subscribeDpr = () => {
+      dprMql?.removeEventListener("change", handleDprChange);
+      dprMql = null;
+      if (typeof window.matchMedia !== "function") return;
+      const currentDpr = window.devicePixelRatio || 1;
+      dprMql = window.matchMedia(`(resolution: ${currentDpr}dppx)`);
+      dprMql.addEventListener("change", handleDprChange);
+    };
+
     scheduleRebuild();
+    subscribeDpr();
     const mutationObserver = new MutationObserver(scheduleRebuild);
     mutationObserver.observe(node, { childList: true, subtree: true });
     const pageEl = pageBoxRef.current;
-    const resizeObserver = pageEl ? new ResizeObserver(scheduleRebuild) : null;
+    let lastPageWidth = pageEl?.clientWidth ?? 0;
+    let lastPageHeight = pageEl?.clientHeight ?? 0;
+    const resizeObserver = pageEl
+      ? new ResizeObserver(() => {
+          const nextWidth = pageEl.clientWidth;
+          const nextHeight = pageEl.clientHeight;
+          if (nextWidth === lastPageWidth && nextHeight === lastPageHeight) return;
+          lastPageWidth = nextWidth;
+          lastPageHeight = nextHeight;
+          scheduleRebuild();
+        })
+      : null;
     if (pageEl && resizeObserver) {
       resizeObserver.observe(pageEl);
     }
@@ -571,10 +721,16 @@ function ManuscriptPdfPage(props: {
       cancelled = true;
       if (rebuildRafId !== null) cancelAnimationFrame(rebuildRafId);
       if (scrollRafId !== null) cancelAnimationFrame(scrollRafId);
+      if (dprRafId !== null) cancelAnimationFrame(dprRafId);
       cancelSlice();
+      dprMql?.removeEventListener("change", handleDprChange);
       mutationObserver.disconnect();
       resizeObserver?.disconnect();
       scrollHost?.removeEventListener("scroll", scheduleScrollMeasure);
+      const canvas = findCanvasRef.current;
+      if (canvas) {
+        releaseFindCanvas(canvas);
+      }
     };
   }, [query]);
 
@@ -590,33 +746,37 @@ function ManuscriptPdfPage(props: {
       activeMatchOccurrence >= indexState.occurrences.length
     ) {
       setActiveHitBoxes([]);
-    } else {
-      let rects = measuredHitsRef.current.get(activeMatchOccurrence);
-      if (!rects) {
-        rects = measureSlicesOnPage(
-          indexState.elements,
-          indexState.occurrences[activeMatchOccurrence]!,
-          indexState.pageBox,
+      return;
+    }
+    let rects = measuredHitsRef.current.get(activeMatchOccurrence);
+    if (!rects) {
+      const pageEl = pageBoxRef.current;
+      if (!pageEl) return;
+      const pageBox = pageEl.getBoundingClientRect();
+      rects = measureSlicesOnPage(
+        indexState.elements,
+        indexState.occurrences[activeMatchOccurrence]!,
+        pageBox,
+      );
+      measuredHitsRef.current.set(activeMatchOccurrence, rects);
+      const canvas = findCanvasRef.current;
+      if (canvas && rects.length > 0) {
+        appendFindCanvasRects(
+          canvas,
+          pageBox.width,
+          pageBox.height,
+          rects,
+          measuredHitsRef.current,
+          indexState.occurrences.length,
         );
-        measuredHitsRef.current.set(activeMatchOccurrence, rects);
       }
-      setActiveHitBoxes(
-        rects.map((rect, part) => ({
-          id: `${trimmed}:${activeMatchOccurrence}:${part}:${rect[0].toFixed(4)}:${rect[1].toFixed(4)}`,
-          rect,
-        })),
-      );
     }
-    const canvas = findCanvasRef.current;
-    if (canvas) {
-      paintFindCanvas(
-        canvas,
-        indexState.pageBox.width,
-        indexState.pageBox.height,
-        measuredHitsRef.current,
-        activeMatchOccurrence,
-      );
-    }
+    setActiveHitBoxes(
+      rects.map((rect, part) => ({
+        id: `${trimmed}:${activeMatchOccurrence}:${part}:${rect[0].toFixed(4)}:${rect[1].toFixed(4)}`,
+        rect,
+      })),
+    );
   }, [activeMatchOccurrence, query]);
 
   const activeHitKey = query.trim() ? (activeHitBoxes[0]?.id ?? "") : "";
@@ -670,11 +830,11 @@ function ManuscriptPdfPage(props: {
 
   const handleOverlayPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
     if ((event.pointerType === "mouse" && event.button !== 0) || !pageBoxRef.current) return;
-    const box = pageBoxRef.current.getBoundingClientRect();
-    if (box.width <= 0 || box.height <= 0) return;
-    const x = clampUnit((event.clientX - box.left) / box.width);
-    const y = clampUnit((event.clientY - box.top) / box.height);
     if (props.tool === "point") {
+      const box = pageBoxRef.current.getBoundingClientRect();
+      if (box.width <= 0 || box.height <= 0) return;
+      const x = clampUnit((event.clientX - box.left) / box.width);
+      const y = clampUnit((event.clientY - box.top) / box.height);
       event.preventDefault();
       props.onCreateDraft({
         page: index,
@@ -691,130 +851,31 @@ function ManuscriptPdfPage(props: {
       return;
     }
     if (props.tool === "region") {
-      event.preventDefault();
-      activePointersRef.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
-      if (activePointersRef.current.size >= 2) {
-        const priorDrag = dragStartRef.current;
-        dragStartRef.current = null;
-        setRegionDraftState(null);
-        if (priorDrag && event.currentTarget.hasPointerCapture(priorDrag.pointerId)) {
-          try {
-            event.currentTarget.releasePointerCapture(priorDrag.pointerId);
-          } catch {
-            // Synthetic pointer events may not support capture.
-          }
-        }
-        multiTouchActiveRef.current = true;
-        if (activePointersRef.current.size === 2) {
-          const [p1, p2] = Array.from(activePointersRef.current.values());
-          if (p1 && p2) {
-            props.onPinchStart?.(
-              Math.hypot(p2.x - p1.x, p2.y - p1.y),
-              (p1.x + p2.x) / 2,
-              (p1.y + p2.y) / 2,
-            );
-          }
-        }
-        return;
-      }
-      if (multiTouchActiveRef.current) return;
-      dragStartRef.current = { pointerId: event.pointerId, scopeClient, scopeProjectId, x, y };
-      setRegionDraftState({ scopeClient, scopeProjectId, rect: [x, y, x, y] });
-      try {
-        event.currentTarget.setPointerCapture(event.pointerId);
-      } catch {
-        // Synthetic pointer events may not support capture.
-      }
+      props.onRegionPointerDown?.(index, pageBoxRef.current, event);
     }
   };
 
   const handleOverlayPointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
-    if (activePointersRef.current.has(event.pointerId)) {
-      activePointersRef.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
-      if (activePointersRef.current.size >= 2) {
-        const [p1, p2] = Array.from(activePointersRef.current.values());
-        if (p1 && p2) {
-          props.onPinchMove?.(
-            Math.hypot(p2.x - p1.x, p2.y - p1.y),
-            (p1.x + p2.x) / 2,
-            (p1.y + p2.y) / 2,
-          );
-        }
-        return;
-      }
+    if (props.tool === "region") {
+      props.onRegionPointerMove?.(event);
     }
-    if (multiTouchActiveRef.current) return;
-    const start = dragStartRef.current;
-    if (!start || start.pointerId !== event.pointerId || !pageBoxRef.current) return;
-    if (start.scopeClient !== scopeClient || start.scopeProjectId !== scopeProjectId) {
-      dragStartRef.current = null;
-      setRegionDraftState(null);
-      return;
-    }
-    const box = pageBoxRef.current.getBoundingClientRect();
-    if (box.width <= 0 || box.height <= 0) return;
-    const x = clampUnit((event.clientX - box.left) / box.width);
-    const y = clampUnit((event.clientY - box.top) / box.height);
-    setRegionDraftState({
-      scopeClient,
-      scopeProjectId,
-      rect: [
-        Math.min(start.x, x),
-        Math.min(start.y, y),
-        Math.max(start.x, x),
-        Math.max(start.y, y),
-      ],
-    });
   };
 
   const handleOverlayPointerUp = (event: ReactPointerEvent<HTMLDivElement>) => {
-    activePointersRef.current.delete(event.pointerId);
-    if (activePointersRef.current.size < 2) {
-      props.onPinchEnd?.();
+    if (props.tool === "region") {
+      props.onRegionPointerUp?.(event);
     }
-    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-      try {
-        event.currentTarget.releasePointerCapture(event.pointerId);
-      } catch {
-        // Synthetic pointer events may not support capture.
-      }
-    }
-    if (multiTouchActiveRef.current) {
-      dragStartRef.current = null;
-      setRegionDraftState(null);
-      if (activePointersRef.current.size === 0) {
-        multiTouchActiveRef.current = false;
-      }
-      return;
-    }
-    const start = dragStartRef.current;
-    if (!start || start.pointerId !== event.pointerId) return;
-    dragStartRef.current = null;
-    const current = regionDraft;
-    setRegionDraftState(null);
-    if (!current) return;
-    if (start.scopeClient !== scopeClient || start.scopeProjectId !== scopeProjectId) return;
-    if (current[2] - current[0] < 0.015 || current[3] - current[1] < 0.015) return;
-    props.onCreateDraft({
-      page: index,
-      rect: current,
-      rects: [current],
-      quote: "",
-      kind: "region",
-    });
   };
 
   const handleOverlayPointerCancel = (event: ReactPointerEvent<HTMLDivElement>) => {
-    activePointersRef.current.delete(event.pointerId);
-    if (activePointersRef.current.size < 2) {
-      props.onPinchEnd?.();
+    if (props.tool === "region") {
+      props.onRegionPointerCancel?.(event);
     }
-    if (activePointersRef.current.size === 0) {
-      multiTouchActiveRef.current = false;
-    }
-    if (dragStartRef.current?.pointerId === event.pointerId || multiTouchActiveRef.current) {
-      dragStartRef.current = null;
-      setRegionDraftState(null);
+  };
+
+  const handleOverlayLostPointerCapture = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (props.tool === "region") {
+      props.onRegionLostPointerCapture?.(event);
     }
   };
 
@@ -834,6 +895,7 @@ function ManuscriptPdfPage(props: {
         ref={textRef}
         data-pdf-text-layer
         className={cn(
+          "absolute inset-0 overflow-clip",
           (props.tool === "hand" || props.tool === "point" || props.tool === "region") &&
             "pointer-events-none",
         )}
@@ -847,6 +909,8 @@ function ManuscriptPdfPage(props: {
       >
         <canvas
           ref={findCanvasRef}
+          width={0}
+          height={0}
           data-pdf-find-canvas
           className="pointer-events-none absolute inset-0 h-full w-full"
         />
@@ -856,7 +920,7 @@ function ManuscriptPdfPage(props: {
             data-pdf-find-hit={activeMatchOccurrence ?? undefined}
             data-pdf-find-current="true"
             style={rectToPercentStyle(box.rect)}
-            className="absolute rounded-[2px] pdf-find-match-current"
+            className="absolute z-[1] rounded-[2px] pdf-find-match-current"
           />
         ))}
       </div>
@@ -872,6 +936,7 @@ function ManuscriptPdfPage(props: {
           onPointerMove={handleOverlayPointerMove}
           onPointerUp={handleOverlayPointerUp}
           onPointerCancel={handleOverlayPointerCancel}
+          onLostPointerCapture={handleOverlayLostPointerCapture}
         />
       ) : null}
 
@@ -1113,6 +1178,35 @@ export function ManuscriptPdfViewer(props: {
     lastMidX: number;
     lastMidY: number;
   } | null>(null);
+  const [regionDraftState, setRegionDraftState] = useState<{
+    readonly scopeClient: unknown;
+    readonly scopeProjectId: string | null;
+    readonly pageIndex: number;
+    readonly rect: ManuscriptRect;
+  } | null>(null);
+  const activeRegionDraft =
+    regionDraftState !== null &&
+    regionDraftState.scopeClient === scopeClient &&
+    regionDraftState.scopeProjectId === scopeProjectId
+      ? regionDraftState
+      : null;
+  if (regionDraftState !== null && activeRegionDraft === null) {
+    setRegionDraftState(null);
+  }
+  const regionDraftRectRef = useRef<ManuscriptRect | null>(null);
+  const activeRegionPointersRef = useRef(
+    new Map<number, { x: number; y: number; captureTarget: Element | null }>(),
+  );
+  const regionMultiTouchRef = useRef(false);
+  const regionDragRef = useRef<{
+    readonly pointerId: number;
+    readonly pageIndex: number;
+    readonly pageEl: HTMLElement;
+    readonly scopeClient: unknown;
+    readonly scopeProjectId: string | null;
+    readonly x: number;
+    readonly y: number;
+  } | null>(null);
 
   const effectiveTool: PdfTool = spaceHand ? "hand" : tool;
   const activeLoaded = pdfBytes !== null && loadedDoc?.source === pdfBytes ? loadedDoc : null;
@@ -1316,10 +1410,10 @@ export function ManuscriptPdfViewer(props: {
         if (cancelled) return;
         const page = await pdf.getPage(i + 1);
         const content = await page.getTextContent();
-        const text = pdfPageText(
+        const runs = pdfTextContentRuns(
           content.items as ReadonlyArray<{ str: string; hasEOL: boolean } | { type: string }>,
         );
-        const count = countPdfFindOccurrences(text, trimmedQuery);
+        const count = countPdfFindOccurrencesInRuns(runs, trimmedQuery);
         for (let occurrence = 0; occurrence < count; occurrence += 1) {
           found.push({ pageIndex: i, pageOccurrence: occurrence });
         }
@@ -1523,53 +1617,250 @@ export function ManuscriptPdfViewer(props: {
   const handlePanUp = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (panStateRef.current?.pointerId !== event.pointerId) return;
     if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-      event.currentTarget.releasePointerCapture(event.pointerId);
+      try {
+        event.currentTarget.releasePointerCapture(event.pointerId);
+      } catch {
+        // Synthetic pointer events may not support capture.
+      }
     }
     panStateRef.current = null;
     setPanning(false);
   };
 
-  const handlePinchStart = (distance: number, midX: number, midY: number) => {
-    pinchStateRef.current = {
-      initialDistance: distance,
-      initialScale: scale,
-      lastMidX: midX,
-      lastMidY: midY,
-    };
+  const releaseCaptureQuietly = (target: Element | null | undefined, pointerId: number) => {
+    if (!target) return;
+    try {
+      if (target.hasPointerCapture(pointerId)) {
+        target.releasePointerCapture(pointerId);
+      }
+    } catch {
+      // Synthetic pointer events may not support capture.
+    }
   };
 
-  const handlePinchMove = (distance: number, midX: number, midY: number) => {
-    const pinch = pinchStateRef.current;
-    if (!pinch) return;
-    if (distance > 0 && pinch.initialDistance >= 10) {
-      const nextScale =
-        Math.round(
-          Math.max(
-            PDF_MIN_ZOOM,
-            Math.min(PDF_MAX_ZOOM, pinch.initialScale * (distance / pinch.initialDistance)),
-          ) * 100,
-        ) / 100;
-      setZoomMode(String(nextScale));
+  const clearRegionDraft = () => {
+    regionDragRef.current = null;
+    regionDraftRectRef.current = null;
+    setRegionDraftState(null);
+  };
+
+  const resetAllRegionGestures = () => {
+    for (const [pointerId, entry] of activeRegionPointersRef.current) {
+      releaseCaptureQuietly(entry.captureTarget, pointerId);
     }
-    const host = scrollRef.current;
-    if (host) {
-      const dx = pinch.lastMidX - midX;
-      const dy = pinch.lastMidY - midY;
-      if (dx !== 0 || dy !== 0) {
-        host.scrollTo({
-          left: Math.max(0, host.scrollLeft + dx),
-          top: Math.max(0, host.scrollTop + dy),
-          behavior: "instant",
-        });
+    activeRegionPointersRef.current.clear();
+    regionMultiTouchRef.current = false;
+    pinchStateRef.current = null;
+    clearRegionDraft();
+  };
+
+  const endRegionPointer = (
+    pointerId: number,
+    options: { readonly commit: boolean; readonly target?: Element | null },
+  ) => {
+    const entry = activeRegionPointersRef.current.get(pointerId);
+    activeRegionPointersRef.current.delete(pointerId);
+    releaseCaptureQuietly(options.target ?? entry?.captureTarget, pointerId);
+    if (activeRegionPointersRef.current.size < 2) {
+      pinchStateRef.current = null;
+    }
+    if (regionMultiTouchRef.current) {
+      clearRegionDraft();
+      if (activeRegionPointersRef.current.size === 0) {
+        regionMultiTouchRef.current = false;
+      }
+      return;
+    }
+    const drag = regionDragRef.current;
+    if (!drag || drag.pointerId !== pointerId) return;
+    const current = regionDraftRectRef.current;
+    clearRegionDraft();
+    if (!options.commit || !current) return;
+    if (drag.scopeClient !== scopeClient || drag.scopeProjectId !== scopeProjectId) return;
+    if (current[2] - current[0] < 0.015 || current[3] - current[1] < 0.015) return;
+    handleCreateDraft({
+      page: drag.pageIndex,
+      rect: current,
+      rects: [current],
+      quote: "",
+      kind: "region",
+    });
+  };
+
+  const handleRegionPointerDown = (
+    pageIndex: number,
+    pageEl: HTMLElement,
+    event: ReactPointerEvent<HTMLDivElement>,
+  ) => {
+    const box = pageEl.getBoundingClientRect();
+    if (box.width <= 0 || box.height <= 0) return;
+    event.preventDefault();
+    activeRegionPointersRef.current.set(event.pointerId, {
+      x: event.clientX,
+      y: event.clientY,
+      captureTarget: event.currentTarget,
+    });
+    if (activeRegionPointersRef.current.size >= 2) {
+      const priorDrag = regionDragRef.current;
+      clearRegionDraft();
+      if (priorDrag) {
+        const priorEntry = activeRegionPointersRef.current.get(priorDrag.pointerId);
+        releaseCaptureQuietly(priorEntry?.captureTarget, priorDrag.pointerId);
+      }
+      regionMultiTouchRef.current = true;
+      if (activeRegionPointersRef.current.size === 2) {
+        const [p1, p2] = Array.from(activeRegionPointersRef.current.values());
+        if (p1 && p2) {
+          pinchStateRef.current = {
+            initialDistance: Math.hypot(p2.x - p1.x, p2.y - p1.y),
+            initialScale: scale,
+            lastMidX: (p1.x + p2.x) / 2,
+            lastMidY: (p1.y + p2.y) / 2,
+          };
+        }
+      }
+      return;
+    }
+    if (regionMultiTouchRef.current) return;
+    const x = clampUnit((event.clientX - box.left) / box.width);
+    const y = clampUnit((event.clientY - box.top) / box.height);
+    const initialRect: ManuscriptRect = [x, y, x, y];
+    regionDragRef.current = {
+      pointerId: event.pointerId,
+      pageIndex,
+      pageEl,
+      scopeClient,
+      scopeProjectId,
+      x,
+      y,
+    };
+    regionDraftRectRef.current = initialRect;
+    setRegionDraftState({ scopeClient, scopeProjectId, pageIndex, rect: initialRect });
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      // Synthetic pointer events may not support capture.
+    }
+  };
+
+  const handleRegionPointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const tracked = activeRegionPointersRef.current.get(event.pointerId);
+    if (tracked) {
+      tracked.x = event.clientX;
+      tracked.y = event.clientY;
+      if (activeRegionPointersRef.current.size >= 2) {
+        const [p1, p2] = Array.from(activeRegionPointersRef.current.values());
+        const pinch = pinchStateRef.current;
+        if (p1 && p2 && pinch) {
+          const distance = Math.hypot(p2.x - p1.x, p2.y - p1.y);
+          const midX = (p1.x + p2.x) / 2;
+          const midY = (p1.y + p2.y) / 2;
+          if (distance > 0 && pinch.initialDistance >= 10) {
+            const nextScale =
+              Math.round(
+                Math.max(
+                  PDF_MIN_ZOOM,
+                  Math.min(PDF_MAX_ZOOM, pinch.initialScale * (distance / pinch.initialDistance)),
+                ) * 100,
+              ) / 100;
+            setZoomMode(String(nextScale));
+          }
+          const host = scrollRef.current;
+          if (host) {
+            const dx = pinch.lastMidX - midX;
+            const dy = pinch.lastMidY - midY;
+            if (dx !== 0 || dy !== 0) {
+              host.scrollTo({
+                left: Math.max(0, host.scrollLeft + dx),
+                top: Math.max(0, host.scrollTop + dy),
+                behavior: "instant",
+              });
+            }
+          }
+          pinch.lastMidX = midX;
+          pinch.lastMidY = midY;
+        }
+        return;
       }
     }
-    pinch.lastMidX = midX;
-    pinch.lastMidY = midY;
+    if (regionMultiTouchRef.current) return;
+    const drag = regionDragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    if (drag.scopeClient !== scopeClient || drag.scopeProjectId !== scopeProjectId) {
+      clearRegionDraft();
+      return;
+    }
+    const box = drag.pageEl.getBoundingClientRect();
+    if (box.width <= 0 || box.height <= 0) return;
+    const x = clampUnit((event.clientX - box.left) / box.width);
+    const y = clampUnit((event.clientY - box.top) / box.height);
+    const nextRect: ManuscriptRect = [
+      Math.min(drag.x, x),
+      Math.min(drag.y, y),
+      Math.max(drag.x, x),
+      Math.max(drag.y, y),
+    ];
+    regionDraftRectRef.current = nextRect;
+    setRegionDraftState({
+      scopeClient,
+      scopeProjectId,
+      pageIndex: drag.pageIndex,
+      rect: nextRect,
+    });
   };
 
-  const handlePinchEnd = () => {
-    pinchStateRef.current = null;
+  const handleRegionPointerUp = (event: ReactPointerEvent<HTMLDivElement>) => {
+    endRegionPointer(event.pointerId, { commit: true, target: event.currentTarget });
   };
+
+  const handleRegionPointerCancel = (event: ReactPointerEvent<HTMLDivElement>) => {
+    endRegionPointer(event.pointerId, { commit: false, target: event.currentTarget });
+  };
+
+  const handleRegionLostPointerCapture = (event: ReactPointerEvent<HTMLDivElement>) => {
+    endRegionPointer(event.pointerId, { commit: false, target: event.currentTarget });
+  };
+
+  const gestureCleanupRef = useRef({ endRegionPointer, resetAllRegionGestures });
+  useLayoutEffect(() => {
+    gestureCleanupRef.current = { endRegionPointer, resetAllRegionGestures };
+  });
+
+  const prevGestureScopeRef = useRef({ scopeClient, scopeProjectId });
+  useEffect(() => {
+    const scopeChanged =
+      prevGestureScopeRef.current.scopeClient !== scopeClient ||
+      prevGestureScopeRef.current.scopeProjectId !== scopeProjectId;
+    prevGestureScopeRef.current = { scopeClient, scopeProjectId };
+    if (effectiveTool !== "region" || scopeChanged) {
+      gestureCleanupRef.current.resetAllRegionGestures();
+    }
+  }, [effectiveTool, scopeClient, scopeProjectId]);
+
+  useEffect(() => {
+    const onWindowPointerEnd = (event: PointerEvent) => {
+      if (!activeRegionPointersRef.current.has(event.pointerId)) return;
+      gestureCleanupRef.current.endRegionPointer(event.pointerId, { commit: false });
+    };
+    const onWindowBlur = () => {
+      gestureCleanupRef.current.resetAllRegionGestures();
+    };
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        gestureCleanupRef.current.resetAllRegionGestures();
+      }
+    };
+    window.addEventListener("pointerup", onWindowPointerEnd);
+    window.addEventListener("pointercancel", onWindowPointerEnd);
+    window.addEventListener("blur", onWindowBlur);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.removeEventListener("pointerup", onWindowPointerEnd);
+      window.removeEventListener("pointercancel", onWindowPointerEnd);
+      window.removeEventListener("blur", onWindowBlur);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, []);
 
   const zoomLabel = (value: string): string => {
     if (value === "page-width") return gt`Fit width`;
@@ -1597,6 +1888,7 @@ export function ManuscriptPdfViewer(props: {
         onPointerMove={handlePanMove}
         onPointerUp={handlePanUp}
         onPointerCancel={handlePanUp}
+        onLostPointerCapture={handlePanUp}
         className={cn(
           "scrollbar-gutter-both relative min-h-0 min-w-0 flex-1 overflow-auto outline-none",
           effectiveTool === "hand" && (panning ? "cursor-grabbing" : "cursor-grab"),
@@ -1609,7 +1901,9 @@ export function ManuscriptPdfViewer(props: {
             className="sticky top-3 z-20 mx-auto flex w-fit items-center gap-2 rounded-full border border-border bg-card/95 px-3 py-1.5 text-xs shadow-sm backdrop-blur-xs"
           >
             <Loader2Icon className="size-3.5 animate-spin text-primary" />
-            <span className="font-medium text-foreground">{buildState.progress.phase}</span>
+            <span className="font-medium text-foreground">
+              {formatBuildProgressPhase(buildState.progress, gt)}
+            </span>
             {buildState.progress.detail ? (
               <span className="font-mono text-muted-foreground">{buildState.progress.detail}</span>
             ) : null}
@@ -1756,12 +2050,17 @@ export function ManuscriptPdfViewer(props: {
                     findOpen && activeMatch?.pageIndex === index ? activeMatch.pageOccurrence : null
                   }
                   onRevealMatchElement={scrollMatchElementIntoView}
-                  onPinchStart={handlePinchStart}
-                  onPinchMove={handlePinchMove}
-                  onPinchEnd={handlePinchEnd}
+                  regionDraft={
+                    activeRegionDraft && activeRegionDraft.pageIndex === index
+                      ? activeRegionDraft.rect
+                      : null
+                  }
+                  onRegionPointerDown={handleRegionPointerDown}
+                  onRegionPointerMove={handleRegionPointerMove}
+                  onRegionPointerUp={handleRegionPointerUp}
+                  onRegionPointerCancel={handleRegionPointerCancel}
+                  onRegionLostPointerCapture={handleRegionLostPointerCapture}
                   tool={effectiveTool}
-                  scopeClient={scopeClient}
-                  scopeProjectId={scopeProjectId}
                   annotations={numberedByPage.get(index) ?? []}
                   activeAnnotationId={activeEditState?.annotationId ?? null}
                   flashRect={activeFlash && activeFlash.page === index ? activeFlash.rect : null}

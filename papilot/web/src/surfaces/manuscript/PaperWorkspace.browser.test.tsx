@@ -2043,4 +2043,789 @@ describe("PaperWorkspaceLayout", () => {
       getClientRectsSpy.mockRestore();
     }
   });
+
+  it("paints newly measured Find highlights at the glyph rect after scrolling", async () => {
+    await page.viewport(1280, 600);
+    const storageKey = "papilot:test:panels:find-scroll-canvas-align";
+    window.localStorage.removeItem(storageKey);
+    const line = "e ".repeat(50).trim();
+    const denseLines = Array.from({ length: 60 }, (_, idx) => ({
+      x: 36,
+      y: 760 - idx * 12,
+      text: line,
+      size: 10,
+    }));
+    const denseBytes = makeLinesPdfBytes(denseLines);
+    const client = createFixtureManuscriptClient({
+      compileDelayMs: 0,
+      pdfBytes: async () => denseBytes.slice(0),
+    });
+    const container = document.createElement("div");
+    container.style.width = "1280px";
+    container.style.height = "600px";
+
+    await using screen = await render(
+      <PaperWorkspaceLayout
+        chat={<div data-testid="docked-chat">Chat</div>}
+        target={makeTarget()}
+        chatInstanceKey="thread-paper-1"
+        projectId={ProjectId.make("project-find-scroll-align")}
+        threadTitle="Scroll Find alignment"
+        client={client}
+        storageKey={storageKey}
+      />,
+      { container },
+    );
+
+    await expect
+      .poll(
+        () =>
+          screen.container.querySelectorAll('[data-pdf-page="1"] [data-pdf-text-layer] span')
+            .length,
+        { timeout: 10_000 },
+      )
+      .toBeGreaterThan(0);
+
+    // Zoom in so page 1 is tall enough to scroll 996px down past the overscan window.
+    const zoomInBtn = screen.getByRole("button", { name: "Zoom in" });
+    await userEvent.click(zoomInBtn);
+    await userEvent.click(zoomInBtn);
+    await userEvent.click(zoomInBtn);
+    await userEvent.click(zoomInBtn);
+
+    const scrollHost = screen.container.querySelector("[data-pdf-scroll-host]") as HTMLElement;
+    await expect
+      .poll(() => scrollHost.scrollHeight)
+      .toBeGreaterThan(scrollHost.clientHeight + 1000);
+
+    await userEvent.click(screen.getByRole("button", { name: "Find in PDF" }));
+    await userEvent.type(screen.getByRole("textbox", { name: "Search the PDF" }), "e");
+    await expect
+      .poll(() => screen.container.querySelector("[data-pdf-find-count]")?.textContent?.trim(), {
+        timeout: 10_000,
+      })
+      .toBe("1 of 3000");
+
+    // Scroll 996px down so previously offscreen spans near the bottom enter the viewport and are measured.
+    scrollHost.scrollTop = 996;
+    scrollHost.dispatchEvent(new Event("scroll"));
+
+    const pageEl = screen.container.querySelector('[data-pdf-page="1"]') as HTMLElement;
+    const findCanvas = screen.container.querySelector(
+      "[data-pdf-find-overlay] canvas[data-pdf-find-canvas]",
+    ) as HTMLCanvasElement;
+
+    await expect
+      .poll(
+        () => {
+          const hostRect = scrollHost.getBoundingClientRect();
+          const pageRect = pageEl.getBoundingClientRect();
+          if (findCanvas.width === 0 || findCanvas.height === 0) return 0;
+          const ctx = findCanvas.getContext("2d");
+          if (!ctx) return 0;
+          const spans = Array.from(
+            screen.container.querySelectorAll('[data-pdf-page="1"] [data-pdf-text-layer] span'),
+          );
+          const visibleLowerSpan = spans.find((el) => {
+            const rect = el.getBoundingClientRect();
+            return (
+              el.textContent?.includes("e") &&
+              rect.top > hostRect.top + 80 &&
+              rect.bottom < hostRect.bottom - 80 &&
+              rect.top - pageRect.top > pageRect.height * 0.55
+            );
+          });
+          if (!visibleLowerSpan?.firstChild) return 0;
+          const textNode = visibleLowerSpan.firstChild;
+          const offset = (textNode.textContent ?? "").indexOf("e");
+          if (offset < 0) return 0;
+          const range = document.createRange();
+          range.setStart(textNode, offset);
+          range.setEnd(textNode, offset + 1);
+          const glyphRect = range.getBoundingClientRect();
+          const cx = Math.floor(
+            ((glyphRect.left + glyphRect.width / 2 - pageRect.left) / pageRect.width) *
+              findCanvas.width,
+          );
+          const cy = Math.floor(
+            ((glyphRect.top + glyphRect.height / 2 - pageRect.top) / pageRect.height) *
+              findCanvas.height,
+          );
+          if (cx < 0 || cy < 0 || cx >= findCanvas.width || cy >= findCanvas.height) return 0;
+          return ctx.getImageData(cx, cy, 1, 1).data[3] ?? 0;
+        },
+        { timeout: 10_000 },
+      )
+      .toBeGreaterThan(0);
+  });
+
+  it("cancels Region drag and zooms when a two-finger pinch straddles two pages", async () => {
+    await page.viewport(390, 844);
+    const storageKey = "papilot:test:panels:region-cross-page-pinch";
+    window.localStorage.removeItem(storageKey);
+    const client = createFixtureManuscriptClient({ compileDelayMs: 0 });
+    const container = document.createElement("div");
+    container.style.width = "100vw";
+    container.style.height = "100vh";
+
+    await using screen = await render(
+      <PaperWorkspaceLayout
+        chat={<div data-testid="docked-chat">Chat</div>}
+        target={makeTarget()}
+        chatInstanceKey="thread-paper-1"
+        projectId={ProjectId.make("project-cross-page-pinch")}
+        threadTitle="Cross-page pinch"
+        client={client}
+        storageKey={storageKey}
+      />,
+      { container },
+    );
+
+    await expect
+      .poll(() => screen.container.querySelector('[data-pdf-page="1"]'), { timeout: 10_000 })
+      .not.toBeNull();
+    await expect
+      .poll(() => screen.container.querySelector('[data-pdf-page="2"]'), { timeout: 10_000 })
+      .not.toBeNull();
+
+    await userEvent.click(screen.getByRole("button", { name: "Region" }));
+    const page1 = screen.container.querySelector('[data-pdf-page="1"]') as HTMLElement;
+    const overlay1 = screen.container.querySelector(
+      '[data-pdf-page="1"] [data-pdf-capture-overlay]',
+    ) as HTMLElement;
+    const overlay2 = screen.container.querySelector(
+      '[data-pdf-page="2"] [data-pdf-capture-overlay]',
+    ) as HTMLElement;
+    const widthBefore = page1.getBoundingClientRect().width;
+    const box1 = overlay1.getBoundingClientRect();
+    const box2 = overlay2.getBoundingClientRect();
+
+    // Put finger 1 on page 1 bottom and finger 2 on page 2 top, then spread vertically.
+    overlay1.dispatchEvent(
+      new PointerEvent("pointerdown", {
+        pointerId: 21,
+        pointerType: "touch",
+        button: 0,
+        clientX: box1.left + box1.width * 0.5,
+        clientY: box1.bottom - 30,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    overlay2.dispatchEvent(
+      new PointerEvent("pointerdown", {
+        pointerId: 22,
+        pointerType: "touch",
+        button: 0,
+        clientX: box2.left + box2.width * 0.5,
+        clientY: box2.top + 30,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    overlay1.dispatchEvent(
+      new PointerEvent("pointermove", {
+        pointerId: 21,
+        pointerType: "touch",
+        button: 0,
+        clientX: box1.left + box1.width * 0.5,
+        clientY: box1.bottom - 140,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    overlay2.dispatchEvent(
+      new PointerEvent("pointermove", {
+        pointerId: 22,
+        pointerType: "touch",
+        button: 0,
+        clientX: box2.left + box2.width * 0.5,
+        clientY: box2.top + 140,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    overlay2.dispatchEvent(
+      new PointerEvent("pointerup", {
+        pointerId: 22,
+        pointerType: "touch",
+        button: 0,
+        clientX: box2.left + box2.width * 0.5,
+        clientY: box2.top + 140,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    overlay1.dispatchEvent(
+      new PointerEvent("pointerup", {
+        pointerId: 21,
+        pointerType: "touch",
+        button: 0,
+        clientX: box1.left + box1.width * 0.5,
+        clientY: box1.bottom - 140,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+
+    await expect
+      .poll(() => Math.round(page1.getBoundingClientRect().width))
+      .toBeGreaterThan(Math.round(widthBefore) + 100);
+    expect(
+      screen.container.querySelector('[role="dialog"][aria-label="New annotation"]'),
+    ).toBeNull();
+    expect(screen.container.querySelector(".border-dashed")).toBeNull();
+    expect(client.listAnnotations("project-cross-page-pinch").length).toBe(1);
+  });
+
+  it("clears Region drag on lostpointercapture so a subsequent single touch does not jump zoom", async () => {
+    await page.viewport(390, 844);
+    const storageKey = "papilot:test:panels:region-lost-capture";
+    window.localStorage.removeItem(storageKey);
+    const client = createFixtureManuscriptClient({ compileDelayMs: 0 });
+    const container = document.createElement("div");
+    container.style.width = "100vw";
+    container.style.height = "100vh";
+
+    await using screen = await render(
+      <PaperWorkspaceLayout
+        chat={<div data-testid="docked-chat">Chat</div>}
+        target={makeTarget()}
+        chatInstanceKey="thread-paper-1"
+        projectId={ProjectId.make("project-lost-capture")}
+        threadTitle="Region lost pointer capture"
+        client={client}
+        storageKey={storageKey}
+      />,
+      { container },
+    );
+
+    await expect
+      .poll(() => screen.container.querySelector('[data-pdf-page="1"]'), { timeout: 10_000 })
+      .not.toBeNull();
+
+    await userEvent.click(screen.getByRole("button", { name: "Region" }));
+    const page1 = screen.container.querySelector('[data-pdf-page="1"]') as HTMLElement;
+    const overlay = screen.container.querySelector(
+      '[data-pdf-page="1"] [data-pdf-capture-overlay]',
+    ) as HTMLElement;
+    const widthBefore = page1.getBoundingClientRect().width;
+    const box = overlay.getBoundingClientRect();
+
+    // Start a mouse drag on the overlay, then lose pointer capture and lift outside.
+    overlay.dispatchEvent(
+      new PointerEvent("pointerdown", {
+        pointerId: 1,
+        pointerType: "mouse",
+        button: 0,
+        clientX: box.left + box.width * 0.2,
+        clientY: box.top + box.height * 0.2,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    overlay.dispatchEvent(
+      new PointerEvent("pointermove", {
+        pointerId: 1,
+        pointerType: "mouse",
+        button: 0,
+        clientX: box.left + box.width * 0.6,
+        clientY: box.top + box.height * 0.4,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    await expect
+      .poll(() => screen.container.querySelector('[data-pdf-page="1"] .border-dashed'))
+      .not.toBeNull();
+
+    overlay.dispatchEvent(
+      new PointerEvent("lostpointercapture", {
+        pointerId: 1,
+        pointerType: "mouse",
+        bubbles: true,
+      }),
+    );
+    document.body.dispatchEvent(
+      new PointerEvent("pointerup", {
+        pointerId: 1,
+        pointerType: "mouse",
+        button: 0,
+        clientX: 0,
+        clientY: 0,
+        bubbles: true,
+      }),
+    );
+
+    // Dashed rectangle must disappear immediately and no draft dialog may open.
+    await expect
+      .poll(() => screen.container.querySelector('[data-pdf-page="1"] .border-dashed'))
+      .toBeNull();
+    expect(
+      screen.container.querySelector('[role="dialog"][aria-label="New annotation"]'),
+    ).toBeNull();
+
+    // A subsequent single-touch drag must NOT treat the stale mouse pointer as a pinch-zoom.
+    overlay.dispatchEvent(
+      new PointerEvent("pointerdown", {
+        pointerId: 30,
+        pointerType: "touch",
+        button: 0,
+        clientX: box.left + box.width * 0.25,
+        clientY: box.top + box.height * 0.25,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    overlay.dispatchEvent(
+      new PointerEvent("pointermove", {
+        pointerId: 30,
+        pointerType: "touch",
+        button: 0,
+        clientX: box.left + box.width * 0.65,
+        clientY: box.top + box.height * 0.45,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    overlay.dispatchEvent(
+      new PointerEvent("pointerup", {
+        pointerId: 30,
+        pointerType: "touch",
+        button: 0,
+        clientX: box.left + box.width * 0.65,
+        clientY: box.top + box.height * 0.45,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+
+    expect(Math.abs(page1.getBoundingClientRect().width - widthBefore)).toBeLessThan(2);
+    await expect
+      .poll(() => screen.container.querySelector('[role="dialog"][aria-label="New annotation"]'))
+      .not.toBeNull();
+  });
+
+  it("performs O(1) canvas fillRect work when stepping Next across dense Find matches", async () => {
+    await page.viewport(1280, 800);
+    const storageKey = "papilot:test:panels:find-o1-next";
+    window.localStorage.removeItem(storageKey);
+    const line = "e ".repeat(50).trim();
+    const denseLines = Array.from({ length: 60 }, (_, idx) => ({
+      x: 36,
+      y: 760 - idx * 12,
+      text: line,
+      size: 10,
+    }));
+    const denseBytes = makeLinesPdfBytes(denseLines);
+    const client = createFixtureManuscriptClient({
+      compileDelayMs: 0,
+      pdfBytes: async () => denseBytes.slice(0),
+    });
+    const container = document.createElement("div");
+    container.style.width = "1280px";
+    container.style.height = "800px";
+
+    await using screen = await render(
+      <PaperWorkspaceLayout
+        chat={<div data-testid="docked-chat">Chat</div>}
+        target={makeTarget()}
+        chatInstanceKey="thread-paper-1"
+        projectId={ProjectId.make("project-find-o1-next")}
+        threadTitle="O(1) Next paint"
+        client={client}
+        storageKey={storageKey}
+      />,
+      { container },
+    );
+
+    await expect
+      .poll(
+        () =>
+          screen.container.querySelectorAll('[data-pdf-page="1"] [data-pdf-text-layer] span')
+            .length,
+        { timeout: 10_000 },
+      )
+      .toBeGreaterThan(0);
+
+    await userEvent.click(screen.getByRole("button", { name: "Find in PDF" }));
+    await userEvent.type(screen.getByRole("textbox", { name: "Search the PDF" }), "e");
+    const countEl = () => screen.container.querySelector("[data-pdf-find-count]") as HTMLElement;
+    await expect.poll(() => countEl().textContent?.trim(), { timeout: 10_000 }).toBe("1 of 3000");
+
+    // Wait until initial time-sliced canvas painting has settled.
+    const findCanvas = screen.container.querySelector(
+      "[data-pdf-find-overlay] canvas[data-pdf-find-canvas]",
+    ) as HTMLCanvasElement;
+    await expect.poll(() => findCanvas.getAttribute("data-pdf-find-hits")).toBe("3000");
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+
+    const fillRectSpy = vi.spyOn(CanvasRenderingContext2D.prototype, "fillRect");
+    try {
+      // Allow any trailing slice to complete before measuring Next steps.
+      await expect
+        .poll(
+          () => {
+            const count = fillRectSpy.mock.calls.length;
+            fillRectSpy.mockClear();
+            return count;
+          },
+          { timeout: 5_000, interval: 60 },
+        )
+        .toBe(0);
+
+      const nextBtn = screen.container.querySelector(
+        'button[aria-label="Next match"]',
+      ) as HTMLButtonElement;
+      for (let step = 2; step <= 6; step += 1) {
+        nextBtn.click();
+        await expect.poll(() => countEl().textContent?.trim()).toBe(`${step} of 3000`);
+      }
+      // Stepping Next over already-measured matches must not repaint all 2,999 inactive hits.
+      expect(fillRectSpy.mock.calls.length).toBeLessThanOrEqual(10);
+    } finally {
+      fillRectSpy.mockRestore();
+    }
+  });
+
+  it("allocates the Find canvas only when hits exist, releases on close, and repaints on DPR change", async () => {
+    await page.viewport(1280, 800);
+    const storageKey = "papilot:test:panels:find-canvas-memory-dpr";
+    window.localStorage.removeItem(storageKey);
+    const pdfBytes = makeSingleRunPdfBytes("the proof uses the bound");
+    const client = createFixtureManuscriptClient({
+      compileDelayMs: 0,
+      pdfBytes: async () => pdfBytes.slice(0),
+    });
+    const container = document.createElement("div");
+    container.style.width = "1280px";
+    container.style.height = "800px";
+
+    const origDprDescriptor = Object.getOwnPropertyDescriptor(window, "devicePixelRatio");
+    let fakeDpr = 1;
+    Object.defineProperty(window, "devicePixelRatio", {
+      configurable: true,
+      get: () => fakeDpr,
+    });
+    const dprListeners = new Set<() => void>();
+    const origMatchMedia = window.matchMedia.bind(window);
+    const matchMediaSpy = vi.spyOn(window, "matchMedia").mockImplementation((query: string) => {
+      if (query.includes("dppx")) {
+        return {
+          matches: true,
+          media: query,
+          onchange: null,
+          addListener: () => undefined,
+          removeListener: () => undefined,
+          addEventListener: (_type: string, listener: EventListenerOrEventListenerObject) => {
+            if (typeof listener === "function") {
+              dprListeners.add(() => listener(new Event("change")));
+            }
+          },
+          removeEventListener: () => undefined,
+          dispatchEvent: () => true,
+        } as unknown as MediaQueryList;
+      }
+      return origMatchMedia(query);
+    });
+
+    try {
+      await using screen = await render(
+        <PaperWorkspaceLayout
+          chat={<div data-testid="docked-chat">Chat</div>}
+          target={makeTarget()}
+          chatInstanceKey="thread-paper-1"
+          projectId={ProjectId.make("project-find-canvas-mem")}
+          threadTitle="Find canvas memory & DPR"
+          client={client}
+          storageKey={storageKey}
+        />,
+        { container },
+      );
+
+      await expect
+        .poll(
+          () =>
+            screen.container.querySelectorAll('[data-pdf-page="1"] [data-pdf-text-layer] span')
+              .length,
+          { timeout: 10_000 },
+        )
+        .toBeGreaterThan(0);
+
+      const findCanvas = screen.container.querySelector(
+        "[data-pdf-find-overlay] canvas[data-pdf-find-canvas]",
+      ) as HTMLCanvasElement;
+      expect(findCanvas.width).toBe(0);
+      expect(findCanvas.height).toBe(0);
+
+      // Zero-hit query must NOT allocate a backing store.
+      await userEvent.click(screen.getByRole("button", { name: "Find in PDF" }));
+      const findInput = screen.getByRole("textbox", { name: "Search the PDF" });
+      await userEvent.type(findInput, "zzzz_no_match");
+      await expect
+        .poll(() => screen.container.querySelector("[data-pdf-find-count]")?.textContent?.trim())
+        .toBe("No matches");
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      expect(findCanvas.width).toBe(0);
+      expect(findCanvas.height).toBe(0);
+
+      // Matching query allocates at DPR 1.
+      await userEvent.clear(findInput);
+      await userEvent.type(findInput, "the");
+      await expect.poll(() => findCanvas.width).toBeGreaterThan(0);
+      const dpr1Width = findCanvas.width;
+      expect(Math.max(findCanvas.width, findCanvas.height)).toBeLessThanOrEqual(2048);
+
+      // Simulate DPR 1 -> 2 change at fixed viewport size: backing store must update.
+      expect(dprListeners.size).toBeGreaterThan(0);
+      fakeDpr = 2;
+      for (const listener of Array.from(dprListeners)) {
+        listener();
+      }
+      await expect.poll(() => findCanvas.width).toBeGreaterThan(dpr1Width);
+
+      // Closing Find must release the canvas backing store back to 0x0.
+      await userEvent.click(screen.getByRole("button", { name: "Close search" }));
+      await expect.poll(() => findCanvas.width).toBe(0);
+      expect(findCanvas.height).toBe(0);
+    } finally {
+      matchMediaSpy.mockRestore();
+      if (origDprDescriptor) {
+        Object.defineProperty(window, "devicePixelRatio", origDprDescriptor);
+      }
+    }
+  });
+
+  it("keeps the PDF text layer absolutely positioned so Find highlights align near the top of the page", async () => {
+    await page.viewport(1280, 800);
+    const storageKey = "papilot:test:panels:text-layer-position";
+    window.localStorage.removeItem(storageKey);
+    const client = createFixtureManuscriptClient({ compileDelayMs: 0 });
+    const container = document.createElement("div");
+    container.style.width = "1280px";
+    container.style.height = "800px";
+
+    await using screen = await render(
+      <PaperWorkspaceLayout
+        chat={<div data-testid="docked-chat">Chat</div>}
+        target={makeTarget()}
+        chatInstanceKey="thread-paper-1"
+        projectId={ProjectId.make("project-text-layer-pos")}
+        threadTitle="Text layer positioning"
+        client={client}
+        storageKey={storageKey}
+      />,
+      { container },
+    );
+
+    await expect
+      .poll(
+        () =>
+          screen.container.querySelectorAll('[data-pdf-page="1"] [data-pdf-text-layer] span')
+            .length,
+        { timeout: 10_000 },
+      )
+      .toBeGreaterThan(0);
+
+    const pageEl = screen.container.querySelector('[data-pdf-page="1"]') as HTMLElement;
+    const textLayer = screen.container.querySelector(
+      '[data-pdf-page="1"] [data-pdf-text-layer]',
+    ) as HTMLElement;
+    expect(window.getComputedStyle(textLayer).position).toBe("absolute");
+
+    await userEvent.click(screen.getByRole("button", { name: "Find in PDF" }));
+    await userEvent.type(screen.getByRole("textbox", { name: "Search the PDF" }), "the");
+    await expect
+      .poll(() =>
+        screen.container.querySelector('[data-pdf-find-overlay] [data-pdf-find-current="true"]'),
+      )
+      .not.toBeNull();
+
+    const pageRect = pageEl.getBoundingClientRect();
+    const firstHitRect = screen.container
+      .querySelector('[data-pdf-find-overlay] [data-pdf-find-current="true"]')!
+      .getBoundingClientRect();
+    // The first "the" is in the page title ("Write on the page...") in the top 35% of page 1.
+    const relativeY = (firstHitRect.top - pageRect.top) / pageRect.height;
+    expect(relativeY).toBeGreaterThan(0.05);
+    expect(relativeY).toBeLessThan(0.35);
+  });
+
+  it("culls offscreen Find spans until scrolled into view", async () => {
+    await page.viewport(1000, 360);
+    const storageKey = "papilot:test:panels:find-viewport-culling";
+    window.localStorage.removeItem(storageKey);
+    const spacedLines = Array.from({ length: 50 }, (_, idx) => ({
+      x: 48,
+      y: 770 - idx * 15,
+      text: `line ${idx} target`,
+      size: 10,
+    }));
+    const pdfBytes = makeLinesPdfBytes(spacedLines);
+    const client = createFixtureManuscriptClient({
+      compileDelayMs: 0,
+      pdfBytes: async () => pdfBytes.slice(0),
+    });
+    const container = document.createElement("div");
+    container.style.width = "1000px";
+    container.style.height = "360px";
+
+    await using screen = await render(
+      <PaperWorkspaceLayout
+        chat={<div data-testid="docked-chat">Chat</div>}
+        target={makeTarget()}
+        chatInstanceKey="thread-paper-1"
+        projectId={ProjectId.make("project-find-culling")}
+        threadTitle="Find viewport culling"
+        client={client}
+        storageKey={storageKey}
+      />,
+      { container },
+    );
+
+    await expect
+      .poll(
+        () =>
+          screen.container.querySelectorAll('[data-pdf-page="1"] [data-pdf-text-layer] span')
+            .length,
+        { timeout: 10_000 },
+      )
+      .toBeGreaterThanOrEqual(50);
+
+    // Zoom so page 1 is >1300px tall inside the 360px scroll host (bottom lines sit well below overscan).
+    const textLayerEl = screen.container.querySelector(
+      '[data-pdf-page="1"] [data-pdf-text-layer]',
+    ) as HTMLElement;
+    const initialScale = Number(textLayerEl.style.getPropertyValue("--total-scale-factor"));
+    const zoomInBtn = screen.getByRole("button", { name: "Zoom in" });
+    await userEvent.click(zoomInBtn);
+    await userEvent.click(zoomInBtn);
+    await userEvent.click(zoomInBtn);
+    const scrollHost = screen.container.querySelector("[data-pdf-scroll-host]") as HTMLElement;
+    await expect.poll(() => scrollHost.scrollHeight).toBeGreaterThan(1300);
+    // Wait for the 120ms debounced PDF.js TextLayer re-render at the zoomed scale to finish
+    // before spying on Range.getClientRects, so the spy only counts the Find search pass.
+    await expect
+      .poll(
+        () =>
+          Number(textLayerEl.style.getPropertyValue("--total-scale-factor")) > initialScale * 1.4 &&
+          textLayerEl.querySelectorAll("span").length >= 50,
+        { timeout: 10_000 },
+      )
+      .toBe(true);
+    scrollHost.scrollTop = 0;
+
+    const getClientRectsSpy = vi.spyOn(Range.prototype, "getClientRects");
+    try {
+      await userEvent.click(screen.getByRole("button", { name: "Find in PDF" }));
+      getClientRectsSpy.mockClear();
+      await userEvent.fill(screen.getByRole("textbox", { name: "Search the PDF" }), "target");
+      await expect
+        .poll(() => screen.container.querySelector("[data-pdf-find-count]")?.textContent?.trim())
+        .toBe("1 of 50");
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+
+      const initialReads = getClientRectsSpy.mock.calls.length;
+      // Only hits inside the viewport + overscan should be measured initially (well below all 50).
+      expect(initialReads).toBeGreaterThan(0);
+      expect(initialReads).toBeLessThan(35);
+
+      // Scrolling to the bottom must trigger measurement of the newly visible offscreen hits.
+      scrollHost.scrollTop = scrollHost.scrollHeight;
+      scrollHost.dispatchEvent(new Event("scroll"));
+      await expect
+        .poll(() => getClientRectsSpy.mock.calls.length)
+        .toBeGreaterThan(initialReads + 5);
+    } finally {
+      getClientRectsSpy.mockRestore();
+    }
+  });
+
+  it("splits dense Find measurement across multiple animation frames under the time budget", async () => {
+    await page.viewport(1280, 800);
+    const storageKey = "papilot:test:panels:find-time-budget";
+    window.localStorage.removeItem(storageKey);
+    const line = "e ".repeat(50).trim();
+    const denseLines = Array.from({ length: 60 }, (_, idx) => ({
+      x: 36,
+      y: 760 - idx * 12,
+      text: line,
+      size: 10,
+    }));
+    const denseBytes = makeLinesPdfBytes(denseLines);
+    const client = createFixtureManuscriptClient({
+      compileDelayMs: 0,
+      pdfBytes: async () => denseBytes.slice(0),
+    });
+    const container = document.createElement("div");
+    container.style.width = "1280px";
+    container.style.height = "800px";
+
+    await using screen = await render(
+      <PaperWorkspaceLayout
+        chat={<div data-testid="docked-chat">Chat</div>}
+        target={makeTarget()}
+        chatInstanceKey="thread-paper-1"
+        projectId={ProjectId.make("project-find-budget")}
+        threadTitle="Find time budget"
+        client={client}
+        storageKey={storageKey}
+      />,
+      { container },
+    );
+
+    await expect
+      .poll(
+        () =>
+          screen.container.querySelectorAll('[data-pdf-page="1"] [data-pdf-text-layer] span')
+            .length,
+        { timeout: 10_000 },
+      )
+      .toBeGreaterThan(0);
+
+    let virtualMs = 0;
+    let readsInCurrentFrame = 0;
+    const frameReadCounts: number[] = [];
+    const origGetClientRects = Range.prototype.getClientRects;
+    const origRaf = window.requestAnimationFrame.bind(window);
+
+    const perfNowSpy = vi.spyOn(performance, "now").mockImplementation(() => virtualMs);
+    const getClientRectsSpy = vi
+      .spyOn(Range.prototype, "getClientRects")
+      .mockImplementation(function (this: Range) {
+        virtualMs += 0.25;
+        readsInCurrentFrame += 1;
+        return origGetClientRects.call(this);
+      });
+    const rafSpy = vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) =>
+      origRaf((ts) => {
+        readsInCurrentFrame = 0;
+        callback(ts);
+        if (readsInCurrentFrame > 0) {
+          frameReadCounts.push(readsInCurrentFrame);
+        }
+      }),
+    );
+
+    try {
+      await userEvent.click(screen.getByRole("button", { name: "Find in PDF" }));
+      await userEvent.type(screen.getByRole("textbox", { name: "Search the PDF" }), "e");
+      await expect
+        .poll(() => screen.container.querySelector("[data-pdf-find-count]")?.textContent?.trim(), {
+          timeout: 10_000,
+        })
+        .toBe("1 of 3000");
+
+      await expect
+        .poll(() => frameReadCounts.length, { timeout: 10_000 })
+        .toBeGreaterThanOrEqual(3);
+      const maxReadsPerFrame = Math.max(...frameReadCounts);
+      // With a 6ms budget and 0.25ms per read (~24 reads/frame), no single frame may measure hundreds of hits.
+      expect(maxReadsPerFrame).toBeLessThan(120);
+    } finally {
+      rafSpy.mockRestore();
+      getClientRectsSpy.mockRestore();
+      perfNowSpy.mockRestore();
+    }
+  });
 });

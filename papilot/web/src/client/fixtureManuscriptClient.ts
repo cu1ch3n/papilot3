@@ -155,7 +155,11 @@ export function createFixtureManuscriptClient(
         status: "building",
         error: null,
         progress: {
-          phase: "Running pdflatex (pass 1 of 2)",
+          phase: "running-latex",
+          phaseCode: "running-latex",
+          engine: "pdflatex",
+          pass: 1,
+          totalPasses: 2,
           detail: "main.tex",
           progress: 0.45,
           startedAt,

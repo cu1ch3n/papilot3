@@ -26,6 +26,8 @@ const unitTestProject = {
   },
 } satisfies TestProjectInlineConfiguration;
 
+const browserName = process.env.PAPILOT_BROWSER === "webkit" ? "webkit" : "chromium";
+
 const browserTestProject = {
   extends: true,
   optimizeDeps: {
@@ -42,7 +44,7 @@ const browserTestProject = {
       enabled: true,
       headless: true,
       provider: playwright(),
-      instances: [{ browser: "chromium" }],
+      instances: [{ browser: browserName }],
       screenshotFailures: false,
       commands: {
         resetPointer: async ({ page }) => {

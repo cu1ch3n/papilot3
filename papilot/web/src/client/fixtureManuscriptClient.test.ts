@@ -9,13 +9,38 @@ describe("createFixtureManuscriptClient", () => {
     });
 
     const buildStates: string[] = [];
+    const progressEvents: Array<{
+      readonly phase: string;
+      readonly phaseCode?: string | undefined;
+      readonly engine?: string | undefined;
+      readonly pass?: number | undefined;
+      readonly totalPasses?: number | undefined;
+    }> = [];
     const unsubBuild = client.subscribeBuildState("paper-1", (state) => {
       buildStates.push(`${state.status}:${state.buildKey ?? ""}`);
+      if (state.progress) {
+        progressEvents.push({
+          phase: state.progress.phase,
+          phaseCode: state.progress.phaseCode,
+          engine: state.progress.engine,
+          pass: state.progress.pass,
+          totalPasses: state.progress.totalPasses,
+        });
+      }
     });
     const compiled = await client.compile("paper-1");
     unsubBuild();
 
     expect(buildStates).toEqual(["building:fixture-v1", "ready:fixture-v2"]);
+    expect(progressEvents).toEqual([
+      {
+        phase: "running-latex",
+        phaseCode: "running-latex",
+        engine: "pdflatex",
+        pass: 1,
+        totalPasses: 2,
+      },
+    ]);
     expect(compiled.status).toBe("ready");
     expect(compiled.buildKey).toBe("fixture-v2");
 
