@@ -1,9 +1,11 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Sync safety tests exercise PaperSync against local loopback FakeOverleaf and temp dirs.
 import * as NodeAssert from "node:assert/strict";
 import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { test } from "vite-plus/test";
-import { defaultPlatform, nodeFileSystem } from "../src/types.ts";
+import { write as writeSafe } from "../src/files.ts";
+import { defaultPlatform, nodeFileSystem, type OverleafFileSystem } from "../src/types.ts";
 import { insert, pause, setup, startTimer, until } from "./fixtures/overleaf-sync-setup.ts";
 
 const skipPosixPermTests = defaultPlatform() === "win32" || process.getuid?.() === 0;
@@ -356,4 +358,99 @@ test("a burst of coauthor edits reaches the file at once", async () => {
   const ms = elapsed();
   NodeAssert.ok(ms < 3000, `the burst took ${ms} ms`);
   await t.close(sync);
+});
+
+test("live folder creation rejects ignored and unsafe names so a rename cannot pull .git into sync", async () => {
+  const t = await setup((server) => {
+    server.addDoc("main.tex", "Main\n");
+  });
+  t.write(".git/config", "SECRET_GIT_CONFIG\n");
+  const sync = t.sync().start();
+  try {
+    await until(() => sync.state === "synced", "the first sync");
+    const ignoredFolderId = "a".repeat(24);
+    t.server.broadcast("reciveNewFolder", [
+      t.server.root.id,
+      { _id: ignoredFolderId, name: ".git", docs: [], fileRefs: [], folders: [] },
+    ]);
+    t.server.broadcast("reciveEntityRename", [ignoredFolderId, "exfil"]);
+    const unsafeFolderId = "b".repeat(24);
+    t.server.broadcast("reciveNewFolder", [
+      t.server.root.id,
+      { _id: unsafeFolderId, name: "../escape", docs: [], fileRefs: [], folders: [] },
+    ]);
+    await until(
+      () =>
+        sync.status("paper").skipped.includes(".git") &&
+        sync.status("paper").skipped.includes("../escape"),
+      "ignored and unsafe folders skipped",
+    );
+    await pause(2000);
+    NodeAssert.equal(t.read(".git/config"), "SECRET_GIT_CONFIG\n");
+    NodeAssert.equal(NodeFS.existsSync(NodePath.join(t.root, "exfil")), false);
+    NodeAssert.deepEqual(t.server.paths(), ["main.tex"]);
+  } finally {
+    await t.close(sync);
+  }
+});
+
+test("write refuses a parent directory replaced by a symlink between validation and write or rename", () => {
+  const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-write-race-"));
+  const root = NodePath.join(dir, "paper");
+  const outside = NodePath.join(dir, "outside");
+  NodeFS.mkdirSync(NodePath.join(root, "sections"), { recursive: true });
+  NodeFS.mkdirSync(outside, { recursive: true });
+  NodeFS.writeFileSync(NodePath.join(outside, "intro.tex"), "OUTSIDE SECRET\n");
+  try {
+    // Case 1: parent swapped right after mkdirSync, before writeFileSync.
+    let swappedBeforeWrite = false;
+    const swapOnMkdirFs: OverleafFileSystem = {
+      ...nodeFileSystem,
+      mkdirSync(dirPath, options) {
+        nodeFileSystem.mkdirSync(dirPath, options);
+        if (!swappedBeforeWrite && dirPath === NodePath.join(root, "sections")) {
+          swappedBeforeWrite = true;
+          NodeFS.rmSync(dirPath, { recursive: true, force: true });
+          NodeFS.symlinkSync(outside, dirPath, "junction");
+        }
+      },
+    };
+    NodeAssert.throws(
+      () => writeSafe(root, "sections/intro.tex", "OVERWRITTEN\n", swapOnMkdirFs),
+      /Invalid file path/,
+    );
+    NodeAssert.equal(
+      NodeFS.readFileSync(NodePath.join(outside, "intro.tex"), "utf8"),
+      "OUTSIDE SECRET\n",
+    );
+    NodeAssert.deepEqual(NodeFS.readdirSync(outside), ["intro.tex"]);
+
+    // Restore real directory for Case 2: parent swapped right after writeFileSync, before renameSync.
+    NodeFS.rmSync(NodePath.join(root, "sections"), { force: true });
+    NodeFS.mkdirSync(NodePath.join(root, "sections"), { recursive: true });
+    let swappedBeforeRename = false;
+    const swapOnWriteFs: OverleafFileSystem = {
+      ...nodeFileSystem,
+      writeFileSync(filePath, data, options) {
+        nodeFileSystem.writeFileSync(filePath, data, options);
+        if (!swappedBeforeRename && filePath.includes(".papilot")) {
+          swappedBeforeRename = true;
+          const parent = NodePath.join(root, "sections");
+          NodeFS.rmSync(parent, { recursive: true, force: true });
+          NodeFS.symlinkSync(outside, parent, "junction");
+        }
+      },
+    };
+    NodeAssert.throws(
+      () => writeSafe(root, "sections/intro.tex", "OVERWRITTEN\n", swapOnWriteFs),
+      /Invalid file path/,
+    );
+    NodeAssert.equal(
+      NodeFS.readFileSync(NodePath.join(outside, "intro.tex"), "utf8"),
+      "OUTSIDE SECRET\n",
+    );
+    NodeAssert.deepEqual(NodeFS.readdirSync(outside), ["intro.tex"]);
+  } finally {
+    NodeFS.rmSync(dir, { recursive: true, force: true });
+  }
 });

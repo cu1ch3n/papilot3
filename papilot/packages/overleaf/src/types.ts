@@ -194,6 +194,7 @@ export interface OverleafFileSystem {
   readonly platform?: NodeJS.Platform;
   lstatSync(filePath: string): OverleafStat;
   statSync(filePath: string): OverleafStat;
+  realpathSync(filePath: string): string;
   existsSync(filePath: string): boolean;
   readdirSync(dirPath: string): string[];
   readdirWithFileTypesSync(dirPath: string): OverleafDirEntry[];
@@ -236,6 +237,8 @@ export interface OverleafHttpTransportOptions {
   timeoutMs: number;
   signal?: AbortSignal | undefined;
   agent?: NodeHttp.Agent | undefined;
+  /** Invoked as soon as response headers arrive, before reading the body. */
+  onHeaders?: ((headers: NodeHttp.IncomingHttpHeaders) => void) | undefined;
 }
 
 export interface OverleafHttpTransport {
@@ -302,6 +305,7 @@ export const nodeFileSystem: OverleafFileSystem = {
   },
   lstatSync: (filePath) => NodeFS.lstatSync(filePath),
   statSync: (filePath) => NodeFS.statSync(filePath),
+  realpathSync: (filePath) => NodeFS.realpathSync(filePath),
   existsSync: (filePath) => NodeFS.existsSync(filePath),
   readdirSync: (dirPath) => NodeFS.readdirSync(dirPath),
   readdirWithFileTypesSync: (dirPath) => NodeFS.readdirSync(dirPath, { withFileTypes: true }),

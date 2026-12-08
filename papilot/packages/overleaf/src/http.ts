@@ -4,6 +4,7 @@ import * as NodeHttp from "node:http";
 import * as NodeHttps from "node:https";
 import { HttpsProxyAgent } from "https-proxy-agent";
 import { parse, type DefaultTreeAdapterMap } from "parse5";
+import { getProxyForUrl } from "proxy-from-env";
 import {
   systemClock,
   type Cookies,
@@ -201,48 +202,7 @@ export function pageMeta(html: string) {
   return values;
 }
 
-/** Resolves standard HTTP(S)_PROXY / ALL_PROXY / NO_PROXY environment variables. */
-export function getProxyForUrl(
-  rawUrl: string,
-  env: Record<string, string | undefined> = process.env,
-): string {
-  let parsed: URL;
-  try {
-    parsed = new URL(rawUrl);
-  } catch {
-    return "";
-  }
-  const protocol = parsed.protocol.replace(/:$/, "").toLowerCase();
-  if (!protocol || (protocol !== "http" && protocol !== "https")) return "";
-  const hostname = parsed.hostname.toLowerCase();
-  const port = parsed.port || (protocol === "https" ? "443" : "80");
-  const noProxy = (env.no_proxy ?? env.NO_PROXY ?? "").trim();
-  if (noProxy === "*") return "";
-  if (noProxy) {
-    for (const rawEntry of noProxy.split(/[,\s]+/)) {
-      const entry = rawEntry.trim().toLowerCase();
-      if (!entry) continue;
-      const [patternHostRaw, patternPort] = entry.split(":");
-      if (patternPort && patternPort !== port) continue;
-      const patternHost = (patternHostRaw ?? "").replace(/^\*/, "");
-      if (!patternHost) continue;
-      if (
-        hostname === patternHost ||
-        (patternHost.startsWith(".") && hostname.endsWith(patternHost)) ||
-        hostname.endsWith(`.${patternHost}`)
-      ) {
-        return "";
-      }
-    }
-  }
-  const proxy =
-    env[`${protocol}_proxy`] ??
-    env[`${protocol.toUpperCase()}_PROXY`] ??
-    env.all_proxy ??
-    env.ALL_PROXY ??
-    "";
-  return proxy.trim();
-}
+export { getProxyForUrl };
 
 export const nodeHttpTransport: OverleafHttpTransport = {
   request(url, options) {
@@ -256,12 +216,13 @@ export const nodeHttpTransport: OverleafHttpTransport = {
           ...(options.signal ? { signal: options.signal } : {}),
         },
         (response) => {
+          options.onHeaders?.(response.headers);
           const chunks: Buffer[] = [];
           let size = 0;
           response.on("data", (chunk: Buffer) => {
             if ((size += chunk.length) > options.limit) {
-              response.destroy();
               reject(new Error("Overleaf sent more data than expected."));
+              response.destroy();
               return;
             }
             chunks.push(chunk);
@@ -399,6 +360,7 @@ export class OverleafHttp {
     const signal = options.signal ?? this.signal;
     if (signal?.aborted) throw new ConnectionError("The connection to Overleaf closed.");
     try {
+      let absorbed = false;
       const response = await this.transport.request(url, {
         method: options.method ?? "GET",
         headers,
@@ -407,8 +369,12 @@ export class OverleafHttp {
         timeoutMs: 60_000,
         signal,
         agent,
+        onHeaders: (responseHeaders) => {
+          absorbed = true;
+          this.absorb(responseHeaders["set-cookie"]);
+        },
       });
-      this.absorb(response.headers["set-cookie"]);
+      if (!absorbed) this.absorb(response.headers["set-cookie"]);
       return response;
     } catch (error) {
       if (error instanceof ConnectionError) throw error;

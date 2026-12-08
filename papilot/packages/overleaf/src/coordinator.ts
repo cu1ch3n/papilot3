@@ -170,14 +170,30 @@ export class OverleafCoordinator {
     return this.accept(server, jar, fresh !== true);
   }
 
-  browsers(origin: unknown) {
+  /** Browser sessions on this host; remote callers always receive an empty list. */
+  async browsers(origin: unknown, caller: { local: boolean }) {
+    if (!caller.local) return [];
     return this.browsersProvider.sessions(serverOrigin(origin));
   }
 
-  async signInWithBrowser(origin: unknown, browser: unknown, signal?: AbortSignal) {
+  /** Signs in using a local host browser session; rejects remote callers with 403. */
+  async signInWithBrowser(
+    origin: unknown,
+    browser: unknown,
+    options: { local: boolean; signal?: AbortSignal | undefined },
+  ) {
+    if (!options.local) {
+      throw Object.assign(new Error("Sign in from a browser on the computer Papilot runs on."), {
+        statusCode: 403,
+      });
+    }
     const server = serverOrigin(origin);
     if (typeof browser !== "string") throw new Error("Choose a browser.");
-    return this.accept(server, await this.browsersProvider.cookies(server, browser, signal), true);
+    return this.accept(
+      server,
+      await this.browsersProvider.cookies(server, browser, options.signal),
+      true,
+    );
   }
 
   private async accept(server: string, jar: Cookies, shared: boolean) {

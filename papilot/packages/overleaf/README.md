@@ -8,18 +8,18 @@ Fastify routes and application-level Effect service wiring are intentionally exc
 
 All external boundaries are defined in [`src/types.ts`](./src/types.ts) with default Node implementations so callers and tests can substitute them:
 
-| Interface                  | Role                                                                                                                 | Default implementation                                                               |
-| -------------------------- | -------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
-| `OverleafFileSystem`       | Synchronous file reads/writes, directory scans, symlink checks, renames, and `platform` for Windows filename rules   | `nodeFileSystem` (`node:fs`)                                                         |
-| `OverleafClock`            | Wall-clock timestamps (`now`) and timer scheduling (`setTimeout` / `clearTimeout` / `setInterval` / `clearInterval`) | `systemClock`                                                                        |
-| `OverleafPersistence`      | Accounts (session cookies), links, content-addressed base snapshots, author spans, conflicts, and binary backups     | `OverleafStore` / `FileOverleafStore` (`src/store.ts`, `0o700` dirs / `0o600` files) |
-| `OverleafLogger`           | Non-fatal sync diagnostics (`warn`, optional `debug`); never receives cookie values                                  | `noopLogger`                                                                         |
-| `OverleafHttpTransport`    | Low-level HTTP/HTTPS request execution with byte-limit, timeout, `AbortSignal`, and optional proxy `Agent`           | `nodeHttpTransport` (`node:http` / `node:https`)                                     |
-| `OverleafWebSocketFactory` | Creates an `OverleafWebSocket` for Socket.IO 0.9 with `perMessageDeflate: false`                                     | `defaultWebSocketFactory` (`ws`)                                                     |
-| `OverleafRepositoryProbe`  | `isBusy(root)` (Git merge/rebase/cherry-pick/revert check) and `ignored(root, files)` (`git check-ignore`)           | Caller-supplied (no default `git` spawn)                                             |
-| `OverleafProjectLookup`    | `getPath(projectId)` and `listIds()` mapping Papilot/T3 project IDs to local folders                                 | Caller-supplied                                                                      |
-| `OverleafBrowserProvider`  | `sessions(origin)`, `cookies(origin, browserId, signal)`, and `cleanupCopies()`                                      | `createBrowserProvider()` (`src/browsers.ts`)                                        |
-| `SyncHooks`                | Per-`PaperSync` callbacks (`changed`, `busy`, `ignored`, `status`, `presence`)                                       | Caller-supplied (wired automatically by `OverleafCoordinator`)                       |
+| Interface                  | Role                                                                                                                                         | Default implementation                                                               |
+| -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| `OverleafFileSystem`       | Synchronous file reads/writes, directory scans, symlink/realpath verification, renames, and `platform` for Windows filename rules            | `nodeFileSystem` (`node:fs`)                                                         |
+| `OverleafClock`            | Wall-clock timestamps (`now`) and timer scheduling (`setTimeout` / `clearTimeout` / `setInterval` / `clearInterval`)                         | `systemClock`                                                                        |
+| `OverleafPersistence`      | Accounts (session cookies), links, content-addressed base snapshots, author spans, conflicts, and binary backups                             | `OverleafStore` / `FileOverleafStore` (`src/store.ts`, `0o700` dirs / `0o600` files) |
+| `OverleafLogger`           | Non-fatal sync diagnostics (`warn`, optional `debug`); never receives cookie values                                                          | `noopLogger`                                                                         |
+| `OverleafHttpTransport`    | Low-level HTTP/HTTPS request execution with byte-limit, timeout, `AbortSignal`, `onHeaders` (header-time cookie rotation), and proxy `Agent` | `nodeHttpTransport` (`node:http` / `node:https`)                                     |
+| `OverleafWebSocketFactory` | Creates an `OverleafWebSocket` for Socket.IO 0.9 with `perMessageDeflate: false`                                                             | `defaultWebSocketFactory` (`ws`)                                                     |
+| `OverleafRepositoryProbe`  | `isBusy(root)` (Git merge/rebase/cherry-pick/revert check) and `ignored(root, files)` (`git check-ignore`)                                   | Caller-supplied (no default `git` spawn)                                             |
+| `OverleafProjectLookup`    | `getPath(projectId)` and `listIds()` mapping Papilot/T3 project IDs to local folders                                                         | Caller-supplied                                                                      |
+| `OverleafBrowserProvider`  | `sessions(origin)`, `cookies(origin, browserId, signal)`, and `cleanupCopies()`                                                              | `createBrowserProvider()` (`src/browsers.ts`)                                        |
+| `SyncHooks`                | Per-`PaperSync` callbacks (`changed`, `busy`, `ignored`, `status`, `presence`)                                                               | Caller-supplied (wired automatically by `OverleafCoordinator`)                       |
 
 Additional transport hooks on `PaperSyncDeps` / `OverleafCoordinatorDeps`: `proxyForUrl?: (url: string) => string` (defaults to `getProxyForUrl` reading `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`/`NO_PROXY`).
 
@@ -37,8 +37,8 @@ The future Effect `OverleafService` (`papilot/server/src/services/OverleafServic
    - Implement `ignored(root, files)` via `git check-ignore --stdin -z` with NUL-separated paths.
 4. **Browser cookie discovery (`OverleafBrowserProvider`)**:
    - Wire `createBrowserProvider()` for local desktop/host sessions.
-   - **Security invariant:** Gate browser session listing and browser sign-in to requests originating from the local host machine (remote/relay/Tailscale clients must receive `sessions: []` and `403` on browser sign-in so remote callers cannot trigger host OS Keychain prompts or read host browser profiles).
-   - Forward request cancellation (`AbortSignal` / Effect fiber interruption) into `signInWithBrowser(origin, browser, signal)` so closing the sign-in dialog cancels any waiting Keychain prompt.
+   - **Security invariant (must be preserved at the server boundary):** `coordinator.browsers(origin, { local })` and `coordinator.signInWithBrowser(origin, browser, { local, signal })` enforce the local-host access policy in the package (returning `[]` and rejecting with `403` when `local` is `false` without touching browser cookie stores or Keychain). The server boundary in `papilot/server` **must** compute `local` strictly from the incoming connection/request origin (never from client-supplied headers or RPC payloads) and preserve both responses (`sessions: []` and `403`) for remote/relay/Tailscale callers.
+   - Forward request cancellation (`AbortSignal` / Effect fiber interruption) into `signInWithBrowser(origin, browser, { local, signal })` so closing the sign-in dialog cancels any waiting Keychain prompt.
    - Call `removeCookieCopies()` on server startup (already invoked by `coordinator.start()`).
    - Never log cookies or include raw cookie values in errors, traces, or telemetry.
 5. **Reactive events & streams**:

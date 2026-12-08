@@ -163,6 +163,17 @@ export function decode(data: Buffer) {
     : text.replace(/^\uFEFF/, "");
 }
 
+// Verifies both lexical symlink-free components and canonical realpath containment.
+function verifyParentInside(root: string, file: string, fs: OverleafFileSystem) {
+  const target = inside(root, file, fs);
+  const realRoot = fs.realpathSync(root);
+  const realParent = fs.realpathSync(NodePath.dirname(target));
+  if (realParent !== realRoot && !realParent.startsWith(realRoot + NodePath.sep)) {
+    throw new Error("Invalid file path.");
+  }
+  return realParent;
+}
+
 /** Writes a file atomically via a temp sibling so readers never see partial bytes. */
 export function write(
   root: string,
@@ -172,23 +183,50 @@ export function write(
 ) {
   const target = inside(root, file, fs);
   fs.mkdirSync(NodePath.dirname(target), { recursive: true });
+  const verifiedParent = verifyParentInside(root, file, fs);
+  const baseName = NodePath.basename(target);
+  const anchoredTarget = NodePath.join(verifiedParent, baseName);
   let mode: number | undefined;
   try {
-    const existing = fs.lstatSync(target);
+    const existing = fs.lstatSync(anchoredTarget);
     if (!existing.isFile()) throw new Error("Invalid file path.");
     mode = existing.mode & 0o777;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
   const temporary = NodePath.join(
-    NodePath.dirname(target),
-    `.${NodePath.basename(target)}.${NodeCrypto.randomUUID().slice(0, 8)}.papilot`,
+    verifiedParent,
+    `.${baseName}.${NodeCrypto.randomUUID().slice(0, 8)}.papilot`,
   );
+  let wroteTemp = false;
   try {
+    // Re-check before writing and before renaming so a swapped parent cannot redirect I/O.
+    if (verifyParentInside(root, file, fs) !== verifiedParent) {
+      throw new Error("Invalid file path.");
+    }
     fs.writeFileSync(temporary, data, { mode: mode ?? 0o644 });
-    fs.renameSync(temporary, target);
+    wroteTemp = true;
+    if (verifyParentInside(root, file, fs) !== verifiedParent) {
+      throw new Error("Invalid file path.");
+    }
+    if (!fs.lstatSync(temporary).isFile()) throw new Error("Invalid file path.");
+    try {
+      if (!fs.lstatSync(anchoredTarget).isFile()) throw new Error("Invalid file path.");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+    fs.renameSync(temporary, anchoredTarget);
+    wroteTemp = false;
   } finally {
-    fs.rmSync(temporary, { force: true });
+    if (wroteTemp) {
+      try {
+        if (verifyParentInside(root, file, fs) === verifiedParent) {
+          fs.rmSync(temporary, { force: true });
+        }
+      } catch {
+        // Parent was replaced or removed; do not follow it with rmSync.
+      }
+    }
   }
 }
 
@@ -220,8 +258,10 @@ export function move(
   fs: OverleafFileSystem = nodeFileSystem,
 ) {
   const source = inside(root, from, fs);
+  if (fs.lstatSync(source).isSymbolicLink()) throw new Error("Invalid file path.");
   const target = inside(root, to, fs);
   fs.mkdirSync(NodePath.dirname(target), { recursive: true });
+  verifyParentInside(root, to, fs);
   // Case-only renames go through a temporary name on case-insensitive disks.
   if (from.toLowerCase() === to.toLowerCase()) {
     const step = `${source}.${NodeCrypto.randomUUID().slice(0, 8)}.papilot`;

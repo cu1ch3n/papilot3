@@ -61,11 +61,14 @@
     "diff": "9.0.0",
     "https-proxy-agent": "7.0.6",
     "parse5": "8.0.1",
+    "proxy-from-env": "2.1.0",
     "ws": "catalog:"
   },
   "devDependencies": {
     "@types/node": "catalog:",
+    "@types/proxy-from-env": "1.0.4",
     "@types/ws": "catalog:",
+    "fast-check": "4.10.2",
     "vite-plus": "catalog:"
   }
 }

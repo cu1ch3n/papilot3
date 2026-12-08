@@ -967,8 +967,13 @@ export class PaperSync extends NodeEvents.EventEmitter {
     this.links = local.links;
     this.seen = new Map(local);
     this.entities.clear();
-    this.folders = tree.folders;
+    this.folders = new Map();
     for (const [id, folder] of tree.folders) {
+      if (folder && linked(local.links, folder)) {
+        this.skipped.add(folder);
+        continue;
+      }
+      this.folders.set(id, folder);
       this.entities.set(id, { kind: "folder", path: folder });
     }
     for (const [file, entry] of tree.entries) {
@@ -1431,6 +1436,12 @@ export class PaperSync extends NodeEvents.EventEmitter {
       const parent = this.folders.get(folder);
       if (parent === undefined || this.folders.has(entity._id)) return;
       const value = parent ? `${parent}/${entity.name}` : entity.name;
+      const windows = this.fs.platform === "win32";
+      if (unsafeName(value, windows) || ignored(value) || linked(this.links, value)) {
+        this.skipped.add(value);
+        this.hooks.status();
+        return;
+      }
       this.folders.set(entity._id, value);
       this.entities.set(entity._id, { kind: "folder", path: value });
     } else if (name === "reciveEntityRename" || name === "reciveEntityMove") {
@@ -1452,7 +1463,14 @@ export class PaperSync extends NodeEvents.EventEmitter {
             })();
       if (target === null || target === entity.path) return;
       const windows = this.fs.platform === "win32";
-      if (unsafeName(target, windows) || ignored(target) || linked(this.links, target)) {
+      if (
+        unsafeName(entity.path, windows) ||
+        ignored(entity.path) ||
+        linked(this.links, entity.path) ||
+        unsafeName(target, windows) ||
+        ignored(target) ||
+        linked(this.links, target)
+      ) {
         this.leave(id, target);
       } else {
         this.relocate(entity.path, target);
@@ -1562,8 +1580,20 @@ export class PaperSync extends NodeEvents.EventEmitter {
 
   private relocate(from: string, to: string) {
     this.check();
+    const windows = this.fs.platform === "win32";
+    if (
+      unsafeName(from, windows) ||
+      ignored(from) ||
+      linked(this.links, from) ||
+      unsafeName(to, windows) ||
+      ignored(to) ||
+      linked(this.links, to)
+    ) {
+      return;
+    }
     const source = NodePath.join(this.root, from);
     const target = NodePath.join(this.root, to);
+    if (this.fs.existsSync(source) && this.fs.lstatSync(source).isSymbolicLink()) return;
     if (
       this.fs.existsSync(source) &&
       this.fs.existsSync(target) &&

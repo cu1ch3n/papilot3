@@ -416,11 +416,16 @@ test("closing the sign-in cancels a Keychain prompt, and copies a stopped proces
   }
 });
 
-// Fastify route local-only 403 gating is intentionally not ported here and lives in papilot/server.
-test("signing in with a browser’s session keeps that browser signed in on sign-out", async () => {
+test("signing in with a browser’s session keeps that browser signed in, and only a local caller may", async () => {
   const server = await new FakeOverleaf().start();
   const dir = home();
   const profile = "Library/Application Support/Firefox/Profiles/ab12cd34.default-release";
+  let reads = 0;
+  const baseProvider = createBrowserProvider(() => ({
+    home: dir,
+    platform: "darwin",
+    clock: fixedClock,
+  }));
   const coordinator = new OverleafCoordinator({
     persistence: new OverleafStore(NodePath.join(dir, "overleaf")),
     projects: {
@@ -430,20 +435,44 @@ test("signing in with a browser’s session keeps that browser signed in on sign
       listIds: () => [],
     },
     repository: { isBusy: () => false, ignored: async () => new Set() },
-    browsers: createBrowserProvider(() => ({ home: dir, platform: "darwin", clock: fixedClock })),
+    browsers: {
+      sessions: (origin) => {
+        reads++;
+        return baseProvider.sessions(origin);
+      },
+      cookies: (origin, browserId, signal) => {
+        reads++;
+        return baseProvider.cookies(origin, browserId, signal);
+      },
+    },
   });
   try {
     const host = new URL(server.origin).hostname;
     firefox(NodePath.join(dir, profile, "cookies.sqlite"), [
       { host, name: "overleaf_session2", value: server.session, secure: false },
     ]).close();
-    NodeAssert.deepEqual(await coordinator.browsers(server.origin), [
+    NodeAssert.deepEqual(
+      await coordinator.browsers(server.origin, { local: false }),
+      [],
+      "a remote caller is not offered this computer’s browser sessions",
+    );
+    await NodeAssert.rejects(
+      coordinator.signInWithBrowser(server.origin, `firefox:${profile}`, { local: false }),
+      (error: Error & { statusCode?: number }) =>
+        error.statusCode === 403 && /browser on the computer/.test(error.message),
+      "a remote caller receives 403 on browser sign-in",
+    );
+    NodeAssert.equal(reads, 0, "remote callers never trigger cookie database reads");
+    NodeAssert.deepEqual(await coordinator.browsers(server.origin, { local: true }), [
       { id: `firefox:${profile}`, browser: "Firefox" },
     ]);
-    NodeAssert.deepEqual(await coordinator.signInWithBrowser(server.origin, `firefox:${profile}`), {
-      origin: server.origin,
-      email: "author@example.com",
-    });
+    NodeAssert.deepEqual(
+      await coordinator.signInWithBrowser(server.origin, `firefox:${profile}`, { local: true }),
+      {
+        origin: server.origin,
+        email: "author@example.com",
+      },
+    );
     const session = server.session;
     await coordinator.signOut(server.origin);
     NodeAssert.equal(

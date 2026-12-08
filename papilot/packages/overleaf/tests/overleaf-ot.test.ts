@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Uses node:assert/strict matching the ported test suite.
 import * as NodeAssert from "node:assert/strict";
+import fc from "fast-check";
 import { test } from "vite-plus/test";
 import {
   applyHistory,
@@ -14,7 +15,6 @@ import {
   visibleText,
   type TrackedText,
 } from "../src/ot.ts";
-import { fc } from "./fixtures/property.ts";
 
 const text = fc.string({ unit: fc.constantFrom("a", "b", "c", "\n", " ", "é"), maxLength: 30 });
 

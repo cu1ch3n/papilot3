@@ -1,8 +1,8 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Uses node:assert/strict matching the ported test suite.
 import * as NodeAssert from "node:assert/strict";
+import fc from "fast-check";
 import { test } from "vite-plus/test";
 import { merge3, restore } from "../src/merge.ts";
-import { fc } from "./fixtures/property.ts";
 
 test("merges change each side once, by lines and then by characters", () => {
   NodeAssert.equal(merge3("a\n", "a\nb\n", "A\nb\n").text, "A\nb\n");
