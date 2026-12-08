@@ -215,3 +215,7 @@ ported from Papilot 0.15 must keep the original notice, "Copyright (c) 2026 Cui 
 line, as the MIT license requires. Ship the notices of any bundled third-party assets (for example
 `synctex.wasm`) with the package as well. The web build's third-party license manifest treats only
 `@t3tools/*` as first-party and fails on any bundled package without a distributable license.
+
+Dependencies, bundled assets and WASM binaries must be permissively licensed (MIT, Apache-2.0, BSD,
+ISC, zlib or similar). Do not add copyleft packages such as AGPL, GPL or LGPL, even for server-only
+or optional code. MuPDF (`mupdf`, AGPL-3.0) is therefore not allowed.
