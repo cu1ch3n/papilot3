@@ -729,6 +729,115 @@ describe("ManuscriptService documents & project lifecycle hook", () => {
     },
   );
 
+  it.live(
+    "re-inspects when a project is recreated with the same ID and the same workspaceRoot but different contents while ensurePaperForProject is in flight",
+    () => {
+      const workspace = createTestWorkspace("papilot-ensure-same-root-");
+      const sameRoot = writeDisposablePaper(NodePath.join(workspace.stateDir, "paper"), {
+        "main.tex": "\\documentclass{article}\n\\begin{document}\nOld Content.\n\\end{document}\n",
+      });
+      const oldProject = workspace.addProject("proj-same-root", sameRoot, "Paper");
+
+      const hostLayer = makeTestHostLayer(workspace);
+      const sqliteLayer = PapilotSqliteModule.layerMemory;
+      const eventsLayer = manuscriptEventsLayer;
+      const baseDeps = Layer.mergeAll(hostLayer, sqliteLayer, eventsLayer);
+      const baseSettingsLayer = papilotSettingsLayer.pipe(Layer.provide(baseDeps));
+      const annotationsLayer = annotationServiceLayer.pipe(Layer.provide(baseDeps));
+
+      let pauseNextGetCompiler = true;
+      let releaseGetCompiler: (() => void) | null = null;
+      let signalPaused: (() => void) | null = null;
+      let pausedGate = new Promise<void>((resolve) => {
+        signalPaused = resolve;
+      });
+
+      const pausedSettingsLayer = Layer.effect(
+        PapilotSettingsService,
+        Effect.gen(function* () {
+          const base = yield* PapilotSettingsService;
+          return PapilotSettingsService.of({
+            ...base,
+            getCompiler: () =>
+              Effect.gen(function* () {
+                if (pauseNextGetCompiler) {
+                  pauseNextGetCompiler = false;
+                  signalPaused?.();
+                  yield* Effect.promise(
+                    () =>
+                      new Promise<void>((resolve) => {
+                        releaseGetCompiler = resolve;
+                      }),
+                  );
+                }
+                return yield* base.getCompiler();
+              }),
+          });
+        }),
+      ).pipe(Layer.provide(baseSettingsLayer));
+
+      const manuscriptsLayer = manuscriptServiceLayer.pipe(
+        Layer.provide(Layer.mergeAll(baseDeps, annotationsLayer, pausedSettingsLayer)),
+      );
+      const fullLayer = Layer.mergeAll(
+        baseDeps,
+        pausedSettingsLayer,
+        annotationsLayer,
+        manuscriptsLayer,
+      );
+
+      return Effect.gen(function* () {
+        const manuscripts = yield* ManuscriptService;
+
+        // Case 1: Recreate with same projectId, same workspaceRoot, and same title, replacing main.tex with two.tex.
+        const ensureFiber = yield* manuscripts
+          .ensurePaperForProject(oldProject)
+          .pipe(Effect.forkChild);
+        yield* Effect.promise(() => pausedGate);
+
+        workspace.projects.delete(oldProject.projectId);
+        NodeFS.rmSync(NodePath.join(sameRoot, "main.tex"), { force: true });
+        NodeFS.writeFileSync(
+          NodePath.join(sameRoot, "two.tex"),
+          "\\documentclass{article}\n\\begin{document}\nRecreated Two.\n\\end{document}\n",
+        );
+        workspace.addProject(oldProject.projectId, sameRoot, "Paper");
+
+        releaseGetCompiler?.();
+        const ensured = yield* Fiber.join(ensureFiber);
+        const persisted = yield* manuscripts.getPaper(oldProject.projectId);
+        expect(ensured?.main).toBe("two.tex");
+        expect(persisted?.main).toBe("two.tex");
+
+        // Case 2: Recreate with same ID, same root, AND same filename (`two.tex`) but different engine via lifecycle delete+ensure.
+        yield* manuscripts.deletePaperForProject(oldProject.projectId);
+        pauseNextGetCompiler = true;
+        pausedGate = new Promise<void>((resolve) => {
+          signalPaused = resolve;
+        });
+        const secondEnsure = yield* manuscripts
+          .ensurePaperForProject(oldProject)
+          .pipe(Effect.forkChild);
+        yield* Effect.promise(() => pausedGate);
+
+        NodeFS.writeFileSync(
+          NodePath.join(sameRoot, "two.tex"),
+          "% !TEX program = xelatex\n\\documentclass{article}\n\\begin{document}\nXeLaTeX.\n\\end{document}\n",
+        );
+        const recreatedEnsure = yield* manuscripts
+          .ensurePaperForProject(oldProject)
+          .pipe(Effect.forkChild);
+        yield* Effect.yieldNow;
+
+        releaseGetCompiler?.();
+        const firstRes = yield* Fiber.join(secondEnsure);
+        const secondRes = yield* Fiber.join(recreatedEnsure);
+        expect(firstRes?.engine).toBe("xelatex");
+        expect(secondRes?.engine).toBe("xelatex");
+      }).pipe(Effect.provide(fullLayer), Effect.ensuring(Effect.sync(() => workspace.cleanup())));
+    },
+  );
+
   it.effect(
     "keeps all paper_projects and manuscript_builds SQL write and delete statements module-private inside startProjectActor",
     () =>

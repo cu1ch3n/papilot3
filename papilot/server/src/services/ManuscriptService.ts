@@ -332,14 +332,15 @@ function isStrictlyInsideRealRoot(realRoot: string, candidateRealPath: string): 
 }
 
 function isDirectAbsoluteExternalPath(rawPath: string, canonicalRoot: string): boolean {
+  const isWinAbs = rawPath.startsWith("\\\\") || /^[A-Za-z]:[\\/]/u.test(rawPath);
   if (
     isDriveRelativeWindowsPath(rawPath) ||
     rawPath.split(/[\\/]+/).includes("..") ||
-    !(rawPath.startsWith("/") || rawPath.startsWith("\\") || /^[A-Za-z]:[\\/]/u.test(rawPath))
+    (!rawPath.startsWith("/") && !isWinAbs)
   ) {
     return false;
   }
-  const normalized = NodePath.resolve(rawPath);
+  const normalized = isWinAbs ? NodePath.win32.resolve(rawPath) : NodePath.resolve(rawPath);
   return normalized !== canonicalRoot && !isStrictlyInsideRealRoot(canonicalRoot, normalized);
 }
 
@@ -833,11 +834,16 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
   }
 
   const projectActors = new Map<ProjectId, ProjectCompileActor>();
+  const projectLifecycleGen = new Map<ProjectId, number>();
   const inFlightBuildKeys = new Set<string>();
   const pendingReplySettlers = new Map<ProjectId, Set<ShutdownSettler>>();
   const globalReplySettlers = new Set<ShutdownSettler>();
   let nextJobId = 0;
   let serviceClosed = false;
+
+  const bumpProjectLifecycleGen = (projectId: ProjectId) => {
+    projectLifecycleGen.set(projectId, (projectLifecycleGen.get(projectId) ?? 0) + 1);
+  };
 
   const registerOwnedReply = <A>(
     projectId: ProjectId,
@@ -949,6 +955,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
         yield* settle(shutdownError);
       }
       projectActors.clear();
+      projectLifecycleGen.clear();
       inFlightBuildKeys.clear();
     }),
   );
@@ -1223,6 +1230,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
           if (Option.isNone(liveProject)) return { inserted: false, paper: null };
           const existingBefore = yield* getPaper(project.projectId);
           if (existingBefore) return { inserted: false, paper: existingBefore };
+          const inspectedGen = projectLifecycleGen.get(project.projectId) ?? 0;
           const inspectedRoot = liveProject.value.workspaceRoot;
           const inspected = yield* Effect.sync(() => inspectPaperImpl(inspectedRoot));
           if (!inspected.main) return { inserted: false, paper: null };
@@ -1235,7 +1243,12 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
                 if (Option.isNone(liveInTx)) {
                   return { kind: "done" as const, inserted: false, paper: null };
                 }
-                if (liveInTx.value.workspaceRoot !== inspectedRoot) {
+                if (
+                  liveInTx.value.workspaceRoot !== inspectedRoot ||
+                  liveInTx.value.title !== liveProject.value.title ||
+                  (projectLifecycleGen.get(project.projectId) ?? 0) !== inspectedGen ||
+                  resolveCanonicalFileInside(inspectedRoot, inspected.main!) === null
+                ) {
                   return { kind: "retry" as const };
                 }
                 const existingInTx = yield* getPaper(project.projectId);
@@ -2456,6 +2469,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
   const ensurePaperForProject = Effect.fn("ManuscriptService.ensurePaperForProject")(function* (
     project: ServerExtensions.ServerExtensionProject,
   ) {
+    bumpProjectLifecycleGen(project.projectId);
     const existing = yield* getPaper(project.projectId);
     if (existing) return existing;
     return yield* dispatchActorRequest<PaperProject | null>(project.projectId, (reply) => ({
@@ -2572,6 +2586,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
   const deletePaperForProject = Effect.fn("ManuscriptService.deletePaperForProject")(function* (
     projectId: ProjectId,
   ) {
+    bumpProjectLifecycleGen(projectId);
     const trashDir = yield* deleteProjectStateViaActor(projectId);
     const buildsParent = NodePath.join(host.stateDir, "papilot", "builds");
     const trashPrefix = `.trash-${safeSegment(projectId)}-`;
@@ -2664,14 +2679,8 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
     const project = yield* requireProject(input.projectId);
     const paper = (yield* getPaper(input.projectId)) ?? (yield* ensurePaperForProject(project));
     const document = input.document ?? paper?.main;
-    if (!document) {
-      return {
-        document: "",
-        nodes: [],
-        warnings: [],
-        signature: "",
-      } satisfies OutlineResult;
-    }
+    if (!document)
+      return { document: "", nodes: [], warnings: [], signature: "" } satisfies OutlineResult;
     const resolved = resolveCanonicalFileInside(project.workspaceRoot, document);
     if (!resolved) {
       return yield* rpcError(
@@ -2854,6 +2863,22 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
     } satisfies ResolvedBuildArtifact;
   });
 
+  const withSynctexIndex = <A>(
+    root: string,
+    artifact: ResolvedBuildArtifact,
+    fn: (index: SynctexIndex, cwd: string) => A,
+  ) =>
+    Effect.sync(() => {
+      const dir = NodePath.posix.dirname(artifact.document);
+      const cwd = dir === "." ? root : NodePath.join(root, dir);
+      const index = new SynctexIndex(artifact.pdfPath, { root, cwd });
+      try {
+        return fn(index, cwd);
+      } finally {
+        index.close();
+      }
+    });
+
   const synctexForward = Effect.fn("ManuscriptService.synctexForward")(function* (
     input: SynctexForwardInput,
   ) {
@@ -2890,29 +2915,17 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
         `File '${input.file}' is missing or outside the project workspace.`,
       );
     }
-    const docRelDir = NodePath.posix.dirname(artifact.document);
-    const cwd =
-      docRelDir === "." ? project.workspaceRoot : NodePath.join(project.workspaceRoot, docRelDir);
     const rawEnd = input.endLine !== undefined ? Math.max(input.line, input.endLine) : input.line;
     const span = Math.min(rawEnd - input.line, MAX_SYNCTEX_LINE_SPAN);
 
-    const boxes = yield* Effect.sync(() => {
-      const index = new SynctexIndex(artifact.pdfPath, {
-        root: project.workspaceRoot,
-        cwd,
-      });
-      try {
-        const found: SynctexBox[] = [];
-        for (let offset = 0; offset <= span; offset++) {
-          const line = input.line + offset;
-          for (const row of index.view(resolvedFile.realPath, line)) {
-            found.push(viewResultToSynctexBox(row));
-          }
+    const boxes = yield* withSynctexIndex(project.workspaceRoot, artifact, (index) => {
+      const found: SynctexBox[] = [];
+      for (let offset = 0; offset <= span; offset++) {
+        for (const row of index.view(resolvedFile.realPath, input.line + offset)) {
+          found.push(viewResultToSynctexBox(row));
         }
-        return found;
-      } finally {
-        index.close();
       }
+      return found;
     });
 
     return {
@@ -2939,34 +2952,20 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
     const dims = artifact.pages[input.page];
     const xPt = input.normalized && dims ? input.x * dims[0] : input.x;
     const yPt = input.normalized && dims ? input.y * dims[1] : input.y;
-    const docRelDir = NodePath.posix.dirname(artifact.document);
-    const cwd =
-      docRelDir === "." ? project.workspaceRoot : NodePath.join(project.workspaceRoot, docRelDir);
 
-    const hits = yield* Effect.sync(() => {
-      const index = new SynctexIndex(artifact.pdfPath, {
-        root: project.workspaceRoot,
-        cwd,
-      });
-      try {
-        const rawHits = index.edit(input.page + 1, xPt, yPt);
-        const mapped: Array<{ file: string; line: number }> = [];
-        for (const hit of rawHits) {
-          const resolved = resolveSynctexInput(hit.input, cwd);
-          const canonical = canonicalInside(project.workspaceRoot, resolved);
-          if (!canonical) continue;
-          if (
-            !mapped.some(
-              (existing) => existing.file === canonical.relative && existing.line === hit.line,
-            )
-          ) {
-            mapped.push({ file: canonical.relative, line: hit.line });
-          }
+    const hits = yield* withSynctexIndex(project.workspaceRoot, artifact, (index, cwd) => {
+      const mapped: Array<{ file: string; line: number }> = [];
+      for (const hit of index.edit(input.page + 1, xPt, yPt)) {
+        const canonical = canonicalInside(
+          project.workspaceRoot,
+          resolveSynctexInput(hit.input, cwd),
+        );
+        if (!canonical) continue;
+        if (!mapped.some((e) => e.file === canonical.relative && e.line === hit.line)) {
+          mapped.push({ file: canonical.relative, line: hit.line });
         }
-        return mapped;
-      } finally {
-        index.close();
       }
+      return mapped;
     });
 
     const firstHit = hits[0];
@@ -3036,16 +3035,13 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
 
     const [file, hitLines] = best;
     const resolved = resolveCanonicalFileInside(project.workspaceRoot, file);
-    if (!resolved) {
-      return { source: null } satisfies AnchorCaptureResult;
-    }
+    if (!resolved) return { source: null } satisfies AnchorCaptureResult;
     const text = yield* Effect.promise(() => NodeFS.promises.readFile(resolved.realPath, "utf8"));
     const allLines = linesOf(text);
     const minLine = Math.min(...hitLines);
     const maxLine = Math.max(...hitLines);
-    if (minLine < 1 || maxLine > allLines.length) {
+    if (minLine < 1 || maxLine > allLines.length)
       return { source: null } satisfies AnchorCaptureResult;
-    }
     const revision = computeRevision(text);
     yield* annotations.saveAnchorSource(input.projectId, revision, text);
     const quote = (input.quote ?? "").replace(/‸/g, "").replace(/\s+/g, " ").trim();

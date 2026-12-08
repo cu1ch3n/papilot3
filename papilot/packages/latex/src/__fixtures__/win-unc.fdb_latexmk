@@ -1,0 +1,12 @@
+# Fdb version 4
+["bibtex out/main"] 1796766338.1783 "out/main.aux" "out/main.bbl" "out/main" 1796766338.74166 0
+  "\\fileserver\papers\refs.bib" 1796766337.14939 54 9bd12e55b238399dc6abaf22f4e9fa38 ""
+  "out/main.aux" 1796766338.53801 92 b70a13514d2aff8d7f882c43a4a414612 "pdflatex"
+  (generated)
+  "out/main.bbl"
+  (rewritten before read)
+["pdflatex"] 1796766338.27064 "./main.tex" "out/main.pdf" "main" 1796766338.74176 0
+  "./main.tex" 1796766337.14932 146 fcef78c09c23ed59f08178c8cc95dace ""
+  (generated)
+  "out/main.pdf"
+  (rewritten before read)

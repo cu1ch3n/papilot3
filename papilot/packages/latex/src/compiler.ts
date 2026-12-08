@@ -512,23 +512,20 @@ export function startProcessTreeTermination(
     const abortHungKiller = () => {
       try {
         killer?.kill?.("SIGKILL");
-      } catch {
-        // Ignore if taskkill already exited.
-      }
+      } catch {}
     };
 
     const finish = (result: ProcessTerminationResult) => {
       if (done) return;
       done = true;
-      if (killerTimeoutTimer !== undefined) clearTimeout(killerTimeoutTimer);
-      if (pollTimer !== undefined) clearInterval(pollTimer);
-      if (deadlineTimer !== undefined) clearTimeout(deadlineTimer);
+      clearTimeout(killerTimeoutTimer);
+      clearInterval(pollTimer);
+      clearTimeout(deadlineTimer);
       resolveSettled?.(result);
     };
 
     const checkSettledIfReady = () => {
-      if (done || !killerFinished) return;
-      if (!isProcessAlive(pid, deps)) {
+      if (!done && killerFinished && !isProcessAlive(pid, deps)) {
         finish({ status: "terminated" });
       }
     };
@@ -635,9 +632,9 @@ export function startProcessTreeTermination(
   const finish = (result: ProcessTerminationResult) => {
     if (done) return;
     done = true;
-    if (killTimer !== undefined) clearTimeout(killTimer);
-    if (pollTimer !== undefined) clearInterval(pollTimer);
-    if (postKillTimer !== undefined) clearTimeout(postKillTimer);
+    clearTimeout(killTimer);
+    clearInterval(pollTimer);
+    clearTimeout(postKillTimer);
     resolveSettled?.(result);
   };
 
@@ -646,14 +643,7 @@ export function startProcessTreeTermination(
     return { markReaped: () => {}, settled };
   }
 
-  const isGroupAlive = (): boolean => {
-    try {
-      killFn(-pid, 0);
-      return true;
-    } catch (error) {
-      return (error as NodeJS.ErrnoException)?.code === "EPERM";
-    }
-  };
+  const isGroupAlive = (): boolean => isProcessAlive(-pid, { kill: killFn });
 
   const signalGroup = (signal: NodeJS.Signals) => {
     try {
@@ -661,9 +651,7 @@ export function startProcessTreeTermination(
     } catch {
       try {
         killFn(pid, signal);
-      } catch {
-        // Process already exited.
-      }
+      } catch {}
     }
   };
 
@@ -903,9 +891,7 @@ function queryKpsewhichVar(
       } catch {
         try {
           child.kill("SIGKILL");
-        } catch {
-          // Already exited.
-        }
+        } catch {}
       }
       child.stdout?.destroy();
       finish(null);
@@ -961,7 +947,7 @@ export async function getTexDistributionInfo(
     );
     const roots = [...new Set(realDirs.filter((dir): dir is string => dir !== null))];
     const info: TexDistributionInfo = { identity: bin.identity, roots, rawRoots };
-    if ((dist !== null || sysDist !== null) && roots.length > 0) {
+    if (dist !== null && sysDist !== null && roots.length > 0) {
       texDistributionCache.set(cacheKey, info);
     }
     return info;
@@ -979,12 +965,13 @@ export async function getTexDistributionRoots(
   return (await getTexDistributionInfo(env, options)).roots;
 }
 
-const FDB_RULE_RE = /^\s*\["(?:[^"\\]|\\.)*"\](?:\s+.*)?$/;
+const FDB_VERSION_RE = /^\s*# Fdb version \d+\s*$/;
+const FDB_RULE_RE =
+  /^\s*\["[^"]+"\]\s+-?\d+(?:\.\d+)?\s+"[^"]*"\s+"[^"]*"\s+"[^"]*"\s+-?\d+(?:\.\d+)?\s+-?\d+\s*$/;
 const FDB_SECTION_GENERATED_RE = /^\s*\((?:generated|rewritten before read)\)\s*$/;
 const FDB_SECTION_SOURCE_RE = /^\s*\(source\)\s*$/;
-const FDB_SOURCE_ENTRY_RE =
-  /^\s*"((?:[^"\\]|\\.)+)"\s+-?\d+(?:\.\d+)?\s+-?\d+(?:\s+\S+)?(?:\s+"(?:[^"\\]|\\.)*")?\s*$/;
-const FDB_GENERATED_ENTRY_RE = /^\s*"(?:[^"\\]|\\.)+"\s*$/;
+const FDB_SOURCE_ENTRY_RE = /^\s*"([^"]+)"\s+-?\d+(?:\.\d+)?\s+-?\d+(?:\s+\S+)?(?:\s+"[^"]*")?\s*$/;
+const FDB_GENERATED_ENTRY_RE = /^\s*"[^"]+"\s*$/;
 
 async function readRecorderFile(
   filePath: string,
@@ -992,8 +979,7 @@ async function readRecorderFile(
   try {
     return { text: await NodeFS.promises.readFile(filePath, "utf8"), readError: false };
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException)?.code;
-    return { text: null, readError: code !== "ENOENT" };
+    return { text: null, readError: (error as NodeJS.ErrnoException)?.code !== "ENOENT" };
   }
 }
 
@@ -1017,57 +1003,68 @@ export async function collectBuildDependencies(options: {
   let fdbParseError = false;
 
   if (flsRead.text !== null) {
+    let sawPwd = false;
+    let inputCount = 0;
     for (const line of flsRead.text.split(/\r?\n/)) {
       if (!line.trim()) continue;
       if (line.startsWith("PWD ")) {
         const pwdValue = line.slice(4).trim();
-        if (!pwdValue) flsParseError = true;
-        else recorderPwd = pwdValue;
+        if (pwdValue) {
+          sawPwd = true;
+          recorderPwd = pwdValue;
+        } else flsParseError = true;
       } else if (line.startsWith("INPUT ")) {
         const value = line.slice(6).trim();
-        if (!value) flsParseError = true;
-        else rawPaths.add(value);
+        if (value) {
+          inputCount++;
+          rawPaths.add(value);
+        } else flsParseError = true;
       } else if (line.startsWith("OUTPUT ")) {
         if (!line.slice(7).trim()) flsParseError = true;
-      } else {
-        flsParseError = true;
-      }
+      } else flsParseError = true;
     }
+    if (!sawPwd || inputCount === 0) flsParseError = true;
   }
 
   if (fdbRead.text !== null) {
     let section: "none" | "source" | "generated" = "none";
-    let sawRule = false;
+    let sawVersion = false;
+    let ruleCount = 0;
+    let ruleSources = 0;
     for (const line of fdbRead.text.split(/\r?\n/)) {
       const trimmed = line.trim();
-      if (!trimmed || trimmed.startsWith("#")) continue;
+      if (!trimmed) continue;
+      if (!sawVersion) {
+        if (FDB_VERSION_RE.test(line)) sawVersion = true;
+        else {
+          fdbParseError = true;
+          break;
+        }
+        continue;
+      }
+      if (trimmed.startsWith("#")) continue;
       if (FDB_RULE_RE.test(line)) {
+        if (ruleCount > 0 && ruleSources === 0) fdbParseError = true;
+        ruleCount++;
+        ruleSources = 0;
         section = "source";
-        sawRule = true;
-        continue;
-      }
-      if (FDB_SECTION_GENERATED_RE.test(line)) {
-        if (!sawRule) fdbParseError = true;
+      } else if (FDB_SECTION_GENERATED_RE.test(line)) {
+        if (ruleCount === 0) fdbParseError = true;
         section = "generated";
-        continue;
-      }
-      if (FDB_SECTION_SOURCE_RE.test(line)) {
-        if (!sawRule) fdbParseError = true;
+      } else if (FDB_SECTION_SOURCE_RE.test(line)) {
+        if (ruleCount === 0) fdbParseError = true;
         section = "source";
-        continue;
-      }
-      if (section === "source") {
-        const match = FDB_SOURCE_ENTRY_RE.exec(line);
-        const value = match?.[1]?.replace(/\\(["\\])/g, "$1").trim();
-        if (value) rawPaths.add(value);
-        else fdbParseError = true;
+      } else if (section === "source") {
+        const value = FDB_SOURCE_ENTRY_RE.exec(line)?.[1];
+        if (value?.trim()) {
+          rawPaths.add(value);
+          ruleSources++;
+        } else fdbParseError = true;
       } else if (section === "generated") {
         if (!FDB_GENERATED_ENTRY_RE.test(line)) fdbParseError = true;
-      } else {
-        fdbParseError = true;
-      }
+      } else fdbParseError = true;
     }
-    if (!sawRule) fdbParseError = true;
+    if (!sawVersion || ruleCount === 0 || ruleSources === 0) fdbParseError = true;
   }
 
   const [realRoot, realOutDir, realRecorderPwd, exemptInfo] = await Promise.all([
@@ -1116,8 +1113,9 @@ export async function collectBuildDependencies(options: {
     );
 
   const isDirectAbsoluteExternalPath = (rawPath: string): boolean => {
-    if (!isAbsoluteAnyPlatform(rawPath) || hasDotDotSegment(rawPath)) return false;
-    const normalized = NodePath.resolve(rawPath);
+    const isWinAbs = rawPath.startsWith("\\\\") || /^[A-Za-z]:[\\/]/u.test(rawPath);
+    if ((!rawPath.startsWith("/") && !isWinAbs) || hasDotDotSegment(rawPath)) return false;
+    const normalized = isWinAbs ? NodePath.win32.resolve(rawPath) : NodePath.resolve(rawPath);
     const sameRoot = (a: string, b: string) =>
       caseInsensitivePlatform ? a.toLowerCase() === b.toLowerCase() : a === b;
     return (
