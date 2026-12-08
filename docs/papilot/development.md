@@ -223,5 +223,10 @@ or optional code. MuPDF (`mupdf`, AGPL-3.0) is therefore not allowed.
 The only exceptions are LGPL packages that upstream T3 Code already ships (`@breezystack/lamejs` and
 `heic-to`). We keep them unmodified and comply with the LGPL: each is emitted as its own unminified
 or source-mapped chunk that users can replace, its license text is included in the third-party
-notices, and the notices link to the exact upstream source version. The copyleft guard allowlists
-only these packages; adding to that list requires an explicit maintainer decision.
+notices, and the notices link to the exact upstream source version.
+
+Two shipped runtime components are also allowed, unmodified and with their notices included:
+the GCC runtime library `libatomic` bundled with the Linux CLI (GPL-3.0-or-later WITH
+GCC-exception-3.1, which exempts programs linked against it) and Electron's dynamically linked,
+replaceable `libffmpeg` (LGPL). The copyleft guard allowlists only these four entries; adding to
+that list requires an explicit maintainer decision.
