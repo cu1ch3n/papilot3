@@ -219,3 +219,9 @@ line, as the MIT license requires. Ship the notices of any bundled third-party a
 Dependencies, bundled assets and WASM binaries must be permissively licensed (MIT, Apache-2.0, BSD,
 ISC, zlib or similar). Do not add copyleft packages such as AGPL, GPL or LGPL, even for server-only
 or optional code. MuPDF (`mupdf`, AGPL-3.0) is therefore not allowed.
+
+The only exceptions are LGPL packages that upstream T3 Code already ships (`@breezystack/lamejs` and
+`heic-to`). We keep them unmodified and comply with the LGPL: each is emitted as its own unminified
+or source-mapped chunk that users can replace, its license text is included in the third-party
+notices, and the notices link to the exact upstream source version. The copyleft guard allowlists
+only these packages; adding to that list requires an explicit maintainer decision.
