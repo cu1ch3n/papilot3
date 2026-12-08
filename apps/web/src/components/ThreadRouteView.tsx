@@ -282,6 +282,9 @@ export function ThreadRouteView({
     );
   }
 
+  const chatInstanceKey =
+    target.kind === "draft" ? target.draftId : (nextHandoffKey?.key ?? target.threadRef.threadId);
+
   if (chatView !== null) {
     view =
       renderExtensionLayout === null
@@ -291,6 +294,7 @@ export function ThreadRouteView({
             target,
             projectId: activeProjectId,
             threadTitle: activeThreadTitle,
+            chatInstanceKey,
           });
   }
 

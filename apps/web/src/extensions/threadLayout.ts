@@ -13,6 +13,7 @@ export interface ThreadLayoutProps {
   readonly target: ThreadRouteTarget;
   readonly projectId: ProjectId | null;
   readonly threadTitle: string | null;
+  readonly chatInstanceKey: string;
 }
 
 export type ThreadLayoutRenderer = (props: ThreadLayoutProps) => ReactNode;

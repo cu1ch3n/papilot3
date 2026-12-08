@@ -3154,9 +3154,16 @@ export default function ChatView(props: ChatViewProps) {
       "thread.copyReference": ({ event }) => {
         if (!event.repeat) copyActiveThreadReference();
       },
-      "chat.find": () => {
+      "chat.find": ({ event }) => {
         if (!isServerThread || serverConfig?.threadFind !== true || activeThreadKey === null)
           return false;
+        if (
+          docked &&
+          workspaceLayoutElement !== null &&
+          (!(event.target instanceof Node) || !workspaceLayoutElement.contains(event.target))
+        ) {
+          return false;
+        }
         openThreadFind(activeThreadKey);
       },
       "composer.cycleHost": ({ event }) => {
@@ -3930,17 +3937,8 @@ export default function ChatView(props: ChatViewProps) {
                 : {})}
               {...(threadFindEnabled ? { onFindInThread: openThreadFindStable } : {})}
             />
-            {docked ? (
-              <div className="ml-auto flex shrink-0 items-center gap-1">
-                {rightPanelOpen && !shouldUsePlanSidebarSheet ? (
-                  <RightPanelMaximizeControl
-                    maximized={rightPanelMaximized}
-                    onToggle={toggleRightPanelMaximizedStable}
-                    shortcutLabel={rightPanelMaximizeShortcutLabel}
-                  />
-                ) : null}
-                {panelToggleControls}
-              </div>
+            {docked && (!rightPanelOpen || shouldUsePlanSidebarSheet) ? (
+              <div className="ml-auto flex shrink-0 items-center gap-1">{panelToggleControls}</div>
             ) : null}
           </header>
         )}
@@ -4594,6 +4592,7 @@ export default function ChatView(props: ChatViewProps) {
         <ChatRightPanel
           ref={rightPanelTabsRef}
           sheet={shouldUsePlanSidebarSheet}
+          inlineLayoutControls={docked}
           workspaceLayoutElement={workspaceLayoutElement}
           widthStorageKey={`t3code:preview-panel-width:${activeThreadKey}`}
           sheetAnimationDurationMs={panelAnimationsActive ? panelAnimationDurationMs : 0}
