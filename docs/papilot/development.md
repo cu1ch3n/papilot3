@@ -1,6 +1,6 @@
 # Papilot Development Guide
 
-Local toolchain, isolated dev workflows, verification commands, upstream sync procedure, and CI policy for `PapilotAI/papilot-next`.
+Local toolchain, isolated dev workflows, verification commands, upstream sync procedure, and CI policy for `cu1ch3n/papilot3`.
 
 ## Toolchain
 
@@ -63,14 +63,14 @@ How `scripts/dev-runner.ts` resolves state and ports:
 
 ## Running old Papilot side by side
 
-`/Users/chen/papilot` is read-only reference material for agents (never edit or run it from agent sessions). When a maintainer compares old Papilot 0.15 side by side with `papilot-next`, run old Papilot with its own port and data directory (`PAPILOT_PORT` defaults to `7274`; `PAPILOT_DATA` defaults to `.papilot` in a source checkout or `~/.papilot` for the CLI):
+`~/papilot` is read-only reference material for agents (never edit or run it from agent sessions). When a maintainer compares old Papilot 0.15 side by side with `papilot3`, run old Papilot with its own port and data directory (`PAPILOT_PORT` defaults to `7274`; `PAPILOT_DATA` defaults to `.papilot` in a source checkout or `~/.papilot` for the CLI):
 
 ```sh
-# In /Users/chen/papilot (separate port and data directory):
+# In ~/papilot (separate port and data directory):
 PAPILOT_PORT=7276 PAPILOT_DATA="$HOME/.papilot-side-by-side" PAPILOT_PUBLIC_ORIGIN= npm run dev
 ```
 
-Old Papilot (`127.0.0.1:7276`) and `papilot-next` (`127.0.0.1:5733+offset` / `13773+offset`) share neither ports nor databases.
+Old Papilot (`127.0.0.1:7276`) and `papilot3` (`127.0.0.1:5733+offset` / `13773+offset`) share neither ports nor databases.
 
 ## Checks per changed scope
 
@@ -112,14 +112,14 @@ git merge --no-ff upstream/main
    ```
    GitHub enables newly added (or renamed) workflow files by default once merged to `main`. Disable any unwanted new upstream workflow right after merging:
    ```sh
-   gh workflow disable "<new-workflow.yml>" -R PapilotAI/papilot-next
+   gh workflow disable "<new-workflow.yml>" -R cu1ch3n/papilot3
    ```
 4. **Relay changes:** If `infra/relay/` changed in the sync, deploy the `staging` relay stage first via **Papilot Relay Deploy** before deploying `prod` (see `docs/papilot/relay.md`).
 5. **Merge via PR:** Push `sync/upstream-YYYYMMDD` to `origin`, wait for `Papilot CI` to pass, then merge to `main`.
 
 ## CI policy
 
-`PapilotAI/papilot-next` is a private repository on the **GitHub Free** organization plan (**2,000 standard Linux minutes/month**; macOS runners consume ~10x as much allowance per clock minute).
+`cu1ch3n/papilot3` is a public repository, so standard GitHub-hosted runners (Linux, Windows and macOS) run without a minute quota. Jobs stay change-gated anyway to keep feedback fast.
 
 ### Upstream workflows: zero edits, disabled in GitHub
 
