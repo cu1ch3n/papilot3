@@ -57,27 +57,27 @@ Tasks only the maintainer can do. Agents append to this list; the integrator kee
       `SHOW max_connections = 25`), all 13 relay tables migrated, runtime role `ywx1q47hoqri`, and
       Cloudflare Hyperdrive `f913051bda984cec8f469504669abfee` (`origin_connection_limit: 10`,
       port `6432`, caching disabled). Spend alerts ($20) enabled; Clerk Native API enabled.
-- [ ] **Blocker — Axiom Personal Access Token (org `papilot-zskz`):** the remaining `prod`
-      resources (4 Axiom ingest tokens, `RelayRecentSpansView`, `Api` Worker + its 2 queue
-      consumers, and `PublishClientConfig`) are blocked because the current `AXIOM_TOKEN` returns
-      `Forbidden: token does not have access to resource: apiTokens with action: create` and
-      `Forbidden: token does not have access to resource: views with action: read`.
-      Per `infra/relay/README.md`, create an Axiom **Personal Access Token** (`xpat-...`, under
-      Axiom → Profile → Personal Access Tokens), update 1Password `Agent` → `Axiom - Papilot relay`
-      → `api_token`, and update GitHub secret `PAPILOT_RELAY_AXIOM_TOKEN` on `relay-prod` and
-      `relay-staging`.
-- [ ] **Clerk Dashboard → Webhooks** (dev instance `ins_3NBwmY0aRXZYvASWj65j51OMp9E`; optional for
-      deploy, required to activate `/v1/webhooks/clerk`): add `user.deleted` webhook endpoints for
-      `https://relay.papilot.ai/v1/webhooks/clerk` (`prod`) and
-      `https://relay-staging.papilot.ai/v1/webhooks/clerk` (`staging`), store each signing secret in
-      1Password (`Clerk - Papilot relay`), and set GitHub secret
-      `PAPILOT_RELAY_CLERK_WEBHOOK_SIGNING_SECRET` on `relay-prod` and `relay-staging`.
-- [ ] **Finish `prod` & `staging` deploy + live checks** (once the Axiom PAT is in place): re-run
-      `alchemy deploy --stage prod` (resumes cleanly from the 19 saved resources in
-      `alchemy-state-store`), verify `https://relay.papilot.ai/health`, Clerk JWT verification, and
-      Hyperdrive connectivity, then create `CREATE DATABASE relay_staging;` on `main`, apply the
-      Drizzle migrations against `relay_staging`, deploy `staging`, and verify
-      `https://relay-staging.papilot.ai/health`.
+- [x] **Axiom Personal Access Token (org `papilot-zskz`) & Clerk `user.deleted` webhooks** (done
+      2026-12-08): Axiom PAT (`xapt-...`) updated in 1Password and GitHub environments; Clerk
+      `user.deleted` webhooks configured for both `prod` and `staging` with signing secrets in
+      1Password and GitHub environments.
+- [x] **`prod` relay deployed & verified (`https://relay.papilot.ai`)** (done 2026-12-08): Worker
+      `t3coderelay-api-prod-bq5etnddn4qhnz2l` live with Hyperdrive (`f913051bda984cec8f469504669abfee`),
+      4 Axiom ingest tokens + view, and queue consumers; verified `GET /health` (`200`),
+      authenticated `GET /v1/environments` with a Clerk `papilot-relay` JWT (`200`), and unsigned
+      `POST /v1/webhooks/clerk` (`401`). Logical database `relay_staging` created on the same `main`
+      branch and migrated (19 Drizzle migrations / 13 tables); all 12 non-Axiom `staging` resources
+      (runtime role `p2eq7z23l2yl`, Hyperdrive `fa4a2a00eea04f91aabcd6a4a975a472`, R2 bucket, 4
+      queues, 2 scoped API tokens) created with 0 extra PlanetScale clusters/branches.
+- [ ] **Decision / blocker — `staging` Axiom dataset cap (`maxDatasets: 3` on free `personal` tier):**
+      `alchemy deploy --stage staging` hit `BadRequest: dataset license limit exceeded` when creating
+      the 3 staging Axiom datasets because `prod` already uses all 3 datasets allowed on org
+      `papilot-zskz`. Choose one path before finishing `staging`: 1. **Share `prod` datasets ($0/mo, minimal env seam):** add an env-gated seam in
+      `infra/relay/src/observability.ts` (e.g. `RELAY_AXIOM_SHARE_PROD_DATASETS=true`, default
+      `false`) so non-prod stages reference `prod`'s 3 datasets via `Axiom.Dataset.ref(..., { stage: "prod" })`
+      while keeping staging's own scoped ingest tokens and view. 2. **Second free Axiom org ($0/mo, zero code changes):** create a separate free Axiom org for
+      staging and point `relay-staging`'s `PAPILOT_RELAY_AXIOM_ORG_ID` / `PAPILOT_RELAY_AXIOM_TOKEN`
+      at it. 3. **Upgrade Axiom org `papilot-zskz`** to a paid tier (raises dataset limit past 3).
 - [ ] APNs key from the Apple Developer account for `ai.papilot.app`, and a Firebase project with an
       FCM service account for Android (currently `APNS_ENABLED=false`, no FCM).
 
