@@ -1,3 +1,4 @@
+import { getAppBranding } from "@t3tools/shared/branding";
 import { promptLinkSearchFromQuery } from "../features/prompt-links/prompt-link-model.ts";
 import type { ServerSettingsPage, SettingsRoutes } from "../routes.ts";
 
@@ -109,9 +110,28 @@ export type SettingsLinkScreen =
       >;
     };
 
-/** Custom schemes (`t3nitro`, `t3nitro-dev`, `t3code`, `t3code-dev`, `t3code-preview`) and hosted universal links. */
-const APP_SCHEME = /^(?:t3nitro(?:-dev)?|t3code(?:-dev|-preview)?):\/*/i;
-const HOSTED_UNIVERSAL_LINK = /^https:\/\/app\.t3\.codes(?:\/|$|\?|#)/i;
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function appSchemePattern(): RegExp {
+  const { mobile } = getAppBranding();
+  const schemes = [
+    `${mobile.scheme}-nitro-dev`,
+    `${mobile.scheme}-nitro`,
+    mobile.devScheme,
+    mobile.previewScheme,
+    mobile.scheme,
+  ];
+  return new RegExp(`^(?:${schemes.map(escapeRegExp).join("|")}):\\/*`, "i");
+}
+
+function hostedUniversalLinkPrefix(trimmed: string): string | null {
+  const host = getAppBranding().urls.hostedAppHost || "app.papilot.ai";
+  const pattern = new RegExp(`^https:\\/\\/${escapeRegExp(host)}(?:\\/|$|\\?|#)`, "i");
+  if (!pattern.test(trimmed)) return null;
+  return trimmed.replace(new RegExp(`^https:\\/\\/${escapeRegExp(host)}\\/?`, "i"), "");
+}
 const IGNORED_LIFECYCLE_LINK =
   /:\/\/(?:expo-development-client|expo-sharing|incoming-share)(?:\/|$|\?|#)/i;
 
@@ -171,7 +191,7 @@ function withHost<A extends object>(link: A, host: string | null): A & { readonl
 }
 
 /**
- * The screen `href` opens: a `t3nitro://`, `t3code://`, or `https://app.t3.codes/...` URL, or an
+ * The screen `href` opens: a branded Nitro/mobile scheme URL, a hosted universal link, or an
  * app path such as a notification's `/threads/<environmentId>/<threadId>`. `null` for unsupported URLs.
  */
 export function parseAppLink(href: string): AppLink | null {
@@ -179,11 +199,13 @@ export function parseAppLink(href: string): AppLink | null {
   const routeOnly = trimmed.split(/[?#]/)[0] ?? "";
   if (IGNORED_LIFECYCLE_LINK.test(routeOnly)) return null;
 
+  const schemePattern = appSchemePattern();
+  const hostedRest = hostedUniversalLinkPrefix(trimmed);
   let rest: string;
-  if (APP_SCHEME.test(trimmed)) {
-    rest = trimmed.replace(APP_SCHEME, "");
-  } else if (HOSTED_UNIVERSAL_LINK.test(trimmed)) {
-    rest = trimmed.replace(/^https:\/\/app\.t3\.codes\/?/i, "");
+  if (schemePattern.test(trimmed)) {
+    rest = trimmed.replace(schemePattern, "");
+  } else if (hostedRest !== null) {
+    rest = hostedRest;
   } else if (trimmed.startsWith("/") && !trimmed.startsWith("//")) {
     rest = trimmed.slice(1);
   } else {

@@ -17,6 +17,20 @@ export interface AppBrandingUrls {
   readonly termsOfService: string | null;
   /** Security policy URL, or `null` when unpublished. */
   readonly securityPolicy: string | null;
+  /** Vulnerability reporting URL shown in security docs (e.g. GitHub private advisories). */
+  readonly securityReportUrl: string;
+  /** Privacy contact URL (or `mailto:` address) shown in account lifecycle emails. */
+  readonly privacyContactUrl: string;
+  /** Noreply email address used for automated git commits (e.g. stack rebase). */
+  readonly noreplyEmail: string;
+  /** Production relay base URL. */
+  readonly relayUrl: string;
+  /** Staging relay base URL. */
+  readonly stagingRelayUrl: string;
+  /** Public Clerk publishable key for client builds, or `null` when unconfigured. */
+  readonly clerkPublishableKey: string | null;
+  /** Clerk JWT template name used when minting relay tokens. */
+  readonly clerkRelayJwtTemplate: string;
   readonly issueTracker: string;
   readonly repository: string;
   /** GitHub `owner/repo` used for desktop release links and fallback update repository display. */
@@ -179,6 +193,8 @@ export interface AppBrandingManagedPolicy {
 export interface AppBranding {
   readonly baseName: string;
   readonly shortName: string;
+  /** Organization or project name displayed in email footers (no legal suffix unless owned). */
+  readonly organizationName: string;
   readonly connectName: string;
   readonly accountName: string;
   /** User-facing CLI binary name (for example `t3` or `papilot`). */
@@ -202,6 +218,7 @@ export interface AppBranding {
 export interface AppBrandingPatch {
   readonly baseName?: string;
   readonly shortName?: string;
+  readonly organizationName?: string;
   readonly connectName?: string;
   readonly accountName?: string;
   readonly cliCommand?: string;
@@ -222,6 +239,7 @@ export interface AppBrandingPatch {
 export const DEFAULT_APP_BRANDING: AppBranding = {
   baseName: "T3 Code",
   shortName: "T3 Code",
+  organizationName: "T3 Tools, Inc.",
   connectName: "T3 Connect",
   accountName: "T3 Account",
   cliCommand: "t3",
@@ -240,6 +258,13 @@ export const DEFAULT_APP_BRANDING: AppBranding = {
     legal: "https://t3.codes/legal",
     termsOfService: "https://t3.codes/terms-of-service",
     securityPolicy: "https://t3.codes/security-policy",
+    securityReportUrl: "https://t3.codes/security-policy",
+    privacyContactUrl: "mailto:privacy@t3.tools",
+    noreplyEmail: "noreply@t3.codes",
+    relayUrl: "https://relay.t3.codes",
+    stagingRelayUrl: "https://relay.t3.codes",
+    clerkPublishableKey: null,
+    clerkRelayJwtTemplate: "t3-relay",
     issueTracker: "https://github.com/pingdotgg/t3code/issues/new",
     repository: "https://github.com/pingdotgg/t3code",
     desktopReleaseRepository: "pingdotgg/t3code",
@@ -324,6 +349,7 @@ function mergeBranding(base: AppBranding, patch: AppBrandingPatch): AppBranding 
   return {
     baseName: patch.baseName ?? base.baseName,
     shortName: patch.shortName ?? base.shortName,
+    organizationName: patch.organizationName ?? base.organizationName,
     connectName: patch.connectName ?? base.connectName,
     accountName: patch.accountName ?? base.accountName,
     cliCommand: patch.cliCommand ?? base.cliCommand,
@@ -402,6 +428,72 @@ export function renderGnomeExtensionMetadata(
     url: branding.urls.repository,
   };
   return `${JSON.stringify(branded, null, 2)}\n`;
+}
+
+export function resolveGnomeCaptureClientNames(
+  branding: AppBranding = getAppBranding(),
+): readonly [string, string] {
+  const prodAppId = branding.desktop.linuxDesktopEntryName.replace(/\.desktop$/, "");
+  const devAppId = branding.desktop.linuxDevDesktopEntryName.replace(/\.desktop$/, "");
+  return [`${prodAppId}.SnapShot`, `${devAppId}.SnapShot`];
+}
+
+export function renderGnomeCaptureService(
+  rawSource: string,
+  branding: AppBranding = getAppBranding(),
+): string {
+  const [prodName, devName] = resolveGnomeCaptureClientNames(branding);
+  const clientNamesBlock = [
+    "export const CLIENT_NAMES = [",
+    `  ${JSON.stringify(prodName)},`,
+    `  ${JSON.stringify(devName)},`,
+    "];",
+  ].join("\n");
+  let output = rawSource.replace(
+    /export const CLIENT_NAMES = \[[\s\S]*?\];/,
+    () => clientNamesBlock,
+  );
+  output = output.replace(
+    /throw new Error\("Only [^"]+ may request a snapshot\."\);/,
+    () =>
+      `throw new Error(${JSON.stringify(`Only ${branding.baseName} may request a snapshot.`)});`,
+  );
+  return output;
+}
+
+export function renderGnomeCaptureFeedback(
+  rawSource: string,
+  branding: AppBranding = getAppBranding(),
+): string {
+  let output = rawSource.replace(
+    /throw new Error\("[^"]+'s window is not available for activation\."\);/,
+    () =>
+      `throw new Error(${JSON.stringify(`${branding.baseName}'s window is not available for activation.`)});`,
+  );
+  output = output.replace(
+    /console\.warn\(`[^`]+ capture effects unavailable: \$\{error\.message\}`\);/,
+    () => `console.warn(\`${branding.baseName} capture effects unavailable: \${error.message}\`);`,
+  );
+  return output;
+}
+
+export function resourceMonitorExecutableName(
+  platform: string = "linux",
+  branding: AppBranding = getAppBranding(),
+): string {
+  return platform === "win32" || platform === "win"
+    ? `${branding.cliCommand}-resource-monitor.exe`
+    : `${branding.cliCommand}-resource-monitor`;
+}
+
+export function readAloudLockScreenMetadata(branding: AppBranding = getAppBranding()): {
+  readonly title: string;
+  readonly artist: string;
+} {
+  return {
+    title: branding.baseName,
+    artist: "Read aloud",
+  };
 }
 
 let activePatch: AppBrandingPatch | null = null;

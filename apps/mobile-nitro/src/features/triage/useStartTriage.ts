@@ -5,6 +5,7 @@ import {
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import type { AuthClientPresentationMetadata, EnvironmentId } from "@t3tools/contracts";
+import { formatCliInvocation, getAppBranding } from "@t3tools/shared/branding";
 import { msg } from "gt-i18n";
 import { Platform } from "nitro-ui-core";
 
@@ -18,7 +19,7 @@ import { appAtomRegistry } from "../../state/registry.ts";
 import { serverEnvironment } from "../../state/server.ts";
 import { copyText, showAlert } from "../../ui/uikit.ts";
 
-const CLI_COMMAND = "npx t3 triage";
+const CLI_COMMAND = formatCliInvocation("triage", { preferNpx: true });
 
 function nitroClientMetadata(): AuthClientPresentationMetadata {
   const build = t3Platform().getAppBuild();
@@ -26,7 +27,7 @@ function nitroClientMetadata(): AuthClientPresentationMetadata {
   const deviceModel = build.deviceName.trim();
   return {
     // oxlint-disable-next-line t3code/no-untranslated-copy -- product name
-    label: "T3 Code Mobile",
+    label: `${getAppBranding().baseName} Mobile`,
     deviceType: "mobile",
     ...(Platform.OS === "ios"
       ? { os: "iOS" as const }

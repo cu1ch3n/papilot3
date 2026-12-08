@@ -40,19 +40,26 @@ export class NpmLauncherCommandFailedError extends Schema.TaggedError<NpmLaunche
   }
 }
 
-/** engines requires import.meta.dirname and fetch. `t3code` is read back by npmReleaseDatabaseMigration. */
 export function npmLauncherPackageManifest(version: string, databaseMigration: number) {
+  const branding = getAppBranding();
+  const packageName = branding.urls.npmPackageName ?? branding.cliCommand;
+  const binScript = `./bin/${branding.cliCommand}.mjs`;
   return {
-    name: NPM_LAUNCHER_PACKAGE_NAME,
+    name: packageName,
     version,
-    description:
-      "T3 Code CLI. Downloads the self-contained executable for this platform from the GitHub Release.",
+    description: `${branding.baseName} CLI. Downloads the self-contained executable for this platform from the GitHub Release.`,
     license: serverPackageJson.license,
-    repository: serverPackageJson.repository,
-    bin: { t3: "./bin/t3.mjs" },
+    repository: branding.urls.repository,
+    bin: { [branding.cliCommand]: binScript },
     files: ["bin", "dist"],
     engines: { node: ">=20.11" },
     t3code: { databaseMigration },
+    branding: {
+      baseName: branding.baseName,
+      cliCommand: branding.cliCommand,
+      defaultHomeDirName: branding.defaultHomeDirName,
+      releaseRepository: branding.urls.desktopReleaseRepository,
+    },
   };
 }
 
@@ -97,16 +104,18 @@ export const buildNpmLauncher = Effect.fn("buildNpmLauncher")(function* (input: 
       npmLauncherPackageManifest(input.version, yield* latestServerMigrationId()),
     )}\n`,
   );
-  yield* fs.copyFile(path.join(sourceDir, "t3.mjs"), path.join(stageDir, "bin/t3.mjs"));
-  yield* fs.chmod(path.join(stageDir, "bin/t3.mjs"), 0o755);
+  const binName = `${branding.cliCommand}.mjs`;
+  const packageName = branding.urls.npmPackageName;
+  yield* fs.copyFile(path.join(sourceDir, "t3.mjs"), path.join(stageDir, "bin", binName));
+  yield* fs.chmod(path.join(stageDir, "bin", binName), 0o755);
   yield* fs.copyFile(path.join(sourceDir, "bin.mjs"), path.join(stageDir, "dist/bin.mjs"));
   const readme = yield* path.fromFileUrl(new URL("../apps/server/README.md", import.meta.url));
   if (yield* fs.exists(readme)) {
     yield* fs.copyFile(readme, path.join(stageDir, "README.md"));
   }
 
-  const packageDir = path.join(input.outputDir, NPM_LAUNCHER_PACKAGE_NAME);
-  const tarball = path.join(input.outputDir, `${NPM_LAUNCHER_PACKAGE_NAME}.tgz`);
+  const packageDir = path.join(input.outputDir, packageName);
+  const tarball = path.join(input.outputDir, `${packageName}.tgz`);
   yield* fs.remove(tarball, { force: true });
   const tar = (yield* HostProcess.Platform) === "win32" ? windowsSystemTar() : "tar";
   // npm tarballs root everything under `package/`.

@@ -18,7 +18,10 @@ import {
 import {
   getAppBranding,
   isCustomBrandingRegistered,
+  renderGnomeCaptureFeedback,
+  renderGnomeCaptureService,
   renderGnomeExtensionMetadata,
+  resourceMonitorExecutableName as resolveBrandedResourceMonitorExecutableName,
 } from "@t3tools/shared/branding";
 import { fromYaml } from "@t3tools/shared/schemaYaml";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -161,7 +164,15 @@ export function resolveResourceMonitorRustTargets(
 }
 
 export function resourceMonitorExecutableName(platform: typeof BuildPlatform.Type): string {
-  return platform === "win" ? "t3-resource-monitor.exe" : "t3-resource-monitor";
+  return resolveBrandedResourceMonitorExecutableName(platform);
+}
+
+const CARGO_RESOURCE_MONITOR_CRATE_NAME = "t3-resource-monitor";
+
+function cargoResourceMonitorExecutableName(platform: typeof BuildPlatform.Type): string {
+  return platform === "win"
+    ? `${CARGO_RESOURCE_MONITOR_CRATE_NAME}.exe`
+    : CARGO_RESOURCE_MONITOR_CRATE_NAME;
 }
 
 const PLATFORM_CONFIG: Record<typeof BuildPlatform.Type, PlatformConfig> = {
@@ -1131,12 +1142,16 @@ export const LINUX_CAPTURE_EXTRA_RESOURCES = [
 export const LINUX_BROWSER_SECRET_EXTRA_RESOURCES = [
   { from: "apps/desktop/prod-resources/browser-secret", to: "browser-secret" },
 ] as const;
-export const LINUX_REQUIRED_RESOURCE_EXECUTABLES = [
-  `resource-monitor/${resourceMonitorExecutableName("linux")}`,
-  "kde-capture/t3-kde-snap-shot",
-  "hyprland-capture/t3-hyprland-snap-shot",
-  "browser-secret/t3-browser-secret",
-] as const;
+export function linuxRequiredResourceExecutables(): readonly string[] {
+  return [
+    `resource-monitor/${resourceMonitorExecutableName("linux")}`,
+    "kde-capture/t3-kde-snap-shot",
+    "hyprland-capture/t3-hyprland-snap-shot",
+    "browser-secret/t3-browser-secret",
+  ];
+}
+
+export const LINUX_REQUIRED_RESOURCE_EXECUTABLES = linuxRequiredResourceExecutables();
 export const MAC_APPLE_SPEECH_EXTRA_RESOURCES = [
   { from: "apps/desktop/prod-resources/apple-speech", to: "apple-speech" },
 ] as const;
@@ -2383,6 +2398,31 @@ export const stageLinuxCaptureHelper = Effect.fn("stageLinuxCaptureHelper")(func
   }
 });
 
+export const stageGnomeExtension = Effect.fn("stageGnomeExtension")(function* (input: {
+  readonly repoRoot: string;
+  readonly extensionDir: string;
+}) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  yield* fs.makeDirectory(input.extensionDir, { recursive: true });
+  for (const file of gnomeCaptureBundle.files) {
+    const sourcePath = path.join(input.repoRoot, "apps/desktop/gnome-extension", file);
+    const targetPath = path.join(input.extensionDir, file);
+    if (file === "metadata.json") {
+      const rawMetadata = yield* fs.readFileString(sourcePath);
+      yield* fs.writeFileString(targetPath, renderGnomeExtensionMetadata(rawMetadata));
+    } else if (file === "captureService.js") {
+      const rawService = yield* fs.readFileString(sourcePath);
+      yield* fs.writeFileString(targetPath, renderGnomeCaptureService(rawService));
+    } else if (file === "captureFeedback.js") {
+      const rawFeedback = yield* fs.readFileString(sourcePath);
+      yield* fs.writeFileString(targetPath, renderGnomeCaptureFeedback(rawFeedback));
+    } else {
+      yield* fs.copyFile(sourcePath, targetPath);
+    }
+  }
+});
+
 export const stageResourceMonitor = Effect.fn("stageResourceMonitor")(function* (input: {
   readonly repoRoot: string;
   readonly stageResourcesDir: string;
@@ -2423,13 +2463,18 @@ export const stageResourceMonitor = Effect.fn("stageResourceMonitor")(function* 
       );
     }
 
-    const binaryPath = path.join(
+    const targetReleaseDir = path.join(
       input.repoRoot,
       "native/resource-monitor/target",
       rustTarget,
       "release",
-      executableName,
     );
+    const brandedCargoPath = path.join(targetReleaseDir, executableName);
+    const defaultCargoPath = path.join(
+      targetReleaseDir,
+      cargoResourceMonitorExecutableName(input.platform),
+    );
+    const binaryPath = (yield* fs.exists(brandedCargoPath)) ? brandedCargoPath : defaultCargoPath;
     if (!(yield* fs.exists(binaryPath))) {
       return yield* new ResourceMonitorBuildOutputMissingError({
         binaryPath,
@@ -3532,16 +3577,13 @@ export const validateWindowsPackagedPayload = Effect.fn(
     });
   }
 
-  const resourceMonitorPath = path.join(
-    resourcesDir,
-    "resource-monitor",
-    resourceMonitorExecutableName("win"),
-  );
+  const winResourceMonitorName = resourceMonitorExecutableName("win");
+  const resourceMonitorPath = path.join(resourcesDir, "resource-monitor", winResourceMonitorName);
   if (!(yield* isFile(resourceMonitorPath))) {
     return yield* new WindowsPackagedPayloadValidationError({
       reason: "resource-monitor-missing",
       packagedAppDir,
-      missingFiles: ["resource-monitor/t3-resource-monitor.exe"],
+      missingFiles: [`resource-monitor/${winResourceMonitorName}`],
     });
   }
 
@@ -3823,7 +3865,7 @@ export const validateLinuxPackagedPayload = Effect.fn(
     for (const unpackedFile of unpackedFiles) {
       yield* checkFile(`app.asar.unpacked/${unpackedFile}`, false);
     }
-    for (const helper of LINUX_REQUIRED_RESOURCE_EXECUTABLES) {
+    for (const helper of linuxRequiredResourceExecutables()) {
       yield* checkFile(helper, true);
     }
     if (missingFiles.length > 0 || wrongArchitectureFiles.length > 0) {
@@ -4027,17 +4069,7 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
   yield* fs.copy(distDirs.desktopResources, stageResourcesDir);
   if (options.platform === "linux") {
     const extensionDir = path.join(stageAppDir, "apps/desktop/gnome-extension");
-    yield* fs.makeDirectory(extensionDir, { recursive: true });
-    for (const file of gnomeCaptureBundle.files) {
-      const sourcePath = path.join(repoRoot, "apps/desktop/gnome-extension", file);
-      const targetPath = path.join(extensionDir, file);
-      if (file === "metadata.json") {
-        const rawMetadata = yield* fs.readFileString(sourcePath);
-        yield* fs.writeFileString(targetPath, renderGnomeExtensionMetadata(rawMetadata));
-      } else {
-        yield* fs.copyFile(sourcePath, targetPath);
-      }
-    }
+    yield* stageGnomeExtension({ repoRoot, extensionDir });
   }
   if (options.platform === "mac" && options.target === "dmg") {
     yield* stageDesktopDmgBackground(

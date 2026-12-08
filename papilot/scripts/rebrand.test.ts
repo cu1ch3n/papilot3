@@ -152,6 +152,145 @@ describe("rebrandContent", () => {
     );
     expect(rebrandContent(once)).toBe(once);
   });
+
+  it("never rewrites bare JS/TS identifier references even when the same name is a known env var", () => {
+    const input = [
+      "const T3_COLLIDE = 1;",
+      "console.log(T3_COLLIDE);",
+      "const doubled = T3_COLLIDE + 1;",
+      "const ternary = ok ? T3_COLLIDE : 0;",
+      "const envObj = ok ? {} : { T3_COLLIDE: '1' };",
+      "const interp = `count=${T3_COLLIDE}`;",
+      "const fromEnv = process.env.T3_COLLIDE;",
+    ].join("\n");
+
+    const once = rebrandContent(input, new Set(["T3_COLLIDE"]));
+    expect(once).toBe(
+      [
+        "const T3_COLLIDE = 1;",
+        "console.log(T3_COLLIDE);",
+        "const doubled = T3_COLLIDE + 1;",
+        "const ternary = ok ? T3_COLLIDE : 0;",
+        "const envObj = ok ? {} : { PAPILOT_COLLIDE: '1' };",
+        "const interp = `count=${T3_COLLIDE}`;",
+        "const fromEnv = process.env.PAPILOT_COLLIDE;",
+      ].join("\n"),
+    );
+    expect(rebrandContent(once, new Set(["T3_COLLIDE"]))).toBe(once);
+  });
+
+  it("handles multiline destructuring, computed const keys, optional chaining, shell expansions, Windows registry Environment values, and scoped plist EnvironmentVariables", () => {
+    const multilineDestructure = [
+      "const {",
+      "  T3_ALPHA,",
+      "  T3_BETA: beta,",
+      '  T3_GAMMA = "fallback",',
+      "} = process.env;",
+      "console.log(T3_ALPHA, beta, T3_GAMMA);",
+    ].join("\n");
+    const rewrittenDestructure = rebrandContent(multilineDestructure);
+    expect(rewrittenDestructure).toBe(
+      [
+        "const {",
+        "  PAPILOT_ALPHA: T3_ALPHA,",
+        "  PAPILOT_BETA: beta,",
+        '  PAPILOT_GAMMA: T3_GAMMA = "fallback",',
+        "} = process.env;",
+        "console.log(T3_ALPHA, beta, T3_GAMMA);",
+      ].join("\n"),
+    );
+    expect(rebrandContent(rewrittenDestructure)).toBe(rewrittenDestructure);
+
+    const computedKey = [
+      'const ENV_KEY = "T3_DYNAMIC_FLAG";',
+      'const UNRELATED = "T3_NOT_AN_ENV";',
+      "const value = process.env[ENV_KEY];",
+    ].join("\n");
+    const rewrittenComputed = rebrandContent(computedKey);
+    expect(rewrittenComputed).toBe(
+      [
+        'const ENV_KEY = "PAPILOT_DYNAMIC_FLAG";',
+        'const UNRELATED = "T3_NOT_AN_ENV";',
+        "const value = process.env[ENV_KEY];",
+      ].join("\n"),
+    );
+
+    const optionalChaining = [
+      "const a = process.env?.T3_OPT_FLAG;",
+      'const b = process.env?.["T3_OPT_BRACKET"];',
+      "const c = environment?.T3_OPT_ENV;",
+    ].join("\n");
+    expect(rebrandContent(optionalChaining)).toBe(
+      [
+        "const a = process.env?.PAPILOT_OPT_FLAG;",
+        'const b = process.env?.["PAPILOT_OPT_BRACKET"];',
+        "const c = environment?.PAPILOT_OPT_ENV;",
+      ].join("\n"),
+    );
+
+    const shellScript = [
+      'PORT="${T3_PORT:-3773}"',
+      'HOST="${T3_HOST:=127.0.0.1}"',
+      'DEBUG="${T3_DEBUG:+1}"',
+      'TOKEN="${T3_TOKEN:?missing}"',
+      'echo "$T3_MODE"',
+      'T3_LOCAL_ONLY="scratch"',
+      'echo "${T3_LOCAL_ONLY:-fallback}"',
+    ].join("\n");
+    expect(rebrandContent(shellScript)).toBe(
+      [
+        'PORT="${PAPILOT_PORT:-3773}"',
+        'HOST="${PAPILOT_HOST:=127.0.0.1}"',
+        'DEBUG="${PAPILOT_DEBUG:+1}"',
+        'TOKEN="${PAPILOT_TOKEN:?missing}"',
+        'echo "$PAPILOT_MODE"',
+        'T3_LOCAL_ONLY="scratch"',
+        'echo "${T3_LOCAL_ONLY:-fallback}"',
+      ].join("\n"),
+    );
+
+    const windowsRegistry = [
+      '$key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment")',
+      '$v = $key.GetValue("T3_WIN_HOME")',
+      'reg query "HKCU\\Environment" /v T3_WIN_PORT',
+      '[System.Environment]::GetEnvironmentVariable("T3_WIN_TOKEN", "User")',
+    ].join("\n");
+    expect(rebrandContent(windowsRegistry)).toBe(
+      [
+        '$key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment")',
+        '$v = $key.GetValue("PAPILOT_WIN_HOME")',
+        'reg query "HKCU\\Environment" /v PAPILOT_WIN_PORT',
+        '[System.Environment]::GetEnvironmentVariable("PAPILOT_WIN_TOKEN", "User")',
+      ].join("\n"),
+    );
+
+    const launchdPlist = [
+      "<dict>",
+      "  <key>Label</key><string>ai.papilot.server</string>",
+      "  <key>T3_CUSTOM_PREF</key><true/>",
+      "  <key>EnvironmentVariables</key>",
+      "  <dict>",
+      "    <key>T3_BOOT_SERVICE_UNIT</key>",
+      "    <string>ai.papilot.server</string>",
+      "  </dict>",
+      "  <key>T3_AFTER_ENV_PREF</key><string>keep</string>",
+      "</dict>",
+    ].join("\n");
+    expect(rebrandContent(launchdPlist, new Set(["T3_CUSTOM_PREF"]))).toBe(
+      [
+        "<dict>",
+        "  <key>Label</key><string>ai.papilot.server</string>",
+        "  <key>T3_CUSTOM_PREF</key><true/>",
+        "  <key>EnvironmentVariables</key>",
+        "  <dict>",
+        "    <key>PAPILOT_BOOT_SERVICE_UNIT</key>",
+        "    <string>ai.papilot.server</string>",
+        "  </dict>",
+        "  <key>T3_AFTER_ENV_PREF</key><string>keep</string>",
+        "</dict>",
+      ].join("\n"),
+    );
+  });
 });
 
 describe("runRebrand", () => {

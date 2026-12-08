@@ -6,6 +6,7 @@ import * as NodePath from "node:path";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  collectGeneratedArtifacts,
   isIdentityScanTargetPath,
   parseIdentityAllowlist,
   runIdentityCheck,
@@ -109,60 +110,219 @@ describe("isIdentityScanTargetPath", () => {
 });
 
 describe("parseIdentityAllowlist", () => {
-  it("rejects entries missing path, valid token, or reason", () => {
+  it("rejects entries missing path, valid token, specific reason, or pinning constraint", () => {
     expect(() =>
-      parseIdentityAllowlist(JSON.stringify({ entries: [{ path: "a.ts", token: "t3code" }] })),
+      parseIdentityAllowlist(
+        JSON.stringify({ entries: [{ path: "a.ts", token: "t3code", maxMatches: 1 }] }),
+      ),
     ).toThrow(/missing "reason"/);
     expect(() =>
       parseIdentityAllowlist(
-        JSON.stringify({ entries: [{ path: "a.ts", token: "unknown", reason: "x" }] }),
+        JSON.stringify({
+          entries: [{ path: "a.ts", token: "unknown", reason: "x", maxMatches: 1 }],
+        }),
       ),
     ).toThrow(/unknown token/);
+    expect(() =>
+      parseIdentityAllowlist(
+        JSON.stringify({
+          entries: [{ path: "a.ts", token: "t3code", reason: "unpinned entry" }],
+        }),
+      ),
+    ).toThrow(/must pin "maxMatches" and\/or "matchPattern"/);
+    expect(() =>
+      parseIdentityAllowlist(
+        JSON.stringify({
+          entries: [
+            {
+              path: "a.ts",
+              token: "t3code",
+              reason:
+                "upstream source comment, internal identifier, or runtime-branded i18n source literal",
+              maxMatches: 1,
+            },
+          ],
+        }),
+      ),
+    ).toThrow(/generic catch-all reason is disallowed/);
   });
 });
 
 describe("runIdentityCheck", () => {
-  it("fails on unallowlisted tracked hits and built artifacts, and passes when allowlisted", () => {
+  it("fails on unallowlisted tracked hits, built artifacts, missing required artifacts, and new hits in pinned files", () => {
     const repo = makeTempRepo();
     try {
-      repo.write("apps/server/src/leak.ts", 'export const origin = "t3code://app";\n');
+      repo.write(
+        "apps/server/src/leak.ts",
+        ["// legacy comment mentioning t3code", 'export const origin = "t3code://app";', ""].join(
+          "\n",
+        ),
+      );
       repo.write("apps/server/src/ok.ts", 'export const origin = "papilot://app";\n');
-      repo.write("apps/server/dist/client/index.html", "<title>T3 Code</title>\n");
+      repo.write("apps/web/dist/index.html", "<title>T3 Code</title>\n");
       repo.git("add", "apps/server/src/leak.ts", "apps/server/src/ok.ts");
 
-      const first = runIdentityCheck({
+      // Missing required manifest and CLI bundle fail instead of passing vacuously.
+      const missingCheck = runIdentityCheck({
         cwd: repo.dir,
         allowlistEntries: [],
+        requireArtifacts: true,
       });
-      expect(first.builtArtifactsChecked).toEqual(["apps/server/dist/client/index.html"]);
-      expect(first.hits.map((hit) => `${hit.path}:${hit.token}`)).toEqual([
-        "apps/server/dist/client/index.html:T3 Code",
-        "apps/server/src/leak.ts:t3code",
-        "apps/server/src/leak.ts:t3-scheme",
+      expect(missingCheck.missingArtifacts).toEqual([
+        "apps/server/dist/bin.mjs",
+        "apps/web/dist/manifest.webmanifest",
       ]);
 
-      const allowlisted = runIdentityCheck({
+      // Adding the remaining required artifacts clears missingArtifacts, while HTML and CLI leaks still fail.
+      repo.write("apps/web/dist/manifest.webmanifest", '{"name":"Papilot"}\n');
+      repo.write("apps/server/dist/bin.mjs", 'console.log("T3 Code CLI");\n');
+      const withArtifacts = runIdentityCheck({
         cwd: repo.dir,
+        allowlistEntries: [],
+        requireArtifacts: true,
+      });
+      expect(withArtifacts.missingArtifacts).toEqual([]);
+      expect(withArtifacts.builtArtifactsChecked).toEqual([
+        "apps/server/dist/bin.mjs",
+        "apps/web/dist/index.html",
+        "apps/web/dist/manifest.webmanifest",
+      ]);
+      expect(withArtifacts.hits.map((hit) => `${hit.path}:L${hit.line}:${hit.token}`)).toEqual([
+        "apps/server/dist/bin.mjs:L1:T3 Code",
+        "apps/server/src/leak.ts:L1:t3code",
+        "apps/server/src/leak.ts:L2:t3code",
+        "apps/server/src/leak.ts:L2:t3-scheme",
+        "apps/web/dist/index.html:L1:T3 Code",
+      ]);
+
+      // Clean CLI bundle + pinning only L1 comment via matchPattern + maxMatches:1 still catches L2 leak!
+      repo.write("apps/server/dist/bin.mjs", 'console.log("Papilot CLI");\n');
+      const pinnedOnlyComment = runIdentityCheck({
+        cwd: repo.dir,
+        requireArtifacts: true,
         allowlistEntries: [
           {
             path: "apps/server/src/leak.ts",
             token: "t3code",
-            reason: "fixture allowlist",
+            reason: "fixture comment pin",
+            matchPattern: "^// legacy comment",
+            maxMatches: 1,
           },
           {
-            path: "apps/server/src/leak.ts",
-            token: "t3-scheme",
-            reason: "fixture allowlist",
-          },
-          {
-            path: "apps/server/dist/client/index.html",
+            path: "apps/web/dist/index.html",
             token: "T3 Code",
-            reason: "fixture allowlist",
+            reason: "fixture html pin",
+            maxMatches: 1,
           },
         ],
       });
-      expect(allowlisted.hits).toEqual([]);
-      expect(allowlisted.allowlistedHitCount).toBe(3);
+      expect(pinnedOnlyComment.hits.map((hit) => `${hit.path}:L${hit.line}:${hit.token}`)).toEqual([
+        "apps/server/src/leak.ts:L2:t3code",
+        "apps/server/src/leak.ts:L2:t3-scheme",
+      ]);
+
+      // Exceeding maxMatches fails immediately even when matchPattern matches every line.
+      repo.write(
+        "apps/server/src/leak.ts",
+        [
+          "// legacy comment mentioning t3code",
+          "// legacy comment mentioning t3code again",
+          "",
+        ].join("\n"),
+      );
+      const countExceeded = runIdentityCheck({
+        cwd: repo.dir,
+        requireArtifacts: true,
+        allowlistEntries: [
+          {
+            path: "apps/server/src/leak.ts",
+            token: "t3code",
+            reason: "fixture count pin",
+            matchPattern: "^// legacy comment",
+            maxMatches: 1,
+          },
+          {
+            path: "apps/web/dist/index.html",
+            token: "T3 Code",
+            reason: "fixture html pin",
+            maxMatches: 1,
+          },
+        ],
+      });
+      expect(countExceeded.hits.map((hit) => `${hit.path}:L${hit.line}:${hit.token}`)).toEqual([
+        "apps/server/src/leak.ts:L2:t3code",
+      ]);
+    } finally {
+      repo.cleanup();
+    }
+  });
+
+  it("renders and scans generated GNOME extension, install scripts, and mobile app.config variants with zero leaks", () => {
+    const repoRoot = NodePath.resolve(import.meta.dirname, "../..");
+    const artifacts = collectGeneratedArtifacts(repoRoot);
+    const names = artifacts.map(([name]) => name);
+    expect(names).toContain("generated:gnome-extension/captureService.js");
+    expect(names).toContain("generated:gnome-extension/captureFeedback.js");
+    expect(names).toContain("generated:gnome-extension/metadata.json");
+    expect(names).toContain("generated:install-scripts/install.sh");
+    expect(names).toContain("generated:install-scripts/install.ps1");
+    expect(names).toContain("generated:mobile-app-config/development.json");
+    expect(names).toContain("generated:mobile-app-config/preview.json");
+    expect(names).toContain("generated:mobile-app-config/production.json");
+    expect(names).toContain("generated:boot-service/systemd.service");
+    expect(names).toContain("generated:boot-service/launchd.plist");
+    expect(names).toContain("generated:boot-service/windows-task.xml");
+    for (const [name, content] of artifacts) {
+      expect(scanContentForIdentityTokens(name, content)).toEqual([]);
+    }
+  });
+
+  it("scans desktop app.asar contents and fails when missing or leaking upstream identity", () => {
+    const repo = makeTempRepo();
+    try {
+      repo.write("apps/server/dist/bin.mjs", 'console.log("Papilot CLI");\n');
+      repo.write("apps/web/dist/index.html", "<title>Papilot</title>\n");
+      repo.write("apps/web/dist/manifest.webmanifest", '{"name":"Papilot"}\n');
+
+      // Missing desktop ASAR fails loudly instead of passing vacuously.
+      const missingAsar = runIdentityCheck({
+        cwd: repo.dir,
+        allowlistEntries: [],
+        requireArtifacts: true,
+        desktopAsarPath: "release/app.asar",
+      });
+      expect(missingAsar.missingArtifacts).toEqual(["release/app.asar"]);
+
+      // Build a minimal valid ASAR containing a leaked package.json.
+      const payload = Buffer.from('{"name":"papilot","productName":"T3 Code"}\n', "utf8");
+      const headerJson = Buffer.from(
+        JSON.stringify({ files: { "package.json": { size: payload.byteLength, offset: "0" } } }),
+        "utf8",
+      );
+      const pad = (4 - (headerJson.byteLength % 4)) % 4;
+      const headerPickleSize = 8 + headerJson.byteLength + pad;
+      const asar = Buffer.alloc(8 + headerPickleSize + payload.byteLength);
+      asar.writeUInt32LE(4, 0);
+      asar.writeUInt32LE(headerPickleSize, 4);
+      asar.writeUInt32LE(4 + headerJson.byteLength + pad, 8);
+      asar.writeUInt32LE(headerJson.byteLength, 12);
+      headerJson.copy(asar, 16);
+      payload.copy(asar, 8 + headerPickleSize);
+      const asarFile = NodePath.join(repo.dir, "release/app.asar");
+      NodeFS.mkdirSync(NodePath.dirname(asarFile), { recursive: true });
+      NodeFS.writeFileSync(asarFile, asar);
+
+      const leakedAsar = runIdentityCheck({
+        cwd: repo.dir,
+        allowlistEntries: [],
+        requireArtifacts: true,
+        desktopAsarPath: "release/app.asar",
+      });
+      expect(leakedAsar.missingArtifacts).toEqual([]);
+      expect(leakedAsar.builtArtifactsChecked).toContain("asar:package.json");
+      expect(leakedAsar.hits.map((hit) => `${hit.path}:L${hit.line}:${hit.token}`)).toEqual([
+        "asar:package.json:L1:T3 Code",
+      ]);
     } finally {
       repo.cleanup();
     }

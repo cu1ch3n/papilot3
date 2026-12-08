@@ -42,31 +42,16 @@ const CANDIDATE_FIXED_STRINGS: ReadonlyArray<string> = [
 ];
 
 const SHORT_ENV_TOKEN = `${UPSTREAM_SHORT_ENV_PREFIX}[A-Z0-9_]+`;
+const ENV_OBJECT_NAMES =
+  "(?:env|environment|hostEnv|baseEnv|inheritedEnv|inheritedEnvironment|remoteEnv|metroEnv|childEnv|repoEnv)";
+const ENV_ACCESS_ROOT = `(?:\\b(?:process|NodeProcess|import\\.meta)\\.env|\\b${ENV_OBJECT_NAMES}|HostProcess\\.Environment\\s*\\))`;
+
 const SHORT_ENV_USAGE_PATTERNS: ReadonlyArray<RegExp> = [
-  // Direct JS/TS env object access (process.env, NodeProcess.env, import.meta.env, HostProcess.Environment, env/environment variables).
+  // Direct JS/TS env object access (including optional chaining `?.`).
+  new RegExp(`${ENV_ACCESS_ROOT}\\??\\.(${SHORT_ENV_TOKEN})\\b`, "gu"),
+  new RegExp(`${ENV_ACCESS_ROOT}(?:\\?\\.)?\\[\\s*["'](${SHORT_ENV_TOKEN})["']\\s*\\]`, "gu"),
   new RegExp(
-    `\\b(?:process|NodeProcess|import\\.meta)\\.env(?:\\?\\.)?\\.(${SHORT_ENV_TOKEN})\\b`,
-    "gu",
-  ),
-  new RegExp(
-    `\\b(?:process|NodeProcess|import\\.meta)\\.env\\[\\s*["'](${SHORT_ENV_TOKEN})["']\\s*\\]`,
-    "gu",
-  ),
-  new RegExp(`HostProcess\\.Environment\\s*\\)\\s*(?:\\?\\.)?\\.(${SHORT_ENV_TOKEN})\\b`, "gu"),
-  new RegExp(
-    `HostProcess\\.Environment\\s*\\)\\s*\\[\\s*["'](${SHORT_ENV_TOKEN})["']\\s*\\]`,
-    "gu",
-  ),
-  new RegExp(
-    `\\b(?:env|environment|hostEnv|baseEnv|inheritedEnv|inheritedEnvironment|remoteEnv|metroEnv|childEnv|repoEnv)(?:\\?\\.)?\\.(${SHORT_ENV_TOKEN})\\b`,
-    "gu",
-  ),
-  new RegExp(
-    `\\b(?:env|environment|hostEnv|baseEnv|inheritedEnv|inheritedEnvironment|remoteEnv|metroEnv|childEnv|repoEnv)\\[\\s*["'](${SHORT_ENV_TOKEN})["']\\s*\\]`,
-    "gu",
-  ),
-  new RegExp(
-    `["'](${SHORT_ENV_TOKEN})["']\\s+in\\s+(?:process\\.env|NodeProcess\\.env|env|environment)\\b`,
+    `["'](${SHORT_ENV_TOKEN})["']\\s+in\\s+(?:process\\.env|NodeProcess\\.env|${ENV_OBJECT_NAMES})\\b`,
     "gu",
   ),
   new RegExp(`\\bvi\\.stubEnv\\(\\s*["'](${SHORT_ENV_TOKEN})["']`, "gu"),
@@ -78,29 +63,83 @@ const SHORT_ENV_USAGE_PATTERNS: ReadonlyArray<RegExp> = [
   ),
   // Provider/process env entry objects: `{ name: "T3_...", value: ... }`.
   new RegExp(`\\{\\s*name:\\s*["'](${SHORT_ENV_TOKEN})["']\\s*,\\s*value:`, "gu"),
-  // PowerShell, systemd, launchd, shell export/unset, Cursor/VS Code `${env:...}`.
+  // PowerShell, systemd, shell export/unset, Cursor/VS Code `${env:...}`.
   new RegExp(`\\$env:(${SHORT_ENV_TOKEN})\\b`, "gu"),
   new RegExp(`\\bEnvironment=["']?(${SHORT_ENV_TOKEN})=`, "gu"),
   new RegExp(`--setenv=(${SHORT_ENV_TOKEN})=`, "gu"),
-  new RegExp(`<key>(${SHORT_ENV_TOKEN})</key>`, "gu"),
   new RegExp(`\\$\\{env:(${SHORT_ENV_TOKEN})\\}`, "gu"),
   new RegExp(`\\bunset\\s+(?:[A-Z0-9_]+\\s+){0,10}(${SHORT_ENV_TOKEN})\\b`, "gu"),
   new RegExp(`\\bexport\\s+(${SHORT_ENV_TOKEN})=`, "gu"),
+  // Windows .NET [Environment]::Get/SetEnvironmentVariable and reg.exe Environment queries.
+  new RegExp(
+    `\\[(?:System\\.)?Environment\\]::(?:Get|Set)EnvironmentVariable\\(\\s*["'](${SHORT_ENV_TOKEN})["']`,
+    "giu",
+  ),
+  new RegExp(
+    `\\breg(?:\\.exe)?\\s+(?:query|add|delete)\\s+[^\\r\\n]{1,240}\\\\Environment\\b[^\\r\\n]{0,120}/v\\s+["']?(${SHORT_ENV_TOKEN})["']?`,
+    "giu",
+  ),
   // Env-prefix checks such as `name.startsWith("T3_ACP_MCP_")`.
   new RegExp(`\\.startsWith\\(\\s*["'](${UPSTREAM_SHORT_ENV_PREFIX}[A-Z0-9_]+_)["']\\s*\\)`, "gu"),
 ];
+
+const REGISTRY_ENV_CONTEXT_PATTERN =
+  /(?:\\Environment\b|OpenSubKey\(\s*["'][^"'\r\n]*Environment["']|(?:Get|Set|Remove)-ItemProperty(?:Value)?[^\r\n]*Environment\b)/iu;
+const REGISTRY_ENV_VALUE_PATTERNS: ReadonlyArray<RegExp> = [
+  new RegExp(`\\b(?:Get|Set|Delete)Value\\(\\s*["'](${SHORT_ENV_TOKEN})["']`, "giu"),
+  new RegExp(
+    `\\b(?:Get|Set|Remove)-ItemProperty(?:Value)?[^\\r\\n]{0,200}-Name\\s+["']?(${SHORT_ENV_TOKEN})["']?`,
+    "giu",
+  ),
+  new RegExp(
+    `\\bGet-ItemProperty[^\\r\\n]{0,200}Environment[^\\r\\n]{0,80}\\)\\??\\.(${SHORT_ENV_TOKEN})\\b`,
+    "giu",
+  ),
+];
+
+const CONST_STRING_BINDING_PATTERN = new RegExp(
+  `\\bconst\\s+([A-Za-z_$][A-Za-z0-9_$]*)\\s*(?::\\s*[\\w.<>| ]{1,60})?=\\s*["'](${SHORT_ENV_TOKEN})["']`,
+  "gu",
+);
+const COMPUTED_ENV_INDEX_PATTERN = new RegExp(
+  `${ENV_ACCESS_ROOT}(?:\\?\\.)?\\[\\s*([A-Za-z_$][A-Za-z0-9_$]*)\\s*\\]`,
+  "gu",
+);
+const COMPUTED_ENV_IN_PATTERN = new RegExp(
+  `\\b([A-Za-z_$][A-Za-z0-9_$]*)\\s+in\\s+(?:process\\.env|NodeProcess\\.env|${ENV_OBJECT_NAMES})\\b`,
+  "gu",
+);
+
+const SHELL_ENV_EXPANSION_PATTERNS: ReadonlyArray<RegExp> = [
+  // `${T3_X}`, `${T3_X:-default}`, `${T3_X:=default}`, `${T3_X:+alt}`, `${T3_X:?err}`, etc.
+  new RegExp(`\\$\\{(${SHORT_ENV_TOKEN})(?:(?:[:?+=-]|##?|%%?|\\/)[^}\\r\\n]*)?\\}`, "gu"),
+  // `$T3_X` (not preceded by `\` or `$` or identifier char).
+  new RegExp(`(?<![A-Za-z0-9_\\\\$])\\$(${SHORT_ENV_TOKEN})(?![A-Za-z0-9_])`, "gu"),
+];
+const SHELL_LOCAL_ASSIGN_PATTERN = new RegExp(
+  `(?:(?:^|["'\`;\\s])(?:local\\s+)?(${SHORT_ENV_TOKEN})=|\\bfor\\s+(${SHORT_ENV_TOKEN})\\s+in\\b|\\bset\\(\\s*(${SHORT_ENV_TOKEN})\\b|\\b(?:const|let|var)\\s+(${SHORT_ENV_TOKEN})\\b)`,
+  "gu",
+);
 
 const BATCH_ENV_USAGE_PATTERNS: ReadonlyArray<RegExp> = [
   new RegExp(`%(${SHORT_ENV_TOKEN})%`, "gu"),
   new RegExp(`\\bif\\s+(?:not\\s+)?defined\\s+(${SHORT_ENV_TOKEN})\\b`, "giu"),
 ];
-
 const BATCH_LOCAL_SET_PATTERN = new RegExp(`\\bset\\s+"?(${SHORT_ENV_TOKEN})=`, "giu");
+
 const INLINE_ENV_BLOCK_PATTERN = /\b(?:env|environment|remoteEnv)\s*:\s*\{/u;
 const INLINE_ENV_KEY_PATTERN = new RegExp(`["']?(${SHORT_ENV_TOKEN})["']?\\s*:`, "gu");
-const ENV_DESTRUCTURE_PATTERN =
-  /\{([^{}]{1,200})\}\s*=\s*(?:process\.env|NodeProcess\.env|env|environment|\(yield\*\s*HostProcess\.Environment\))/gu;
-const SHORT_ENV_WORD_PATTERN = new RegExp(`\\b(${SHORT_ENV_TOKEN})\\b`, "gu");
+
+const MULTILINE_ENV_DESTRUCTURE_PATTERN = new RegExp(
+  `\\{([^{}]{1,2000})\\}\\s*=\\s*(?:(?:await\\s+)?(?:process|NodeProcess|import\\.meta)\\.env\\b|${ENV_OBJECT_NAMES}\\b|\\(\\s*yield\\*\\s*HostProcess\\.Environment\\s*\\))`,
+  "gu",
+);
+
+const ENV_MEMBER_PREFIX_PATTERN = new RegExp(`${ENV_ACCESS_ROOT}\\??\\.$`, "u");
+const SHELL_OR_CLI_PREFIX_PATTERN =
+  /(?:\$\{(?:env:)?|\$env:|(?<![A-Za-z0-9_\\$])\$|\bEnvironment=["']?|--setenv=|\bexport\s+|\bunset\s+(?:[A-Z0-9_]+\s+){0,10}|\bif\s+(?:not\s+)?defined\s+|\/v\s+["']?|-Name\s+["']?)$/iu;
+
+const PLIST_TAG_PATTERN = /<key>([^<\r\n]{1,128})<\/key>|<dict\b[^>]*>|<\/dict>/gu;
 const DECLARATION_PREFIX_PATTERN = /\b(?:const|let|var|function|type|interface|class|enum)\s+$/u;
 
 export interface RebrandExcludeRule {
@@ -280,59 +319,260 @@ function hasCandidatePrefix(content: string): boolean {
   return CANDIDATE_FIXED_STRINGS.some((needle) => content.includes(needle));
 }
 
+interface TextRange {
+  readonly start: number;
+  readonly end: number;
+}
+
+interface PlistKeySpan extends TextRange {
+  readonly name: string;
+  readonly isEnvVar: boolean;
+}
+
+function scanPlistKeySpans(content: string): ReadonlyArray<PlistKeySpan> {
+  if (!content.includes("<key>")) return [];
+  const spans: Array<PlistKeySpan> = [];
+  let pendingEnvDict = false;
+  let envDictDepth = 0;
+
+  for (const match of content.matchAll(PLIST_TAG_PATTERN)) {
+    const token = match[0];
+    const index = match.index ?? 0;
+    if (token.startsWith("<key>")) {
+      const name = match[1] ?? "";
+      const nameStart = index + "<key>".length;
+      const nameEnd = nameStart + name.length;
+      const isEnvVar = envDictDepth === 1;
+      spans.push({ start: nameStart, end: nameEnd, name, isEnvVar });
+      pendingEnvDict = envDictDepth === 0 && name === "EnvironmentVariables";
+    } else if (token.startsWith("<dict")) {
+      if (pendingEnvDict) {
+        envDictDepth = 1;
+        pendingEnvDict = false;
+      } else if (envDictDepth > 0) {
+        envDictDepth += 1;
+      }
+    } else if (token === "</dict>") {
+      if (envDictDepth > 0) {
+        envDictDepth -= 1;
+      }
+      pendingEnvDict = false;
+    }
+  }
+  return spans;
+}
+
 /**
- * Extracts `T3_*` tokens used in environment-variable contexts (e.g. `process.env.T3_*`,
- * `environment.T3_*`, `HostProcess.Environment`, `Config.*`, `*_ENV = "T3_*"`, unit/plist/shell
- * env blocks) while ignoring internal constants such as `const T3_WORKTREE_LAYOUT_VERSION = 1`
- * or local batch/shell variables.
+ * Splits a destructuring block's top-level comma-separated items while respecting
+ * nested parentheses, brackets, braces, and string quotes.
+ */
+function splitDestructureItems(body: string): ReadonlyArray<{
+  readonly text: string;
+  readonly start: number;
+}> {
+  const items: Array<{ text: string; start: number }> = [];
+  let start = 0;
+  let depthParen = 0;
+  let depthBracket = 0;
+  let depthBrace = 0;
+  let quote: string | null = null;
+
+  for (let i = 0; i < body.length; i += 1) {
+    const ch = body[i]!;
+    if (quote !== null) {
+      if (ch === "\\" && i + 1 < body.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      quote = ch;
+    } else if (ch === "(") {
+      depthParen += 1;
+    } else if (ch === ")") {
+      depthParen = Math.max(0, depthParen - 1);
+    } else if (ch === "[") {
+      depthBracket += 1;
+    } else if (ch === "]") {
+      depthBracket = Math.max(0, depthBracket - 1);
+    } else if (ch === "{") {
+      depthBrace += 1;
+    } else if (ch === "}") {
+      depthBrace = Math.max(0, depthBrace - 1);
+    } else if (ch === "," && depthParen === 0 && depthBracket === 0 && depthBrace === 0) {
+      items.push({ text: body.slice(start, i), start });
+      start = i + 1;
+    }
+  }
+  items.push({ text: body.slice(start), start });
+  return items;
+}
+
+const DESTRUCTURE_SHORTHAND_PATTERN = new RegExp(
+  `^([\\s]*(?://[^\\n]*\\n[\\s]*|/\\*[\\s\\S]*?\\*/[\\s]*)*)(${SHORT_ENV_TOKEN})([\\s]*(?:=[\\s\\S]*)?)$`,
+  "u",
+);
+const DESTRUCTURE_ALIASED_PATTERN = new RegExp(
+  `^([\\s]*(?://[^\\n]*\\n[\\s]*|/\\*[\\s\\S]*?\\*/[\\s]*)*)(${SHORT_ENV_TOKEN})([\\s]*:[\\s\\S]*)$`,
+  "u",
+);
+const DESTRUCTURE_QUOTED_PATTERN = new RegExp(
+  `^([\\s]*(?://[^\\n]*\\n[\\s]*|/\\*[\\s\\S]*?\\*/[\\s]*)*)(["'])(${SHORT_ENV_TOKEN})\\2([\\s]*:[\\s\\S]*)$`,
+  "u",
+);
+
+function parseDestructureBinding(
+  itemText: string,
+):
+  | { readonly envVar: string; readonly rewrite: (toPapilot: (token: string) => string) => string }
+  | undefined {
+  const quoted = DESTRUCTURE_QUOTED_PATTERN.exec(itemText);
+  if (quoted?.[3]) {
+    return {
+      envVar: quoted[3],
+      rewrite: (toPapilot) =>
+        `${quoted[1]}${quoted[2]}${toPapilot(quoted[3]!)}${quoted[2]}${quoted[4]}`,
+    };
+  }
+  const aliased = DESTRUCTURE_ALIASED_PATTERN.exec(itemText);
+  if (aliased?.[2]) {
+    return {
+      envVar: aliased[2],
+      rewrite: (toPapilot) => `${aliased[1]}${toPapilot(aliased[2]!)}${aliased[3]}`,
+    };
+  }
+  const shorthand = DESTRUCTURE_SHORTHAND_PATTERN.exec(itemText);
+  if (shorthand?.[2]) {
+    return {
+      envVar: shorthand[2],
+      rewrite: (toPapilot) =>
+        `${shorthand[1]}${toPapilot(shorthand[2]!)}: ${shorthand[2]}${shorthand[3]}`,
+    };
+  }
+  return undefined;
+}
+
+function scanLocalVars(content: string): {
+  readonly localBatchVars: ReadonlySet<string>;
+  readonly localShellVars: ReadonlySet<string>;
+} {
+  const localBatchVars = new Set<string>();
+  const localShellVars = new Set<string>();
+  for (const line of content.split(/\r?\n/u)) {
+    if (!line.includes(UPSTREAM_SHORT_ENV_PREFIX) || line.length > 8192) continue;
+    for (const match of line.matchAll(BATCH_LOCAL_SET_PATTERN)) {
+      if (match[1]) localBatchVars.add(match[1].toUpperCase());
+    }
+    for (const match of line.matchAll(SHELL_LOCAL_ASSIGN_PATTERN)) {
+      const token = match[1] ?? match[2] ?? match[3] ?? match[4];
+      if (!token) continue;
+      const beforeMatch = line.slice(0, match.index ?? 0);
+      if (match[1] && /\bexport\s+$/u.test(beforeMatch)) continue;
+      localShellVars.add(token);
+    }
+  }
+  return { localBatchVars, localShellVars };
+}
+
+/**
+ * Extracts `T3_*` tokens used in environment-variable contexts while ignoring
+ * internal constants, unrelated plist keys, and local batch/shell variables.
  */
 export function extractUsedT3EnvVars(content: string): ReadonlySet<string> {
   if (!content.includes(UPSTREAM_SHORT_ENV_PREFIX)) return new Set();
 
-  const localBatchVars = new Set<string>();
+  const { localBatchVars, localShellVars } = scanLocalVars(content);
   const discovered = new Set<string>();
   const batchCandidates = new Set<string>();
-  let envBlockDepth = 0;
+  const shellCandidates = new Set<string>();
+  const hasRegistryEnvContext = REGISTRY_ENV_CONTEXT_PATTERN.test(content);
 
-  for (const line of content.split(/\r?\n/u)) {
-    const startsEnvBlock = envBlockDepth === 0 && INLINE_ENV_BLOCK_PATTERN.test(line);
+  // 1. Plist keys strictly inside `<key>EnvironmentVariables</key><dict>...</dict>`.
+  const shortEnvExact = new RegExp(`^${SHORT_ENV_TOKEN}$`, "u");
+  for (const span of scanPlistKeySpans(content)) {
+    if (span.isEnvVar && shortEnvExact.test(span.name)) {
+      discovered.add(span.name);
+    }
+  }
+
+  // 2. Single-line and multi-line destructuring from env objects.
+  for (const match of content.matchAll(MULTILINE_ENV_DESTRUCTURE_PATTERN)) {
+    const body = match[1] ?? "";
+    for (const item of splitDestructureItems(body)) {
+      const parsed = parseDestructureBinding(item.text);
+      if (parsed) discovered.add(parsed.envVar);
+    }
+  }
+
+  // 3. Computed key lookup through a `const` binding (`const K = "T3_X"; process.env[K]`).
+  const constStringBindings = new Map<string, string>();
+  for (const match of content.matchAll(CONST_STRING_BINDING_PATTERN)) {
+    if (match[1] && match[2]) {
+      constStringBindings.set(match[1], match[2]);
+    }
+  }
+  if (constStringBindings.size > 0) {
+    for (const pattern of [COMPUTED_ENV_INDEX_PATTERN, COMPUTED_ENV_IN_PATTERN]) {
+      for (const match of content.matchAll(pattern)) {
+        const bound = match[1] ? constStringBindings.get(match[1]) : undefined;
+        if (bound) discovered.add(bound);
+      }
+    }
+  }
+
+  // 4. Line-by-line scan for direct accesses, inline env blocks, shell/batch/registry reads.
+  const { templateExprRanges } = scanQuotedTextRanges(content);
+  let envBlockDepth = 0;
+  let lineOffset = 0;
+  for (const line of content.split(/\n/u)) {
+    const cleanLine = line.endsWith("\r") ? line.slice(0, -1) : line;
+    const startsEnvBlock = envBlockDepth === 0 && INLINE_ENV_BLOCK_PATTERN.test(cleanLine);
     if (startsEnvBlock) {
       envBlockDepth = 1;
     }
 
-    if (line.includes(UPSTREAM_SHORT_ENV_PREFIX) && line.length <= 8192) {
-      for (const match of line.matchAll(BATCH_LOCAL_SET_PATTERN)) {
-        if (match[1]) localBatchVars.add(match[1].toUpperCase());
-      }
+    if (cleanLine.includes(UPSTREAM_SHORT_ENV_PREFIX) && cleanLine.length <= 8192) {
       for (const pattern of SHORT_ENV_USAGE_PATTERNS) {
-        for (const match of line.matchAll(pattern)) {
+        for (const match of cleanLine.matchAll(pattern)) {
           if (match[1]) discovered.add(match[1]);
         }
       }
+      if (hasRegistryEnvContext) {
+        for (const pattern of REGISTRY_ENV_VALUE_PATTERNS) {
+          for (const match of cleanLine.matchAll(pattern)) {
+            if (match[1]) discovered.add(match[1]);
+          }
+        }
+      }
+      for (const pattern of SHELL_ENV_EXPANSION_PATTERNS) {
+        for (const match of cleanLine.matchAll(pattern)) {
+          if (!match[1]) continue;
+          const absStart = lineOffset + (match.index ?? 0) + match[0].indexOf(match[1]);
+          const absEnd = absStart + match[1].length;
+          if (isInsideRange(absStart, absEnd, templateExprRanges)) continue;
+          shellCandidates.add(match[1]);
+        }
+      }
       for (const pattern of BATCH_ENV_USAGE_PATTERNS) {
-        for (const match of line.matchAll(pattern)) {
+        for (const match of cleanLine.matchAll(pattern)) {
           if (match[1]) batchCandidates.add(match[1]);
         }
       }
       if (envBlockDepth === 1) {
-        for (const match of line.matchAll(INLINE_ENV_KEY_PATTERN)) {
+        for (const match of cleanLine.matchAll(INLINE_ENV_KEY_PATTERN)) {
           if (match[1]) discovered.add(match[1]);
-        }
-      }
-      for (const match of line.matchAll(ENV_DESTRUCTURE_PATTERN)) {
-        const bindings = match[1] ?? "";
-        for (const word of bindings.matchAll(SHORT_ENV_WORD_PATTERN)) {
-          if (word[1]) discovered.add(word[1]);
         }
       }
     }
 
     if (envBlockDepth > 0) {
       const scanFrom = startsEnvBlock
-        ? line.indexOf("{", line.search(INLINE_ENV_BLOCK_PATTERN)) + 1
+        ? cleanLine.indexOf("{", cleanLine.search(INLINE_ENV_BLOCK_PATTERN)) + 1
         : 0;
-      for (let i = scanFrom; i < line.length; i += 1) {
-        const ch = line[i];
+      for (let i = scanFrom; i < cleanLine.length; i += 1) {
+        const ch = cleanLine[i];
         if (ch === "{") envBlockDepth += 1;
         else if (ch === "}") {
           envBlockDepth -= 1;
@@ -340,6 +580,7 @@ export function extractUsedT3EnvVars(content: string): ReadonlySet<string> {
         }
       }
     }
+    lineOffset += line.length + 1;
   }
 
   for (const candidate of batchCandidates) {
@@ -347,8 +588,170 @@ export function extractUsedT3EnvVars(content: string): ReadonlySet<string> {
       discovered.add(candidate);
     }
   }
+  for (const candidate of shellCandidates) {
+    if (!localShellVars.has(candidate)) {
+      discovered.add(candidate);
+    }
+  }
 
   return discovered;
+}
+
+/**
+ * Computes character ranges inside quoted string literals (`"..."`, `'...'`) and template literal
+ * text segments, plus JS template-interpolation expression ranges (`${...}`), in linear time.
+ */
+function scanQuotedTextRanges(content: string): {
+  readonly quotedRanges: ReadonlyArray<TextRange>;
+  readonly templateExprRanges: ReadonlyArray<TextRange>;
+} {
+  const ranges: Array<TextRange> = [];
+  const templateExprRanges: Array<TextRange> = [];
+  type Frame = { readonly kind: "template"; readonly exprStart: number; braceDepth: number };
+  const templateStack: Array<Frame> = [];
+
+  let i = 0;
+  while (i < content.length) {
+    const ch = content[i]!;
+    const next = content[i + 1];
+
+    // Skip single-line comments so apostrophes in comments don't open strings.
+    if (ch === "/" && next === "/") {
+      const nl = content.indexOf("\n", i + 2);
+      i = nl === -1 ? content.length : nl + 1;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      const end = content.indexOf("*/", i + 2);
+      i = end === -1 ? content.length : end + 2;
+      continue;
+    }
+
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      const start = i + 1;
+      i += 1;
+      while (i < content.length) {
+        const cur = content[i]!;
+        if (cur === "\\" && i + 1 < content.length) {
+          i += 2;
+          continue;
+        }
+        if (cur === quote || cur === "\n") {
+          break;
+        }
+        i += 1;
+      }
+      if (i < content.length && content[i] === quote) {
+        ranges.push({ start, end: i });
+        i += 1;
+      }
+      continue;
+    }
+
+    if (ch === "`") {
+      const start = i + 1;
+      i += 1;
+      while (i < content.length) {
+        const cur = content[i]!;
+        if (cur === "\\" && i + 1 < content.length) {
+          i += 2;
+          continue;
+        }
+        if (cur === "`") {
+          ranges.push({ start, end: i });
+          i += 1;
+          break;
+        }
+        if (cur === "$" && content[i + 1] === "{") {
+          ranges.push({ start, end: i });
+          templateStack.push({ kind: "template", exprStart: i + 2, braceDepth: 1 });
+          i += 2;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+
+    if (templateStack.length > 0) {
+      const top = templateStack[templateStack.length - 1]!;
+      if (ch === "{") {
+        top.braceDepth += 1;
+        i += 1;
+        continue;
+      }
+      if (ch === "}") {
+        top.braceDepth -= 1;
+        if (top.braceDepth === 0) {
+          templateExprRanges.push({ start: top.exprStart, end: i });
+          templateStack.pop();
+          const start = i + 1;
+          i += 1;
+          while (i < content.length) {
+            const cur = content[i]!;
+            if (cur === "\\" && i + 1 < content.length) {
+              i += 2;
+              continue;
+            }
+            if (cur === "`") {
+              ranges.push({ start, end: i });
+              i += 1;
+              break;
+            }
+            if (cur === "$" && content[i + 1] === "{") {
+              ranges.push({ start, end: i });
+              templateStack.push({ kind: "template", exprStart: i + 2, braceDepth: 1 });
+              i += 2;
+              break;
+            }
+            i += 1;
+          }
+          continue;
+        }
+      }
+    }
+
+    i += 1;
+  }
+
+  return { quotedRanges: ranges, templateExprRanges };
+}
+
+function scanInlineEnvBlockRanges(content: string): ReadonlyArray<TextRange> {
+  const ranges: Array<TextRange> = [];
+  const pattern = /\b(?:env|environment|remoteEnv)\s*:\s*\{/gu;
+  for (const match of content.matchAll(pattern)) {
+    const openBrace = (match.index ?? 0) + match[0].length - 1;
+    let depth = 1;
+    let i = openBrace + 1;
+    while (i < content.length && depth > 0) {
+      const ch = content[i]!;
+      if (ch === "{") depth += 1;
+      else if (ch === "}") depth -= 1;
+      i += 1;
+    }
+    ranges.push({ start: openBrace + 1, end: Math.max(openBrace + 1, i - 1) });
+  }
+  return ranges;
+}
+
+function isInsideRange(offset: number, end: number, ranges: ReadonlyArray<TextRange>): boolean {
+  for (const range of ranges) {
+    if (offset >= range.start && end <= range.end) return true;
+  }
+  return false;
+}
+
+function toPapilotShortEnv(matched: string): string | undefined {
+  const prefix = matched.slice(0, UPSTREAM_SHORT_ENV_PREFIX.length);
+  const suffix = matched.slice(UPSTREAM_SHORT_ENV_PREFIX.length);
+  if (prefix !== UPSTREAM_SHORT_ENV_PREFIX && prefix !== UPSTREAM_SHORT_ENV_PREFIX.toLowerCase()) {
+    return undefined;
+  }
+  const nextPrefix =
+    prefix === UPSTREAM_SHORT_ENV_PREFIX ? PAPILOT_ENV_PREFIX : PAPILOT_ENV_PREFIX.toLowerCase();
+  return `${nextPrefix}${suffix}`;
 }
 
 function buildShortEnvReplacePattern(envVars: ReadonlySet<string>): RegExp | undefined {
@@ -368,27 +771,201 @@ function replaceUsedShortEnvVars(
   if (pattern === undefined) return { rewritten: content, replacements: 0 };
 
   let replacements = 0;
-  const rewritten = content.replace(pattern, (matched, _group, offset: number, source: string) => {
-    const lineStart = source.lastIndexOf("\n", offset) + 1;
-    const before = source.slice(lineStart, offset);
-    if (DECLARATION_PREFIX_PATTERN.test(before)) {
+
+  // Phase 1: Rewrite single-line and multi-line env destructuring so shorthand bindings
+  // become `PAPILOT_X: T3_X` and never leave local identifier references undefined.
+  const rewrittenDestructureRanges: Array<TextRange> = [];
+  let output = "";
+  let lastIndex = 0;
+  for (const match of content.matchAll(MULTILINE_ENV_DESTRUCTURE_PATTERN)) {
+    const fullMatch = match[0];
+    const body = match[1] ?? "";
+    const matchStart = match.index ?? 0;
+    const items = splitDestructureItems(body);
+    let blockChanged = false;
+    const nextItems = items.map((item) => {
+      const parsed = parseDestructureBinding(item.text);
+      if (!parsed || !envVars.has(parsed.envVar)) return item.text;
+      const renamed = toPapilotShortEnv(parsed.envVar);
+      if (!renamed) return item.text;
+      blockChanged = true;
+      replacements += 1;
+      return parsed.rewrite(() => renamed);
+    });
+    if (!blockChanged) continue;
+    output += content.slice(lastIndex, matchStart);
+    const updatedBlock = `{${nextItems.join(",")}}${fullMatch.slice(body.length + 2)}`;
+    const rangeStart = output.length;
+    output += updatedBlock;
+    rewrittenDestructureRanges.push({ start: rangeStart, end: output.length });
+    lastIndex = matchStart + fullMatch.length;
+  }
+  const afterDestructure = lastIndex === 0 ? content : output + content.slice(lastIndex);
+
+  // Phase 2: Context-aware rewrite for remaining env sites (never bare JS/TS identifiers,
+  // and never plist `<key>` entries outside `<key>EnvironmentVariables</key><dict>`).
+  const plistSpans = scanPlistKeySpans(afterDestructure);
+  const { quotedRanges, templateExprRanges } = scanQuotedTextRanges(afterDestructure);
+  const inlineEnvRanges = scanInlineEnvBlockRanges(afterDestructure);
+  const { localBatchVars, localShellVars } = scanLocalVars(afterDestructure);
+
+  const rewritten = afterDestructure.replace(
+    pattern,
+    (matched, _group, offset: number, source: string) => {
+      const end = offset + matched.length;
+      if (isInsideRange(offset, end, rewrittenDestructureRanges)) {
+        return matched;
+      }
+
+      // If this token sits inside any plist `<key>...</key>`, rewrite ONLY when inside
+      // `<key>EnvironmentVariables</key><dict>...</dict>`.
+      for (const span of plistSpans) {
+        if (offset >= span.start && end <= span.end) {
+          if (!span.isEnvVar) return matched;
+          const renamed = toPapilotShortEnv(matched);
+          if (!renamed) return matched;
+          replacements += 1;
+          return renamed;
+        }
+      }
+
+      const lineStart = source.lastIndexOf("\n", offset) + 1;
+      const lineEndIdx = source.indexOf("\n", end);
+      const lineEnd = lineEndIdx === -1 ? source.length : lineEndIdx;
+      const before = source.slice(lineStart, offset);
+      const after = source.slice(end, lineEnd);
+
+      if (DECLARATION_PREFIX_PATTERN.test(before)) {
+        return matched;
+      }
+
+      const renamed = toPapilotShortEnv(matched);
+      if (!renamed) return matched;
+
+      // 1. Direct env member access (`process.env.T3_X`, `process.env?.T3_X`, `env?.T3_X`, etc.).
+      if (ENV_MEMBER_PREFIX_PATTERN.test(before)) {
+        replacements += 1;
+        return renamed;
+      }
+
+      // 2. Inside quoted strings or template literal text (not `${...}` expressions).
+      if (isInsideRange(offset, end, quotedRanges)) {
+        // Respect shell-local variables inside template literals (`T3_LOCAL=1; echo "$T3_LOCAL"`).
+        if (
+          /(?:\$\{|\$)$/u.test(before) &&
+          !before.endsWith("$env:") &&
+          localShellVars.has(matched)
+        ) {
+          return matched;
+        }
+        replacements += 1;
+        return renamed;
+      }
+
+      // 3. Inline `env: { T3_X: ... }` / `env: { T3_X }` object literal keys, plus standalone
+      // single-line or multi-line env record keys (`{ T3_X: value }`, `, T3_X: value`).
+      if (isInsideRange(offset, end, inlineEnvRanges)) {
+        if (/^\s*:/u.test(after)) {
+          replacements += 1;
+          return renamed;
+        }
+        if (/^\s*(?:,|\}|$)/u.test(after) && /(?:^|[{,])\s*$/u.test(before)) {
+          replacements += 1;
+          return `${renamed}: ${matched}`;
+        }
+      }
+      if (
+        /(?:^|[{,])\s*$/u.test(before) &&
+        /^\s*:(?!\s*(?:for|while|do|switch|if)\b)/u.test(after)
+      ) {
+        replacements += 1;
+        return renamed;
+      }
+
+      // 4. Batch `%T3_X%` (skip batch-local `set T3_X=`).
+      if (before.endsWith("%") && after.startsWith("%")) {
+        if (localBatchVars.has(matched.toUpperCase())) return matched;
+        replacements += 1;
+        return renamed;
+      }
+
+      // 5. Shell / PowerShell / systemd / Windows reg / CLI env contexts.
+      // Never treat a JS template literal `${T3_VAR}` expression as a shell `${T3_VAR}` expansion.
+      if (
+        !isInsideRange(offset, end, templateExprRanges) &&
+        SHELL_OR_CLI_PREFIX_PATTERN.test(before)
+      ) {
+        if (
+          /(?:\$\{|\$)$/u.test(before) &&
+          !before.endsWith("$env:") &&
+          localShellVars.has(matched)
+        ) {
+          return matched;
+        }
+        if (
+          /\bif\s+(?:not\s+)?defined\s+$/iu.test(before) &&
+          localBatchVars.has(matched.toUpperCase())
+        ) {
+          return matched;
+        }
+        replacements += 1;
+        return renamed;
+      }
+
+      // 6. `.env` / shell assignment at start of line (`T3_X=...`) or YAML env key (`  T3_X: ...`).
+      if (/^\s*$/u.test(before) && /^=/u.test(after) && !localShellVars.has(matched)) {
+        replacements += 1;
+        return renamed;
+      }
+      if (/^\s+$/u.test(before) && /^:/u.test(after)) {
+        replacements += 1;
+        return renamed;
+      }
+
+      // Bare identifier in code (e.g. `console.log(T3_COLLIDE)`): never rewrite.
       return matched;
-    }
-    // Only rewrite exact uppercase `T3_*` or mixed-case `t3_*` env-name variants of discovered vars.
-    const prefix = matched.slice(0, UPSTREAM_SHORT_ENV_PREFIX.length);
-    const suffix = matched.slice(UPSTREAM_SHORT_ENV_PREFIX.length);
-    if (
-      prefix !== UPSTREAM_SHORT_ENV_PREFIX &&
-      prefix !== UPSTREAM_SHORT_ENV_PREFIX.toLowerCase()
-    ) {
-      return matched;
-    }
-    replacements += 1;
-    const nextPrefix =
-      prefix === UPSTREAM_SHORT_ENV_PREFIX ? PAPILOT_ENV_PREFIX : PAPILOT_ENV_PREFIX.toLowerCase();
-    return `${nextPrefix}${suffix}`;
-  });
+    },
+  );
   return { rewritten, replacements };
+}
+
+function rewriteContentWithCounts(
+  content: string,
+  extraEnvVars?: ReadonlySet<string>,
+  excludedEnvVars?: ReadonlySet<string>,
+): { readonly rewritten: string; readonly replacements: number } {
+  if (!hasCandidatePrefix(content)) return { rewritten: content, replacements: 0 };
+
+  const usedEnvVars = new Set<string>(extractUsedT3EnvVars(content));
+  if (extraEnvVars !== undefined) {
+    for (const token of extraEnvVars) {
+      usedEnvVars.add(token);
+    }
+  }
+  if (excludedEnvVars !== undefined) {
+    for (const token of excludedEnvVars) {
+      usedEnvVars.delete(token);
+    }
+  }
+
+  let replacements = 0;
+  let next = content
+    .replace(REBRAND_TOKEN_PATTERN, (_match, prefix = "") => {
+      replacements += 1;
+      return `${prefix}${PAPILOT_ENV_PREFIX}`;
+    })
+    .replace(REBRAND_EXPO_SHORT_ENV_PATTERN, () => {
+      replacements += 1;
+      return PAPILOT_EXPO_ENV_PREFIX;
+    });
+
+  if (usedEnvVars.size > 0) {
+    const shortResult = replaceUsedShortEnvVars(next, usedEnvVars);
+    next = shortResult.rewritten;
+    replacements += shortResult.replacements;
+  }
+
+  return { rewritten: next, replacements };
 }
 
 /**
@@ -396,44 +973,12 @@ function replaceUsedShortEnvVars(
  * explicitly listed internal marker families (`VITE_T3CODE_*`, `__T3CODE_*`),
  * `EXPO_PUBLIC_T3_*`, and any `T3_*` token used as an environment variable to `PAPILOT_`.
  */
-export function rebrandContent(content: string, extraEnvVars?: ReadonlySet<string>): string {
-  if (!hasCandidatePrefix(content)) return content;
-
-  const usedEnvVars = new Set<string>(extractUsedT3EnvVars(content));
-  if (extraEnvVars !== undefined) {
-    for (const token of extraEnvVars) {
-      usedEnvVars.add(token);
-    }
-  }
-
-  let next = content
-    .replace(REBRAND_TOKEN_PATTERN, (_match, prefix = "") => `${prefix}${PAPILOT_ENV_PREFIX}`)
-    .replace(REBRAND_EXPO_SHORT_ENV_PATTERN, PAPILOT_EXPO_ENV_PREFIX);
-
-  if (usedEnvVars.size > 0) {
-    next = replaceUsedShortEnvVars(next, usedEnvVars).rewritten;
-  }
-
-  return next;
-}
-
-function countPrefixOccurrences(content: string, extraEnvVars?: ReadonlySet<string>): number {
-  let count = 0;
-  for (const pattern of [REBRAND_TOKEN_PATTERN, REBRAND_EXPO_SHORT_ENV_PATTERN]) {
-    for (const _match of content.matchAll(pattern)) {
-      count += 1;
-    }
-  }
-  const usedEnvVars = new Set<string>(extractUsedT3EnvVars(content));
-  if (extraEnvVars !== undefined) {
-    for (const token of extraEnvVars) {
-      usedEnvVars.add(token);
-    }
-  }
-  if (usedEnvVars.size > 0) {
-    count += replaceUsedShortEnvVars(content, usedEnvVars).replacements;
-  }
-  return count;
+export function rebrandContent(
+  content: string,
+  extraEnvVars?: ReadonlySet<string>,
+  excludedEnvVars?: ReadonlySet<string>,
+): string {
+  return rewriteContentWithCounts(content, extraEnvVars, excludedEnvVars).rewritten;
 }
 
 export interface RebrandFileChange {
@@ -545,6 +1090,7 @@ export function runRebrand(options?: {
     readonly current: string;
   }> = [];
   const repoUsedEnvVars = new Set<string>();
+  const repoLocalShellVars = new Set<string>();
 
   for (const file of candidateFiles) {
     if (!isRebrandTargetPath(file)) continue;
@@ -565,16 +1111,26 @@ export function runRebrand(options?: {
     if (!hasCandidatePrefix(current)) continue;
 
     loadedCandidates.push({ file, absolutePath, current });
+    const { localShellVars } = scanLocalVars(current);
+    for (const token of localShellVars) {
+      repoLocalShellVars.add(token);
+    }
     for (const token of extractUsedT3EnvVars(current)) {
       repoUsedEnvVars.add(token);
     }
   }
+  for (const localVar of repoLocalShellVars) {
+    repoUsedEnvVars.delete(localVar);
+  }
 
   for (const { file, absolutePath, current } of loadedCandidates) {
-    const rewritten = rebrandContent(current, repoUsedEnvVars);
+    const { rewritten, replacements } = rewriteContentWithCounts(
+      current,
+      repoUsedEnvVars,
+      repoLocalShellVars,
+    );
     if (rewritten === current) continue;
 
-    const replacements = countPrefixOccurrences(current, repoUsedEnvVars);
     if (!check) {
       NodeFS.writeFileSync(absolutePath, rewritten, "utf8");
     }

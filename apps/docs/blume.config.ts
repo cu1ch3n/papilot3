@@ -30,20 +30,20 @@ function sidebarFromReadme() {
 }
 
 export default defineConfig({
-  title: "T3 Code Docs",
+  title: "Papilot Docs",
   description:
-    "How to install, use, and run T3 Code, the open-source control plane for coding agents.",
-  logo: { image: "/logo.svg", text: "Code", href: "https://t3.codes" },
-  github: { owner: "pingdotgg", repo: "t3code", dir: "apps/docs" },
+    "How to install, use, and run Papilot, an AI workspace for writing, reviewing, and compiling LaTeX papers with coding agents.",
+  logo: { image: "/logo.svg", text: "Papilot", href: "https://papilot.ai" },
+  github: { owner: "cu1ch3n", repo: "papilot3", dir: "apps/docs" },
   theme: { mode: "dark", toggle: false },
   content: { root: DOCS_ROOT },
   navigation: {
     sidebar: sidebarFromReadme(),
-    actions: [{ href: "https://t3.codes/download", label: "Download" }],
+    actions: [{ href: "https://github.com/cu1ch3n/papilot3/releases", label: "Download" }],
   },
   feedback: false,
   // apps/marketing serves the site-wide robots.txt.
   seo: { robots: false },
-  // Served from apps/marketing's output at t3.codes/docs.
-  deployment: { site: "https://t3.codes", base: "/docs" },
+  // Served from apps/marketing's output at papilot.ai/docs.
+  deployment: { site: "https://papilot.ai", base: "/docs" },
 });

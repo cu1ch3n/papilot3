@@ -7,6 +7,7 @@ import type {
   RelayDeviceRegistrationRequest,
   RelayLiveActivityRegistrationRequest,
 } from "@t3tools/contracts/relay";
+import { getAppBranding } from "@t3tools/shared/branding";
 import * as Effect from "effect/Effect";
 import { Atom } from "effect/reactivity";
 import { msg } from "gt-i18n";
@@ -384,7 +385,7 @@ export function armLiveActivityForLocalWork(input: {
       const nowIso = new Date().toISOString();
       const props = {
         text: agentActivityText(1, m),
-        title: "T3 Code",
+        title: getAppBranding().baseName,
         subtitle: m(msg("Agent work in progress")),
         activeCount: 1,
         updatedAt: nowIso,

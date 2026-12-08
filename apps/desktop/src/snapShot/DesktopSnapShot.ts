@@ -1,6 +1,7 @@
 // @effect-diagnostics globalTimers:off -- Capture timeouts and Electron overlay animation timers run at native callback boundaries outside Effect fibers.
 
 import { pipe } from "effect/Function";
+import { getAppBranding } from "@t3tools/shared/branding";
 import {
   DEFAULT_CLIENT_SETTINGS,
   DesktopPendingSnapShot,
@@ -107,17 +108,22 @@ const FLASH_STATIC_DURATION_MS = 60;
 const FLASH_FRAME_INTERVAL_MS = 16;
 const FLASH_PEAK_OPACITY = 0.08;
 const MAC_SCREEN_CAPTURE_SETTINGS_URL = MAC_PERMISSION_SETTINGS_URLS["screen-recording"];
-const MAC_SCREEN_CAPTURE_PERMISSION_MESSAGE =
-  "Allow Screen Recording in System Settings, then restart T3 Code.";
-const MAC_ACCESSIBILITY_PERMISSION_MESSAGE =
-  "Allow Accessibility in System Settings, then restart T3 Code.";
-const MAC_BOTH_PERMISSIONS_MESSAGE =
-  "Allow Accessibility and Screen Recording in System Settings, then restart T3 Code.";
-const MAC_PERMISSION_MESSAGES = new Set([
-  MAC_SCREEN_CAPTURE_PERMISSION_MESSAGE,
-  MAC_ACCESSIBILITY_PERMISSION_MESSAGE,
-  MAC_BOTH_PERMISSIONS_MESSAGE,
-]);
+function macScreenCapturePermissionMessage(): string {
+  return `Allow Screen Recording in System Settings, then restart ${getAppBranding().baseName}.`;
+}
+function macAccessibilityPermissionMessage(): string {
+  return `Allow Accessibility in System Settings, then restart ${getAppBranding().baseName}.`;
+}
+function macBothPermissionsMessage(): string {
+  return `Allow Accessibility and Screen Recording in System Settings, then restart ${getAppBranding().baseName}.`;
+}
+function isMacPermissionMessage(message: string): boolean {
+  return (
+    message === macScreenCapturePermissionMessage() ||
+    message === macAccessibilityPermissionMessage() ||
+    message === macBothPermissionsMessage()
+  );
+}
 
 const decodePendingCapture = Schema.decodeUnknownEffect(DesktopPendingSnapShot);
 
@@ -387,7 +393,7 @@ async function requestMacScreenCapturePermission(): Promise<string | null> {
     }
   } catch {}
   await Electron.shell.openExternal(MAC_SCREEN_CAPTURE_SETTINGS_URL).catch(() => undefined);
-  return MAC_SCREEN_CAPTURE_PERMISSION_MESSAGE;
+  return macScreenCapturePermissionMessage();
 }
 
 function currentMacPermissions(): NonNullable<DesktopSnapShotState["macPermissions"]> {
@@ -403,12 +409,12 @@ function macPermissionMessage(
 ): string | null {
   const accessibilityGranted = !includeAccessibility || permissions.accessibility;
   if (!accessibilityGranted && !permissions.screenRecording) {
-    return MAC_BOTH_PERMISSIONS_MESSAGE;
+    return macBothPermissionsMessage();
   }
   if (!accessibilityGranted) {
-    return MAC_ACCESSIBILITY_PERMISSION_MESSAGE;
+    return macAccessibilityPermissionMessage();
   }
-  return permissions.screenRecording ? null : MAC_SCREEN_CAPTURE_PERMISSION_MESSAGE;
+  return permissions.screenRecording ? null : macScreenCapturePermissionMessage();
 }
 
 function currentMacSnapShotPermissionMessage(includeAccessibility: boolean): string | null {
@@ -429,10 +435,10 @@ async function requestMacSnapShotPermissions(
     !includeAccessibility || Electron.systemPreferences.isTrustedAccessibilityClient(true);
   const screenMessage = await requestMacScreenCapturePermission();
   if (!accessibilityGranted && screenMessage) {
-    return MAC_BOTH_PERMISSIONS_MESSAGE;
+    return macBothPermissionsMessage();
   }
   if (!accessibilityGranted) {
-    return MAC_ACCESSIBILITY_PERMISSION_MESSAGE;
+    return macAccessibilityPermissionMessage();
   }
   return screenMessage;
 }
@@ -957,7 +963,7 @@ export const make = Effect.gen(function* () {
       const capturedAt = yield* DateTime.now.pipe(Effect.map(DateTime.formatIso));
       if (snapshot.linuxActivationFailure) {
         yield* Effect.logWarning(
-          "The compositor could not activate T3 Code after the snapshot",
+          `The compositor could not activate ${getAppBranding().baseName} after the snapshot`,
           snapshot.linuxActivationFailure.cause,
         );
       }
@@ -1076,7 +1082,7 @@ export const make = Effect.gen(function* () {
     if (mode === "portal" && niriSocketPath()) {
       return {
         available: false,
-        message: "Configure the capture shortcut in your Niri config, not in T3 Code.",
+        message: `Configure the capture shortcut in your Niri config, not in ${getAppBranding().baseName}.`,
       };
     }
     if (mode === "portal" && isHyprlandCaptureSession()) {
@@ -1230,7 +1236,9 @@ export const make = Effect.gen(function* () {
           const { startNiriCaptureShortcut } = await import("./NiriCaptureShortcut.ts");
           return startNiriCaptureShortcut(linuxAppId, onCurrentShortcut, () => {
             void runPromise(
-              setShortcutFailure("The Niri capture endpoint disconnected. Restart T3 Code."),
+              setShortcutFailure(
+                `The Niri capture endpoint disconnected. Restart ${getAppBranding().baseName}.`,
+              ),
             ).catch(() => undefined);
           });
         },
@@ -1254,7 +1262,7 @@ export const make = Effect.gen(function* () {
         shortcutActionRegistered: registered,
         shortcutMessage: registered
           ? "Set up the shortcut to add it to your Niri config."
-          : "Could not start the Niri capture endpoint. Another T3 Code instance may be using it.",
+          : `Could not start the Niri capture endpoint. Another ${getAppBranding().baseName} instance may be using it.`,
         message: null,
       });
       return;
@@ -1654,7 +1662,7 @@ export const make = Effect.gen(function* () {
                 const recovered =
                   message === null &&
                   state.message !== null &&
-                  MAC_PERMISSION_MESSAGES.has(state.message)
+                  isMacPermissionMessage(state.message)
                     ? yield* configurationMutex
                         .withPermits(1)(applySettings(settings, null, true))
                         .pipe(Effect.andThen(Ref.get(stateRef)))

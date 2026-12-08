@@ -5,7 +5,7 @@ import * as NodeOS from "node:os";
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NetService from "@t3tools/shared/Net";
-import { getAppBranding } from "@t3tools/shared/branding";
+import { getAppBranding, resourceMonitorExecutableName } from "@t3tools/shared/branding";
 import {
   isLiveSharedHome,
   resolveGitWorktreePath,
@@ -720,12 +720,15 @@ const prepareFirstStart = Effect.fn("dev-runner.prepareFirstStart")(function* (i
   // checkout or worktree does not have yet.
   if (input.mode !== "dev:web") {
     const crate = path.join(repoRoot, "native/resource-monitor");
-    const binary =
-      (yield* HostProcess.Platform) === "win32" ? "t3-resource-monitor.exe" : "t3-resource-monitor";
-    if (
-      !(yield* exists(path.join(crate, "target/release", binary))) &&
-      !(yield* exists(path.join(crate, "target/debug", binary)))
-    ) {
+    const platform = yield* HostProcess.Platform;
+    const brandedBinary = resourceMonitorExecutableName(platform);
+    const cargoBinary = platform === "win32" ? "t3-resource-monitor.exe" : "t3-resource-monitor";
+    const hasExistingBinary =
+      (yield* exists(path.join(crate, "target/release", brandedBinary))) ||
+      (yield* exists(path.join(crate, "target/debug", brandedBinary))) ||
+      (yield* exists(path.join(crate, "target/release", cargoBinary))) ||
+      (yield* exists(path.join(crate, "target/debug", cargoBinary)));
+    if (!hasExistingBinary) {
       yield* Effect.logInfo("[dev-runner] building the resource monitor (first start only).");
       const exitCode = yield* ChildProcess.make(
         "cargo",

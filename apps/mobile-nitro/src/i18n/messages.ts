@@ -1,4 +1,6 @@
+import "@papilot/branding/register";
 import { resolveLocaleSelection } from "@t3tools/client-runtime/locales";
+import { applyBrandProductNames, applyBrandToTranslationCatalog } from "@t3tools/shared/branding";
 import { initializeGT, m as gtM, setLocale, type M } from "gt-i18n";
 import { useSyncExternalStore } from "react";
 
@@ -36,7 +38,10 @@ export function ensureGTInitialized(): Promise<void> {
     locales: [...SUPPORTED_LOCALES],
     loadTranslations: async (locale) => {
       const load = CATALOGS[locale];
-      return load ? (await load()).default : {};
+      const catalog = load ? (await load()).default : {};
+      return catalog && typeof catalog === "object"
+        ? applyBrandToTranslationCatalog(catalog as Readonly<Record<string, unknown>>)
+        : catalog;
     },
   }).catch((error) => {
     gtInitPromise = undefined;
@@ -52,12 +57,17 @@ let requestedGeneration = 0;
 
 // Hermes is slow to re-hash plain `msg("...")` strings during 120fps scrolling. In English a plain
 // string is already the output; in other locales cache each plain string per active locale.
+function brandResolved<T>(value: T): T {
+  return typeof value === "string" ? (applyBrandProductNames(value) as T) : value;
+}
+
 function makeResolver(locale: string): MessageResolver {
   if (locale === DEFAULT_LOCALE) {
     return ((message, values) => {
-      if (message == null || typeof message === "string") return message;
+      if (message == null) return message;
+      if (typeof message === "string") return applyBrandProductNames(message);
       void ensureGTInitialized();
-      return gtM(message, values);
+      return brandResolved(gtM(message, values));
     }) as MessageResolver;
   }
   const plainCache = new Map<string, string>();
@@ -67,11 +77,11 @@ function makeResolver(locale: string): MessageResolver {
     if (typeof message === "string") {
       const cached = plainCache.get(message);
       if (cached !== undefined) return cached;
-      const resolved = gtM(message, values);
-      plainCache.set(message, resolved);
+      const resolved = brandResolved(gtM(message, values));
+      if (typeof resolved === "string") plainCache.set(message, resolved);
       return resolved;
     }
-    return gtM(message, values);
+    return brandResolved(gtM(message, values));
   }) as MessageResolver;
 }
 

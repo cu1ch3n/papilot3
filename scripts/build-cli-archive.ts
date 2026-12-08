@@ -16,7 +16,7 @@ import { Command, Flag } from "effect/cli";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { getAppBranding } from "@t3tools/shared/branding";
+import { getAppBranding, resourceMonitorExecutableName } from "@t3tools/shared/branding";
 import { fromYaml } from "@t3tools/shared/schemaYaml";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import rootPackageJson from "../package.json" with { type: "json" };
@@ -432,13 +432,14 @@ export const signMacArchiveContents = Effect.fn("signMacArchiveContents")(functi
   if (deferred !== undefined) yield* fs.remove(deferred, { force: true });
 
   const entitlements = path.join(input.repoRoot, "apps/server/resources/cli-entitlements.plist");
+  const monitorBinaryName = resourceMonitorExecutableName("darwin");
   const libraries = (yield* fs.readDirectory(input.contentDir, { recursive: true }))
     .filter(
       (entry) =>
         entry.endsWith(".node") ||
         entry.endsWith(".dylib") ||
         entry.endsWith("spawn-helper") ||
-        entry.endsWith("t3-resource-monitor"),
+        entry.endsWith(monitorBinaryName),
     )
     .map((entry) => path.join(input.contentDir, entry));
 

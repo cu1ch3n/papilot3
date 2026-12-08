@@ -94,9 +94,6 @@ jobs:
       - name: Check upstream diff ledger
         run: node papilot/scripts/check-upstream-diff.ts
 
-      - name: Check upstream identity leaks
-        run: node papilot/scripts/check-identity.ts
-
       - name: Restore Vite+ task cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -121,9 +118,13 @@ jobs:
         if: needs.changes.outputs.typecheck != 'false'
         run: vp run typecheck
 
-      - name: Build web client
-        if: needs.changes.outputs.build != 'false'
-        run: vp run --filter @t3tools/web build
+      - name: Build web client and CLI bundle
+        run: |
+          vp run --filter @t3tools/web build
+          vp run --filter t3 build:bundle
+
+      - name: Check upstream identity leaks (source + built & generated artifacts)
+        run: node papilot/scripts/check-identity.ts --require-artifacts
 
       - name: Save Vite+ task cache
         if: github.event_name == 'push'

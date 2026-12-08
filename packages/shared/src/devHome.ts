@@ -54,6 +54,8 @@ export const isSameCanonicalPath = Effect.fn("devHome.isSameCanonicalPath")(func
     resolveCanonicalPath(left),
     resolveCanonicalPath(right),
   ]);
+  // macOS defaults to case-insensitive APFS; folding conservatively treats case-differing
+  // paths as equivalent even on case-sensitive APFS volumes so a guard errs toward refusal.
   return platform === "linux"
     ? resolvedLeft === resolvedRight
     : resolvedLeft.toLowerCase() === resolvedRight.toLowerCase();

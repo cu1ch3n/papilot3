@@ -8,6 +8,14 @@ import { msg } from "gt-i18n";
 export const PAPILOT_RELEASES_URL = "https://github.com/cu1ch3n/papilot3/releases";
 export const PAPILOT_REPOSITORY_URL = "https://github.com/cu1ch3n/papilot3";
 export const PAPILOT_ISSUE_URL = "https://github.com/cu1ch3n/papilot3/issues/new";
+export const PAPILOT_SECURITY_REPORT_URL =
+  "https://github.com/cu1ch3n/papilot3/security/advisories/new";
+export const PAPILOT_NOREPLY_EMAIL = "noreply@papilot.ai";
+export const PAPILOT_RELAY_URL = "https://relay.papilot.ai";
+export const PAPILOT_STAGING_RELAY_URL = "https://relay-staging.papilot.ai";
+export const PAPILOT_CLERK_PUBLISHABLE_KEY =
+  "pk_test_dXNhYmxlLXRvdWNhbi0xMjUyLmNsZXJrLmFjY291bnRzLmRldiQ";
+export const PAPILOT_CLERK_RELAY_JWT_TEMPLATE = "papilot-relay";
 
 export const PAPILOT_ATTRIBUTION_TEXT =
   "Papilot is an unofficial fork based on the T3 Code source code. It is not affiliated with, endorsed by, or maintained by T3 Tools, Inc.";
@@ -67,6 +75,7 @@ export const PAPILOT_VECTOR_MARK = {
 export const PAPILOT_BRANDING = {
   baseName: "Papilot",
   shortName: "Papilot",
+  organizationName: "Papilot",
   connectName: "Papilot Connect",
   accountName: "Papilot Account",
   cliCommand: "papilot",
@@ -90,6 +99,13 @@ export const PAPILOT_BRANDING = {
     legal: null,
     termsOfService: null,
     securityPolicy: null,
+    securityReportUrl: PAPILOT_SECURITY_REPORT_URL,
+    privacyContactUrl: PAPILOT_SECURITY_REPORT_URL,
+    noreplyEmail: PAPILOT_NOREPLY_EMAIL,
+    relayUrl: PAPILOT_RELAY_URL,
+    stagingRelayUrl: PAPILOT_STAGING_RELAY_URL,
+    clerkPublishableKey: PAPILOT_CLERK_PUBLISHABLE_KEY,
+    clerkRelayJwtTemplate: PAPILOT_CLERK_RELAY_JWT_TEMPLATE,
     issueTracker: PAPILOT_ISSUE_URL,
     repository: PAPILOT_REPOSITORY_URL,
     desktopReleaseRepository: "cu1ch3n/papilot3",

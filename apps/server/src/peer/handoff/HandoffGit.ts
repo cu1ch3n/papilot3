@@ -4,6 +4,7 @@ import {
   type WorktreeSubmodules,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { getAppBranding } from "@t3tools/shared/branding";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { resolveProjectFileBackedSetting } from "@t3tools/shared/projectSettings";
 import { parseT3ProjectFile } from "@t3tools/shared/t3ProjectFile";
@@ -171,12 +172,15 @@ export class HandoffGit extends Context.Service<
   }
 >()("t3/peer/handoff/HandoffGit") {}
 
-const IDENTITY = {
-  GIT_AUTHOR_NAME: "T3 Code",
-  GIT_AUTHOR_EMAIL: "t3code@users.noreply.github.com",
-  GIT_COMMITTER_NAME: "T3 Code",
-  GIT_COMMITTER_EMAIL: "t3code@users.noreply.github.com",
-};
+function handoffGitIdentity() {
+  const branding = getAppBranding();
+  return {
+    GIT_AUTHOR_NAME: branding.baseName,
+    GIT_AUTHOR_EMAIL: branding.urls.noreplyEmail,
+    GIT_COMMITTER_NAME: branding.baseName,
+    GIT_COMMITTER_EMAIL: branding.urls.noreplyEmail,
+  };
+}
 
 interface SubmoduleDeclaration {
   readonly name: string;
@@ -939,7 +943,7 @@ const make = Effect.gen(function* () {
     // The working tree as a commit on top of the tip, in a private index so
     // the user's staging is untouched. Ignored files stay behind unless the index tracks them.
     const snapshot = yield* Effect.gen(function* () {
-      const env = { ...packNoHooksEnv, GIT_INDEX_FILE: indexPath, ...IDENTITY };
+      const env = { ...packNoHooksEnv, GIT_INDEX_FILE: indexPath, ...handoffGitIdentity() };
       const forceAdded: Array<string> = [];
       yield* streamNullRecords(
         topLevel,
@@ -1050,7 +1054,7 @@ const make = Effect.gen(function* () {
         Effect.orElseSucceed(() => false),
       );
       if (!copied) return null;
-      const env = { ...packNoHooksEnv, GIT_INDEX_FILE: stagedIndexPath, ...IDENTITY };
+      const env = { ...packNoHooksEnv, GIT_INDEX_FILE: stagedIndexPath, ...handoffGitIdentity() };
       // Fails on unmerged entries; a conflicted index is left behind as before.
       const written = yield* git(topLevel, [...NO_HOOKS_ARGS, "write-tree"], {
         env,

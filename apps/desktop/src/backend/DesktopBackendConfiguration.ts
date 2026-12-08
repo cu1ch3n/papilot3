@@ -1,6 +1,6 @@
 import * as NodeOS from "node:os";
 
-import { getAppBranding } from "@t3tools/shared/branding";
+import { getAppBranding, resourceMonitorExecutableName } from "@t3tools/shared/branding";
 import { parsePersistedServerObservabilitySettings } from "@t3tools/shared/serverSettings";
 import { currentDesktopBootstrapToken } from "@t3tools/shared/desktopBootstrapToken";
 import {
@@ -172,8 +172,12 @@ const logBackendObservabilitySettingsReadFailure = (
   );
 };
 
-function resourceMonitorBinaryName(platform: NodeJS.Platform): string {
-  return platform === "win32" ? "t3-resource-monitor.exe" : "t3-resource-monitor";
+const CARGO_RESOURCE_MONITOR_BINARY = "t3-resource-monitor";
+
+function cargoResourceMonitorBinaryName(platform: NodeJS.Platform): string {
+  return platform === "win32"
+    ? `${CARGO_RESOURCE_MONITOR_BINARY}.exe`
+    : CARGO_RESOURCE_MONITOR_BINARY;
 }
 
 const resolveResourceMonitorPath = Effect.fn(
@@ -181,20 +185,14 @@ const resolveResourceMonitorPath = Effect.fn(
 )(function* () {
   const environment = yield* DesktopEnvironment.DesktopEnvironment;
   const fileSystem = yield* FileSystem.FileSystem;
-  const binaryName = resourceMonitorBinaryName(environment.platform);
+  const binaryName = resourceMonitorExecutableName(environment.platform);
+  const cargoName = cargoResourceMonitorBinaryName(environment.platform);
+  const devNames = binaryName === cargoName ? [binaryName] : [binaryName, cargoName];
   const candidates = environment.isDevelopment
-    ? [
-        environment.path.join(
-          environment.rootDir,
-          "native/resource-monitor/target/release",
-          binaryName,
-        ),
-        environment.path.join(
-          environment.rootDir,
-          "native/resource-monitor/target/debug",
-          binaryName,
-        ),
-      ]
+    ? devNames.flatMap((name) => [
+        environment.path.join(environment.rootDir, "native/resource-monitor/target/release", name),
+        environment.path.join(environment.rootDir, "native/resource-monitor/target/debug", name),
+      ])
     : environment.isPackaged
       ? [environment.path.join(environment.resourcesPath, "resource-monitor", binaryName)]
       : environment.resolveResourcePathCandidates(
