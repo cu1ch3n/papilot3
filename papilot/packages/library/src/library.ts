@@ -656,6 +656,11 @@ export class Library {
     ]) {
       try {
         const stat = this.fs.statSync(NodePath.join(location.dataDir, name));
+        if (!stat.isFile) {
+          this.localBusy = false;
+          if (this.local?.dataDir === location.dataDir) this.local = undefined;
+          return null;
+        }
         parts.push(`${stat.size}:${stat.mtimeMs}`);
       } catch (error) {
         if (error && typeof error === "object" && (error as { code?: unknown }).code === "ENOENT") {

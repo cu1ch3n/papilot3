@@ -96,27 +96,72 @@ function isZlibHeader(buf: Buffer): boolean {
   return (cmf & 0x0f) === 8 && cmf >>> 4 <= 7 && ((cmf << 8) | flg) % 31 === 0;
 }
 
+function writeWithBackpressure(
+  decoder: NodeZlib.Inflate | NodeZlib.InflateRaw,
+  data: Buffer,
+  callback: (error?: Error | null) => void,
+): void {
+  if (decoder.write(data)) {
+    callback();
+    return;
+  }
+  const cleanup = () => {
+    decoder.off("drain", onDrain);
+    decoder.off("close", onClose);
+    decoder.off("error", onError);
+  };
+  const onDrain = () => {
+    cleanup();
+    callback();
+  };
+  const onClose = () => {
+    cleanup();
+    callback();
+  };
+  const onError = (error: Error) => {
+    cleanup();
+    callback(error);
+  };
+  decoder.once("drain", onDrain);
+  decoder.once("close", onClose);
+  decoder.once("error", onError);
+}
+
 // HTTP Content-Encoding: deflate may be zlib-wrapped (RFC 1950) or raw deflate (RFC 1951).
-function createAutoDeflateDecoder(): NodeStream.Transform {
+export function createAutoDeflateDecoder(options?: {
+  readonly highWaterMark?: number;
+}): NodeStream.Duplex {
+  const highWaterMark = options?.highWaterMark ?? 16 * 1024;
   let inner: NodeZlib.Inflate | NodeZlib.InflateRaw | null = null;
   let pending: Buffer = Buffer.alloc(0);
+  let innerEnded = false;
 
-  const attach = (
-    target: NodeStream.Transform,
-    first: Buffer,
-  ): NodeZlib.Inflate | NodeZlib.InflateRaw => {
-    const decoder = isZlibHeader(first) ? NodeZlib.createInflate() : NodeZlib.createInflateRaw();
+  const attach = (first: Buffer): NodeZlib.Inflate | NodeZlib.InflateRaw => {
+    const decoder = isZlibHeader(first)
+      ? NodeZlib.createInflate({ chunkSize: highWaterMark })
+      : NodeZlib.createInflateRaw({ chunkSize: highWaterMark });
     decoder.on("data", (chunk: Buffer) => {
-      target.push(chunk);
+      if (!duplex.push(chunk)) {
+        decoder.pause();
+      }
+    });
+    decoder.on("end", () => {
+      innerEnded = true;
+      duplex.push(null);
     });
     decoder.on("error", (error: Error) => {
-      target.destroy(error);
+      duplex.destroy(error);
     });
     return decoder;
   };
 
-  return new NodeStream.Transform({
-    transform(chunk, _encoding, callback) {
+  const duplex = new NodeStream.Duplex({
+    readableHighWaterMark: highWaterMark,
+    writableHighWaterMark: highWaterMark,
+    read() {
+      if (inner && !innerEnded) inner.resume();
+    },
+    write(chunk, _encoding, callback) {
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
       if (!inner) {
         pending = pending.length ? Buffer.concat([pending, buf]) : buf;
@@ -124,39 +169,38 @@ function createAutoDeflateDecoder(): NodeStream.Transform {
           callback();
           return;
         }
-        inner = attach(this, pending);
         const initial = pending;
         pending = Buffer.alloc(0);
-        inner.write(initial, callback);
+        inner = attach(initial);
+        writeWithBackpressure(inner, initial, callback);
         return;
       }
-      inner.write(buf, callback);
+      writeWithBackpressure(inner, buf, callback);
     },
-    flush(callback) {
+    final(callback) {
       if (!inner) {
         if (pending.length === 0) {
+          this.push(null);
           callback();
           return;
         }
-        inner = attach(this, pending);
-        inner.write(pending);
+        const initial = pending;
         pending = Buffer.alloc(0);
+        inner = attach(initial);
+        inner.end(initial);
+        callback();
+        return;
       }
-      let settled = false;
-      const finish = (error?: Error | null) => {
-        if (settled) return;
-        settled = true;
-        callback(error ?? undefined);
-      };
-      inner.once("end", () => finish());
-      inner.once("error", (error: Error) => finish(error));
       inner.end();
+      callback();
     },
     destroy(error, callback) {
       inner?.destroy();
       callback(error);
     },
   });
+
+  return duplex;
 }
 
 function decodeBodyStream(res: NodeHttp.IncomingMessage, headers: Headers): NodeStream.Readable {
@@ -167,7 +211,7 @@ function decodeBodyStream(res: NodeHttp.IncomingMessage, headers: Headers): Node
     .map((part) => part.trim().toLowerCase())
     .filter((part) => part.length > 0 && part !== "identity");
   if (!encodings.length) return res;
-  const decoders: NodeStream.Transform[] = [];
+  const decoders: NodeStream.Duplex[] = [];
   for (const encoding of encodings.reverse()) {
     if (encoding === "gzip" || encoding === "x-gzip") {
       decoders.push(NodeZlib.createGunzip());
@@ -321,12 +365,14 @@ export function nodeClock(): Clock {
 
 export interface NodeFileSystemOptions {
   readonly noFollowStrategy?: "auto" | "lstat-fallback" | undefined;
+  readonly onAfterLstat?: ((filePath: string) => void) | undefined;
 }
 
 function openRegularNoFollow(
   filePath: string,
-  strategy: "auto" | "lstat-fallback" = "auto",
+  options?: NodeFileSystemOptions,
 ): { readonly fd: number; readonly stat: { size: number; mtimeMs: number } } | null {
+  const strategy = options?.noFollowStrategy ?? "auto";
   const hasNoFollow =
     strategy !== "lstat-fallback" &&
     typeof NodeFS.constants.O_NOFOLLOW === "number" &&
@@ -351,6 +397,7 @@ function openRegularNoFollow(
     // Fallback when O_NOFOLLOW is unsupported: lstat -> open(O_NONBLOCK) -> fstat verifying dev/ino.
     const lstat = NodeFS.lstatSync(filePath, { bigint: true });
     if (!lstat.isFile() || lstat.isSymbolicLink()) return null;
+    options?.onAfterLstat?.(filePath);
     fd = NodeFS.openSync(filePath, NodeFS.constants.O_RDONLY | nonBlock);
     const fstat = NodeFS.fstatSync(fd, { bigint: true });
     if (!fstat.isFile() || fstat.dev !== lstat.dev || fstat.ino !== lstat.ino) {
@@ -374,7 +421,6 @@ function openRegularNoFollow(
 }
 
 export function nodeFileSystem(options?: NodeFileSystemOptions): FileSystem {
-  const strategy = options?.noFollowStrategy ?? "auto";
   return {
     existsSync: (filePath) => NodeFS.existsSync(filePath),
     statSync: (filePath) => {
@@ -387,7 +433,7 @@ export function nodeFileSystem(options?: NodeFileSystemOptions): FileSystem {
     },
     realpathSync: (filePath) => NodeFS.realpathSync(filePath),
     readNoFollowSync: (filePath) => {
-      const opened = openRegularNoFollow(filePath, strategy);
+      const opened = openRegularNoFollow(filePath, options);
       if (!opened) return null;
       try {
         return {
@@ -401,7 +447,7 @@ export function nodeFileSystem(options?: NodeFileSystemOptions): FileSystem {
       }
     },
     statNoFollowSync: (filePath) => {
-      const opened = openRegularNoFollow(filePath, strategy);
+      const opened = openRegularNoFollow(filePath, options);
       if (!opened) return null;
       NodeFS.closeSync(opened.fd);
       return { size: opened.stat.size, mtimeMs: opened.stat.mtimeMs, isFile: true };

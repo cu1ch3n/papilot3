@@ -26,7 +26,7 @@ import {
   type LibraryChangeEvent,
   type LibraryInput,
 } from "./library.ts";
-import { createPinnedNodeFetch, nodeFileSystem } from "./node.ts";
+import { createAutoDeflateDecoder, createPinnedNodeFetch, nodeFileSystem } from "./node.ts";
 import { PaperReferences, searchLibraryPdfs } from "./references.ts";
 import { buildTestOutline, createFakeClock } from "./test-helpers.ts";
 import type { PdfSnapshot } from "./types.ts";
@@ -2141,6 +2141,50 @@ describe("Library, Zotero, SSRF guard, and citations", () => {
     }
   });
 
+  it("enforces backpressure in createAutoDeflateDecoder for a slow consumer on a high-ratio payload", async () => {
+    const totalBytes = 2 * 1024 * 1024;
+    const compressed = NodeZlib.deflateRawSync(Buffer.alloc(totalBytes, 0x41));
+    expect(compressed.length).toBeLessThan(8 * 1024);
+
+    const highWaterMark = 16 * 1024;
+    const decoder = createAutoDeflateDecoder({ highWaterMark });
+    const firstReadable = new Promise<void>((resolve, reject) => {
+      decoder.once("readable", resolve);
+      decoder.once("error", reject);
+    });
+
+    decoder.end(compressed);
+    await firstReadable;
+    // Let any synchronous/microtask inflater emissions settle while unread.
+    await new Promise<void>((resolve) => {
+      queueMicrotask(resolve);
+    });
+
+    // While unread, the inner inflater must pause instead of buffering the entire 2 MiB output.
+    expect(decoder.readableLength).toBeGreaterThan(0);
+    expect(decoder.readableLength).toBeLessThan(256 * 1024);
+
+    let received = 0;
+    let maxBuffered = decoder.readableLength;
+    await new Promise<void>((resolve, reject) => {
+      decoder.on("error", reject);
+      decoder.on("end", resolve);
+      const drainSlowly = () => {
+        const chunk = decoder.read(highWaterMark) as Buffer | null;
+        if (chunk !== null) {
+          received += chunk.length;
+          maxBuffered = Math.max(maxBuffered, decoder.readableLength);
+          queueMicrotask(drainSlowly);
+        }
+      };
+      decoder.on("readable", drainSlowly);
+      drainSlowly();
+    });
+
+    expect(received).toBe(totalBytes);
+    expect(maxBuffered).toBeLessThan(256 * 1024);
+  });
+
   it("rejects all IANA non-global IPv4 and IPv6 ranges including 2001::/23 reserved space while allowing IANA global exceptions", () => {
     for (const valid of [
       "93.184.215.14",
@@ -2380,6 +2424,71 @@ describe("Library, Zotero, SSRF guard, and citations", () => {
     } finally {
       library.stop();
       liveZotero.close();
+      NodeFS.rmSync(home, { recursive: true, force: true });
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps reading Zotero with legacy pre-v6 Better BibTeX schemas, but surfaces BBT WAL snapshot errors", () => {
+    const home = temporary("zotero-bbt-errors");
+    const dir = temporary("library-bbt-errors");
+    const { data, base } = createDisposableZotero(home);
+    const location = { dataDir: data, base };
+    const bbtPath = NodePath.join(data, "better-bibtex.sqlite");
+    const bbtWalPath = `${bbtPath}-wal`;
+    const library = new Library(dir, {
+      pdfTextExtractor: createTestExtractor(),
+      lookup,
+      clock: createFakeClock(),
+      findZotero: () => location,
+    });
+    try {
+      // 1. Healthy BBT database populates cache with BBT citation key.
+      expect(library.zoteroStatus().local).toMatchObject({
+        state: "ready",
+        items: 3,
+        citationKeys: 3,
+      });
+
+      // 2. Directory at better-bibtex.sqlite-wal breaks snapshot: must throw & report "unreadable", not silently drop BBT keys.
+      NodeFS.mkdirSync(bbtWalPath);
+      expect(() => readZotero(location)).toThrow(/Expected regular Zotero file/);
+      expect(library.zoteroStatus().local).toEqual({
+        chosen: null,
+        state: "unreadable",
+        dataDir: data,
+      });
+
+      // Removing the bogus directory restores healthy state with BBT keys intact.
+      NodeFS.rmdirSync(bbtWalPath);
+      expect(library.zoteroStatus().local).toMatchObject({
+        state: "ready",
+        items: 3,
+        citationKeys: 3,
+      });
+
+      // 3. Pre-v6 Better BibTeX DB lacking the citationkey table stays usable without throwing.
+      NodeFS.rmSync(bbtPath);
+      const legacyNoTable = new NodeSqlite.DatabaseSync(bbtPath);
+      legacyNoTable.exec("CREATE TABLE keys(itemKey TEXT);");
+      legacyNoTable.close();
+      const itemsNoTable = readZotero(location);
+      expect(itemsNoTable).toHaveLength(3);
+      expect(itemsNoTable.find((item) => item.key === "AAAA1111")?.citationKeys).toEqual([]);
+      expect(library.zoteroStatus().local).toMatchObject({
+        state: "ready",
+        items: 3,
+        citationKeys: 2,
+      });
+
+      // 4. Legacy Better BibTeX DB with an older citationkey table missing expected columns also stays usable.
+      NodeFS.rmSync(bbtPath);
+      const legacyMissingCol = new NodeSqlite.DatabaseSync(bbtPath);
+      legacyMissingCol.exec("CREATE TABLE citationkey(oldKey TEXT);");
+      legacyMissingCol.close();
+      expect(readZotero(location)).toHaveLength(3);
+    } finally {
+      library.stop();
       NodeFS.rmSync(home, { recursive: true, force: true });
       NodeFS.rmSync(dir, { recursive: true, force: true });
     }

@@ -110,9 +110,8 @@ function isEnoent(error: unknown): boolean {
   );
 }
 
-function isErrnoError(error: unknown): boolean {
-  const code = error && typeof error === "object" ? (error as { code?: unknown }).code : undefined;
-  return typeof code === "string" && /^E[A-Z0-9_]+$/.test(code);
+function isLegacyBetterBibtexSchemaError(error: unknown): boolean {
+  return error instanceof Error && /\bno such (?:table|column)\b/i.test(error.message);
 }
 
 function fileStamp(file: string, fs: FileSystem): FileStampResult {
@@ -324,18 +323,18 @@ export function readZotero(
       const keys = new Map(
         [...items.values()].map((item) => [`${item.libraryID}/${item.key}`, item]),
       );
-      try {
-        withZoteroDatabase(betterBibtex, fs, (bbt) => {
+      withZoteroDatabase(betterBibtex, fs, (bbt) => {
+        try {
           for (const row of bbt
             .prepare("SELECT libraryID, itemKey, citationKey FROM citationkey")
             .all() as { libraryID: number; itemKey: string; citationKey: string }[]) {
             keys.get(`${row.libraryID}/${row.itemKey}`)?.citationKeys.push(row.citationKey);
           }
-        });
-      } catch (error) {
-        if (isZoteroBusyError(error) || isErrnoError(error)) throw error;
-        // Better BibTeX schemas older than v6 store keys differently.
-      }
+        } catch (error) {
+          // Only ignore pre-v6 Better BibTeX schemas missing the citationkey table/columns.
+          if (!isLegacyBetterBibtexSchemaError(error)) throw error;
+        }
+      });
     }
     return [...items.values()].map(({ libraryID: _library, fields: _fields, ...item }) => ({
       ...item,

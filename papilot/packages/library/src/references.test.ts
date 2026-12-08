@@ -260,6 +260,62 @@ describe("PaperReferences", () => {
     }
   });
 
+  it("rejects a file swapped between lstat and open via dev/ino mismatch in lstat-fallback mode", async () => {
+    const root = createPaperFixture();
+    const outside = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-outside-devino-"));
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-references-devino-"));
+    const stateDir = NodePath.join(root, ".papilot-state");
+    const clock = createFakeClock();
+    const secretFile = NodePath.join(outside, "secret.tex");
+    NodeFS.writeFileSync(secretFile, String.raw`Leaked \cite{leakedBetweenLstatAndOpen}.`);
+    const bodyPath = NodeFS.realpathSync(NodePath.join(root, "sections", "body.tex"));
+
+    let swapped = false;
+    // Inject a leaf symlink swap strictly AFTER lstatSync succeeds and BEFORE openSync executes.
+    const swappingFs = nodeFileSystem({
+      noFollowStrategy: "lstat-fallback",
+      onAfterLstat(filePath) {
+        if (!swapped && filePath === bodyPath) {
+          swapped = true;
+          NodeFS.rmSync(bodyPath);
+          NodeFS.symlinkSync(secretFile, bodyPath);
+        }
+      },
+    });
+
+    const library = new Library(dir, {
+      pdfTextExtractor: {
+        extract: async () => {
+          throw new Error("unused");
+        },
+      },
+      findZotero: () => null,
+      clock,
+    });
+    const references = new PaperReferences({
+      projectReader: {
+        resolveMainDocument: () => "main.tex",
+        resolveStateDir: () => stateDir,
+        buildOutline: buildTestOutline,
+      },
+      checker: new ReferenceChecker(null, { clock }),
+      library,
+      clock,
+      fs: swappingFs,
+    });
+    try {
+      const report = await references.libraryReport(root, { online: false, zotero: false });
+      expect(swapped).toBe(true);
+      expect(report.missing.map((cite) => cite.key)).not.toContain("leakedBetweenLstatAndOpen");
+      expect(report.entries.find((entry) => entry.key === "knuth")?.cited).toEqual([]);
+    } finally {
+      library.stop();
+      NodeFS.rmSync(root, { recursive: true, force: true });
+      NodeFS.rmSync(outside, { recursive: true, force: true });
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it.skipIf(nodePlatform() === "win32")(
     "rejects a FIFO named pipe without blocking the process",
     () => {
