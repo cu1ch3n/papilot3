@@ -1,10 +1,11 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Disposable LaTeX fixtures for document service tests.
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
+import * as NodeModule from "node:module";
 import * as NodePath from "node:path";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { describe, expect, it } from "@effect/vitest";
+import { describe, expect, it, vi } from "@effect/vitest";
 import type { ProjectId } from "@t3tools/contracts";
 import * as ServerExtensions from "@t3tools/shared/serverExtensions";
 import * as Deferred from "effect/Deferred";
@@ -516,6 +517,9 @@ describe("ManuscriptService documents & project lifecycle hook", () => {
       });
       let pausedFirstDelete = false;
       const deletedTargets: string[] = [];
+      let stagedTargetExistedAtRemoveStart = false;
+      let stagedPdfExistedAtRemoveStart = false;
+      let expectedFirstBuildKey = "";
 
       const layer = makePapilotTestLayer(workspace, {
         compileRunner: async (opts) => {
@@ -541,6 +545,10 @@ describe("ManuscriptService documents & project lifecycle hook", () => {
           deletedTargets.push(targetDir);
           if (!pausedFirstDelete) {
             pausedFirstDelete = true;
+            stagedTargetExistedAtRemoveStart = NodeFS.existsSync(targetDir);
+            stagedPdfExistedAtRemoveStart =
+              expectedFirstBuildKey !== "" &&
+              NodeFS.existsSync(NodePath.join(targetDir, expectedFirstBuildKey, "main.pdf"));
             signalDeletePaused?.();
             await new Promise<void>((resolve) => {
               releaseDelete = resolve;
@@ -558,34 +566,166 @@ describe("ManuscriptService documents & project lifecycle hook", () => {
         const firstBuild = yield* manuscripts.compile({ projectId: project.projectId });
         expect(firstBuild.status).toBe("ready");
         expect(firstBuild.key).toBeTruthy();
+        expectedFirstBuildKey = firstBuild.key!;
 
         // 2. Start deleting the project and pause inside asynchronous directory removal.
-        workspace.projects.delete(project.projectId);
-        const deleteFiber = yield* manuscripts
-          .deletePaperForProject(project.projectId)
-          .pipe(Effect.forkChild);
-        yield* Effect.promise(() => deletePaused);
+        // Spy on FS operations to verify atomic rename precedes any removal and zero sync removals occur.
+        const cjsFs = NodeModule.createRequire(import.meta.url)("node:fs") as typeof NodeFS;
+        const origRename = cjsFs.promises.rename.bind(cjsFs.promises);
+        const origRm = cjsFs.promises.rm.bind(cjsFs.promises);
+        const origRmSync = cjsFs.rmSync.bind(cjsFs);
+        const fsOrder: string[] = [];
+        const syncRemovals: string[] = [];
+        const renameSpy = vi.spyOn(cjsFs.promises, "rename").mockImplementation((async (
+          from: NodeFS.PathLike,
+          to: NodeFS.PathLike,
+        ) => {
+          fsOrder.push(`rename:${String(to)}`);
+          return origRename(from, to);
+        }) as typeof cjsFs.promises.rename);
+        const rmSpy = vi.spyOn(cjsFs.promises, "rm").mockImplementation((async (
+          target: NodeFS.PathLike,
+          opts?: NodeFS.RmOptions,
+        ) => {
+          fsOrder.push(`rm:${String(target)}`);
+          return origRm(target, opts);
+        }) as typeof cjsFs.promises.rm);
+        const rmSyncSpy = vi.spyOn(cjsFs, "rmSync").mockImplementation(((
+          target: NodeFS.PathLike,
+          opts?: NodeFS.RmOptions,
+        ) => {
+          syncRemovals.push(String(target));
+          return origRmSync(target, opts);
+        }) as typeof cjsFs.rmSync);
+        NodeModule.syncBuiltinESMExports();
 
-        // 3. Recreate a project with the exact same projectId and compile -> produces PDF #2.
-        workspace.addProject(project.projectId, paperDir, "Recreated Paper");
-        const secondBuild = yield* manuscripts.compile({ projectId: project.projectId });
-        expect(secondBuild.status).toBe("ready");
-        expect(secondBuild.key).toBeTruthy();
+        try {
+          workspace.projects.delete(project.projectId);
+          const deleteFiber = yield* manuscripts
+            .deletePaperForProject(project.projectId)
+            .pipe(Effect.forkChild);
+          yield* Effect.promise(() => deletePaused);
 
-        // 4. Release the paused old deletion and wait for it to finish.
-        releaseDelete?.();
-        yield* Fiber.join(deleteFiber);
+          expect(syncRemovals).toEqual([]);
+          expect(fsOrder.length).toBeGreaterThanOrEqual(1);
+          expect(fsOrder[0]!.startsWith("rename:")).toBe(true);
+          expect(fsOrder.some((entry) => entry.startsWith("rm:"))).toBe(false);
+          expect(stagedTargetExistedAtRemoveStart).toBe(true);
+          expect(stagedPdfExistedAtRemoveStart).toBe(true);
 
-        // 5. The recreated project's PDF MUST still exist and resolve cleanly.
-        const artifact = yield* manuscripts.resolveBuildArtifact(
-          project.projectId,
-          secondBuild.key!,
-        );
-        expect(artifact).not.toBeNull();
-        expect(NodeFS.existsSync(artifact!.pdfPath)).toBe(true);
-        expect(deletedTargets[0]).toContain(".trash-");
-        expect(NodeFS.existsSync(deletedTargets[0]!)).toBe(false);
+          // 3. Recreate a project with the exact same projectId and compile -> produces PDF #2.
+          workspace.addProject(project.projectId, paperDir, "Recreated Paper");
+          const secondBuild = yield* manuscripts.compile({ projectId: project.projectId });
+          expect(secondBuild.status).toBe("ready");
+          expect(secondBuild.key).toBeTruthy();
+
+          // 4. Release the paused old deletion and wait for it to finish.
+          releaseDelete?.();
+          yield* Fiber.join(deleteFiber);
+
+          // 5. The recreated project's PDF MUST still exist and resolve cleanly.
+          const artifact = yield* manuscripts.resolveBuildArtifact(
+            project.projectId,
+            secondBuild.key!,
+          );
+          expect(artifact).not.toBeNull();
+          expect(NodeFS.existsSync(artifact!.pdfPath)).toBe(true);
+          expect(deletedTargets[0]).toContain(".trash-");
+          expect(NodeFS.existsSync(deletedTargets[0]!)).toBe(false);
+        } finally {
+          renameSpy.mockRestore();
+          rmSpy.mockRestore();
+          rmSyncSpy.mockRestore();
+          NodeModule.syncBuiltinESMExports();
+        }
       }).pipe(Effect.provide(layer), Effect.ensuring(Effect.sync(() => workspace.cleanup())));
+    },
+  );
+
+  it.live(
+    "discards stale inspection results if a project is recreated at a different workspaceRoot while ensurePaperForProject is in flight",
+    () => {
+      const workspace = createTestWorkspace("papilot-ensure-recreate-root-");
+      const rootA = writeDisposablePaper(NodePath.join(workspace.stateDir, "root-a"), {
+        "main.tex": "\\documentclass{article}\n\\begin{document}\nOld Root.\n\\end{document}\n",
+      });
+      const rootB = writeDisposablePaper(NodePath.join(workspace.stateDir, "root-b"), {
+        "two.tex": "\\documentclass{article}\n\\begin{document}\nNew Root.\n\\end{document}\n",
+      });
+      const oldProject = workspace.addProject("proj-recreate-root", rootA, "Old Paper");
+
+      const hostLayer = makeTestHostLayer(workspace);
+      const sqliteLayer = PapilotSqliteModule.layerMemory;
+      const eventsLayer = manuscriptEventsLayer;
+      const baseDeps = Layer.mergeAll(hostLayer, sqliteLayer, eventsLayer);
+      const baseSettingsLayer = papilotSettingsLayer.pipe(Layer.provide(baseDeps));
+      const annotationsLayer = annotationServiceLayer.pipe(Layer.provide(baseDeps));
+
+      let firstCall = true;
+      let releaseFirstGetCompiler: (() => void) | null = null;
+      let signalPausedAfterInspect: (() => void) | null = null;
+      const pausedAfterInspect = new Promise<void>((resolve) => {
+        signalPausedAfterInspect = resolve;
+      });
+
+      const pausedSettingsLayer = Layer.effect(
+        PapilotSettingsService,
+        Effect.gen(function* () {
+          const base = yield* PapilotSettingsService;
+          return PapilotSettingsService.of({
+            ...base,
+            getCompiler: () =>
+              Effect.gen(function* () {
+                if (firstCall) {
+                  firstCall = false;
+                  signalPausedAfterInspect?.();
+                  yield* Effect.promise(
+                    () =>
+                      new Promise<void>((resolve) => {
+                        releaseFirstGetCompiler = resolve;
+                      }),
+                  );
+                }
+                return yield* base.getCompiler();
+              }),
+          });
+        }),
+      ).pipe(Layer.provide(baseSettingsLayer));
+
+      const manuscriptsLayer = manuscriptServiceLayer.pipe(
+        Layer.provide(Layer.mergeAll(baseDeps, annotationsLayer, pausedSettingsLayer)),
+      );
+
+      const fullLayer = Layer.mergeAll(
+        baseDeps,
+        pausedSettingsLayer,
+        annotationsLayer,
+        manuscriptsLayer,
+      );
+
+      return Effect.gen(function* () {
+        const manuscripts = yield* ManuscriptService;
+
+        // 1. Start ensurePaperForProject while the project points at rootA (main.tex).
+        const ensureFiber = yield* manuscripts
+          .ensurePaperForProject(oldProject)
+          .pipe(Effect.forkChild);
+
+        // 2. Wait until rootA has been inspected and execution pauses inside getCompiler().
+        yield* Effect.promise(() => pausedAfterInspect);
+
+        // 3. Delete and recreate the same projectId pointing at rootB (two.tex).
+        workspace.projects.delete(oldProject.projectId);
+        workspace.addProject(oldProject.projectId, rootB, "New Paper");
+
+        // 4. Release the in-flight ensure; it MUST NOT persist or return rootA's main.tex.
+        releaseFirstGetCompiler?.();
+        const ensured = yield* Fiber.join(ensureFiber);
+        const persisted = yield* manuscripts.getPaper(oldProject.projectId);
+
+        expect(ensured?.main).not.toBe("main.tex");
+        expect(persisted?.main).toBe("two.tex");
+      }).pipe(Effect.provide(fullLayer), Effect.ensuring(Effect.sync(() => workspace.cleanup())));
     },
   );
 

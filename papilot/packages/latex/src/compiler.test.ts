@@ -17,7 +17,9 @@ import {
   compileLatex,
   compilerDiagnostics,
   createBoundedTailBuffer,
+  getTexDistributionRoots,
   includes,
+  isProcessAlive,
   killProcessTree,
   latexmkArgs,
   readBoundedFile,
@@ -41,6 +43,18 @@ import {
 } from "./synctex.ts";
 
 const hasLatexmk = Boolean(whichExecutable("latexmk") && whichExecutable("pdflatex"));
+
+function minimalFdb(inputs: ReadonlyArray<string>): string {
+  return [
+    "# Fdb version 4",
+    `["pdflatex"] 1 "./main.tex" "out/main.pdf" "main" 1 0`,
+    ...inputs.map((entry) => `  "${entry}" 1700000000.25 10 abc ""`),
+    "  (generated)",
+    '  "out/main.pdf"',
+    "  (rewritten before read)",
+    "",
+  ].join("\n");
+}
 
 describe("@papilot/latex compiler", () => {
   it("builds latexmk arguments with -no-shell-escape, -recorder, and unambiguous ./ main arg", () => {
@@ -416,6 +430,10 @@ describe("@papilot/latex compiler", () => {
         NodePath.join(outDir, "main.fls"),
         [`PWD ${temp}`, "INPUT ./main.tex", "INPUT ./linked-fig.png", ""].join("\n"),
       );
+      NodeFS.writeFileSync(
+        NodePath.join(outDir, "main.fdb_latexmk"),
+        minimalFdb(["./main.tex", "./linked-fig.png"]),
+      );
 
       const collected = await collectBuildDependencies({
         flsPath: NodePath.join(outDir, "main.fls"),
@@ -459,6 +477,10 @@ describe("@papilot/latex compiler", () => {
       NodeFS.writeFileSync(
         NodePath.join(outDir, "main.fls"),
         [`PWD ${paperDir}`, "INPUT ./main.tex", `INPUT ${mixedCasePng}`, ""].join("\n"),
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(outDir, "main.fdb_latexmk"),
+        minimalFdb(["./main.tex", mixedCasePng]),
       );
       const collected = await collectBuildDependencies({
         flsPath: NodePath.join(outDir, "main.fls"),
@@ -567,6 +589,10 @@ describe("@papilot/latex compiler", () => {
       NodeFS.writeFileSync(
         NodePath.join(outDir, "main.fls"),
         [`PWD ${temp}`, "INPUT ./main.tex", ...repeatedLines, ""].join("\n"),
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(outDir, "main.fdb_latexmk"),
+        minimalFdb(["./main.tex", "./figs/fig.png"]),
       );
 
       const cjsFs = NodeModule.createRequire(import.meta.url)("node:fs") as typeof NodeFS;
@@ -873,6 +899,10 @@ describe("@papilot/latex compiler", () => {
           "\n",
         ),
       );
+      NodeFS.writeFileSync(
+        NodePath.join(outDir, "main.fdb_latexmk"),
+        minimalFdb(["./main.tex", sharedTex, distCls]),
+      );
 
       const collected = await collectBuildDependencies({
         flsPath,
@@ -1161,6 +1191,256 @@ describe("@papilot/latex compiler", () => {
       expect(await okPromise).toEqual({ status: "terminated" });
       okPidAlive = true;
       expect(okPidAlive).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("parses real latexmk .fdb_latexmk output with fractional timestamps and spaces, and requires both recorders cleanly", async () => {
+    const temp = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-real-fdb-"));
+    const workspace = NodePath.join(temp, "workspace");
+    const outDir = NodePath.join(workspace, "out");
+    const fakeTexRoot = NodePath.join(temp, "texlive");
+    NodeFS.mkdirSync(NodePath.join(workspace, "sub dir"), { recursive: true });
+    NodeFS.mkdirSync(outDir, { recursive: true });
+    try {
+      NodeFS.writeFileSync(NodePath.join(workspace, "main.tex"), "\\documentclass{article}\n");
+      NodeFS.writeFileSync(NodePath.join(workspace, "refs.bib"), "@article{a, title={Alpha}}\n");
+      NodeFS.writeFileSync(NodePath.join(workspace, "sub dir", "extra.tex"), "Extra\n");
+
+      const fixturePath = NodePath.join(
+        import.meta.dirname,
+        "__fixtures__",
+        "real-bibtex.fdb_latexmk",
+      );
+      const rawFixture = NodeFS.readFileSync(fixturePath, "utf8");
+      const rewrittenFdb = rawFixture.replaceAll("/usr/local/texlive/2026", fakeTexRoot);
+      for (const match of rewrittenFdb.matchAll(/^\s*"([^"]+)"\s+-?\d/gm)) {
+        const p = match[1]!;
+        if (p.startsWith(fakeTexRoot)) {
+          NodeFS.mkdirSync(NodePath.dirname(p), { recursive: true });
+          NodeFS.writeFileSync(p, "dist\n");
+        }
+      }
+
+      const flsPath = NodePath.join(outDir, "main.fls");
+      const fdbPath = NodePath.join(outDir, "main.fdb_latexmk");
+      // Intentionally omit refs.bib and sub dir/extra.tex from .fls to prove .fdb_latexmk supplies them.
+      NodeFS.writeFileSync(flsPath, [`PWD ${workspace}`, "INPUT ./main.tex", ""].join("\n"));
+      NodeFS.writeFileSync(fdbPath, rewrittenFdb);
+
+      const collected = await collectBuildDependencies({
+        flsPath,
+        fdbPath,
+        cwd: workspace,
+        workspaceRoot: workspace,
+        outDir,
+        exemptRoots: [fakeTexRoot],
+      });
+      expect(collected.cacheable).toBe(true);
+      expect(collected.dependencies).toEqual(["main.tex", "refs.bib", "sub dir/extra.tex"]);
+
+      // Missing .fdb_latexmk alone MUST mark cacheable: false.
+      const noFdb = await collectBuildDependencies({
+        flsPath,
+        fdbPath: NodePath.join(outDir, "absent.fdb_latexmk"),
+        cwd: workspace,
+        workspaceRoot: workspace,
+        outDir,
+        exemptRoots: [fakeTexRoot],
+      });
+      expect(noFdb.cacheable).toBe(false);
+
+      // Missing .fls alone MUST mark cacheable: false.
+      const noFls = await collectBuildDependencies({
+        flsPath: NodePath.join(outDir, "absent.fls"),
+        fdbPath,
+        cwd: workspace,
+        workspaceRoot: workspace,
+        outDir,
+        exemptRoots: [fakeTexRoot],
+      });
+      expect(noFls.cacheable).toBe(false);
+
+      // Malformed line in .fdb_latexmk MUST mark cacheable: false.
+      const corruptFdbPath = NodePath.join(outDir, "corrupt.fdb_latexmk");
+      NodeFS.writeFileSync(corruptFdbPath, `${rewrittenFdb}\n  UNPARSEABLE GARBAGE LINE\n`);
+      const corruptFdb = await collectBuildDependencies({
+        flsPath,
+        fdbPath: corruptFdbPath,
+        cwd: workspace,
+        workspaceRoot: workspace,
+        outDir,
+        exemptRoots: [fakeTexRoot],
+      });
+      expect(corruptFdb.cacheable).toBe(false);
+    } finally {
+      NodeFS.rmSync(temp, { recursive: true, force: true });
+    }
+  });
+
+  it("tracks TEXMFHOME symlinks that point into TEXMFDIST instead of exempting them", async () => {
+    const temp = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-texmf-link-"));
+    const workspace = NodePath.join(temp, "workspace");
+    const outDir = NodePath.join(temp, "out");
+    const distDir = NodePath.join(temp, "texmf-dist");
+    const texmfHome = NodePath.join(temp, "texmf-home");
+    NodeFS.mkdirSync(workspace, { recursive: true });
+    NodeFS.mkdirSync(outDir, { recursive: true });
+    NodeFS.mkdirSync(distDir, { recursive: true });
+    NodeFS.mkdirSync(NodePath.join(texmfHome, "tex", "latex"), { recursive: true });
+    try {
+      NodeFS.writeFileSync(NodePath.join(workspace, "main.tex"), "\\documentclass{article}\n");
+      const distPkg = NodePath.join(distDir, "distpkg.sty");
+      NodeFS.writeFileSync(distPkg, "\\ProvidesPackage{distpkg}\n");
+      const homeLink = NodePath.join(texmfHome, "tex", "latex", "alias.sty");
+      NodeFS.symlinkSync(distPkg, homeLink);
+
+      const flsPath = NodePath.join(outDir, "main.fls");
+      const fdbPath = NodePath.join(outDir, "main.fdb_latexmk");
+      NodeFS.writeFileSync(
+        flsPath,
+        [`PWD ${workspace}`, "INPUT ./main.tex", `INPUT ${distPkg}`, `INPUT ${homeLink}`, ""].join(
+          "\n",
+        ),
+      );
+      NodeFS.writeFileSync(fdbPath, minimalFdb(["./main.tex", distPkg, homeLink]));
+
+      const collected = await collectBuildDependencies({
+        flsPath,
+        fdbPath,
+        cwd: workspace,
+        workspaceRoot: workspace,
+        outDir,
+        exemptRoots: [distDir],
+      });
+      expect(collected.cacheable).toBe(true);
+      expect(collected.recordedInputs.some((entry) => entry.rawPath === homeLink)).toBe(true);
+      expect(collected.recordedInputs.some((entry) => entry.rawPath === distPkg)).toBe(false);
+    } finally {
+      NodeFS.rmSync(temp, { recursive: true, force: true });
+    }
+  });
+
+  // oxlint-disable-next-line t3code/no-global-process-runtime -- POSIX shell script fixture for pipe-holding descendant.
+  it.skipIf(process.platform === "win32")(
+    "settles promptly on timeout when a persistent descendant keeps stdout/stderr pipes open after the leader exits",
+    async () => {
+      const temp = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-pipe-hang-"));
+      const binDir = NodePath.join(temp, "bin");
+      const outDir = NodePath.join(temp, "out");
+      const childPidFile = NodePath.join(temp, "sleeper.pid");
+      NodeFS.mkdirSync(binDir, { recursive: true });
+      NodeFS.mkdirSync(outDir, { recursive: true });
+      NodeFS.writeFileSync(NodePath.join(temp, "main.tex"), "\\documentclass{article}\n");
+      const fakeLatexmk = NodePath.join(binDir, "latexmk");
+      NodeFS.writeFileSync(
+        fakeLatexmk,
+        `#!/bin/sh\nsleep 5 &\necho $! > "${childPidFile}"\nexit 0\n`,
+        { mode: 0o755 },
+      );
+
+      try {
+        await expect(
+          compileLatex({
+            cwd: temp,
+            workspaceRoot: temp,
+            mainFile: "main.tex",
+            outDir,
+            engine: "pdflatex",
+            compiler: "latexmk",
+            timeoutMs: 800,
+            killGraceMs: 150,
+            env: {
+              ...process.env,
+              PATH: `${binDir}${NodePath.delimiter}${process.env.PATH ?? ""}`,
+            },
+          }),
+        ).rejects.toThrow(/timed out/i);
+        expect(NodeFS.existsSync(childPidFile)).toBe(true);
+        const childPid = Number(NodeFS.readFileSync(childPidFile, "utf8").trim());
+        // Descendant must still be alive holding the pipes when compileLatex settles on timeout.
+        expect(isProcessAlive(childPid)).toBe(true);
+      } finally {
+        if (NodeFS.existsSync(childPidFile)) {
+          const pid = Number(NodeFS.readFileSync(childPidFile, "utf8").trim());
+          if (Number.isInteger(pid) && pid > 1) {
+            try {
+              process.kill(pid, "SIGKILL");
+            } catch {
+              // Already gone.
+            }
+          }
+        }
+        NodeFS.rmSync(temp, { recursive: true, force: true });
+      }
+    },
+  );
+
+  // oxlint-disable-next-line t3code/no-global-process-runtime -- POSIX shell script fixture for kpsewhich SIGKILL and upgrade detection.
+  it.skipIf(process.platform === "win32")(
+    "enforces hard SIGKILL timeout on kpsewhich, never memoizes failed lookups, and detects TeX upgrades behind the same PATH",
+    async () => {
+      const temp = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-kpse-"));
+      const binDir = NodePath.join(temp, "bin");
+      const distV1 = NodePath.join(temp, "dist-v1");
+      const distV2 = NodePath.join(temp, "dist-v2");
+      NodeFS.mkdirSync(binDir, { recursive: true });
+      NodeFS.mkdirSync(distV1, { recursive: true });
+      NodeFS.mkdirSync(distV2, { recursive: true });
+      const shimPath = NodePath.join(binDir, "kpsewhich");
+      const env = { ...process.env, PATH: binDir };
+
+      try {
+        // 1. Helper ignoring SIGTERM must be killed by SIGKILL at the deadline and NOT memoized.
+        NodeFS.writeFileSync(shimPath, "#!/bin/sh\ntrap '' TERM\nsleep 30\n", { mode: 0o755 });
+        const failedRoots = await getTexDistributionRoots(env, { timeoutMs: 150 });
+        expect(failedRoots).toEqual([]);
+
+        // 2. Replacing the hanging shim at the exact same PATH immediately succeeds (not stuck on cached failure).
+        const v1Tmp = NodePath.join(binDir, "kpsewhich.v1");
+        NodeFS.writeFileSync(v1Tmp, `#!/bin/sh\necho "${distV1}"\n`, { mode: 0o755 });
+        NodeFS.renameSync(v1Tmp, shimPath);
+        const rootsV1 = await getTexDistributionRoots(env, { timeoutMs: 1_000 });
+        expect(rootsV1).toEqual([NodeFS.realpathSync(distV1)]);
+
+        // 3. Upgrading kpsewhich behind the same PATH (new inode/mtime) busts cache and resolves the new root.
+        const v2Tmp = NodePath.join(binDir, "kpsewhich.v2");
+        NodeFS.writeFileSync(v2Tmp, `#!/bin/sh\necho "${distV2}"\n`, { mode: 0o755 });
+        NodeFS.renameSync(v2Tmp, shimPath);
+        const rootsV2 = await getTexDistributionRoots(env, { timeoutMs: 1_000 });
+        expect(rootsV2).toEqual([NodeFS.realpathSync(distV2)]);
+      } finally {
+        NodeFS.rmSync(temp, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it("skips POSIX SIGKILL and reports a possible leftover process when the wall-clock bound elapsed before escalation", async () => {
+    vi.useFakeTimers();
+    try {
+      let clockMs = 1_000;
+      const signals: Array<{ readonly pid: number; readonly sig: unknown }> = [];
+      const term = startProcessTreeTermination(42420, 100, {
+        platform: "darwin",
+        now: () => clockMs,
+        kill: (pid, sig) => {
+          signals.push({ pid, sig });
+          return true;
+        },
+      });
+      expect(signals).toEqual([{ pid: -42420, sig: "SIGTERM" }]);
+
+      // Simulate an event-loop stall or system sleep exceeding the 2.5 s wall-clock bound.
+      clockMs = 3_600;
+      await vi.advanceTimersByTimeAsync(400);
+      const outcome = await term.settled;
+
+      expect(outcome.status).toBe("failed");
+      if (outcome.status === "failed") {
+        expect(outcome.message).toMatch(/may still be running/i);
+      }
+      expect(signals.filter((s) => s.sig === "SIGKILL")).toEqual([]);
     } finally {
       vi.useRealTimers();
     }

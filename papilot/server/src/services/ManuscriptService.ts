@@ -54,6 +54,7 @@ import {
   BuildCancelledError,
   BuildError,
   compileLatex,
+  getTexDistributionInfo,
   isDriveRelativeWindowsPath,
   joinRawPath,
   MAX_LOG_BYTES,
@@ -150,7 +151,7 @@ interface ManuscriptBuildRow {
   readonly updated_at: number;
 }
 
-const DEPENDENCY_MANIFEST_VERSION = 3 as const;
+const DEPENDENCY_MANIFEST_VERSION = 4 as const;
 const DEPENDENCY_STAT_BATCH_SIZE = 32;
 const PRUNE_STAT_BATCH_SIZE = 16;
 
@@ -158,31 +159,23 @@ const DependencyDigestSchema = Schema.Struct({
   rawPath: Schema.NonEmptyString,
   realPath: Schema.NonEmptyString,
   relative: Schema.NonEmptyString,
-  dev: Schema.NonEmptyString,
-  ino: Schema.NonEmptyString,
-  size: Schema.NonEmptyString,
-  mtimeNs: Schema.NonEmptyString,
-  ctimeNs: Schema.NonEmptyString,
+  targetStamp: Schema.NonEmptyString,
+  lookupStamp: Schema.NonEmptyString,
 });
 
-const DependencyManifestV3Schema = Schema.Struct({
+const DependencyManifestV4Schema = Schema.Struct({
   version: Schema.Literal(DEPENDENCY_MANIFEST_VERSION),
   cwd: Schema.NonEmptyString,
   entries: Schema.NonEmptyArray(DependencyDigestSchema),
 });
 
-const decodeDependencyManifestV3 = Schema.decodeUnknownOption(
-  Schema.fromJsonString(DependencyManifestV3Schema),
+const decodeDependencyManifest = Schema.decodeUnknownOption(
+  Schema.fromJsonString(DependencyManifestV4Schema),
   { onExcessProperty: "error" },
 );
 
 type DependencyDigest = typeof DependencyDigestSchema.Type;
-
-interface DependencyManifestV3 {
-  readonly version: typeof DEPENDENCY_MANIFEST_VERSION;
-  readonly cwd: string;
-  readonly entries: ReadonlyArray<DependencyDigest>;
-}
+type DependencyManifest = typeof DependencyManifestV4Schema.Type;
 
 export interface ResolvedBuildArtifact {
   readonly projectId: ProjectId;
@@ -296,38 +289,36 @@ function safeSegment(value: string): string {
   return NodeCrypto.createHash("sha256").update(value).digest("hex").slice(0, 24);
 }
 
-interface FileStatFingerprint {
-  readonly dev: string;
-  readonly ino: string;
-  readonly size: string;
-  readonly mtimeNs: string;
-  readonly ctimeNs: string;
+function rpcError(
+  code: "not_found" | "invalid_input" | "conflict" | "unavailable" | "internal_error",
+  message: string,
+): PapilotRpcError {
+  return new PapilotRpcError({ code, message });
 }
 
-async function statFileFingerprintAsync(realPath: string): Promise<FileStatFingerprint | null> {
+function formatStatStamp(stat: NodeFS.BigIntStats): string {
+  return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.isSymbolicLink() ? "L" : "F"}`;
+}
+
+function stampModifiedAfterMs(stamp: string, thresholdMs: bigint): boolean {
+  const parts = stamp.split(":");
+  if (parts.length < 5) return true;
   try {
-    const stat = await NodeFS.promises.stat(realPath, { bigint: true });
-    if (!stat.isFile()) return null;
-    return {
-      dev: String(stat.dev),
-      ino: String(stat.ino),
-      size: String(stat.size),
-      mtimeNs: String(stat.mtimeNs),
-      ctimeNs: String(stat.ctimeNs),
-    };
+    return (
+      BigInt(parts[3]!) / 1_000_000n > thresholdMs || BigInt(parts[4]!) / 1_000_000n > thresholdMs
+    );
   } catch {
-    return null;
+    return true;
   }
 }
 
-function fingerprintsMatch(a: FileStatFingerprint, b: FileStatFingerprint): boolean {
-  return (
-    a.dev === b.dev &&
-    a.ino === b.ino &&
-    a.size === b.size &&
-    a.mtimeNs === b.mtimeNs &&
-    a.ctimeNs === b.ctimeNs
-  );
+async function statFileStampAsync(realPath: string): Promise<string | null> {
+  try {
+    const stat = await NodeFS.promises.stat(realPath, { bigint: true });
+    return stat.isFile() ? formatStatStamp(stat) : null;
+  } catch {
+    return null;
+  }
 }
 
 function isStrictlyInsideRealRoot(realRoot: string, candidateRealPath: string): boolean {
@@ -363,13 +354,10 @@ async function resolveCanonicalFileInsideAsync(
     return null;
   }
   if (!clean) return null;
-  let realPath: string;
-  try {
-    realPath = await NodeFS.promises.realpath(joinRawPath(canonicalRoot, clean));
-  } catch {
-    return null;
-  }
-  if (!isStrictlyInsideRealRoot(canonicalRoot, realPath)) return null;
+  const realPath = await NodeFS.promises
+    .realpath(joinRawPath(canonicalRoot, clean))
+    .catch(() => null);
+  if (!realPath || !isStrictlyInsideRealRoot(canonicalRoot, realPath)) return null;
   const stat = await NodeFS.promises.stat(realPath).catch(() => null);
   if (!stat?.isFile()) return null;
   return {
@@ -383,13 +371,14 @@ async function computeCompilerConfigHashAsync(
   canonicalRoot: string,
   allowShellEscape: boolean,
 ): Promise<string> {
-  let rcStamp: FileStatFingerprint | "invalid" | null = null;
-  if (paper.latexmkrc) {
-    const resolvedRc = await resolveCanonicalFileInsideAsync(canonicalRoot, paper.latexmkrc);
-    rcStamp = resolvedRc
-      ? ((await statFileFingerprintAsync(resolvedRc.realPath)) ?? "invalid")
-      : "invalid";
-  }
+  const [rcStamp, texInfo] = await Promise.all([
+    paper.latexmkrc
+      ? resolveCanonicalFileInsideAsync(canonicalRoot, paper.latexmkrc).then((resolved) =>
+          resolved ? statFileStampAsync(resolved.realPath).then((s) => s ?? "invalid") : "invalid",
+        )
+      : Promise.resolve(null),
+    getTexDistributionInfo(),
+  ]);
   return NodeCrypto.createHash("sha256")
     .update(
       toJsonString([
@@ -401,6 +390,7 @@ async function computeCompilerConfigHashAsync(
         paper.latexmkrc,
         rcStamp,
         allowShellEscape,
+        texInfo.identity,
       ]),
     )
     .digest("hex")
@@ -408,7 +398,11 @@ async function computeCompilerConfigHashAsync(
 }
 
 interface DependencyManifestBuild {
-  readonly manifest: DependencyManifestV3;
+  readonly manifest: {
+    readonly version: typeof DEPENDENCY_MANIFEST_VERSION;
+    readonly cwd: string;
+    readonly entries: DependencyDigest[];
+  };
   readonly missingOrUnreadable: string[];
 }
 
@@ -418,16 +412,14 @@ function toCwdRawPath(
   workspaceRelative: string,
 ): string {
   const clean = cleanRelativePath(workspaceRelative);
-  if (canonicalRoot === canonicalCwd) {
-    return clean;
-  }
+  if (canonicalRoot === canonicalCwd) return clean;
   const cwdRel = NodePath.relative(canonicalRoot, canonicalCwd).split(NodePath.sep).join("/");
   return NodePath.posix.relative(cwdRel || ".", clean);
 }
 
-function parseDependencyManifestV3(raw: string | null): DependencyManifestV3 | null {
+function parseDependencyManifest(raw: string | null): DependencyManifest | null {
   if (!raw) return null;
-  const decoded = decodeDependencyManifestV3(raw);
+  const decoded = decodeDependencyManifest(raw);
   return Option.isSome(decoded) ? decoded.value : null;
 }
 
@@ -446,18 +438,26 @@ async function resolveTrackedInputAsync(
   rawPath: string,
 ): Promise<DependencyDigest | null> {
   if (isDriveRelativeWindowsPath(rawPath)) return null;
-  const realPath = await NodeFS.promises
-    .realpath(joinRawPath(canonicalCwd, rawPath))
-    .catch(() => null);
-  if (!realPath) return null;
+  const lookupPath = joinRawPath(canonicalCwd, rawPath);
+  const [realPath, lookupStat] = await Promise.all([
+    NodeFS.promises.realpath(lookupPath).catch(() => null),
+    NodeFS.promises.lstat(lookupPath, { bigint: true }).catch(() => null),
+  ]);
+  if (!realPath || !lookupStat) return null;
   const inWorkspace = isStrictlyInsideRealRoot(canonicalRoot, realPath);
   if (!inWorkspace && !isDirectAbsoluteExternalPath(rawPath, canonicalRoot)) return null;
-  const fp = await statFileFingerprintAsync(realPath);
-  if (!fp) return null;
+  const targetStamp = await statFileStampAsync(realPath);
+  if (!targetStamp) return null;
   const relative = inWorkspace
     ? NodePath.relative(canonicalRoot, realPath).split(NodePath.sep).join("/")
     : realPath;
-  return { rawPath, realPath, relative, ...fp };
+  return {
+    rawPath,
+    realPath,
+    relative,
+    targetStamp,
+    lookupStamp: formatStatStamp(lookupStat),
+  };
 }
 
 async function buildDependencyManifestAsync(
@@ -469,14 +469,13 @@ async function buildDependencyManifestAsync(
   const canonicalCwd = await NodeFS.promises.realpath(cwd).catch(() => cwd);
   const entries: DependencyDigest[] = [];
   const missingOrUnreadable: string[] = [];
-
   for (let i = 0; i < uniqueRaw.length; i += DEPENDENCY_STAT_BATCH_SIZE) {
     const batch = uniqueRaw.slice(i, i + DEPENDENCY_STAT_BATCH_SIZE);
     const resolved = await Promise.all(
       batch.map((rawPath) => resolveTrackedInputAsync(canonicalRoot, canonicalCwd, rawPath)),
     );
     for (let j = 0; j < batch.length; j++) {
-      const entry = resolved[j]!;
+      const entry = resolved[j];
       if (entry) entries.push(entry);
       else missingOrUnreadable.push(batch[j]!);
     }
@@ -487,12 +486,16 @@ async function buildDependencyManifestAsync(
   };
 }
 
-function hashDependencyManifest(manifest: DependencyManifestV3): string {
+function hashDependencyManifest(manifest: {
+  readonly version: number;
+  readonly cwd: string;
+  readonly entries: ReadonlyArray<DependencyDigest>;
+}): string {
   const hash = NodeCrypto.createHash("sha256");
   hash.update(`v${manifest.version}\0${manifest.cwd}\0`);
   for (const entry of manifest.entries) {
     hash.update(
-      `${entry.rawPath}\0${entry.realPath}\0${entry.dev}:${entry.ino}:${entry.size}:${entry.mtimeNs}:${entry.ctimeNs}\0`,
+      `${entry.rawPath}\0${entry.realPath}\0${entry.targetStamp}\0${entry.lookupStamp}\0`,
     );
   }
   return hash.digest("hex").slice(0, 16);
@@ -503,9 +506,8 @@ async function isDependencyManifestFreshAsync(
   rawDepsJson: string | null,
   requiredWorkspaceFiles: ReadonlyArray<string>,
 ): Promise<boolean> {
-  const manifest = parseDependencyManifestV3(rawDepsJson);
+  const manifest = parseDependencyManifest(rawDepsJson);
   if (!manifest) return false;
-
   const recordedRealPaths = new Set(manifest.entries.map((entry) => entry.realPath));
   const recordedRelatives = new Set(manifest.entries.map((entry) => entry.relative));
   for (const required of requiredWorkspaceFiles) {
@@ -517,7 +519,6 @@ async function isDependencyManifestFreshAsync(
       return false;
     }
   }
-
   for (let i = 0; i < manifest.entries.length; i += DEPENDENCY_STAT_BATCH_SIZE) {
     const batch = manifest.entries.slice(i, i + DEPENDENCY_STAT_BATCH_SIZE);
     const checks = await Promise.all(
@@ -530,7 +531,8 @@ async function isDependencyManifestFreshAsync(
         return (
           actual !== null &&
           actual.realPath === expected.realPath &&
-          fingerprintsMatch(actual, expected)
+          actual.targetStamp === expected.targetStamp &&
+          actual.lookupStamp === expected.lookupStamp
         );
       }),
     );
@@ -796,18 +798,9 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
   }
 
   type ProjectActorCommand =
-    | {
-        readonly _tag: "compile";
-        readonly job: CompileJob;
-      }
-    | {
-        readonly _tag: "cancel";
-        readonly reply: OwnedReply<{ readonly cancelled: boolean }>;
-      }
-    | {
-        readonly _tag: "interrupt_job";
-        readonly jobId: number;
-      }
+    | { readonly _tag: "compile"; readonly job: CompileJob }
+    | { readonly _tag: "cancel"; readonly reply: OwnedReply<{ readonly cancelled: boolean }> }
+    | { readonly _tag: "interrupt_job"; readonly jobId: number }
     | {
         readonly _tag: "ensure_paper";
         readonly project: ServerExtensions.ServerExtensionProject;
@@ -818,15 +811,8 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
         readonly input: PaperProjectConfigureInput;
         readonly reply: OwnedReply<PaperProject>;
       }
-    | {
-        readonly _tag: "delete_project";
-        readonly done: OwnedReply<string | null>;
-      }
-    | {
-        readonly _tag: "runner_progress";
-        readonly jobId: number;
-        readonly progress: BuildProgress;
-      }
+    | { readonly _tag: "delete_project"; readonly done: OwnedReply<string | null> }
+    | { readonly _tag: "runner_progress"; readonly jobId: number; readonly progress: BuildProgress }
     | {
         readonly _tag: "runner_exited";
         readonly jobId: number;
@@ -837,9 +823,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
         readonly jobId: number;
         readonly outcome: Result.Result<PostProcessResult, PapilotRpcError>;
       }
-    | {
-        readonly _tag: "shutdown";
-      };
+    | { readonly _tag: "shutdown" };
 
   interface ProjectCompileActor {
     readonly projectId: ProjectId;
@@ -892,17 +876,15 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
       settleOnShutdown,
       succeed: (value: A) =>
         Effect.uninterruptible(
-          Effect.gen(function* () {
-            unregister();
-            yield* Deferred.succeed(deferred, value).pipe(Effect.ignore);
-          }),
+          Effect.sync(unregister).pipe(
+            Effect.andThen(Deferred.succeed(deferred, value).pipe(Effect.ignore)),
+          ),
         ),
       fail: (error: PapilotRpcError) =>
         Effect.uninterruptible(
-          Effect.gen(function* () {
-            unregister();
-            yield* Deferred.fail(deferred, error).pipe(Effect.ignore);
-          }),
+          Effect.sync(unregister).pipe(
+            Effect.andThen(Deferred.fail(deferred, error).pipe(Effect.ignore)),
+          ),
         ),
     };
   };
@@ -932,10 +914,10 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
         const res = yield* Effect.tryPromise({
           try: () => removeDirImpl(targetDir),
           catch: (error) =>
-            new PapilotRpcError({
-              code: "internal_error",
-              message: `Failed to remove build directory '${targetDir}': ${error instanceof Error ? error.message : String(error)}`,
-            }),
+            rpcError(
+              "internal_error",
+              `Failed to remove build directory '${targetDir}': ${error instanceof Error ? error.message : String(error)}`,
+            ),
         }).pipe(Effect.result);
         if (Result.isSuccess(res)) return;
         lastError = res.failure;
@@ -948,11 +930,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
         error: lastError,
       });
       return yield* (
-        lastError ??
-        new PapilotRpcError({
-          code: "internal_error",
-          message: `Failed to remove build directory '${targetDir}'.`,
-        })
+        lastError ?? rpcError("internal_error", `Failed to remove build directory '${targetDir}'.`)
       );
     },
   );
@@ -960,10 +938,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
   yield* Effect.addFinalizer(() =>
     Effect.gen(function* () {
       serviceClosed = true;
-      const shutdownError = new PapilotRpcError({
-        code: "conflict",
-        message: "Manuscript service is shutting down.",
-      });
+      const shutdownError = rpcError("conflict", "Manuscript service is shutting down.");
       for (const actor of projectActors.values()) {
         Queue.offerUnsafe(actor.mailbox, { _tag: "shutdown" });
       }
@@ -978,34 +953,33 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
     }),
   );
 
+  const publishBestEffort = (projectId: ProjectId, event: Parameters<typeof events.publish>[1]) =>
+    events.publish(projectId, event).pipe(Effect.ignore);
+
   const isPapilotRpcError = Schema.is(PapilotRpcError);
   const mapSqlError = (operation: string) => (error: unknown) =>
     isPapilotRpcError(error)
       ? error
-      : new PapilotRpcError({
-          code: "internal_error",
-          message: `Failed to ${operation}: ${error instanceof Error ? error.message : String(error)}`,
-        });
+      : rpcError(
+          "internal_error",
+          `Failed to ${operation}: ${error instanceof Error ? error.message : String(error)}`,
+        );
 
   const requireProject = Effect.fn("ManuscriptService.requireProject")(function* (
     projectId: ProjectId,
   ) {
     const project = yield* host.getProject(projectId);
     if (Option.isNone(project)) {
-      return yield* new PapilotRpcError({
-        code: "not_found",
-        message: `Project '${projectId}' was not found.`,
-      });
+      return yield* rpcError("not_found", `Project '${projectId}' was not found.`);
     }
     return project.value;
   });
 
   const getPaperRow = Effect.fn("ManuscriptService.getPaperRow")(function* (projectId: ProjectId) {
     const rows = yield* sql<PaperProjectRow>`
-        SELECT project_id, main, engine, compiler, source_dir, halt_on_error, latexmkrc, latexmkrc_disabled, created_at, updated_at
-        FROM paper_projects
-        WHERE project_id = ${projectId}
-      `.pipe(Effect.mapError(mapSqlError("load paper project")));
+      SELECT project_id, main, engine, compiler, source_dir, halt_on_error, latexmkrc, latexmkrc_disabled, created_at, updated_at
+      FROM paper_projects WHERE project_id = ${projectId}
+    `.pipe(Effect.mapError(mapSqlError("load paper project")));
     return rows[0] ?? null;
   });
 
@@ -1016,10 +990,9 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
 
   const listPapers = Effect.fn("ManuscriptService.listPapers")(function* () {
     const rows = yield* sql<PaperProjectRow>`
-        SELECT project_id, main, engine, compiler, source_dir, halt_on_error, latexmkrc, latexmkrc_disabled, created_at, updated_at
-        FROM paper_projects
-        ORDER BY updated_at DESC, project_id ASC
-      `.pipe(Effect.mapError(mapSqlError("list paper projects")));
+      SELECT project_id, main, engine, compiler, source_dir, halt_on_error, latexmkrc, latexmkrc_disabled, created_at, updated_at
+      FROM paper_projects ORDER BY updated_at DESC, project_id ASC
+    `.pipe(Effect.mapError(mapSqlError("list paper projects")));
     return rows.map(rowToPaper);
   });
 
@@ -1030,11 +1003,10 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
     const targetDocument = document ?? (yield* getPaper(projectId))?.main;
     if (targetDocument === undefined) return undefined;
     const rows = yield* sql<ManuscriptBuildRow>`
-        SELECT project_id, document, build_key, status, tree_hash, config_hash, deps_json,
-               pdf_path, synctex_path, log_path, pages_json, problems_json, error, failure_id, built_at, updated_at
-        FROM manuscript_builds
-        WHERE project_id = ${projectId} AND document = ${targetDocument}
-      `.pipe(Effect.mapError(mapSqlError("load manuscript build")));
+      SELECT project_id, document, build_key, status, tree_hash, config_hash, deps_json,
+             pdf_path, synctex_path, log_path, pages_json, problems_json, error, failure_id, built_at, updated_at
+      FROM manuscript_builds WHERE project_id = ${projectId} AND document = ${targetDocument}
+    `.pipe(Effect.mapError(mapSqlError("load manuscript build")));
     return rows[0];
   });
 
@@ -1042,16 +1014,12 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
     projectId: ProjectId,
     buildKey?: string,
   ) {
-    if (!buildKey || buildKey === "latest") {
-      return yield* readBuildRow(projectId);
-    }
+    if (!buildKey || buildKey === "latest") return yield* readBuildRow(projectId);
     const rows = yield* sql<ManuscriptBuildRow>`
-        SELECT project_id, document, build_key, status, tree_hash, config_hash, deps_json,
-               pdf_path, synctex_path, log_path, pages_json, problems_json, error, failure_id, built_at, updated_at
-        FROM manuscript_builds
-        WHERE project_id = ${projectId} AND build_key = ${buildKey}
-        LIMIT 1
-      `.pipe(Effect.mapError(mapSqlError("load manuscript build by key")));
+      SELECT project_id, document, build_key, status, tree_hash, config_hash, deps_json,
+             pdf_path, synctex_path, log_path, pages_json, problems_json, error, failure_id, built_at, updated_at
+      FROM manuscript_builds WHERE project_id = ${projectId} AND build_key = ${buildKey} LIMIT 1
+    `.pipe(Effect.mapError(mapSqlError("load manuscript build by key")));
     return rows[0];
   });
 
@@ -1140,31 +1108,15 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
     cmd: ProjectActorCommand,
     error: PapilotRpcError,
   ) {
-    switch (cmd._tag) {
-      case "compile":
-        yield* cmd.job.reply.fail(error);
-        yield* cmd.job.settled.succeed(undefined);
-        return;
-      case "cancel":
-        yield* cmd.reply.succeed({ cancelled: false });
-        return;
-      case "ensure_paper":
-      case "configure_paper":
-        yield* cmd.reply.fail(error);
-        return;
-      case "delete_project":
-        yield* cmd.done.succeed(null);
-        return;
-      default:
-        return;
-    }
+    if (cmd._tag === "compile") yield* failJob(cmd.job, error);
+    else if (cmd._tag === "cancel") yield* cmd.reply.succeed({ cancelled: false });
+    else if (cmd._tag === "ensure_paper" || cmd._tag === "configure_paper") {
+      yield* cmd.reply.fail(error);
+    } else if (cmd._tag === "delete_project") yield* cmd.done.succeed(null);
   });
 
   const makeConflictError = (message = "Compilation was superseded or cancelled.") =>
-    new PapilotRpcError({
-      code: "conflict",
-      message,
-    });
+    rpcError("conflict", message);
 
   const failJob = Effect.fn("ManuscriptService.failJob")(function* (
     job: CompileJob,
@@ -1199,25 +1151,13 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
           project_id, main, engine, compiler, source_dir, halt_on_error, latexmkrc, latexmkrc_disabled, created_at, updated_at
         )
         VALUES (
-          ${paper.projectId},
-          ${paper.main},
-          ${paper.engine},
-          ${paper.compiler},
-          ${paper.sourceDir},
-          ${paper.haltOnError ? 1 : 0},
-          ${paper.latexmkrc},
-          ${latexmkrcDisabled ? 1 : 0},
-          ${paper.createdAt},
-          ${paper.updatedAt}
+          ${paper.projectId}, ${paper.main}, ${paper.engine}, ${paper.compiler}, ${paper.sourceDir},
+          ${paper.haltOnError ? 1 : 0}, ${paper.latexmkrc}, ${latexmkrcDisabled ? 1 : 0}, ${paper.createdAt}, ${paper.updatedAt}
         )
         ON CONFLICT(project_id) DO UPDATE SET
-          main = excluded.main,
-          engine = excluded.engine,
-          compiler = excluded.compiler,
-          source_dir = excluded.source_dir,
-          halt_on_error = excluded.halt_on_error,
-          latexmkrc = excluded.latexmkrc,
-          latexmkrc_disabled = excluded.latexmkrc_disabled,
+          main = excluded.main, engine = excluded.engine, compiler = excluded.compiler,
+          source_dir = excluded.source_dir, halt_on_error = excluded.halt_on_error,
+          latexmkrc = excluded.latexmkrc, latexmkrc_disabled = excluded.latexmkrc_disabled,
           updated_at = excluded.updated_at
       `.pipe(Effect.mapError(mapSqlError("save paper project")));
       return paper;
@@ -1230,16 +1170,8 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
             project_id, main, engine, compiler, source_dir, halt_on_error, latexmkrc, latexmkrc_disabled, created_at, updated_at
           )
           VALUES (
-            ${paper.projectId},
-            ${paper.main},
-            ${paper.engine},
-            ${paper.compiler},
-            ${paper.sourceDir},
-            ${paper.haltOnError ? 1 : 0},
-            ${paper.latexmkrc},
-            0,
-            ${paper.createdAt},
-            ${paper.updatedAt}
+            ${paper.projectId}, ${paper.main}, ${paper.engine}, ${paper.compiler}, ${paper.sourceDir},
+            ${paper.haltOnError ? 1 : 0}, ${paper.latexmkrc}, 0, ${paper.createdAt}, ${paper.updatedAt}
           )
           ON CONFLICT(project_id) DO NOTHING
         `.pipe(Effect.mapError(mapSqlError("initialize paper project")));
@@ -1255,38 +1187,16 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
           pdf_path, synctex_path, log_path, pages_json, problems_json, error, failure_id, built_at, updated_at
         )
         VALUES (
-          ${row.project_id},
-          ${row.document},
-          ${row.build_key},
-          ${row.status},
-          ${row.tree_hash},
-          ${row.config_hash},
-          ${row.deps_json},
-          ${row.pdf_path},
-          ${row.synctex_path},
-          ${row.log_path},
-          ${row.pages_json},
-          ${row.problems_json},
-          ${row.error},
-          ${row.failure_id},
-          ${row.built_at},
-          ${row.updated_at}
+          ${row.project_id}, ${row.document}, ${row.build_key}, ${row.status}, ${row.tree_hash},
+          ${row.config_hash}, ${row.deps_json}, ${row.pdf_path}, ${row.synctex_path}, ${row.log_path},
+          ${row.pages_json}, ${row.problems_json}, ${row.error}, ${row.failure_id}, ${row.built_at}, ${row.updated_at}
         )
         ON CONFLICT(project_id, document) DO UPDATE SET
-          build_key = excluded.build_key,
-          status = excluded.status,
-          tree_hash = excluded.tree_hash,
-          config_hash = excluded.config_hash,
-          deps_json = excluded.deps_json,
-          pdf_path = excluded.pdf_path,
-          synctex_path = excluded.synctex_path,
-          log_path = excluded.log_path,
-          pages_json = excluded.pages_json,
-          problems_json = excluded.problems_json,
-          error = excluded.error,
-          failure_id = excluded.failure_id,
-          built_at = excluded.built_at,
-          updated_at = excluded.updated_at
+          build_key = excluded.build_key, status = excluded.status, tree_hash = excluded.tree_hash,
+          config_hash = excluded.config_hash, deps_json = excluded.deps_json, pdf_path = excluded.pdf_path,
+          synctex_path = excluded.synctex_path, log_path = excluded.log_path, pages_json = excluded.pages_json,
+          problems_json = excluded.problems_json, error = excluded.error, failure_id = excluded.failure_id,
+          built_at = excluded.built_at, updated_at = excluded.updated_at
       `.pipe(Effect.mapError(mapSqlError("save manuscript build")));
     });
 
@@ -1308,50 +1218,52 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
 
     const actorPerformEnsurePaper = Effect.fn("ManuscriptService.actor.performEnsurePaper")(
       function* (project: ServerExtensions.ServerExtensionProject) {
-        const liveProject = yield* host.getProject(project.projectId);
-        if (Option.isNone(liveProject)) {
-          return { inserted: false, paper: null };
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const liveProject = yield* host.getProject(project.projectId);
+          if (Option.isNone(liveProject)) return { inserted: false, paper: null };
+          const existingBefore = yield* getPaper(project.projectId);
+          if (existingBefore) return { inserted: false, paper: existingBefore };
+          const inspectedRoot = liveProject.value.workspaceRoot;
+          const inspected = yield* Effect.sync(() => inspectPaperImpl(inspectedRoot));
+          if (!inspected.main) return { inserted: false, paper: null };
+          const compiler = yield* settings.getCompiler();
+          const now = yield* Clock.currentTimeMillis;
+          const outcome = yield* sql
+            .withTransaction(
+              Effect.gen(function* () {
+                const liveInTx = yield* host.getProject(project.projectId);
+                if (Option.isNone(liveInTx)) {
+                  return { kind: "done" as const, inserted: false, paper: null };
+                }
+                if (liveInTx.value.workspaceRoot !== inspectedRoot) {
+                  return { kind: "retry" as const };
+                }
+                const existingInTx = yield* getPaper(project.projectId);
+                if (existingInTx) {
+                  return { kind: "done" as const, inserted: false, paper: existingInTx };
+                }
+                const candidate: PaperProject = {
+                  projectId: project.projectId,
+                  main: inspected.main!,
+                  engine: inspected.engine,
+                  compiler,
+                  sourceDir: inspected.sourceDir,
+                  haltOnError: false,
+                  latexmkrc: inspected.latexmkrc,
+                  createdAt: now,
+                  updatedAt: now,
+                };
+                yield* actorInsertPaperIfMissing(candidate);
+                const persisted = yield* getPaper(project.projectId);
+                return { kind: "done" as const, inserted: true, paper: persisted ?? candidate };
+              }),
+            )
+            .pipe(Effect.mapError(mapSqlError("ensure paper project")));
+          if (outcome.kind === "done") {
+            return { inserted: outcome.inserted, paper: outcome.paper };
+          }
         }
-        const existingBefore = yield* getPaper(project.projectId);
-        if (existingBefore) {
-          return { inserted: false, paper: existingBefore };
-        }
-        const inspected = yield* Effect.sync(() =>
-          inspectPaperImpl(liveProject.value.workspaceRoot),
-        );
-        if (!inspected.main) {
-          return { inserted: false, paper: null };
-        }
-        const compiler = yield* settings.getCompiler();
-        const now = yield* Clock.currentTimeMillis;
-        return yield* sql
-          .withTransaction(
-            Effect.gen(function* () {
-              const liveInTx = yield* host.getProject(project.projectId);
-              if (Option.isNone(liveInTx)) {
-                return { inserted: false, paper: null };
-              }
-              const existingInTx = yield* getPaper(project.projectId);
-              if (existingInTx) {
-                return { inserted: false, paper: existingInTx };
-              }
-              const candidate: PaperProject = {
-                projectId: project.projectId,
-                main: inspected.main!,
-                engine: inspected.engine,
-                compiler,
-                sourceDir: inspected.sourceDir,
-                haltOnError: false,
-                latexmkrc: inspected.latexmkrc,
-                createdAt: now,
-                updatedAt: now,
-              };
-              yield* actorInsertPaperIfMissing(candidate);
-              const persisted = yield* getPaper(project.projectId);
-              return { inserted: true, paper: persisted ?? candidate };
-            }),
-          )
-          .pipe(Effect.mapError(mapSqlError("ensure paper project")));
+        return { inserted: false, paper: null };
       },
     );
 
@@ -1364,28 +1276,35 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
         return yield* sql
           .withTransaction(
             Effect.gen(function* () {
+              const liveInTx = yield* host.getProject(input.projectId);
+              if (
+                Option.isNone(liveInTx) ||
+                liveInTx.value.workspaceRoot !== project.workspaceRoot
+              ) {
+                return yield* rpcError("not_found", `Project '${input.projectId}' was not found.`);
+              }
               const existingRow = yield* getPaperRow(input.projectId);
               const existing = existingRow ? rowToPaper(existingRow) : null;
 
               const mainCandidate = input.main ?? existing?.main ?? inspected.main;
               if (!mainCandidate) {
-                return yield* new PapilotRpcError({
-                  code: "invalid_input",
-                  message: "No LaTeX root document was specified or detected in this project.",
-                });
+                return yield* rpcError(
+                  "invalid_input",
+                  "No LaTeX root document was specified or detected in this project.",
+                );
               }
               if (!/\.tex$/i.test(mainCandidate)) {
-                return yield* new PapilotRpcError({
-                  code: "invalid_input",
-                  message: `Root document '${mainCandidate}' must be a regular .tex file.`,
-                });
+                return yield* rpcError(
+                  "invalid_input",
+                  `Root document '${mainCandidate}' must be a regular .tex file.`,
+                );
               }
               const resolved = resolveCanonicalFileInside(project.workspaceRoot, mainCandidate);
               if (!resolved) {
-                return yield* new PapilotRpcError({
-                  code: "invalid_input",
-                  message: `Root document '${mainCandidate}' is missing, not a regular file, or escapes the workspace.`,
-                });
+                return yield* rpcError(
+                  "invalid_input",
+                  `Root document '${mainCandidate}' is missing, not a regular file, or escapes the workspace.`,
+                );
               }
 
               const docDir = NodePath.posix.dirname(resolved.relative);
@@ -1408,15 +1327,14 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
                   input.latexmkrc,
                 );
                 if (!resolvedRc) {
-                  return yield* new PapilotRpcError({
-                    code: "invalid_input",
-                    message: `Invalid latexmkrc path '${input.latexmkrc}': must be a regular file inside the project workspace.`,
-                  });
+                  return yield* rpcError(
+                    "invalid_input",
+                    `Invalid latexmkrc path '${input.latexmkrc}': must be a regular file inside the project workspace.`,
+                  );
                 }
                 validatedLatexmkrc = resolvedRc.relative;
                 latexmkrcDisabled = false;
               } else if (existingRow?.latexmkrc_disabled) {
-                // Preserve explicit user disablement across unrelated settings updates or document switches.
                 validatedLatexmkrc = null;
                 latexmkrcDisabled = true;
               } else {
@@ -1432,7 +1350,6 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
               }
 
               const now = yield* Clock.currentTimeMillis;
-
               const paper = yield* actorUpsertPaper(
                 {
                   projectId: input.projectId,
@@ -1451,10 +1368,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
                 },
                 latexmkrcDisabled,
               );
-              return {
-                previousMain: existing?.main ?? null,
-                paper,
-              };
+              return { previousMain: existing?.main ?? null, paper };
             }),
           )
           .pipe(Effect.mapError(mapSqlError("configure paper project")));
@@ -1514,11 +1428,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
       function* (trashDir: string | null = null, error?: PapilotRpcError) {
         while (pendingDeletes.length > 0) {
           const done = pendingDeletes.shift()!;
-          if (error) {
-            yield* done.fail(error);
-          } else {
-            yield* done.succeed(trashDir);
-          }
+          yield* error ? done.fail(error) : done.succeed(trashDir);
         }
       },
     );
@@ -1580,12 +1490,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
         }
         buildingPublished = false;
         const terminalBuild = yield* readCurrentBuildState(projectId);
-        yield* events
-          .publish(projectId, {
-            type: "build_updated",
-            build: terminalBuild,
-          })
-          .pipe(Effect.ignore);
+        yield* publishBestEffort(projectId, { type: "build_updated", build: terminalBuild });
       },
     );
 
@@ -1654,9 +1559,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
             }
             const { inserted, paper } = outcome.success;
             if (inserted && paper && !closed && !deleting) {
-              yield* events
-                .publish(projectId, { type: "paper_updated", paper })
-                .pipe(Effect.ignore);
+              yield* publishBestEffort(projectId, { type: "paper_updated", paper });
             }
             yield* cmd.reply.succeed(paper);
             return;
@@ -1664,10 +1567,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
           case "configure_paper": {
             if (closed || deleting) {
               yield* cmd.reply.fail(
-                new PapilotRpcError({
-                  code: "unavailable",
-                  message: "Manuscript service is shutting down.",
-                }),
+                rpcError("unavailable", "Manuscript service is shutting down."),
               );
               return;
             }
@@ -1678,9 +1578,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
             }
             const { previousMain, paper } = outcome.success;
             if (!closed && !deleting) {
-              yield* events
-                .publish(projectId, { type: "paper_updated", paper })
-                .pipe(Effect.ignore);
+              yield* publishBestEffort(projectId, { type: "paper_updated", paper });
             }
             if (previousMain !== null && previousMain !== paper.main) {
               if (pending !== null && pending.paper.main !== paper.main) {
@@ -1696,9 +1594,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
               buildingPublished = false;
               if (!closed && !deleting) {
                 const currentBuild = yield* readCurrentBuildState(projectId);
-                yield* events
-                  .publish(projectId, { type: "build_updated", build: currentBuild })
-                  .pipe(Effect.ignore);
+                yield* publishBestEffort(projectId, { type: "build_updated", build: currentBuild });
               }
             }
             yield* cmd.reply.succeed(paper);
@@ -1758,15 +1654,14 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
           yield* flushTerminalIfIdle();
           yield* failJob(
             job,
-            new PapilotRpcError({
-              code: "invalid_input",
-              message: `Workspace directory for project '${projectId}' does not exist.`,
-            }),
+            rpcError(
+              "invalid_input",
+              `Workspace directory for project '${projectId}' does not exist.`,
+            ),
           );
           continue;
         }
 
-        // Re-validate root document & latexmkrc canonically without sync FS calls.
         const validatedMain = yield* Effect.promise(() =>
           resolveCanonicalFileInsideAsync(canonicalWorkspaceRoot, paper.main),
         );
@@ -1774,10 +1669,10 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
           yield* flushTerminalIfIdle();
           yield* failJob(
             job,
-            new PapilotRpcError({
-              code: "invalid_input",
-              message: `Root document '${paper.main}' is missing, not a regular .tex file, or outside the workspace.`,
-            }),
+            rpcError(
+              "invalid_input",
+              `Root document '${paper.main}' is missing, not a regular .tex file, or outside the workspace.`,
+            ),
           );
           continue;
         }
@@ -1791,10 +1686,10 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
             yield* flushTerminalIfIdle();
             yield* failJob(
               job,
-              new PapilotRpcError({
-                code: "invalid_input",
-                message: `Configured latexmkrc '${paper.latexmkrc}' is missing or resolves outside the project workspace.`,
-              }),
+              rpcError(
+                "invalid_input",
+                `Configured latexmkrc '${paper.latexmkrc}' is missing or resolves outside the project workspace.`,
+              ),
             );
             continue;
           }
@@ -1839,12 +1734,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
           if (buildingPublished && !closed && !deleting) {
             buildingPublished = false;
             const currentBuild = yield* readCurrentBuildState(projectId);
-            yield* events
-              .publish(projectId, {
-                type: "build_updated",
-                build: currentBuild,
-              })
-              .pipe(Effect.ignore);
+            yield* publishBestEffort(projectId, { type: "build_updated", build: currentBuild });
           }
           yield* succeedJob(job, cachedBuild);
           continue;
@@ -1866,7 +1756,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
         const mainFile = NodePath.posix.basename(validatedMain.relative);
 
         // Snapshot known inputs BEFORE TeX starts so mid-build edits or symlink retargets are detected.
-        const priorManifest = parseDependencyManifestV3(existingRow?.deps_json ?? null);
+        const priorManifest = parseDependencyManifest(existingRow?.deps_json ?? null);
         const priorRawPaths =
           priorManifest && priorManifest.cwd === cwd
             ? priorManifest.entries.map((entry) => entry.rawPath)
@@ -1939,12 +1829,10 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
         activeProgress = { document: paper.main, progress: initialProgress };
         buildingPublished = true;
 
-        yield* events
-          .publish(projectId, {
-            type: "build_updated",
-            build: rowToManuscriptBuild(existingRow, initialProgress, paper.main),
-          })
-          .pipe(Effect.ignore);
+        yield* publishBestEffort(projectId, {
+          type: "build_updated",
+          build: rowToManuscriptBuild(existingRow, initialProgress, paper.main),
+        });
 
         // Drain any control commands that arrived during or before publishing `building`
         // so a pre-spawn cancel/supersede/root-change prevents spawning TeX at all.
@@ -2093,9 +1981,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
             running.lastPublishedPass = cmd.progress.pass;
             running.lastPublishedPages = cmd.progress.pages;
             running.lastPublishedAt = nowMs;
-            yield* events
-              .publish(projectId, { type: "build_progress", progress: cmd.progress })
-              .pipe(Effect.ignore);
+            yield* publishBestEffort(projectId, { type: "build_progress", progress: cmd.progress });
           }
           return;
         }
@@ -2118,9 +2004,10 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
             activeRun.lastPublishedStep = activeRun.progress.step;
             activeRun.lastPublishedPass = activeRun.progress.pass;
             activeRun.lastPublishedPages = activeRun.progress.pages;
-            yield* events
-              .publish(projectId, { type: "build_progress", progress: activeRun.progress })
-              .pipe(Effect.ignore);
+            yield* publishBestEffort(projectId, {
+              type: "build_progress",
+              progress: activeRun.progress,
+            });
           }
 
           if (closed || deleting || activeRun.cancelled || pending !== null) {
@@ -2140,10 +2027,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
             if (err.defect) {
               yield* cleanupAbandonedRun(
                 activeRun,
-                new PapilotRpcError({
-                  code: "internal_error",
-                  message: `LaTeX compiler runner failed: ${err.message}`,
-                }),
+                rpcError("internal_error", `LaTeX compiler runner failed: ${err.message}`),
               );
               return;
             }
@@ -2204,16 +2088,12 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
             const currentPaper = yield* getPaper(projectId).pipe(Effect.orElseSucceed(() => null));
             const currentBuild = yield* readCurrentBuildState(projectId);
             if (!closed && !deleting) {
-              yield* events
-                .publish(projectId, { type: "build_updated", build: currentBuild })
-                .pipe(Effect.ignore);
+              yield* publishBestEffort(projectId, { type: "build_updated", build: currentBuild });
               if (currentPaper?.main === activeRun.paper.main) {
-                yield* events
-                  .publish(projectId, {
-                    type: "problems_updated",
-                    problems: countProblems(rawProblems),
-                  })
-                  .pipe(Effect.ignore);
+                yield* publishBestEffort(projectId, {
+                  type: "problems_updated",
+                  problems: countProblems(rawProblems),
+                });
               }
             }
             yield* pruneSupersededBuildDirs(projectId).pipe(Effect.ignore);
@@ -2359,7 +2239,11 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
             for (const entry of postBuildManifest.entries) {
               const preEntry = activeRun.preBuildByRawPath.get(entry.rawPath);
               if (preEntry !== undefined) {
-                if (entry.realPath !== preEntry.realPath || !fingerprintsMatch(entry, preEntry)) {
+                if (
+                  entry.realPath !== preEntry.realPath ||
+                  entry.targetStamp !== preEntry.targetStamp ||
+                  entry.lookupStamp !== preEntry.lookupStamp
+                ) {
                   modifiedDuringBuild = true;
                   break;
                 }
@@ -2367,7 +2251,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
               }
               const preByRel = activeRun.preBuildByRelative.get(entry.relative);
               if (preByRel !== undefined) {
-                if (!fingerprintsMatch(entry, preByRel)) {
+                if (entry.targetStamp !== preByRel.targetStamp) {
                   modifiedDuringBuild = true;
                   break;
                 }
@@ -2375,8 +2259,8 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
               }
               if (
                 activeRun.buildStartWallMs > 0 &&
-                (BigInt(entry.mtimeNs) / 1_000_000n > buildStartMsBig ||
-                  BigInt(entry.ctimeNs) / 1_000_000n > buildStartMsBig)
+                (stampModifiedAfterMs(entry.targetStamp, buildStartMsBig) ||
+                  stampModifiedAfterMs(entry.lookupStamp, buildStartMsBig))
               ) {
                 modifiedDuringBuild = true;
                 break;
@@ -2414,19 +2298,16 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
           const currentPaper = yield* getPaper(projectId).pipe(Effect.orElseSucceed(() => null));
           const currentBuild = yield* readCurrentBuildState(projectId);
           if (!closed && !deleting) {
-            yield* events
-              .publish(projectId, { type: "build_updated", build: currentBuild })
-              .pipe(Effect.ignore);
+            yield* publishBestEffort(projectId, { type: "build_updated", build: currentBuild });
             if (currentPaper?.main === activeRun.paper.main) {
-              yield* events
-                .publish(projectId, {
-                  type: "problems_updated",
-                  problems: countProblems(sortedProblems),
-                })
-                .pipe(Effect.ignore);
-              yield* events
-                .publish(projectId, { type: "outline_updated", outline: activeRun.outline })
-                .pipe(Effect.ignore);
+              yield* publishBestEffort(projectId, {
+                type: "problems_updated",
+                problems: countProblems(sortedProblems),
+              });
+              yield* publishBestEffort(projectId, {
+                type: "outline_updated",
+                outline: activeRun.outline,
+              });
             }
           }
           yield* pruneSupersededBuildDirs(projectId).pipe(Effect.ignore);
@@ -2534,11 +2415,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
   const getOrStartActor = Effect.fn("ManuscriptService.getOrStartActor")(function* (
     projectId: ProjectId,
   ) {
-    const existing = projectActors.get(projectId);
-    if (existing) {
-      return existing;
-    }
-    return yield* startProjectActor(projectId);
+    return projectActors.get(projectId) ?? (yield* startProjectActor(projectId));
   });
 
   const enqueueCommand = Effect.fn("ManuscriptService.enqueueCommand")(function* (
@@ -2566,12 +2443,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
     const reply = registerOwnedReply(projectId, replyDeferred);
     const actor = yield* enqueueCommand(projectId, makeCommand(reply));
     if (!actor) {
-      yield* reply.fail(
-        new PapilotRpcError({
-          code: "unavailable",
-          message: "Manuscript service is shutting down.",
-        }),
-      );
+      yield* reply.fail(rpcError("unavailable", "Manuscript service is shutting down."));
       return yield* Deferred.await(replyDeferred);
     }
     const result = yield* Deferred.await(replyDeferred);
@@ -2644,10 +2516,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
       paper = yield* configurePaper({ projectId: input.projectId, main: input.document });
     }
     if (!paper) {
-      return yield* new PapilotRpcError({
-        code: "invalid_input",
-        message: "No LaTeX root document was found for this project.",
-      });
+      return yield* rpcError("invalid_input", "No LaTeX root document was found for this project.");
     }
 
     const replyDeferred = yield* Deferred.make<ManuscriptBuild, PapilotRpcError>();
@@ -2805,10 +2674,10 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
     }
     const resolved = resolveCanonicalFileInside(project.workspaceRoot, document);
     if (!resolved) {
-      return yield* new PapilotRpcError({
-        code: "invalid_input",
-        message: `Document '${document}' is missing or outside the project workspace.`,
-      });
+      return yield* rpcError(
+        "invalid_input",
+        `Document '${document}' is missing or outside the project workspace.`,
+      );
     }
     return yield* Effect.sync(() =>
       readOutlineForWorkspace(project.workspaceRoot, resolved.relative),
@@ -2913,13 +2782,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
   ) {
     yield* requireProject(input.projectId);
     const row = yield* readBuildRow(input.projectId, input.document);
-    if (!row) {
-      return {
-        status: "idle",
-        problems: [],
-        log: false,
-      } satisfies ManuscriptProblems;
-    }
+    if (!row) return { status: "idle", problems: [], log: false } satisfies ManuscriptProblems;
     return {
       status: toBuildStatus(row.status),
       key: row.build_key,
@@ -2957,19 +2820,13 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
     const files = yield* Effect.sync(() =>
       listRepositoryDocuments(project.workspaceRoot, paper?.main ?? null),
     );
-    return {
-      document: paper?.main ?? null,
-      files,
-    } satisfies RepositoryFiles;
+    return { document: paper?.main ?? null, files } satisfies RepositoryFiles;
   });
 
   const chooseDocument = Effect.fn("ManuscriptService.chooseDocument")(function* (
     input: ManuscriptChooseDocumentInput,
   ) {
-    const paper = yield* configurePaper({
-      projectId: input.projectId,
-      main: input.document,
-    });
+    const paper = yield* configurePaper({ projectId: input.projectId, main: input.document });
     const outline = yield* getOutline({ projectId: input.projectId, document: paper.main });
     yield* events.publish(input.projectId, { type: "outline_updated", outline });
     return paper;
@@ -3001,10 +2858,10 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
     input: SynctexForwardInput,
   ) {
     if (!Number.isSafeInteger(input.line) || input.line < 1 || input.line > MAX_SYNCTEX_LINE) {
-      return yield* new PapilotRpcError({
-        code: "invalid_input",
-        message: `Line number must be an integer between 1 and ${MAX_SYNCTEX_LINE}.`,
-      });
+      return yield* rpcError(
+        "invalid_input",
+        `Line number must be an integer between 1 and ${MAX_SYNCTEX_LINE}.`,
+      );
     }
     if (
       input.endLine !== undefined &&
@@ -3012,26 +2869,26 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
         input.endLine < 1 ||
         input.endLine > MAX_SYNCTEX_LINE)
     ) {
-      return yield* new PapilotRpcError({
-        code: "invalid_input",
-        message: `End line number must be an integer between 1 and ${MAX_SYNCTEX_LINE}.`,
-      });
+      return yield* rpcError(
+        "invalid_input",
+        `End line number must be an integer between 1 and ${MAX_SYNCTEX_LINE}.`,
+      );
     }
 
     const project = yield* requireProject(input.projectId);
     const artifact = yield* resolveBuildArtifact(input.projectId, input.buildKey ?? "latest");
     if (!artifact) {
-      return yield* new PapilotRpcError({
-        code: "not_found",
-        message: "No compiled PDF is available for SyncTeX forward lookup.",
-      });
+      return yield* rpcError(
+        "not_found",
+        "No compiled PDF is available for SyncTeX forward lookup.",
+      );
     }
     const resolvedFile = resolveCanonicalFileInside(project.workspaceRoot, input.file);
     if (!resolvedFile) {
-      return yield* new PapilotRpcError({
-        code: "invalid_input",
-        message: `File '${input.file}' is missing or outside the project workspace.`,
-      });
+      return yield* rpcError(
+        "invalid_input",
+        `File '${input.file}' is missing or outside the project workspace.`,
+      );
     }
     const docRelDir = NodePath.posix.dirname(artifact.document);
     const cwd =
@@ -3071,16 +2928,13 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
     const project = yield* requireProject(input.projectId);
     const artifact = yield* resolveBuildArtifact(input.projectId, input.buildKey ?? "latest");
     if (!artifact) {
-      return yield* new PapilotRpcError({
-        code: "not_found",
-        message: "No compiled PDF is available for SyncTeX inverse lookup.",
-      });
+      return yield* rpcError(
+        "not_found",
+        "No compiled PDF is available for SyncTeX inverse lookup.",
+      );
     }
     if (!Number.isInteger(input.page) || input.page < 0) {
-      return yield* new PapilotRpcError({
-        code: "invalid_input",
-        message: "Page index must be a non-negative integer.",
-      });
+      return yield* rpcError("invalid_input", "Page index must be a non-negative integer.");
     }
     const dims = artifact.pages[input.page];
     const xPt = input.normalized && dims ? input.x * dims[0] : input.x;
@@ -3148,10 +3002,10 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
     input: AnchorCaptureInput,
   ) {
     if (!Number.isSafeInteger(input.page) || input.page < 0 || input.page > MAX_SYNCTEX_PAGE) {
-      return yield* new PapilotRpcError({
-        code: "invalid_input",
-        message: `Anchor page must be an integer between 0 and ${MAX_SYNCTEX_PAGE}.`,
-      });
+      return yield* rpcError(
+        "invalid_input",
+        `Anchor page must be an integer between 0 and ${MAX_SYNCTEX_PAGE}.`,
+      );
     }
     const project = yield* requireProject(input.projectId);
     const [x0, y0, x1, y1] = input.rect;
@@ -3214,10 +3068,10 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
         request.near < 0 ||
         request.near > MAX_SYNCTEX_PAGE
       ) {
-        return yield* new PapilotRpcError({
-          code: "invalid_input",
-          message: `Anchor near page must be an integer between 0 and ${MAX_SYNCTEX_PAGE}.`,
-        });
+        return yield* rpcError(
+          "invalid_input",
+          `Anchor near page must be an integer between 0 and ${MAX_SYNCTEX_PAGE}.`,
+        );
       }
       const [startLine, endLine] = request.source.lines;
       if (
@@ -3228,10 +3082,10 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
         startLine > MAX_SYNCTEX_LINE ||
         endLine > MAX_SYNCTEX_LINE
       ) {
-        return yield* new PapilotRpcError({
-          code: "invalid_input",
-          message: `Anchor source lines must be integers between 1 and ${MAX_SYNCTEX_LINE}.`,
-        });
+        return yield* rpcError(
+          "invalid_input",
+          `Anchor source lines must be integers between 1 and ${MAX_SYNCTEX_LINE}.`,
+        );
       }
     }
     const project = yield* requireProject(input.projectId);

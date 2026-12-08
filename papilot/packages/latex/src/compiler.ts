@@ -210,6 +210,16 @@ function isAbsoluteAnyPlatform(raw: string): boolean {
   );
 }
 
+function assertRegularFileSync(realPath: string, missingMsg: string, notFileMsg: string): void {
+  let stat: NodeFS.Stats;
+  try {
+    stat = NodeFS.statSync(realPath);
+  } catch {
+    throw new BuildError(missingMsg);
+  }
+  if (!stat.isFile()) throw new BuildError(notFileMsg);
+}
+
 export function validateCompileMainFile(
   cwd: string,
   workspaceRoot: string,
@@ -239,19 +249,14 @@ export function validateCompileMainFile(
   }
   const absolute = NodePath.resolve(cwd, ...clean.split("/"));
   const canonicalInWorkspace = canonicalInside(workspaceRoot, absolute);
-  const canonicalInCwd = canonicalInside(cwd, absolute);
-  if (!canonicalInWorkspace || !canonicalInCwd) {
+  if (!canonicalInWorkspace || !canonicalInside(cwd, absolute)) {
     throw new BuildError(`Root document '${mainFile}' resolves outside the workspace.`);
   }
-  let stat: NodeFS.Stats;
-  try {
-    stat = NodeFS.statSync(canonicalInWorkspace.realPath);
-  } catch {
-    throw new BuildError(`Root document '${mainFile}' does not exist.`);
-  }
-  if (!stat.isFile()) {
-    throw new BuildError(`Root document '${mainFile}' must be a regular .tex file.`);
-  }
+  assertRegularFileSync(
+    canonicalInWorkspace.realPath,
+    `Root document '${mainFile}' does not exist.`,
+    `Root document '${mainFile}' must be a regular .tex file.`,
+  );
   return {
     relative: clean,
     arg: safeMainArg(clean),
@@ -273,27 +278,24 @@ export function validateLatexmkrcPath(
   ) {
     throw new BuildError("Absolute or invalid latexmkrc paths are not allowed.");
   }
-  const normalized = latexmkrc.replaceAll("\\", "/");
-  const absolute = NodePath.resolve(cwd, ...normalized.split("/"));
-  const canonical = canonicalInside(workspaceRoot, absolute);
+  const canonical = canonicalInside(
+    workspaceRoot,
+    NodePath.resolve(cwd, ...latexmkrc.replaceAll("\\", "/").split("/")),
+  );
   if (!canonical) {
     throw new BuildError("latexmkrc resolves outside the project workspace.");
   }
-  let stat: NodeFS.Stats;
-  try {
-    stat = NodeFS.statSync(canonical.realPath);
-  } catch {
-    throw new BuildError("latexmkrc file does not exist.");
-  }
-  if (!stat.isFile()) {
-    throw new BuildError("latexmkrc must be a regular file.");
-  }
-  const realCwd = NodeFS.realpathSync(cwd);
-  const relFromCwd = NodePath.relative(realCwd, canonical.realPath).split(NodePath.sep).join("/");
-  const arg =
-    relFromCwd.startsWith("./") || relFromCwd.startsWith("../") ? relFromCwd : `./${relFromCwd}`;
+  assertRegularFileSync(
+    canonical.realPath,
+    "latexmkrc file does not exist.",
+    "latexmkrc must be a regular file.",
+  );
+  const relFromCwd = NodePath.relative(NodeFS.realpathSync(cwd), canonical.realPath)
+    .split(NodePath.sep)
+    .join("/");
   return {
-    arg,
+    arg:
+      relFromCwd.startsWith("./") || relFromCwd.startsWith("../") ? relFromCwd : `./${relFromCwd}`,
     realPath: canonical.realPath,
     workspaceRelative: canonical.relative,
   };
@@ -416,6 +418,8 @@ export interface KillProcessTreeDeps {
   readonly taskkillTimeoutMs?: number;
   /** Optional guard returning true if the leader process has already exited and been reaped. */
   readonly isAlreadyReaped?: () => boolean;
+  /** Optional monotonic clock in milliseconds (defaults to `performance.now`). */
+  readonly now?: () => number;
 }
 
 export type ProcessTerminationResult =
@@ -611,11 +615,12 @@ export function startProcessTreeTermination(
   }
 
   // POSIX: outside an active cancellation (leader already reaped), send zero signals.
-  // During an active cancellation, SIGTERM `-pgid`, wait a bounded grace window (<= 2.5s),
-  // and send SIGKILL `-pgid` at most ONCE if any group member is still alive.
+  // During an active cancellation, SIGTERM `-pgid`, wait a bounded grace window, and send
+  // SIGKILL `-pgid` at most ONCE if wall-clock elapsed time is still within 2.5s.
   const MAX_POSIX_CANCEL_WINDOW_MS = 2_500;
-  const boundedGraceMs = Math.min(MAX_POSIX_CANCEL_WINDOW_MS, Math.max(0, graceMs));
+  const boundedGraceMs = Math.min(2_000, Math.max(0, graceMs));
   const killFn = deps?.kill ?? ((targetPid, sig) => process.kill(targetPid, sig));
+  const nowFn = deps?.now ?? (() => performance.now());
 
   let done = false;
   let sigkillSent = false;
@@ -638,10 +643,7 @@ export function startProcessTreeTermination(
 
   if (deps?.isAlreadyReaped?.()) {
     finish({ status: "terminated" });
-    return {
-      markReaped: () => {},
-      settled,
-    };
+    return { markReaped: () => {}, settled };
   }
 
   const isGroupAlive = (): boolean => {
@@ -665,15 +667,14 @@ export function startProcessTreeTermination(
     }
   };
 
+  const cancelStartedAt = nowFn();
   signalGroup("SIGTERM");
 
   const startGroupGonePoll = () => {
     if (done || pollTimer !== undefined) return;
     const intervalMs = Math.min(50, Math.max(10, Math.floor(boundedGraceMs / 4)));
     pollTimer = setInterval(() => {
-      if (!isGroupAlive()) {
-        finish({ status: "terminated" });
-      }
+      if (!isGroupAlive()) finish({ status: "terminated" });
     }, intervalMs);
     pollTimer.unref();
   };
@@ -682,6 +683,13 @@ export function startProcessTreeTermination(
     if (done || sigkillSent) return;
     if (!isGroupAlive()) {
       finish({ status: "terminated" });
+      return;
+    }
+    if (nowFn() - cancelStartedAt > MAX_POSIX_CANCEL_WINDOW_MS) {
+      finish({
+        status: "failed",
+        message: `Process ${pid} may still be running (POSIX cancellation window exceeded before SIGKILL).`,
+      });
       return;
     }
     sigkillSent = true;
@@ -693,14 +701,11 @@ export function startProcessTreeTermination(
     startGroupGonePoll();
     postKillTimer = setTimeout(
       () => {
-        if (!isGroupAlive()) {
-          finish({ status: "terminated" });
-        } else {
-          finish({
-            status: "failed",
-            message: `Process ${pid} may still be running after SIGKILL.`,
-          });
-        }
+        finish(
+          !isGroupAlive()
+            ? { status: "terminated" }
+            : { status: "failed", message: `Process ${pid} may still be running after SIGKILL.` },
+        );
       },
       Math.min(250, Math.max(25, Math.floor(boundedGraceMs / 2))),
     );
@@ -826,52 +831,160 @@ export function joinRawPath(baseDir: string, rawPath: string): string {
 }
 
 const DEPENDENCY_BATCH_SIZE = 32;
-const texDistributionRootsCache = new Map<string, Promise<ReadonlyArray<string>>>();
+const KPSEWHICH_TIMEOUT_MS = 3_000;
+const KPSEWHICH_MAX_STDOUT_BYTES = 64 * 1024;
 
-function queryKpsewhichVar(name: string, env: NodeJS.ProcessEnv): Promise<string> {
+export interface TexDistributionInfo {
+  readonly identity: string | null;
+  readonly roots: ReadonlyArray<string>;
+  readonly rawRoots: ReadonlyArray<string>;
+}
+
+const texDistributionCache = new Map<string, TexDistributionInfo>();
+const texDistributionInFlight = new Map<string, Promise<TexDistributionInfo>>();
+
+async function resolveKpsewhichBinary(
+  env: NodeJS.ProcessEnv,
+): Promise<{ readonly realBin: string; readonly identity: string } | null> {
+  const pathValue = env.PATH ?? env.Path ?? "";
+  // oxlint-disable-next-line t3code/no-global-process-runtime -- Platform executable lookup.
+  const isWin = process.platform === "win32";
+  const names = isWin
+    ? ["kpsewhich.exe", "kpsewhich.cmd", "kpsewhich.bat", "kpsewhich"]
+    : ["kpsewhich"];
+  const accessMode = isWin ? NodeFS.constants.F_OK : NodeFS.constants.X_OK;
+  for (const dir of pathValue.split(NodePath.delimiter)) {
+    if (!dir) continue;
+    for (const name of names) {
+      const candidate = NodePath.join(dir, name);
+      try {
+        await NodeFS.promises.access(candidate, accessMode);
+        const realBin = await NodeFS.promises.realpath(candidate);
+        const stat = await NodeFS.promises.stat(realBin, { bigint: true });
+        if (stat.isFile()) {
+          return { realBin, identity: `${realBin}:${stat.ino}:${stat.mtimeNs}` };
+        }
+      } catch {
+        // Try next PATH entry.
+      }
+    }
+  }
+  return null;
+}
+
+function queryKpsewhichVar(
+  binPath: string,
+  name: string,
+  env: NodeJS.ProcessEnv,
+  timeoutMs: number,
+): Promise<string | null> {
   return new Promise((resolve) => {
-    NodeChildProcess.execFile(
-      "kpsewhich",
-      [`-var-value=${name}`],
-      { env, timeout: 5_000, windowsHide: true },
-      (error, stdout) => {
-        resolve(error ? "" : stdout.trim());
-      },
-    );
+    let settled = false;
+    let bytes = 0;
+    const chunks: Buffer[] = [];
+    // oxlint-disable-next-line t3code/no-global-process-runtime -- Detached process group for hard SIGKILL.
+    const isPosix = process.platform !== "win32";
+    const child = NodeChildProcess.spawn(binPath, [`-var-value=${name}`], {
+      env,
+      detached: isPosix,
+      stdio: ["ignore", "pipe", "ignore"],
+      windowsHide: true,
+    });
+    const finish = (value: string | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(value);
+    };
+    const timer = setTimeout(() => {
+      try {
+        if (isPosix && child.pid) process.kill(-child.pid, "SIGKILL");
+        else child.kill("SIGKILL");
+      } catch {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // Already exited.
+        }
+      }
+      child.stdout?.destroy();
+      finish(null);
+    }, timeoutMs);
+    timer.unref();
+    child.stdout?.on("data", (chunk: Buffer) => {
+      if (bytes < KPSEWHICH_MAX_STDOUT_BYTES) {
+        chunks.push(chunk.subarray(0, KPSEWHICH_MAX_STDOUT_BYTES - bytes));
+        bytes += chunk.byteLength;
+      }
+    });
+    child.once("error", () => finish(null));
+    child.once("close", (code) => {
+      finish(code === 0 ? Buffer.concat(chunks).toString("utf8").trim() : null);
+    });
   });
 }
 
 /**
- * Resolves immutable TeX distribution roots (`TEXMFDIST` and `TEXMFSYSDIST`) once per
- * TeX environment via `kpsewhich` and caches their canonical realpaths. Editable trees
- * (`TEXMFHOME`, `TEXMFLOCAL`, shared absolute paths) are intentionally NOT exempt.
+ * Resolves immutable TeX distribution roots (`TEXMFDIST` and `TEXMFSYSDIST`) and binary
+ * identity via `kpsewhich`. Caches only non-empty successful lookups keyed by `kpsewhich`
+ * realpath + `(ino, mtimeNs)` so TeX upgrades behind the same `PATH` invalidate cache hits.
  */
-export function getTexDistributionRoots(
+export async function getTexDistributionInfo(
   env: NodeJS.ProcessEnv = process.env,
-): Promise<ReadonlyArray<string>> {
-  const cacheKey = `${env.PATH ?? ""}\0${env.TEXMFDIST ?? ""}\0${env.TEXMFSYSDIST ?? ""}`;
-  const cached = texDistributionRootsCache.get(cacheKey);
+  options?: { readonly timeoutMs?: number },
+): Promise<TexDistributionInfo> {
+  const bin = await resolveKpsewhichBinary(env);
+  if (!bin) return { identity: null, roots: [], rawRoots: [] };
+  const cacheKey = `${bin.identity}\0${env.TEXMFDIST ?? ""}\0${env.TEXMFSYSDIST ?? ""}`;
+  const cached = texDistributionCache.get(cacheKey);
   if (cached) return cached;
-  const promise = (async () => {
+  const inFlight = texDistributionInFlight.get(cacheKey);
+  if (inFlight) return inFlight;
+
+  const timeoutMs = Math.max(1, options?.timeoutMs ?? KPSEWHICH_TIMEOUT_MS);
+  const promise = (async (): Promise<TexDistributionInfo> => {
     const [dist, sysDist] = await Promise.all([
-      queryKpsewhichVar("TEXMFDIST", env),
-      queryKpsewhichVar("TEXMFSYSDIST", env),
+      queryKpsewhichVar(bin.realBin, "TEXMFDIST", env, timeoutMs),
+      queryKpsewhichVar(bin.realBin, "TEXMFSYSDIST", env, timeoutMs),
     ]);
     const rawDirs = new Set<string>();
     for (const raw of [dist, sysDist]) {
+      if (raw === null) continue;
       for (const part of raw.split(NodePath.delimiter)) {
         const cleaned = part.trim().replace(/^!+/, "");
         if (cleaned) rawDirs.add(cleaned);
       }
     }
+    const rawRoots = [...new Set([...rawDirs].map((dir) => NodePath.resolve(dir)))];
     const realDirs = await Promise.all(
       [...rawDirs].map((dir) => NodeFS.promises.realpath(dir).catch(() => null)),
     );
-    return [...new Set(realDirs.filter((dir): dir is string => dir !== null))];
-  })();
-  texDistributionRootsCache.set(cacheKey, promise);
+    const roots = [...new Set(realDirs.filter((dir): dir is string => dir !== null))];
+    const info: TexDistributionInfo = { identity: bin.identity, roots, rawRoots };
+    if ((dist !== null || sysDist !== null) && roots.length > 0) {
+      texDistributionCache.set(cacheKey, info);
+    }
+    return info;
+  })().finally(() => {
+    texDistributionInFlight.delete(cacheKey);
+  });
+  texDistributionInFlight.set(cacheKey, promise);
   return promise;
 }
+
+export async function getTexDistributionRoots(
+  env: NodeJS.ProcessEnv = process.env,
+  options?: { readonly timeoutMs?: number },
+): Promise<ReadonlyArray<string>> {
+  return (await getTexDistributionInfo(env, options)).roots;
+}
+
+const FDB_RULE_RE = /^\s*\["(?:[^"\\]|\\.)*"\](?:\s+.*)?$/;
+const FDB_SECTION_GENERATED_RE = /^\s*\((?:generated|rewritten before read)\)\s*$/;
+const FDB_SECTION_SOURCE_RE = /^\s*\(source\)\s*$/;
+const FDB_SOURCE_ENTRY_RE =
+  /^\s*"((?:[^"\\]|\\.)+)"\s+-?\d+(?:\.\d+)?\s+-?\d+(?:\s+\S+)?(?:\s+"(?:[^"\\]|\\.)*")?\s*$/;
+const FDB_GENERATED_ENTRY_RE = /^\s*"(?:[^"\\]|\\.)+"\s*$/;
 
 async function readRecorderFile(
   filePath: string,
@@ -900,59 +1013,85 @@ export async function collectBuildDependencies(options: {
 
   let recorderPwd = options.cwd;
   const rawPaths = new Set<string>();
+  let flsParseError = false;
+  let fdbParseError = false;
 
   if (flsRead.text !== null) {
     for (const line of flsRead.text.split(/\r?\n/)) {
+      if (!line.trim()) continue;
       if (line.startsWith("PWD ")) {
-        const pwdValue = line.slice("PWD ".length).trim();
-        if (pwdValue) {
-          recorderPwd = pwdValue;
-        }
+        const pwdValue = line.slice(4).trim();
+        if (!pwdValue) flsParseError = true;
+        else recorderPwd = pwdValue;
       } else if (line.startsWith("INPUT ")) {
-        const value = line.slice("INPUT ".length).trim();
-        if (value) {
-          rawPaths.add(value);
-        }
+        const value = line.slice(6).trim();
+        if (!value) flsParseError = true;
+        else rawPaths.add(value);
+      } else if (line.startsWith("OUTPUT ")) {
+        if (!line.slice(7).trim()) flsParseError = true;
+      } else {
+        flsParseError = true;
       }
     }
   }
 
   if (fdbRead.text !== null) {
-    let inSourceBlock = false;
+    let section: "none" | "source" | "generated" = "none";
+    let sawRule = false;
     for (const line of fdbRead.text.split(/\r?\n/)) {
-      if (/^\s*\["/.test(line)) {
-        inSourceBlock = true;
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith("#")) continue;
+      if (FDB_RULE_RE.test(line)) {
+        section = "source";
+        sawRule = true;
         continue;
       }
-      if (/^\s*\(generated\)/.test(line)) {
-        inSourceBlock = false;
+      if (FDB_SECTION_GENERATED_RE.test(line)) {
+        if (!sawRule) fdbParseError = true;
+        section = "generated";
         continue;
       }
-      if (!inSourceBlock) continue;
-      const quoted = /^\s*"([^"]+)"\s+\d+\s+\d+/.exec(line);
-      const value = quoted?.[1]?.trim();
-      if (value) {
-        rawPaths.add(value);
+      if (FDB_SECTION_SOURCE_RE.test(line)) {
+        if (!sawRule) fdbParseError = true;
+        section = "source";
+        continue;
+      }
+      if (section === "source") {
+        const match = FDB_SOURCE_ENTRY_RE.exec(line);
+        const value = match?.[1]?.replace(/\\(["\\])/g, "$1").trim();
+        if (value) rawPaths.add(value);
+        else fdbParseError = true;
+      } else if (section === "generated") {
+        if (!FDB_GENERATED_ENTRY_RE.test(line)) fdbParseError = true;
+      } else {
+        fdbParseError = true;
       }
     }
+    if (!sawRule) fdbParseError = true;
   }
 
-  const [realRoot, realOutDir, realRecorderPwd, realExemptRoots] = await Promise.all([
+  const [realRoot, realOutDir, realRecorderPwd, exemptInfo] = await Promise.all([
     NodeFS.promises.realpath(options.workspaceRoot).catch(() => null),
     NodeFS.promises.realpath(options.outDir).catch(() => null),
     NodeFS.promises.realpath(recorderPwd).catch(() => recorderPwd),
     options.exemptRoots !== undefined
       ? Promise.all(
           options.exemptRoots.map((root) => NodeFS.promises.realpath(root).catch(() => null)),
-        ).then((dirs) => dirs.filter((dir): dir is string => dir !== null))
-      : getTexDistributionRoots(options.env),
+        ).then((dirs) => ({
+          roots: [...new Set(dirs.filter((dir): dir is string => dir !== null))],
+          rawRoots: [...new Set(options.exemptRoots!.map((root) => NodePath.resolve(root)))],
+        }))
+      : getTexDistributionInfo(options.env),
   ]);
 
   const uniqueRawPaths = [...rawPaths];
   const missingOrUnreadableRecorder =
     flsRead.readError ||
     fdbRead.readError ||
-    (flsRead.text === null && fdbRead.text === null) ||
+    flsRead.text === null ||
+    fdbRead.text === null ||
+    flsParseError ||
+    fdbParseError ||
     uniqueRawPaths.length === 0;
 
   if (realRoot === null) {
@@ -969,16 +1108,15 @@ export async function collectBuildDependencies(options: {
   const resolvedOutDir = NodePath.resolve(options.outDir);
   // oxlint-disable-next-line t3code/no-global-process-runtime -- Platform case-folding check.
   const caseInsensitivePlatform = process.platform === "darwin" || process.platform === "win32";
+  const allExemptRoots = [...new Set([...exemptInfo.roots, ...exemptInfo.rawRoots])];
 
-  const isUnderExemptDistRoot = (realPath: string): boolean =>
-    realExemptRoots.some(
-      (root) => realPath === root || isStrictlyUnderDir(root, realPath, caseInsensitivePlatform),
+  const isUnderAnyRoot = (roots: ReadonlyArray<string>, absPath: string): boolean =>
+    roots.some(
+      (root) => absPath === root || isStrictlyUnderDir(root, absPath, caseInsensitivePlatform),
     );
 
   const isDirectAbsoluteExternalPath = (rawPath: string): boolean => {
-    if (!isAbsoluteAnyPlatform(rawPath) || hasDotDotSegment(rawPath)) {
-      return false;
-    }
+    if (!isAbsoluteAnyPlatform(rawPath) || hasDotDotSegment(rawPath)) return false;
     const normalized = NodePath.resolve(rawPath);
     const sameRoot = (a: string, b: string) =>
       caseInsensitivePlatform ? a.toLowerCase() === b.toLowerCase() : a === b;
@@ -1016,39 +1154,34 @@ export async function collectBuildDependencies(options: {
         try {
           realPath = await NodeFS.promises.realpath(joined);
         } catch {
-          if (isMissingOutDirArtifact(rawPath)) {
-            return { kind: "skip" as const };
-          }
-          return { kind: "unresolvable" as const, rawPath };
+          return isMissingOutDirArtifact(rawPath)
+            ? { kind: "skip" as const }
+            : { kind: "unresolvable" as const, rawPath };
         }
 
         if (realOutDir !== null && isStrictlyUnderDir(realOutDir, realPath)) {
           return { kind: "skip" as const };
         }
-        if (isUnderExemptDistRoot(realPath)) {
+        // Exempt ONLY when BOTH the raw lookup path and resolved realpath lie in a dist root.
+        const lookupInExemptDist =
+          isAbsoluteAnyPlatform(rawPath) &&
+          !hasDotDotSegment(rawPath) &&
+          isUnderAnyRoot(allExemptRoots, NodePath.resolve(rawPath));
+        if (lookupInExemptDist && isUnderAnyRoot(exemptInfo.roots, realPath)) {
           return { kind: "skip" as const };
         }
 
         const inWorkspace = isStrictlyUnderDir(realRoot, realPath);
         if (!inWorkspace) {
-          if (realPath === realRoot) {
-            return { kind: "skip" as const };
-          }
-          // In-workspace symlinks or relative paths resolving outside workspaceRoot fail closed.
+          if (realPath === realRoot) return { kind: "skip" as const };
           if (!isDirectAbsoluteExternalPath(rawPath)) {
             return { kind: "unresolvable" as const, rawPath };
           }
         }
 
-        let stat: NodeFS.Stats;
-        try {
-          stat = await NodeFS.promises.stat(realPath);
-        } catch {
-          return { kind: "unresolvable" as const, rawPath };
-        }
-        if (!stat.isFile()) {
-          return { kind: "skip" as const };
-        }
+        const stat = await NodeFS.promises.stat(realPath).catch(() => null);
+        if (!stat) return { kind: "unresolvable" as const, rawPath };
+        if (!stat.isFile()) return { kind: "skip" as const };
 
         const relative = inWorkspace
           ? NodePath.relative(realRoot, realPath).split(NodePath.sep).join("/")
@@ -1061,11 +1194,8 @@ export async function collectBuildDependencies(options: {
     );
 
     for (const outcome of results) {
-      if (outcome.kind === "input") {
-        recordedInputs.push(outcome.entry);
-      } else if (outcome.kind === "unresolvable") {
-        unresolvable.push(outcome.rawPath);
-      }
+      if (outcome.kind === "input") recordedInputs.push(outcome.entry);
+      else if (outcome.kind === "unresolvable") unresolvable.push(outcome.rawPath);
     }
   }
 
@@ -1185,6 +1315,7 @@ export async function compileLatex(options: CompileOptions): Promise<CompileResu
       windowsHide: true,
     });
 
+    let aborted = false;
     let leaderReaped = false;
     let termination: ProcessTerminationHandle | null = null;
 
@@ -1193,20 +1324,26 @@ export async function compileLatex(options: CompileOptions): Promise<CompileResu
       signal?.removeEventListener("abort", onAbort);
     };
 
+    const forceSettleAborted = () => {
+      cleanupMainTimer();
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      resolveOnce(null);
+    };
+
     const onAbort = () => {
-      if (leaderReaped || termination !== null || !child.pid) return;
+      if (aborted) return;
+      aborted = true;
+      if (leaderReaped || !child.pid) {
+        forceSettleAborted();
+        return;
+      }
       termination = startProcessTreeTermination(child.pid, killGraceMs, {
         isAlreadyReaped: () => leaderReaped,
       });
-      // Race termination failure against `close` so a hung Windows kill never strands callers.
       void termination.settled.then((result) => {
-        if (result.status === "failed") {
-          terminationFailure = result.message;
-          cleanupMainTimer();
-          child.stdout?.destroy();
-          child.stderr?.destroy();
-          resolveOnce(null);
-        }
+        if (result.status === "failed") terminationFailure = result.message;
+        forceSettleAborted();
       });
     };
 
@@ -1217,9 +1354,7 @@ export async function compileLatex(options: CompileOptions): Promise<CompileResu
     timer.unref();
 
     signal?.addEventListener("abort", onAbort, { once: true });
-    if (signal?.aborted) {
-      onAbort();
-    }
+    if (signal?.aborted) onAbort();
 
     const onData = (chunk: Buffer) => {
       transcriptBuffer.push(chunk);
@@ -1255,12 +1390,6 @@ export async function compileLatex(options: CompileOptions): Promise<CompileResu
       cleanupMainTimer();
       if (termination !== null) {
         termination.markReaped();
-        void termination.settled.then((result) => {
-          if (result.status === "failed") {
-            terminationFailure = result.message;
-          }
-          resolveOnce(code);
-        });
         return;
       }
       resolveOnce(code);

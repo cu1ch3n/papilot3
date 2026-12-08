@@ -16,6 +16,8 @@ import {
   BuildCancelledError,
   BuildError,
   collectBuildDependencies,
+  compileLatex,
+  getTexDistributionRoots,
   readBoundedFile,
   type CompileOptions,
   type CompileResult,
@@ -51,6 +53,19 @@ import {
 } from "../testHelpers.ts";
 
 const hasLatexmk = Boolean(whichExecutable("latexmk") && whichExecutable("pdflatex"));
+const hasBibtex = Boolean(hasLatexmk && whichExecutable("bibtex"));
+
+function minimalFdb(inputs: ReadonlyArray<string>): string {
+  return [
+    "# Fdb version 4",
+    `["pdflatex"] 1 "./main.tex" "out/main.pdf" "main" 1 0`,
+    ...inputs.map((entry) => `  "${entry}" 1700000000.25 10 abc ""`),
+    "  (generated)",
+    '  "out/main.pdf"',
+    "  (rewritten before read)",
+    "",
+  ].join("\n");
+}
 
 describe("ManuscriptService build pipeline", () => {
   it.live.skipIf(!hasLatexmk)(
@@ -862,6 +877,12 @@ describe("ManuscriptService build pipeline", () => {
               ? `PWD ${opts.cwd}\nINPUT ./${opts.mainFile}\nINPUT ./fig.png\n`
               : `PWD ${opts.cwd}\nINPUT ./${opts.mainFile}\n`,
           );
+          NodeFS.writeFileSync(
+            fdbPath,
+            minimalFdb(
+              includeFigInFls ? [`./${opts.mainFile}`, "./fig.png"] : [`./${opts.mainFile}`],
+            ),
+          );
           if (runnerCalls === 2) {
             // Forced build where TeX consumed fig.png and fig.png was deleted before TeX exited.
             NodeFS.rmSync(NodePath.join(paperDir, "fig.png"), { force: true });
@@ -1017,6 +1038,10 @@ describe("ManuscriptService build pipeline", () => {
           NodeFS.writeFileSync(
             flsPath,
             `PWD ${opts.cwd}\nINPUT ./main.tex\nINPUT ./linked-fig.png\nINPUT ./..fig.png\n`,
+          );
+          NodeFS.writeFileSync(
+            fdbPath,
+            minimalFdb(["./main.tex", "./linked-fig.png", "./..fig.png"]),
           );
           if (deleteAction === "symlink-target") {
             NodeFS.rmSync(NodePath.join(paperDir, "real-target.png"), { force: true });
@@ -1255,6 +1280,10 @@ describe("ManuscriptService build pipeline", () => {
             [`PWD ${opts.workspaceRoot}`, "INPUT ./main.tex", "INPUT ./linked-fig.png", ""].join(
               "\n",
             ),
+          );
+          NodeFS.writeFileSync(
+            NodePath.join(opts.outDir, "main.fdb_latexmk"),
+            minimalFdb(["./main.tex", "./linked-fig.png"]),
           );
           const collected = await collectBuildDependencies({
             flsPath,
@@ -1733,6 +1762,10 @@ describe("ManuscriptService build pipeline", () => {
             [`PWD ${opts.workspaceRoot}`, "INPUT ./main.tex", "INPUT ./figs/fig.png", ""].join(
               "\n",
             ),
+          );
+          NodeFS.writeFileSync(
+            NodePath.join(opts.outDir, "main.fdb_latexmk"),
+            minimalFdb(["./main.tex", "./figs/fig.png"]),
           );
           const collected = await collectBuildDependencies({
             flsPath,
@@ -2455,6 +2488,14 @@ describe("ManuscriptService build pipeline", () => {
               ? [`PWD ${opts.cwd}`, "INPUT ./main.tex", "INPUT ./ext.png", ""].join("\n")
               : [`PWD ${opts.cwd}`, "INPUT ./main.tex", "INPUT ./alias/../x.tex", ""].join("\n"),
           );
+          NodeFS.writeFileSync(
+            NodePath.join(opts.outDir, "main.fdb_latexmk"),
+            minimalFdb(
+              mode === "external"
+                ? ["./main.tex", "./ext.png"]
+                : ["./main.tex", "./alias/../x.tex"],
+            ),
+          );
           const collected = await collectBuildDependencies({
             flsPath,
             fdbPath: NodePath.join(opts.outDir, "main.fdb_latexmk"),
@@ -2552,6 +2593,10 @@ describe("ManuscriptService build pipeline", () => {
             flsPath,
             [`PWD ${opts.cwd}`, "INPUT ./main.tex", "INPUT ./figs/fig.png", ""].join("\n"),
           );
+          NodeFS.writeFileSync(
+            NodePath.join(opts.outDir, "main.fdb_latexmk"),
+            minimalFdb(["./main.tex", "./figs/fig.png"]),
+          );
           const collected = await collectBuildDependencies({
             flsPath,
             fdbPath: NodePath.join(opts.outDir, "main.fdb_latexmk"),
@@ -2627,10 +2672,15 @@ describe("ManuscriptService build pipeline", () => {
           cwd: string;
           entries: Array<Record<string, unknown>>;
         };
-        expect(parsed.version).toBe(3);
-        expect(parsed.entries.every((e) => !("sha256" in e) && typeof e.ctimeNs === "string")).toBe(
-          true,
-        );
+        expect(parsed.version).toBe(4);
+        expect(
+          parsed.entries.every(
+            (e) =>
+              !("sha256" in e) &&
+              typeof e.targetStamp === "string" &&
+              typeof e.lookupStamp === "string",
+          ),
+        ).toBe(true);
 
         // Strict schema validation also rejects a v1 object carrying v2/v3-shaped entries or extra fields.
         const v1ObjManifest = JSON.stringify({ ...parsed, version: 1 });
@@ -2828,6 +2878,10 @@ describe("ManuscriptService build pipeline", () => {
           flsPath,
           [`PWD ${opts.cwd}`, "INPUT ./main.tex", `INPUT ${sharedTex}`, ""].join("\n"),
         );
+        await NodeFS.promises.writeFile(
+          NodePath.join(opts.outDir, "main.fdb_latexmk"),
+          minimalFdb(["./main.tex", sharedTex]),
+        );
         const collected = await collectBuildDependencies({
           flsPath,
           fdbPath: NodePath.join(opts.outDir, "main.fdb_latexmk"),
@@ -2904,6 +2958,10 @@ describe("ManuscriptService build pipeline", () => {
           await NodeFS.promises.writeFile(
             flsPath,
             [`PWD ${canonicalPwd}`, "INPUT ./main.tex", "INPUT ./sub/ch1.tex", ""].join("\n"),
+          );
+          await NodeFS.promises.writeFile(
+            NodePath.join(opts.outDir, "main.fdb_latexmk"),
+            minimalFdb(["./main.tex", "./sub/ch1.tex"]),
           );
           const collected = await collectBuildDependencies({
             flsPath,
@@ -3036,6 +3094,10 @@ describe("ManuscriptService build pipeline", () => {
             flsPath,
             [`PWD ${opts.cwd}`, "INPUT ./main.tex", "INPUT ./asset.bin", ""].join("\n"),
           );
+          await NodeFS.promises.writeFile(
+            NodePath.join(opts.outDir, "main.fdb_latexmk"),
+            minimalFdb(["./main.tex", "./asset.bin"]),
+          );
           const collected = await collectBuildDependencies({
             flsPath,
             fdbPath: NodePath.join(opts.outDir, "main.fdb_latexmk"),
@@ -3147,6 +3209,329 @@ describe("ManuscriptService build pipeline", () => {
         expect(rebuilt.current).toBe(true);
         expect(rebuilt.key).not.toBe(first.key);
         expect(runnerCalls).toBe(2);
+      }).pipe(Effect.provide(testLayer), Effect.ensuring(Effect.sync(() => workspace.cleanup())));
+    },
+  );
+
+  it.live.skipIf(!hasBibtex)(
+    "rebuilds in a real latexmk + bibtex run when a cited .bib entry is edited",
+    () => {
+      const workspace = createTestWorkspace("papilot-real-bibtex-");
+      const paperDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "paper"), {
+        "main.tex": [
+          "\\documentclass{article}",
+          "\\begin{document}",
+          "Cited work \\cite{alpha}.",
+          "\\bibliographystyle{plain}",
+          "\\bibliography{refs}",
+          "\\end{document}",
+          "",
+        ].join("\n"),
+        "refs.bib": "@article{alpha, title={First Edition}, author={Ada}, year={2025}}\n",
+      });
+      const project = workspace.addProject("proj-real-bibtex", paperDir, "Real BibTeX Paper");
+      let runnerCalls = 0;
+      const testLayer = makePapilotTestLayer(workspace, {
+        compileRunner: async (opts) => {
+          runnerCalls += 1;
+          return compileLatex(opts);
+        },
+        progressCoalesceMs: 0,
+      });
+
+      return Effect.gen(function* () {
+        const manuscripts = yield* ManuscriptService;
+
+        const first = yield* manuscripts.compile({ projectId: project.projectId });
+        expect(first.status).toBe("ready");
+        expect(first.current).toBe(true);
+        expect(runnerCalls).toBe(1);
+
+        const cached = yield* manuscripts.compile({ projectId: project.projectId });
+        expect(cached.key).toBe(first.key);
+        expect(runnerCalls).toBe(1);
+
+        // Edit the cited .bib entry (recorded only in .fdb_latexmk with fractional timestamp).
+        NodeFS.writeFileSync(
+          NodePath.join(paperDir, "refs.bib"),
+          "@article{alpha, title={Second Revised Edition}, author={Ada}, year={2026}}\n",
+        );
+
+        const rebuilt = yield* manuscripts.compile({ projectId: project.projectId });
+        expect(rebuilt.status).toBe("ready");
+        expect(rebuilt.current).toBe(true);
+        expect(rebuilt.key).not.toBe(first.key);
+        expect(runnerCalls).toBe(2);
+      }).pipe(Effect.provide(testLayer), Effect.ensuring(Effect.sync(() => workspace.cleanup())));
+    },
+  );
+
+  it.live.skipIf(!hasLatexmk)(
+    "rebuilds in a real latexmk run when a TEXMFHOME symlink into TEXMFDIST is replaced with a local .sty or a TEXMFHOME package is edited",
+    () => {
+      const workspace = createTestWorkspace("papilot-real-texmfhome-");
+      const texmfHome = NodePath.join(workspace.stateDir, "texmf-home");
+      const pkgDir = NodePath.join(texmfHome, "tex", "latex");
+      NodeFS.mkdirSync(pkgDir, { recursive: true });
+
+      const paperDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "paper"), {
+        "main.tex": [
+          "\\documentclass{article}",
+          "\\usepackage{papilotdistlink}",
+          "\\usepackage{papilotlocal}",
+          "\\begin{document}",
+          "Package tag: \\papilotLocalTag.",
+          "\\end{document}",
+          "",
+        ].join("\n"),
+      });
+      const project = workspace.addProject("proj-real-texmfhome", paperDir, "Real TEXMFHOME Paper");
+
+      let runnerCalls = 0;
+      let resolvedDistRoot = "";
+      const testLayer = makePapilotTestLayer(workspace, {
+        compileRunner: async (opts) => {
+          runnerCalls += 1;
+          return compileLatex({
+            ...opts,
+            env: {
+              ...opts.env,
+              TEXMFHOME: texmfHome,
+              ...(resolvedDistRoot ? { TEXMFDIST: resolvedDistRoot } : {}),
+            },
+          });
+        },
+        progressCoalesceMs: 0,
+      });
+
+      return Effect.gen(function* () {
+        const distRoots = yield* Effect.promise(() => getTexDistributionRoots());
+        const distRoot = distRoots[0];
+        if (!distRoot) return;
+        resolvedDistRoot = distRoot;
+        const distAlltt = NodePath.join(distRoot, "tex", "latex", "base", "alltt.sty");
+        if (!NodeFS.existsSync(distAlltt)) return;
+
+        const homeLink = NodePath.join(pkgDir, "papilotdistlink.sty");
+        const homeLocal = NodePath.join(pkgDir, "papilotlocal.sty");
+        NodeFS.symlinkSync(distAlltt, homeLink);
+        NodeFS.writeFileSync(
+          homeLocal,
+          "\\ProvidesPackage{papilotlocal}\n\\newcommand{\\papilotLocalTag}{VersionOne}\n\\endinput\n",
+        );
+
+        const manuscripts = yield* ManuscriptService;
+
+        const first = yield* manuscripts.compile({ projectId: project.projectId });
+        expect(first.status).toBe("ready");
+        expect(first.current).toBe(true);
+        expect(runnerCalls).toBe(1);
+
+        const cached = yield* manuscripts.compile({ projectId: project.projectId });
+        expect(cached.key).toBe(first.key);
+        expect(runnerCalls).toBe(1);
+
+        // 1. Replacing the TEXMFHOME symlink into TEXMFDIST with a local .sty MUST trigger a rebuild.
+        NodeFS.unlinkSync(homeLink);
+        NodeFS.writeFileSync(
+          homeLink,
+          "\\ProvidesPackage{papilotdistlink}\n% Local override\n\\endinput\n",
+        );
+        const afterLinkReplace = yield* manuscripts.compile({ projectId: project.projectId });
+        expect(afterLinkReplace.status).toBe("ready");
+        expect(afterLinkReplace.current).toBe(true);
+        expect(afterLinkReplace.key).not.toBe(first.key);
+        expect(runnerCalls).toBe(2);
+
+        // 2. Editing a regular TEXMFHOME package MUST also trigger a rebuild (TEXMFHOME is never exempt).
+        NodeFS.writeFileSync(
+          homeLocal,
+          "\\ProvidesPackage{papilotlocal}\n\\newcommand{\\papilotLocalTag}{VersionTwoEdited}\n\\endinput\n",
+        );
+        const afterHomeEdit = yield* manuscripts.compile({ projectId: project.projectId });
+        expect(afterHomeEdit.status).toBe("ready");
+        expect(afterHomeEdit.current).toBe(true);
+        expect(afterHomeEdit.key).not.toBe(afterLinkReplace.key);
+        expect(runnerCalls).toBe(3);
+      }).pipe(Effect.provide(testLayer), Effect.ensuring(Effect.sync(() => workspace.cleanup())));
+    },
+  );
+
+  // oxlint-disable-next-line t3code/no-global-process-runtime -- POSIX shell shim for TeX upgrade cache invalidation.
+  it.live.skipIf(process.platform === "win32")(
+    "invalidates persisted build cache hits when the TeX installation behind PATH is upgraded",
+    () => {
+      const workspace = createTestWorkspace("papilot-tex-upgrade-");
+      const binDir = NodePath.join(workspace.stateDir, "fake-tex-bin");
+      const distV1 = NodePath.join(workspace.stateDir, "dist-v1");
+      const distV2 = NodePath.join(workspace.stateDir, "dist-v2");
+      NodeFS.mkdirSync(binDir, { recursive: true });
+      NodeFS.mkdirSync(distV1, { recursive: true });
+      NodeFS.mkdirSync(distV2, { recursive: true });
+      const shimPath = NodePath.join(binDir, "kpsewhich");
+      NodeFS.writeFileSync(shimPath, `#!/bin/sh\necho "${distV1}"\n`, { mode: 0o755 });
+
+      const paperDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "paper"), {
+        "main.tex": "\\documentclass{article}\n\\begin{document}\nUpgrade.\n\\end{document}\n",
+      });
+      const project = workspace.addProject("proj-tex-upgrade", paperDir, "TeX Upgrade Paper");
+
+      const prevPath = process.env.PATH;
+      process.env.PATH = `${binDir}${NodePath.delimiter}${prevPath ?? ""}`;
+      const restorePath = () => {
+        if (prevPath === undefined) delete process.env.PATH;
+        else process.env.PATH = prevPath;
+      };
+
+      let runnerCalls = 0;
+      const testLayer = makePapilotTestLayer(workspace, {
+        compileRunner: async (opts) => {
+          runnerCalls += 1;
+          await NodeFS.promises.mkdir(opts.outDir, { recursive: true });
+          const pdfPath = NodePath.join(opts.outDir, "main.pdf");
+          const logPath = NodePath.join(opts.outDir, "main.log");
+          const flsPath = NodePath.join(opts.outDir, "main.fls");
+          const fdbPath = NodePath.join(opts.outDir, "main.fdb_latexmk");
+          await NodeFS.promises.writeFile(pdfPath, "%PDF-1.4\n%%EOF\n");
+          await NodeFS.promises.writeFile(logPath, "(./main.tex)\n");
+          await NodeFS.promises.writeFile(
+            flsPath,
+            [`PWD ${opts.cwd}`, "INPUT ./main.tex", ""].join("\n"),
+          );
+          await NodeFS.promises.writeFile(fdbPath, minimalFdb(["./main.tex"]));
+          const collected = await collectBuildDependencies({
+            flsPath,
+            fdbPath,
+            cwd: opts.cwd,
+            workspaceRoot: opts.workspaceRoot ?? opts.cwd,
+            outDir: opts.outDir,
+          });
+          return {
+            pdfPath,
+            synctexPath: null,
+            logPath,
+            outDir: opts.outDir,
+            jobName: "main",
+            warnings: [],
+            errors: [],
+            transcript: "",
+            dependencies: collected.dependencies,
+            recordedInputs: collected.recordedInputs,
+            unresolvableDependencies: collected.unresolvable,
+            dependencyCwd: collected.cwd,
+            dependenciesCacheable: collected.cacheable,
+            seconds: 0.01,
+          };
+        },
+        progressCoalesceMs: 0,
+      });
+
+      return Effect.gen(function* () {
+        const manuscripts = yield* ManuscriptService;
+
+        const first = yield* manuscripts.compile({ projectId: project.projectId });
+        expect(first.status).toBe("ready");
+        expect(first.current).toBe(true);
+        expect(runnerCalls).toBe(1);
+
+        const cached = yield* manuscripts.compile({ projectId: project.projectId });
+        expect(cached.key).toBe(first.key);
+        expect(runnerCalls).toBe(1);
+
+        // Upgrade kpsewhich in place via atomic rename (new inode/mtime behind the exact same PATH).
+        const v2Tmp = NodePath.join(binDir, "kpsewhich.v2");
+        NodeFS.writeFileSync(v2Tmp, `#!/bin/sh\necho "${distV2}"\n`, { mode: 0o755 });
+        NodeFS.renameSync(v2Tmp, shimPath);
+
+        const rebuilt = yield* manuscripts.compile({ projectId: project.projectId });
+        expect(rebuilt.status).toBe("ready");
+        expect(rebuilt.current).toBe(true);
+        expect(rebuilt.key).not.toBe(first.key);
+        expect(runnerCalls).toBe(2);
+      }).pipe(
+        Effect.provide(testLayer),
+        Effect.ensuring(
+          Effect.sync(() => {
+            restorePath();
+            workspace.cleanup();
+          }),
+        ),
+      );
+    },
+  );
+
+  it.live(
+    "canonicalizes a non-canonical symlinked recorder PWD so relative outDir artifacts do not break caching",
+    () => {
+      const workspace = createTestWorkspace("papilot-noncanon-pwd-");
+      const realPaperDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "real-paper"), {
+        "main.tex":
+          "\\documentclass{article}\n\\begin{document}\nNon-canonical PWD.\n\\end{document}\n",
+      });
+      const symlinkPaperDir = NodePath.join(workspace.stateDir, "link-paper");
+      NodeFS.symlinkSync(realPaperDir, symlinkPaperDir);
+      const project = workspace.addProject("proj-noncanon-pwd", realPaperDir, "Non-Canonical PWD");
+
+      let runnerCalls = 0;
+      let observedDepCwd = "";
+      const testLayer = makePapilotTestLayer(workspace, {
+        compileRunner: async (opts) => {
+          runnerCalls += 1;
+          const localOut = NodePath.join(realPaperDir, "out");
+          await NodeFS.promises.mkdir(opts.outDir, { recursive: true });
+          await NodeFS.promises.mkdir(localOut, { recursive: true });
+          const pdfPath = NodePath.join(opts.outDir, "main.pdf");
+          const logPath = NodePath.join(opts.outDir, "main.log");
+          const flsPath = NodePath.join(localOut, "main.fls");
+          const fdbPath = NodePath.join(localOut, "main.fdb_latexmk");
+          await NodeFS.promises.writeFile(pdfPath, "%PDF-1.4\n%%EOF\n");
+          await NodeFS.promises.writeFile(logPath, "(./main.tex)\n");
+          // Supply NON-canonical symlinked PWD plus a missing relative outDir artifact (`out/main.bbl`).
+          await NodeFS.promises.writeFile(
+            flsPath,
+            [`PWD ${symlinkPaperDir}`, "INPUT ./main.tex", "INPUT ./out/main.bbl", ""].join("\n"),
+          );
+          await NodeFS.promises.writeFile(fdbPath, minimalFdb(["./main.tex", "out/main.bbl"]));
+          const collected = await collectBuildDependencies({
+            flsPath,
+            fdbPath,
+            cwd: opts.cwd,
+            workspaceRoot: opts.workspaceRoot ?? opts.cwd,
+            outDir: localOut,
+          });
+          observedDepCwd = collected.cwd;
+          return {
+            pdfPath,
+            synctexPath: null,
+            logPath,
+            outDir: opts.outDir,
+            jobName: "main",
+            warnings: [],
+            errors: [],
+            transcript: "",
+            dependencies: collected.dependencies,
+            recordedInputs: collected.recordedInputs,
+            unresolvableDependencies: collected.unresolvable,
+            dependencyCwd: collected.cwd,
+            dependenciesCacheable: collected.cacheable,
+            seconds: 0.01,
+          };
+        },
+        progressCoalesceMs: 0,
+      });
+
+      return Effect.gen(function* () {
+        const manuscripts = yield* ManuscriptService;
+
+        const first = yield* manuscripts.compile({ projectId: project.projectId });
+        expect(first.status).toBe("ready");
+        expect(first.current).toBe(true);
+        expect(observedDepCwd).toBe(NodeFS.realpathSync(realPaperDir));
+        expect(runnerCalls).toBe(1);
+
+        const cached = yield* manuscripts.compile({ projectId: project.projectId });
+        expect(cached.key).toBe(first.key);
+        expect(runnerCalls).toBe(1);
       }).pipe(Effect.provide(testLayer), Effect.ensuring(Effect.sync(() => workspace.cleanup())));
     },
   );
