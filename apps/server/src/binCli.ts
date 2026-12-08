@@ -6,6 +6,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import { Argument, Command } from "effect/cli";
 import * as CliError from "effect/cli/CliError";
 
@@ -74,7 +75,7 @@ const makeConnectUnavailableCommand = () =>
       const message = getConnectPublicConfigMissingMessage();
       return Effect.fail(
         new CliError.ShowHelp({
-          commandPath: ["t3", "connect"],
+          commandPath: [getAppBranding().cliCommand, "connect"],
           errors: [new ConnectPublicConfigMissingError({ cause: message })],
         }),
       );
@@ -84,6 +85,9 @@ const makeConnectUnavailableCommand = () =>
 function brandHelpDoc<T>(value: T): T {
   if (typeof value === "string") {
     return applyBrandProductNames(value) as T;
+  }
+  if (Option.isOption(value)) {
+    return Option.map(value, (inner) => brandHelpDoc(inner)) as T;
   }
   if (Array.isArray(value)) {
     return value.map((entry) => brandHelpDoc(entry)) as T;
@@ -96,7 +100,11 @@ function brandHelpDoc<T>(value: T): T {
         key === "shortDescription" ||
         key === "subcommands" ||
         key === "commands" ||
+        key === "command" ||
+        key === "usage" ||
         key === "flags" ||
+        key === "inheritedFlags" ||
+        key === "globalFlags" ||
         key === "args" ||
         key === "examples"
           ? brandHelpDoc(entry)
@@ -141,18 +149,19 @@ function applyBrandingToCommand<T extends object>(command: T): T {
   return cloned as T;
 }
 
-export const makeCli = ({ cloudEnabled = hasCloudPublicConfig } = {}) =>
-  applyBrandingToCommand(
-    Command.make("t3", { ...sharedServerCommandFlags }).pipe(
+export const makeCli = ({ cloudEnabled = hasCloudPublicConfig } = {}) => {
+  const cliCommand = getAppBranding().cliCommand;
+  return applyBrandingToCommand(
+    Command.make(cliCommand, { ...sharedServerCommandFlags }).pipe(
       Command.withDescription(
-        `Run ${getAppBranding().baseName} in this terminal and open it in your browser. To use it from your other devices, run \`t3 up\`.`,
+        `Run ${getAppBranding().baseName} in this terminal and open it in your browser. To use it from your other devices, run \`${cliCommand} up\`.`,
       ),
       Command.withHandler(runDefaultServerCommand),
       Command.withSubcommands([
         Command.make("help").pipe(
           Command.withDescription("Show command help."),
           Command.withHandler(() =>
-            Effect.fail(new CliError.ShowHelp({ commandPath: ["t3"], errors: [] })),
+            Effect.fail(new CliError.ShowHelp({ commandPath: [cliCommand], errors: [] })),
           ),
         ),
         acpMcpBridgeCommand,
@@ -194,6 +203,7 @@ export const makeCli = ({ cloudEnabled = hasCloudPublicConfig } = {}) =>
       ]),
     ),
   );
+};
 
 export const cli = makeCli();
 

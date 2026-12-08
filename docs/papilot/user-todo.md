@@ -90,3 +90,4 @@ Decided by the maintainer:
 - [ ] Cutover plan for existing Papilot users: data migration from the old data directory, and
       moving the desktop update channel (app ID `ai.papilot.desktop`) to the new app.
 - [ ] Provide a vector (SVG) Papilot logo if the branding agent cannot find one.
+- [ ] Decide the future npm package name for `papilot3` (the unscoped `papilot` name on npm belongs to Papilot 0.15; until decided and published, `urls.npmPackageName` stays `null` and CLI/triage messages print the installed `papilot` command rather than `npx`).

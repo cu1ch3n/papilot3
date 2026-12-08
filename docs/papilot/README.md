@@ -56,12 +56,16 @@ The T3 core is a dependency we update often, not code we own. Every rule below e
 5. **Hide, never delete.** Unwanted upstream features are hidden through the feature-flag seam
    (pull requests and issues are off by default and can be turned back on in Settings).
 6. **Every upstream change is recorded.** `papilot/UPSTREAM_PATCHES.md` lists each modified
-   upstream file with the seam it adds and why. `papilot/scripts/check-upstream-diff` compares the
-   branch with its merge base on `upstream/main` and fails when an upstream file changed that is not
-   in the ledger. CI runs it.
-7. **Internal identifiers stay.** Do not rename `@t3tools/*` packages, the `t3` package, `T3CODE_*`
-   variables, file names or contract names; only user-visible branding changes, through
-   `papilot/branding`.
+   upstream file with the seam it adds and why, plus the reproducible env-prefix codemod
+   (`papilot/scripts/rebrand.ts`). `papilot/scripts/check-upstream-diff` compares the branch with
+   its merge base on `upstream/main` and fails when an upstream file changed beyond what the
+   codemod produces without a ledger row. CI runs both `pnpm rebrand --check` and
+   `pnpm check:upstream-diff`.
+7. **Internal identifiers stay.** Do not rename `@t3tools/*` packages, the `t3` workspace package
+   name, internal `t3code:` storage keys, theme IDs, file names, or internal protocol/contract
+   names. User-visible branding and the `papilot` CLI command come through `papilot/branding`, and
+   the user-facing `PAPILOT_*` environment variable prefix is maintained mechanically by
+   `pnpm rebrand` (`papilot/scripts/rebrand.ts`).
 8. **Regular sync.** Upstream is merged (not rebased) on a regular cadence through a
    `sync/upstream-YYYYMMDD` branch that must pass all checks, including the guard.
 
@@ -90,8 +94,8 @@ Before cutting Papilot users over from Papilot 0.x to `papilot3`, all five gates
 - Toolchain: Node 26.14.0 and pnpm 12.26.0.
   `source ~/.nvm/nvm.sh && nvm use 26.14.0` before any `pnpm` or `node` command.
 - **Never touch the maintainer's live T3 Code data.** When you start a server or dev instance, set
-  `T3CODE_HOME` to a fresh directory under your worktree or the system temp dir, set
-  `T3CODE_DEV_SEED=0`, and use a `T3CODE_PORT_OFFSET` other than 0. Stop every server you start.
+  `PAPILOT_HOME` to a fresh directory under your worktree or the system temp dir, set
+  `PAPILOT_DEV_SEED=0`, and use a `PAPILOT_PORT_OFFSET` other than 0. Stop every server you start.
 - `~/papilot` is read-only source material. Never edit, commit to or run its dev server.
 - Follow `AGENTS.md`, `CLAUDE.md` and `docs/internals/*` in this repo for code conventions.
 - Commit on your own branch with short imperative subjects, push the branch to `origin`, and do not

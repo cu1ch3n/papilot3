@@ -26,6 +26,9 @@ describe("@papilot/branding", () => {
 
     expect(branding.baseName).toBe("Papilot");
     expect(branding.connectName).toBe("Papilot Connect");
+    expect(branding.cliCommand).toBe("papilot");
+    expect(branding.envPrefix).toBe("PAPILOT_");
+    expect(branding.serviceName).toBe("papilot");
     expect(branding.urlScheme).toBe("papilot");
     expect(branding.devUrlScheme).toBe("papilot-dev");
     expect(branding.defaultHomeDirName).toBe(".papilot3");

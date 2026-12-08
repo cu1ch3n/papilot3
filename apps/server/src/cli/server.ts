@@ -1,4 +1,5 @@
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { getAppBranding } from "@t3tools/shared/branding";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
@@ -62,9 +63,10 @@ export const runDefaultServerCommand = Effect.fnUntraced(function* (flags: CliSe
       /[/\\]/.test(cwd) ||
       (platform === "win32" && /^[a-z]:/i.test(cwd));
     if (!explicitPath && (!(yield* fs.exists(cwd)) || (yield* fs.stat(cwd)).type !== "Directory")) {
+      const cliCommand = getAppBranding().cliCommand;
       return yield* new CliError.UserError({
         cause: cwd,
-        userMessage: `Unknown command ${yield* encodeCommand(cwd)}. Use "t3 --help" for commands or an explicit path such as "t3 ./my-project" for a new directory.`,
+        userMessage: `Unknown command ${yield* encodeCommand(cwd)}. Use "${cliCommand} --help" for commands or an explicit path such as "${cliCommand} ./my-project" for a new directory.`,
       });
     }
   }

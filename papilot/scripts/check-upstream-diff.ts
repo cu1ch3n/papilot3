@@ -3,6 +3,8 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
+import { isRebrandTargetPath, rebrandContent, resolveVpBinary } from "./rebrand.ts";
+
 const PAPILOT_OWNED_PREFIXES = ["papilot/", "docs/papilot/"] as const;
 const PAPILOT_OWNED_PATTERNS = [".github/workflows/papilot-*.yml"] as const;
 
@@ -143,9 +145,84 @@ function runGit(
   };
 }
 
+function runGitBuffer(
+  cwd: string,
+  args: ReadonlyArray<string>,
+): {
+  readonly ok: boolean;
+  readonly stdout: Buffer;
+} {
+  const result = NodeChildProcess.spawnSync("git", args, {
+    cwd,
+    maxBuffer: 32 * 1024 * 1024,
+  });
+  return {
+    ok: result.status === 0,
+    stdout: Buffer.isBuffer(result.stdout) ? result.stdout : Buffer.alloc(0),
+  };
+}
+
+/**
+ * Returns true when `currentContent` differs from `upstreamContent` solely by applying the
+ * deterministic env-prefix rebrand codemod (`papilot/scripts/rebrand.ts`), optionally followed by
+ * `vp fmt` normalization when the +1-character prefix change triggers line wrapping or table padding.
+ */
+export function isCodemodOnlyDiff(
+  upstreamContent: string,
+  currentContent: string,
+  formatContent?: (content: string) => string | undefined,
+): boolean {
+  if (currentContent === upstreamContent) return false;
+  const expected = rebrandContent(upstreamContent);
+  if (expected === upstreamContent) return false;
+  if (currentContent === expected) return true;
+  if (formatContent === undefined) return false;
+  const formattedExpected = formatContent(expected);
+  return formattedExpected !== undefined && currentContent === formattedExpected;
+}
+
+function formatWithVp(cwd: string, file: string, content: string): string | undefined {
+  const vpBin = resolveVpBinary(cwd);
+  if (vpBin === undefined) return undefined;
+  const result = NodeChildProcess.spawnSync(vpBin, ["fmt", "--stdin-filepath", file], {
+    cwd,
+    input: content,
+    encoding: "utf8",
+    maxBuffer: 32 * 1024 * 1024,
+  });
+  if (result.status !== 0 || typeof result.stdout !== "string") return undefined;
+  return result.stdout;
+}
+
+function isCodemodOnlyUpstreamFile(cwd: string, mergeBase: string, file: string): boolean {
+  if (!isRebrandTargetPath(file)) return false;
+
+  const absolutePath = NodePath.resolve(cwd, file);
+  let stat: NodeFS.Stats;
+  try {
+    stat = NodeFS.lstatSync(absolutePath);
+  } catch {
+    return false;
+  }
+  if (!stat.isFile()) return false;
+
+  const currentBytes = NodeFS.readFileSync(absolutePath);
+  if (currentBytes.includes(0)) return false;
+
+  const upstream = runGitBuffer(cwd, ["show", `${mergeBase}:${file}`]);
+  if (!upstream.ok || upstream.stdout.includes(0)) return false;
+
+  return isCodemodOnlyDiff(
+    upstream.stdout.toString("utf8"),
+    currentBytes.toString("utf8"),
+    (content) => formatWithVp(cwd, file, content),
+  );
+}
+
 export interface UpstreamDiffCheckResult {
   readonly mergeBase: string;
   readonly changedUpstreamFiles: ReadonlyArray<string>;
+  readonly codemodOnlyFiles: ReadonlyArray<string>;
   readonly unrecordedFiles: ReadonlyArray<string>;
 }
 
@@ -217,11 +294,22 @@ export function runUpstreamDiffCheck(options?: {
   const ledgerEntries = parseUpstreamPatchesLedger(NodeFS.readFileSync(ledgerPath, "utf8"));
   const changedList = Array.from(allChanged).toSorted((left, right) => left.localeCompare(right));
   const changedUpstreamFiles = changedList.filter((file) => !isPapilotOwnedPath(file));
-  const unrecordedFiles = findUnrecordedUpstreamChanges(changedList, ledgerEntries);
+  const candidates = findUnrecordedUpstreamChanges(changedList, ledgerEntries);
+  const codemodOnlyFiles: Array<string> = [];
+  const unrecordedFiles: Array<string> = [];
+
+  for (const file of candidates) {
+    if (isCodemodOnlyUpstreamFile(cwd, mergeBase, file)) {
+      codemodOnlyFiles.push(file);
+    } else {
+      unrecordedFiles.push(file);
+    }
+  }
 
   return {
     mergeBase,
     changedUpstreamFiles,
+    codemodOnlyFiles,
     unrecordedFiles,
   };
 }
@@ -231,15 +319,21 @@ if (import.meta.main) {
     const result = runUpstreamDiffCheck();
     if (result.unrecordedFiles.length > 0) {
       console.error(
-        `Upstream diff guard failed: ${result.unrecordedFiles.length} changed file(s) outside Papilot-owned paths (papilot/, docs/papilot/, .github/workflows/papilot-*.yml) are not recorded in papilot/UPSTREAM_PATCHES.md (merge base ${result.mergeBase.slice(0, 10)}):`,
+        `Upstream diff guard failed: ${result.unrecordedFiles.length} changed file(s) outside Papilot-owned paths (papilot/, docs/papilot/, .github/workflows/papilot-*.yml) are not recorded in papilot/UPSTREAM_PATCHES.md and do not match codemod-only output from papilot/scripts/rebrand.ts (merge base ${result.mergeBase.slice(0, 10)}):`,
       );
       for (const file of result.unrecordedFiles) {
         console.error(`  - ${file}`);
       }
       process.exitCode = 1;
     } else {
+      const ledgerMatchedCount =
+        result.changedUpstreamFiles.length - result.codemodOnlyFiles.length;
+      const codemodSummary =
+        result.codemodOnlyFiles.length > 0
+          ? `, ${result.codemodOnlyFiles.length} codemod-only file(s) match papilot/scripts/rebrand.ts`
+          : "";
       console.log(
-        `Upstream diff guard passed: ${result.changedUpstreamFiles.length} upstream file(s) match papilot/UPSTREAM_PATCHES.md (merge base ${result.mergeBase.slice(0, 10)}).`,
+        `Upstream diff guard passed: ${ledgerMatchedCount} upstream file(s) match papilot/UPSTREAM_PATCHES.md${codemodSummary} (merge base ${result.mergeBase.slice(0, 10)}).`,
       );
     }
   } catch (error) {

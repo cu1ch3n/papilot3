@@ -172,6 +172,12 @@ export interface AppBranding {
   readonly shortName: string;
   readonly connectName: string;
   readonly accountName: string;
+  /** User-facing CLI binary name (for example `t3` or `papilot`). */
+  readonly cliCommand: string;
+  /** Environment variable prefix (for example `T3CODE_` or `PAPILOT_`). */
+  readonly envPrefix: string;
+  /** Background service identifier stem (for example `t3code` or `papilot`). */
+  readonly serviceName: string;
   readonly urlScheme: string;
   readonly devUrlScheme: string;
   readonly defaultHomeDirName: string;
@@ -188,6 +194,9 @@ export interface AppBrandingPatch {
   readonly shortName?: string;
   readonly connectName?: string;
   readonly accountName?: string;
+  readonly cliCommand?: string;
+  readonly envPrefix?: string;
+  readonly serviceName?: string;
   readonly urlScheme?: string;
   readonly devUrlScheme?: string;
   readonly defaultHomeDirName?: string;
@@ -204,6 +213,9 @@ export const DEFAULT_APP_BRANDING: AppBranding = {
   shortName: "T3 Code",
   connectName: "T3 Connect",
   accountName: "T3 Account",
+  cliCommand: "t3",
+  envPrefix: "T3CODE_",
+  serviceName: "t3code",
   urlScheme: "t3code",
   devUrlScheme: "t3code-dev",
   defaultHomeDirName: ".t3",
@@ -295,6 +307,9 @@ function mergeBranding(base: AppBranding, patch: AppBrandingPatch): AppBranding 
     shortName: patch.shortName ?? base.shortName,
     connectName: patch.connectName ?? base.connectName,
     accountName: patch.accountName ?? base.accountName,
+    cliCommand: patch.cliCommand ?? base.cliCommand,
+    envPrefix: patch.envPrefix ?? base.envPrefix,
+    serviceName: patch.serviceName ?? base.serviceName,
     urlScheme: patch.urlScheme ?? base.urlScheme,
     devUrlScheme: patch.devUrlScheme ?? base.devUrlScheme,
     defaultHomeDirName: patch.defaultHomeDirName ?? base.defaultHomeDirName,
@@ -368,30 +383,94 @@ export function resetAppBrandingForTests(): void {
   emitChange();
 }
 
+function hasTextBrandingChanges(branding: AppBranding): boolean {
+  return (
+    branding.baseName !== DEFAULT_APP_BRANDING.baseName ||
+    branding.connectName !== DEFAULT_APP_BRANDING.connectName ||
+    branding.accountName !== DEFAULT_APP_BRANDING.accountName ||
+    branding.cliCommand !== DEFAULT_APP_BRANDING.cliCommand ||
+    branding.envPrefix !== DEFAULT_APP_BRANDING.envPrefix ||
+    branding.urls.npmPackageName !== DEFAULT_APP_BRANDING.urls.npmPackageName
+  );
+}
+
 /**
- * Rewrites upstream product names (`T3 Connect`, `T3 Account`, `T3 Code`) in user-facing copy
- * when custom branding is registered. Returns the input unchanged under upstream defaults.
- * Preserves attribution text that intentionally mentions T3 Code or T3 Tools, Inc.
+ * Formats a user-facing CLI invocation (for example `triage` or `browser setup`).
+ * Never emits `npx <pkg>` when `branding.urls.npmPackageName` is `null`.
+ */
+export function formatCliInvocation(
+  subcommand: string,
+  options?: {
+    readonly preferNpx?: boolean;
+    readonly sudo?: boolean;
+    readonly branding?: AppBranding;
+  },
+): string {
+  const branding = options?.branding ?? currentBranding;
+  const base =
+    options?.preferNpx === true && branding.urls.npmPackageName !== null
+      ? `npx ${branding.urls.npmPackageName}`
+      : branding.cliCommand;
+  return [options?.sudo === true ? "sudo" : "", base, subcommand.trim()].filter(Boolean).join(" ");
+}
+
+const NPX_T3_PATTERN = /\bnpx\s+t3(@[A-Za-z0-9._-]+)?\b/g;
+const STANDALONE_T3_UPPER_PATTERN = /(?<![A-Za-z0-9_./\\-])T3\b(?![ -](?:Chat|Tools)\b)/g;
+const STANDALONE_T3_LOWER_PATTERN =
+  /(?<![A-Za-z0-9_./\\-])t3(?![A-Za-z0-9_-]|\.(?:json|chat|codes)\b| chat\b)/g;
+
+/**
+ * Rewrites upstream product names (`T3 Connect`, `T3 Account`, `T3 Code`, `T3 home`, standalone
+ * `T3`), CLI command mentions (`t3 ...`, `npx t3 ...`), and env-var prefixes (`T3CODE_*`) in
+ * user-facing copy when custom branding is registered. Returns the input unchanged under upstream
+ * defaults. Preserves attribution text mentioning T3 Code or T3 Tools, Inc.
  */
 export function applyBrandProductNames(
   text: string,
   branding: AppBranding = currentBranding,
 ): string {
-  if (
-    branding.baseName === DEFAULT_APP_BRANDING.baseName &&
-    branding.connectName === DEFAULT_APP_BRANDING.connectName &&
-    branding.accountName === DEFAULT_APP_BRANDING.accountName
-  ) {
+  if (!hasTextBrandingChanges(branding)) {
     return text;
   }
-  if (!text.includes("T3 ")) return text;
+  if (!/t3/i.test(text)) return text;
   if (text.includes("T3 Tools, Inc.") || text.includes("unofficial fork")) {
     return text;
   }
-  return text
+
+  let output = text;
+
+  if (branding.envPrefix !== DEFAULT_APP_BRANDING.envPrefix) {
+    output = output.replaceAll(DEFAULT_APP_BRANDING.envPrefix, branding.envPrefix);
+  }
+
+  if (
+    branding.cliCommand !== DEFAULT_APP_BRANDING.cliCommand ||
+    branding.urls.npmPackageName !== DEFAULT_APP_BRANDING.urls.npmPackageName
+  ) {
+    output = output.replace(NPX_T3_PATTERN, (_match, tag: string | undefined) =>
+      branding.urls.npmPackageName === null
+        ? branding.cliCommand
+        : `npx ${branding.urls.npmPackageName}${tag ?? ""}`,
+    );
+  }
+
+  output = output
     .replaceAll("T3 Connect", branding.connectName)
+    .replaceAll("T3-Connect", branding.connectName.replaceAll(" ", "-"))
     .replaceAll("T3 Account", branding.accountName)
-    .replaceAll("T3 Code", branding.baseName);
+    .replaceAll("T3 account", `${branding.baseName} account`)
+    .replaceAll("T3 Code", branding.baseName)
+    .replaceAll("T3-Code", branding.baseName.replaceAll(" ", "-"));
+
+  if (branding.baseName !== DEFAULT_APP_BRANDING.baseName) {
+    output = output.replace(STANDALONE_T3_UPPER_PATTERN, branding.baseName);
+  }
+
+  if (branding.cliCommand !== DEFAULT_APP_BRANDING.cliCommand) {
+    output = output.replace(STANDALONE_T3_LOWER_PATTERN, branding.cliCommand);
+  }
+
+  return output;
 }
 
 function rewriteTranslationValue(value: unknown, branding: AppBranding): unknown {
@@ -424,12 +503,28 @@ export function applyBrandToTranslationCatalog(
   catalog: Readonly<Record<string, unknown>>,
   branding: AppBranding = currentBranding,
 ): Readonly<Record<string, unknown>> {
-  if (
-    branding.baseName === DEFAULT_APP_BRANDING.baseName &&
-    branding.connectName === DEFAULT_APP_BRANDING.connectName &&
-    branding.accountName === DEFAULT_APP_BRANDING.accountName
-  ) {
+  if (!hasTextBrandingChanges(branding)) {
     return catalog;
   }
   return rewriteTranslationValue(catalog, branding) as Readonly<Record<string, unknown>>;
+}
+
+/**
+ * Returns the subset of a source catalog whose values actually change under `branding`.
+ * Used by Vite to ship only the English entries that need runtime brand overrides.
+ */
+export function filterBrandedTranslationCatalog(
+  catalog: Readonly<Record<string, unknown>>,
+  branding: AppBranding = currentBranding,
+): Readonly<Record<string, unknown>> {
+  if (!hasTextBrandingChanges(branding)) {
+    return {};
+  }
+  const filtered: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(catalog)) {
+    if (rewriteTranslationValue(value, branding) !== value) {
+      filtered[key] = value;
+    }
+  }
+  return filtered;
 }

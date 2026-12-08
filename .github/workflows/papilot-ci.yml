@@ -85,6 +85,9 @@ jobs:
       - name: Setup Vite+ and dependencies
         uses: ./.github/actions/setup-ci-deps
 
+      - name: Check env-prefix rebrand
+        run: node papilot/scripts/rebrand.ts --check
+
       - name: Check upstream diff ledger
         run: node papilot/scripts/check-upstream-diff.ts
 

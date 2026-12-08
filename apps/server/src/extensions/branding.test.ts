@@ -9,6 +9,11 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 
 import { makeCli } from "../binCli.ts";
+import {
+  getBootServiceLaunchdLabel,
+  getBootServiceUnitFile,
+  renderBootServiceUnit,
+} from "../cloud/bootService.ts";
 import { renderLoopbackAuthorizationCompleteHtml } from "../cloud/cliAuthHtml.ts";
 import { hostedAppUrlConfig } from "../cloud/publicConfig.ts";
 import { resolveBaseDir } from "../os-jank.ts";
@@ -29,12 +34,46 @@ it.layer(NodeServices.layer)("server branding seam", (it) => {
         const helpDoc = Reflect.apply(
           buildHelpDoc as (path: ReadonlyArray<string>) => unknown,
           cli,
-          [["t3"]],
+          [["papilot"]],
         );
         const serializedHelp = JSON.stringify(helpDoc);
         assert.isTrue(serializedHelp.includes("Run Papilot"));
+        assert.isTrue(serializedHelp.includes("papilot up"));
         assert.isFalse(serializedHelp.includes("T3 Code"));
         assert.isFalse(serializedHelp.includes("T3 Connect"));
+        assert.isFalse(serializedHelp.includes("T3 home"));
+        assert.isFalse(serializedHelp.includes("npx t3"));
+        assert.isFalse(serializedHelp.includes("npx papilot"));
+
+        const subcommands = Reflect.get(cli, "subcommands") as ReadonlyArray<{
+          readonly commands: ReadonlyArray<{ readonly name: string }>;
+        }>;
+        const upCommand = subcommands
+          .flatMap((group) => group.commands)
+          .find((candidate) => candidate.name === "up");
+        assert.isDefined(upCommand);
+        const upHelpDoc = Reflect.apply(
+          Reflect.get(upCommand, "buildHelpDoc") as (path: ReadonlyArray<string>) => unknown,
+          upCommand,
+          [["papilot", "up"]],
+        );
+        const serializedUpHelp = JSON.stringify(upHelpDoc);
+        assert.isTrue(serializedUpHelp.includes("Papilot Connect"));
+        assert.isTrue(serializedUpHelp.includes("Papilot account"));
+        assert.isFalse(serializedUpHelp.includes("T3 Connect"));
+        assert.isFalse(serializedUpHelp.includes("T3 account"));
+
+        assert.equal(getBootServiceUnitFile(), "papilot.service");
+        assert.equal(getBootServiceLaunchdLabel(), "ai.papilot.desktop.service");
+        const unit = renderBootServiceUnit({
+          program: ["/Users/alice/.papilot3/runtime/versions/1.0.0/papilot", "__service-launcher"],
+          baseDir: "/Users/alice/.papilot3",
+          logPath: "/Users/alice/.papilot3/logs/boot-service.log",
+          unitPath: "/Users/alice/.config/systemd/user/papilot.service",
+        });
+        assert.isTrue(unit.includes("Description=Papilot server"));
+        assert.isTrue(unit.includes("=papilot.service"));
+        assert.isFalse(unit.includes("T3 Code"));
 
         const hostedUrlExit = yield* Effect.exit(
           hostedAppUrlConfig.parse(ConfigProvider.fromEnv({ env: {} })),

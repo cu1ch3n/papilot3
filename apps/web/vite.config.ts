@@ -4,7 +4,12 @@ import * as NodePath from "node:path";
 import * as NodeZlib from "node:zlib";
 
 import "@papilot/branding/register";
-import { getAppBranding, isCustomBrandingRegistered } from "@t3tools/shared/branding";
+import {
+  filterBrandedTranslationCatalog,
+  formatCliInvocation,
+  getAppBranding,
+  isCustomBrandingRegistered,
+} from "@t3tools/shared/branding";
 
 import { vite as gtCompiler } from "@generaltranslation/compiler";
 import react from "@vitejs/plugin-react";
@@ -486,6 +491,8 @@ function bootstrapTitlePlugin(): Plugin {
         `data-app-name="${escapeAttribute(branding.baseName)}"`,
         `data-app-download-url="${escapeAttribute(branding.urls.desktopDownload)}"`,
         `data-app-issue-url="${escapeAttribute(branding.urls.issueTracker)}"`,
+        `data-app-cli-command="${escapeAttribute(branding.cliCommand)}"`,
+        `data-app-triage-command="${escapeAttribute(formatCliInvocation("triage", { preferNpx: true, branding }))}"`,
       ].join(" ");
       return html
         .replace(/<html\b/, `<html ${bootBranding}`)
@@ -515,13 +522,7 @@ function bootstrapTitlePlugin(): Plugin {
       const enCatalogPath = NodePath.resolve(import.meta.dirname, "src/i18n/translations/en.json");
       if (cleanId !== enCatalogPath) return null;
       const raw = JSON.parse(NodeFS.readFileSync(enCatalogPath, "utf8")) as Record<string, unknown>;
-      const filtered: Record<string, unknown> = {};
-      for (const [key, value] of Object.entries(raw)) {
-        if (JSON.stringify(value).includes("T3")) {
-          filtered[key] = value;
-        }
-      }
-      return JSON.stringify(filtered);
+      return JSON.stringify(filterBrandedTranslationCatalog(raw));
     },
   };
 }

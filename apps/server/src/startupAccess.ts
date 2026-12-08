@@ -305,7 +305,7 @@ export const headlessServeOutput = Effect.fn("headlessServeOutput")(function* (o
   return [
     `${getAppBranding().baseName} server is ready.`,
     `Connection string: ${yield* resolveServeConnectionString}`,
-    "Run `t3 pair` on this machine to connect a device.",
+    `Run \`${getAppBranding().cliCommand} pair\` on this machine to connect a device.`,
     "",
   ].join("\n");
 });

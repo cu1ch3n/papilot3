@@ -7,11 +7,13 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   findUnrecordedUpstreamChanges,
+  isCodemodOnlyDiff,
   isPapilotOwnedPath,
   matchesLedgerEntry,
   parseUpstreamPatchesLedger,
   runUpstreamDiffCheck,
 } from "./check-upstream-diff.ts";
+import { runRebrand } from "./rebrand.ts";
 
 describe("parseUpstreamPatchesLedger", () => {
   it("extracts paths from markdown table first columns and ignores headers and prose", () => {
@@ -162,7 +164,93 @@ describe("runUpstreamDiffCheck", () => {
       const result = runUpstreamDiffCheck({ cwd: tempDir });
       expect(result.mergeBase).toBe(baseSha);
       expect(result.changedUpstreamFiles).toEqual([]);
+      expect(result.codemodOnlyFiles).toEqual([]);
       expect(result.unrecordedFiles).toEqual([]);
+    } finally {
+      NodeFS.rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("accepts codemod-only upstream files without ledger rows and rejects hand edits", () => {
+    const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-diff-codemod-"));
+    try {
+      const git = (...args: ReadonlyArray<string>) => {
+        const result = NodeChildProcess.spawnSync("git", args, {
+          cwd: tempDir,
+          encoding: "utf8",
+          env: {
+            ...process.env,
+            GIT_AUTHOR_NAME: "Test",
+            GIT_AUTHOR_EMAIL: "test@example.com",
+            GIT_COMMITTER_NAME: "Test",
+            GIT_COMMITTER_EMAIL: "test@example.com",
+          },
+        });
+        if (result.status !== 0) {
+          throw new Error(`git ${args.join(" ")} failed: ${result.stderr}`);
+        }
+        return result.stdout.trim();
+      };
+
+      git("init");
+      NodeFS.mkdirSync(NodePath.join(tempDir, "apps/server/src"), { recursive: true });
+      NodeFS.writeFileSync(
+        NodePath.join(tempDir, "apps/server/src/codemodOnly.ts"),
+        "export const port = process.env.T3CODE_PORT;\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(tempDir, "apps/server/src/seamPlusCodemod.ts"),
+        "export const host = process.env.T3CODE_HOST;\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(tempDir, "apps/server/src/unrecordedHandEdit.ts"),
+        "export const home = process.env.T3CODE_HOME;\n",
+      );
+      git("add", "-A");
+      git("commit", "-m", "upstream base");
+      const baseSha = git("rev-parse", "HEAD");
+      git("update-ref", "refs/remotes/upstream/main", baseSha);
+
+      NodeFS.mkdirSync(NodePath.join(tempDir, "papilot"), { recursive: true });
+      NodeFS.writeFileSync(
+        NodePath.join(tempDir, "papilot/UPSTREAM_PATCHES.md"),
+        [
+          "| File | Seam | Why |",
+          "| --- | --- | --- |",
+          "| `apps/server/src/seamPlusCodemod.ts` | Seam | Recorded seam edit |",
+        ].join("\n"),
+      );
+
+      // Apply codemod to all three tracked files.
+      runRebrand({ cwd: tempDir, check: false });
+
+      // Add a real seam edit to the recorded file and an unrecorded extra edit to the third file.
+      NodeFS.appendFileSync(
+        NodePath.join(tempDir, "apps/server/src/seamPlusCodemod.ts"),
+        "export const seam = true;\n",
+      );
+      NodeFS.appendFileSync(
+        NodePath.join(tempDir, "apps/server/src/unrecordedHandEdit.ts"),
+        "export const sneaky = true;\n",
+      );
+
+      const result = runUpstreamDiffCheck({ cwd: tempDir });
+      expect(result.codemodOnlyFiles).toEqual(["apps/server/src/codemodOnly.ts"]);
+      expect(result.unrecordedFiles).toEqual(["apps/server/src/unrecordedHandEdit.ts"]);
+
+      // Reverting the extra hand edit makes the guard pass completely.
+      NodeFS.writeFileSync(
+        NodePath.join(tempDir, "apps/server/src/unrecordedHandEdit.ts"),
+        "export const home = process.env.PAPILOT_HOME;\n",
+      );
+      const clean = runUpstreamDiffCheck({ cwd: tempDir });
+      expect(clean.codemodOnlyFiles).toEqual([
+        "apps/server/src/codemodOnly.ts",
+        "apps/server/src/unrecordedHandEdit.ts",
+      ]);
+      expect(clean.unrecordedFiles).toEqual([]);
+      expect(isCodemodOnlyDiff("T3CODE_HOME", "PAPILOT_HOME")).toBe(true);
+      expect(isCodemodOnlyDiff("T3CODE_HOME", "PAPILOT_HOME + 1")).toBe(false);
     } finally {
       NodeFS.rmSync(tempDir, { recursive: true, force: true });
     }

@@ -5,7 +5,7 @@ This document defines the target architecture for rewriting Papilot 0.15 (`~/pap
 It implements the working rules in [`docs/papilot/README.md`](./README.md) under two non-negotiable constraints:
 
 1. **Full rewrite into T3 Code's architecture.** Every Papilot 0.15 capability is rewritten as Effect services, Effect/Schema contracts, `orchestration-v2` thread/project state, Tailwind + `components/ui` primitives, and `gt-react` / `gt-react-native` translations. There is **no** sidecar running the old Fastify app or the old standalone review-engine HTTP server.
-2. **Strict separation from the T3 core.** All Papilot code, packages, persistence, contracts, UI surfaces, branding, and scripts live under top-level `papilot/`. Upstream files under `apps/*` and `packages/*` change **only** to introduce generic, Papilot-agnostic extension seams (empty defaults) plus one registration import per app, tracked in `papilot/UPSTREAM_PATCHES.md` and enforced in CI. Internal identifiers (`@t3tools/*`, `t3`, `T3CODE_*`, upstream file and contract names) stay unchanged.
+2. **Strict separation from the T3 core.** All Papilot code, packages, persistence, contracts, UI surfaces, branding, and scripts live under top-level `papilot/`. Upstream files under `apps/*` and `packages/*` change **only** to introduce generic, Papilot-agnostic extension seams (empty defaults) plus one registration import per app, tracked in `papilot/UPSTREAM_PATCHES.md` and enforced in CI — or via the deterministic `papilot/scripts/rebrand.ts` env-prefix codemod (`PAPILOT_*`). Internal identifiers (`@t3tools/*`, the `t3` workspace package name, `t3code:` storage keys, theme IDs, upstream file and internal protocol/contract names) stay unchanged.
 
 ---
 

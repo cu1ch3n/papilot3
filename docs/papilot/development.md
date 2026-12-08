@@ -32,33 +32,33 @@ All dev scripts go through `scripts/dev-runner.ts`:
 
 ```sh
 # Full stack (contracts + web + server), clean DB, explicit port offset:
-T3CODE_DEV_SEED=0 T3CODE_PORT_OFFSET=20 pnpm dev --home-dir /tmp/papilot-dev
+PAPILOT_DEV_SEED=0 PAPILOT_PORT_OFFSET=20 pnpm dev --home-dir /tmp/papilot-dev
 
 # Server only:
-T3CODE_DEV_SEED=0 T3CODE_PORT_OFFSET=20 pnpm dev:server --home-dir /tmp/papilot-dev
+PAPILOT_DEV_SEED=0 PAPILOT_PORT_OFFSET=20 pnpm dev:server --home-dir /tmp/papilot-dev
 
 # Web only (single-origin Vite proxy to the backend port for the same offset):
-T3CODE_PORT_OFFSET=20 pnpm dev:web
+PAPILOT_PORT_OFFSET=20 pnpm dev:web
 
 # Electron desktop + web (requires ensure:electron first):
-T3CODE_DEV_SEED=0 T3CODE_PORT_OFFSET=20 pnpm dev:desktop --home-dir /tmp/papilot-dev
+PAPILOT_DEV_SEED=0 PAPILOT_PORT_OFFSET=20 pnpm dev:desktop --home-dir /tmp/papilot-dev
 ```
 
 How `scripts/dev-runner.ts` resolves state and ports:
 
-- **Home directory (`--home-dir` / `T3CODE_HOME`):**
+- **Home directory (`--home-dir` / `PAPILOT_HOME`):**
   1. `--home-dir <dir>` always wins (runtime state is stored under `<dir>/userdata`).
-  2. Inside a **linked git worktree**, `dev-runner.ts` defaults to `<worktree>/.t3` (`packages/shared/src/devHome.ts`), which **outranks** an ambient `T3CODE_HOME` env var so worktrees never accidentally share state. Pass `--home-dir` when overriding inside a worktree.
-  3. In a **main checkout or plain clone**, `T3CODE_HOME` is used unless it resolves to `~/.t3`, in which case `dev-runner.ts` strips it so dev state goes to `~/.t3/dev` rather than `~/.t3/userdata`.
-- **Database seeding (`T3CODE_DEV_SEED=0` / `--no-seed`):**
-  - On first start in a linked worktree using `<worktree>/.t3`, if no `statev2.sqlite` or `state.sqlite` exists yet and `~/.t3/userdata/statev2.sqlite` is at most 500 MiB, `dev-runner.ts` seeds a pruned read-only copy via `apps/server/scripts/migrate-dev-db.ts`.
-  - Pass `T3CODE_DEV_SEED=0` or `--no-seed` for an empty database.
-- **Port selection (`T3CODE_PORT_OFFSET`):**
+  2. Inside a **linked git worktree**, `dev-runner.ts` defaults to `<worktree>/.t3` (`packages/shared/src/devHome.ts`), which **outranks** an ambient `PAPILOT_HOME` env var so worktrees never accidentally share state. Pass `--home-dir` when overriding inside a worktree.
+  3. In a **main checkout or plain clone**, `PAPILOT_HOME` is used unless it resolves to `~/.papilot3`, in which case `dev-runner.ts` strips it so dev state goes to `~/.papilot3/dev` rather than `~/.papilot3/userdata`.
+- **Database seeding (`PAPILOT_DEV_SEED=0` / `--no-seed`):**
+  - On first start in a linked worktree using `<worktree>/.t3`, if no `statev2.sqlite` or `state.sqlite` exists yet and `~/.papilot3/userdata/statev2.sqlite` is at most 500 MiB, `dev-runner.ts` seeds a pruned read-only copy via `apps/server/scripts/migrate-dev-db.ts`.
+  - Pass `PAPILOT_DEV_SEED=0` or `--no-seed` for an empty database.
+- **Port selection (`PAPILOT_PORT_OFFSET`):**
   - Base ports are `13773` (server) and `5733` (web).
-  - Precedence: `T3CODE_PORT_OFFSET` (integer ≥ 0) > `T3CODE_DEV_INSTANCE` (numeric or hashed `1..3000`) > linked worktree path hash (`1..3000`) > `0`.
+  - Precedence: `PAPILOT_PORT_OFFSET` (integer ≥ 0) > `PAPILOT_DEV_INSTANCE` (numeric or hashed `1..3000`) > linked worktree path hash (`1..3000`) > `0`.
   - If a port is busy or browser-blocked (`FETCH_BAD_PORTS`), `dev-runner.ts` increments the offset until a free pair is found and logs the chosen values (`[dev-runner] mode=... serverPort=... webPort=... baseDir=...`).
-  - Ambient `T3CODE_PORT`, `T3CODE_HOST`, and `VITE_DEV_SERVER_URL` are ignored by `dev-runner.ts` (agent shells inherit them from the parent server); use `--port`, `--host`, `--dev-url`, or `T3CODE_PORT_OFFSET` instead.
-  - Never set `VITE_HTTP_URL` or `VITE_WS_URL` in browser dev: Vite proxies `/api` and `/ws` single-origin (`T3CODE_SINGLE_ORIGIN_DEV=1`).
+  - Ambient `PAPILOT_PORT`, `PAPILOT_HOST`, and `VITE_DEV_SERVER_URL` are ignored by `dev-runner.ts` (agent shells inherit them from the parent server); use `--port`, `--host`, `--dev-url`, or `PAPILOT_PORT_OFFSET` instead.
+  - Never set `VITE_HTTP_URL` or `VITE_WS_URL` in browser dev: Vite proxies `/api` and `/ws` single-origin (`PAPILOT_SINGLE_ORIGIN_DEV=1`).
 - Use `--dry-run` to inspect resolved ports and `baseDir` without launching anything. Stop every dev server you start.
 
 ## Running old Papilot side by side
@@ -76,18 +76,19 @@ Old Papilot (`127.0.0.1:7276`) and `papilot3` (`127.0.0.1:5733+offset` / `13773+
 
 Avoid running repo-wide `pnpm test` or `vp check` locally unless requested; CI runs the full affected matrix.
 
-| Scope                          | Command                                                                                                                 | Notes                                                                                     |
-| ------------------------------ | ----------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
-| Any branch (default pre-push)  | `pnpm check:changed && node papilot/scripts/check-upstream-diff.ts`                                                     | Runs format, lint, knip, i18n, affected typechecks, adjacent tests, React Compiler, guard |
-| Specific test file(s)          | `pnpm exec vp test run <path/to/file.test.ts>`                                                                          | Fast iteration from repo root                                                             |
-| Single package typecheck       | `pnpm exec vp run --filter <pkg> typecheck`                                                                             | Uses `effect-tsgo tsrs --noEmit`                                                          |
-| Format & lint changed files    | `pnpm exec vp fmt --check <files> && pnpm exec vp lint <files>`                                                         | Pass `vp fmt <files>` to auto-format                                                      |
-| Relay (`infra/relay`)          | `pnpm --filter t3code-relay test && pnpm --filter t3code-relay typecheck`                                               | ~10 s (35 test files, 188 tests)                                                          |
-| Web unit tests & build         | `(cd apps/web && pnpm exec vp test run --project unit)` and `pnpm --filter @t3tools/web build`                          | Unit suite (~1 min) avoids Chromium; `--project browser` requires Playwright Chromium     |
-| Server tests                   | `pnpm test:cached -- --concurrency 2 apps/server`                                                                       | Or run individual `apps/server/**/*.test.ts` files directly                               |
-| Desktop packaging script tests | `TMPDIR=/tmp pnpm --filter @t3tools/scripts exec vp test run --config ../vite.config.ts build-desktop-artifact.test.ts` | Set `TMPDIR=/tmp` if your shell's `TMPDIR` contains a dot-directory (e.g. `.t3/`)         |
-| i18n & unused code             | `pnpm i18n:check && pnpm knip:check`                                                                                    | Run after changing copy, `gt.config.json`, or exports/dependencies                        |
-| Parity coverage check          | `pnpm check:parity /Users/chen/papilot` (or `PAPILOT_LEGACY_DIR=/Users/chen/papilot pnpm check:parity`)                 | Fails if any old route, test, check script, setting, CLI flag, or shortcut is unmapped    |
+| Scope                          | Command                                                                                                                 | Notes                                                                                      |
+| ------------------------------ | ----------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| Any branch (default pre-push)  | `pnpm check:changed && pnpm rebrand --check && pnpm check:upstream-diff`                                                | Runs format, lint, knip, i18n, affected typechecks, adjacent tests, React Compiler, guards |
+| Env-prefix rebrand codemod     | `pnpm rebrand` / `pnpm rebrand --check`                                                                                 | Deterministically rewrites env prefix to `PAPILOT_` and verifies zero drift                |
+| Specific test file(s)          | `pnpm exec vp test run <path/to/file.test.ts>`                                                                          | Fast iteration from repo root                                                              |
+| Single package typecheck       | `pnpm exec vp run --filter <pkg> typecheck`                                                                             | Uses `effect-tsgo tsrs --noEmit`                                                           |
+| Format & lint changed files    | `pnpm exec vp fmt --check <files> && pnpm exec vp lint <files>`                                                         | Pass `vp fmt <files>` to auto-format                                                       |
+| Relay (`infra/relay`)          | `pnpm --filter t3code-relay test && pnpm --filter t3code-relay typecheck`                                               | ~10 s (35 test files, 188 tests)                                                           |
+| Web unit tests & build         | `(cd apps/web && pnpm exec vp test run --project unit)` and `pnpm --filter @t3tools/web build`                          | Unit suite (~1 min) avoids Chromium; `--project browser` requires Playwright Chromium      |
+| Server tests                   | `pnpm test:cached -- --concurrency 2 apps/server`                                                                       | Or run individual `apps/server/**/*.test.ts` files directly                                |
+| Desktop packaging script tests | `TMPDIR=/tmp pnpm --filter @t3tools/scripts exec vp test run --config ../vite.config.ts build-desktop-artifact.test.ts` | Set `TMPDIR=/tmp` if your shell's `TMPDIR` contains a dot-directory (e.g. `.t3/`)          |
+| i18n & unused code             | `pnpm i18n:check && pnpm knip:check`                                                                                    | Run after changing copy, `gt.config.json`, or exports/dependencies                         |
+| Parity coverage check          | `pnpm check:parity /Users/chen/papilot` (or `PAPILOT_LEGACY_DIR=/Users/chen/papilot pnpm check:parity`)                 | Fails if any old route, test, check script, setting, CLI flag, or shortcut is unmapped     |
 
 ### Parity coverage check
 
@@ -107,7 +108,15 @@ git checkout -b "sync/upstream-$(date -u +%Y%m%d)" origin/main
 git merge --no-ff upstream/main
 ```
 
-1. **Resolve conflicts:** Conflicts should stay confined to seam files tracked in `papilot/UPSTREAM_PATCHES.md`. Keep seams generic and Papilot logic under `papilot/`.
+1. **Resolve conflicts:**
+   - **Codemod-only files** (upstream files whose only fork diff is the `papilot/scripts/rebrand.ts` env-prefix rewrite, not listed in `papilot/UPSTREAM_PATCHES.md`): take upstream's side and re-run the codemod:
+     ```sh
+     git checkout --theirs -- <conflicting-codemod-only-files>
+     pnpm rebrand
+     pnpm rebrand --check
+     ```
+     Files whose only diff from upstream is what `papilot/scripts/rebrand.ts` produces do not need their own rows in `papilot/UPSTREAM_PATCHES.md` — `papilot/scripts/check-upstream-diff.ts` verifies them against the codemod output automatically.
+   - **Seam files** tracked in `papilot/UPSTREAM_PATCHES.md`: resolve manually keeping seams generic and Papilot logic under `papilot/`, then run `pnpm rebrand` to catch any newly merged env vars.
 
 ### Resolving catalog conflicts during upstream sync
 
@@ -127,7 +136,8 @@ Papilot-only UI strings live in `papilot/web/src/i18n/translations/*.json` (with
    ```
 4. **Verify:**
    ```sh
-   node papilot/scripts/check-upstream-diff.ts
+   pnpm rebrand --check
+   pnpm check:upstream-diff
    pnpm check:changed
    pnpm i18n:check
    ```

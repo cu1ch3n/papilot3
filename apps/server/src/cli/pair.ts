@@ -7,6 +7,7 @@ import {
 } from "@t3tools/contracts";
 import { resolveWorktreeT3Home } from "@t3tools/shared/devHome";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { applyBrandProductNames, getAppBranding } from "@t3tools/shared/branding";
 import { formatHostForUrl, isWildcardHost } from "@t3tools/shared/hostClassification";
 import { DEFAULT_SIGNAL_EXPORT } from "@t3tools/shared/observability";
 import { buildPairingAppLink } from "@t3tools/shared/remote";
@@ -71,14 +72,16 @@ export class NoRunningServerError extends Schema.TaggedError<NoRunningServerErro
   },
 ) {
   override get message(): string {
-    return [
-      "No running T3 Code server found.",
-      ...this.checkedStatePaths.map((statePath) => `  checked ${statePath}`),
-      ...(this.inLinkedWorktree
-        ? ["In a linked worktree, pass --base-dir to pair with a server outside it."]
-        : []),
-      `Start one with \`${this.serveCommand}\`, or connect this machine with T3 Connect: \`${this.connectCommand}\`.`,
-    ].join("\n");
+    return applyBrandProductNames(
+      [
+        "No running T3 Code server found.",
+        ...this.checkedStatePaths.map((statePath) => `  checked ${statePath}`),
+        ...(this.inLinkedWorktree
+          ? ["In a linked worktree, pass --base-dir to pair with a server outside it."]
+          : []),
+        `Start one with \`${this.serveCommand}\`, or connect this machine with T3 Connect: \`${this.connectCommand}\`.`,
+      ].join("\n"),
+    );
   }
 }
 
@@ -91,10 +94,12 @@ export class IncompatibleServerProtocolError extends Schema.TaggedError<Incompat
   },
 ) {
   override get message(): string {
-    return [
-      `The running T3 Code server (${this.serverVersion}) speaks orchestration protocol ${String(this.serverProtocolVersion)}, but this CLI speaks protocol ${String(ORCHESTRATION_PROTOCOL_VERSION)}.`,
-      `Pair with the matching CLI instead: \`${this.pairCommand}\`.`,
-    ].join("\n");
+    return applyBrandProductNames(
+      [
+        `The running T3 Code server (${this.serverVersion}) speaks orchestration protocol ${String(this.serverProtocolVersion)}, but this CLI speaks protocol ${String(ORCHESTRATION_PROTOCOL_VERSION)}.`,
+        `Pair with the matching CLI instead: \`${this.pairCommand}\`.`,
+      ].join("\n"),
+    );
   }
 }
 
@@ -556,10 +561,15 @@ export const pairCommand = Command.make("pair", {
           explicitBaseDir !== undefined && explicitBaseDir.trim().length > 0
             ? ` --base-dir ${hostShellWord(platform, explicitBaseDir)}`
             : "";
+        const branding = getAppBranding();
+        const pairCommand =
+          branding.urls.npmPackageName === null
+            ? `${branding.cliCommand} pair${baseDirArgs}`
+            : `npx ${branding.urls.npmPackageName}@${target.descriptor.serverVersion} pair${baseDirArgs}`;
         return yield* new IncompatibleServerProtocolError({
           serverVersion: target.descriptor.serverVersion,
           serverProtocolVersion,
-          pairCommand: `npx t3@${target.descriptor.serverVersion} pair${baseDirArgs}`,
+          pairCommand,
         });
       }
 
