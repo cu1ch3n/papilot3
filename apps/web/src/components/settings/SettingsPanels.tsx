@@ -2558,23 +2558,25 @@ export function AboutSettingsPanel() {
       </SettingsSection>
 
       <SettingsSection id="legal" title={gt`Legal`}>
-        <SettingsRow
-          {...setting("privacy-policy")}
-          description={applyBrandProductNames(
-            telemetryOff === undefined
-              ? gt`How we handle your data, including the pseudonymous product usage data T3 Code collects.`
-              : gt`How we handle your data. ${{ telemetryOff }}`,
-          )}
-          control={
-            <Button
-              render={<a href={PRIVACY_POLICY_URL} target="_blank" rel="noreferrer noopener" />}
-              size="sm"
-              variant="outline"
-            >
-              <T>View policy</T>
-            </Button>
-          }
-        />
+        {PRIVACY_POLICY_URL !== null ? (
+          <SettingsRow
+            {...setting("privacy-policy")}
+            description={applyBrandProductNames(
+              telemetryOff === undefined
+                ? gt`How we handle your data, including the pseudonymous product usage data T3 Code collects.`
+                : gt`How we handle your data. ${{ telemetryOff }}`,
+            )}
+            control={
+              <Button
+                render={<a href={PRIVACY_POLICY_URL} target="_blank" rel="noreferrer noopener" />}
+                size="sm"
+                variant="outline"
+              >
+                <T>View policy</T>
+              </Button>
+            }
+          />
+        ) : null}
         <SettingsRow
           {...setting("open-source-licenses")}
           description={applyBrandProductNames(

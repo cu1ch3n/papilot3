@@ -23,7 +23,16 @@ function getMobileStoreLinks() {
       url: urls.androidPlayStore,
       Icon: AndroidIcon,
     },
-  ];
+  ].filter(
+    (
+      entry,
+    ): entry is {
+      readonly label: typeof entry.label;
+      readonly store: string;
+      readonly url: string;
+      readonly Icon: typeof entry.Icon;
+    } => entry.url !== null,
+  );
 }
 
 export function MobileAppSettingsRow() {
@@ -31,6 +40,9 @@ export function MobileAppSettingsRow() {
   const gt = useGT();
   const m = useMessages();
   const stores = getMobileStoreLinks();
+  if (stores.length === 0) {
+    return null;
+  }
   return (
     <SettingsRow
       {...searchableSetting("mobile-app")}

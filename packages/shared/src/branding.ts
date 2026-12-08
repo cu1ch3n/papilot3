@@ -3,14 +3,28 @@ import type { Msg } from "gt-i18n";
 export interface AppBrandingUrls {
   readonly website: string;
   readonly desktopDownload: string;
-  readonly mobileApp: string;
-  readonly iosAppStore: string;
-  readonly androidPlayStore: string;
-  readonly privacyPolicy: string;
+  /** Mobile app landing/QR URL, or `null` when no mobile app is published. */
+  readonly mobileApp: string | null;
+  /** iOS App Store URL, or `null` when no iOS app is published. */
+  readonly iosAppStore: string | null;
+  /** Android Google Play URL, or `null` when no Android app is published. */
+  readonly androidPlayStore: string | null;
+  /** Privacy policy URL, or `null` when no privacy policy is published. */
+  readonly privacyPolicy: string | null;
+  /** Legal hub URL (mobile WebView), or `null` when no legal pages are published. */
+  readonly legal: string | null;
+  /** Terms of service URL, or `null` when unpublished. */
+  readonly termsOfService: string | null;
+  /** Security policy URL, or `null` when unpublished. */
+  readonly securityPolicy: string | null;
   readonly issueTracker: string;
   readonly repository: string;
   /** GitHub `owner/repo` used for desktop release links and fallback update repository display. */
   readonly desktopReleaseRepository: string;
+  /** Remote model-manifest JSON URL refreshed in the background, or `null` to use only the bundled manifest. */
+  readonly modelManifest: string | null;
+  /** Published npm package name for CLI release lookups, or `null` to disable npm release lookups. */
+  readonly npmPackageName: string | null;
   /** Default analytics ingest URL when unset in env. Empty string disables default ingest. */
   readonly analyticsIngest: string;
   /** Default hosted web app URL when `T3CODE_HOSTED_APP_URL` is unset. Empty string disables default T3-hosted endpoint. */
@@ -200,9 +214,15 @@ export const DEFAULT_APP_BRANDING: AppBranding = {
     iosAppStore: "https://apps.apple.com/us/app/t3-code-remote-claude-more/id6787819824",
     androidPlayStore: "https://play.google.com/store/apps/details?id=com.t3tools.t3code",
     privacyPolicy: "https://t3.codes/privacy-policy",
+    legal: "https://t3.codes/legal",
+    termsOfService: "https://t3.codes/terms-of-service",
+    securityPolicy: "https://t3.codes/security-policy",
     issueTracker: "https://github.com/pingdotgg/t3code/issues/new",
     repository: "https://github.com/pingdotgg/t3code",
     desktopReleaseRepository: "pingdotgg/t3code",
+    modelManifest:
+      "https://raw.githubusercontent.com/pingdotgg/t3code/main/apps/server/src/provider/model-manifest.json",
+    npmPackageName: "t3",
     analyticsIngest: "https://ingest.t3.codes",
     defaultHostedAppUrl: "https://app.t3.codes",
     nightlyHostedAppUrl: "https://nightly.app.t3.codes",

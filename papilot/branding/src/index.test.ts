@@ -34,7 +34,16 @@ describe("@papilot/branding", () => {
     expect(branding.mobile.androidPackage).toBe("ai.papilot.app");
     expect(branding.urls.website).toBe(PAPILOT_RELEASES_URL);
     expect(branding.urls.desktopDownload).toBe(PAPILOT_RELEASES_URL);
-    expect(branding.urls.mobileApp).toBe(PAPILOT_RELEASES_URL);
+    expect(branding.urls.mobileApp).toBeNull();
+    expect(branding.urls.iosAppStore).toBeNull();
+    expect(branding.urls.androidPlayStore).toBeNull();
+    expect(branding.urls.privacyPolicy).toBeNull();
+    expect(branding.urls.legal).toBeNull();
+    expect(branding.urls.termsOfService).toBeNull();
+    expect(branding.urls.securityPolicy).toBeNull();
+    expect(branding.urls.modelManifest).toBeNull();
+    expect(branding.urls.npmPackageName).toBeNull();
+    expect(branding.urls.analyticsIngest).toBe("");
     expect(branding.urls.defaultHostedAppUrl).toBe("");
     expect(branding.urls.nightlyHostedAppUrl).toBe("");
     expect(branding.urls.hostedAppHost).toBe("");
