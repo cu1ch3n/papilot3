@@ -2141,7 +2141,7 @@ describe("Library, Zotero, SSRF guard, and citations", () => {
     }
   });
 
-  it("enforces backpressure in createAutoDeflateDecoder for a slow consumer on a high-ratio payload", async () => {
+  it("enforces backpressure in createAutoDeflateDecoder when the consumer is held at the first full buffer", async () => {
     const totalBytes = 2 * 1024 * 1024;
     const compressed = NodeZlib.deflateRawSync(Buffer.alloc(totalBytes, 0x41));
     expect(compressed.length).toBeLessThan(8 * 1024);
@@ -2153,36 +2153,37 @@ describe("Library, Zotero, SSRF guard, and citations", () => {
       decoder.once("error", reject);
     });
 
+    // Helper: drain an unpaused control inflater on the same payload so zlib's threadpool has ample turns to run.
+    const drainControl = () =>
+      new Promise<void>((resolve, reject) => {
+        const control = NodeZlib.createInflateRaw({ chunkSize: highWaterMark });
+        control.on("error", reject);
+        control.on("end", resolve);
+        control.resume();
+        control.end(compressed);
+      });
+
     decoder.end(compressed);
     await firstReadable;
-    // Let any synchronous/microtask inflater emissions settle while unread.
-    await new Promise<void>((resolve) => {
-      queueMicrotask(resolve);
-    });
+    // Hold the consumer completely without reading while two full 2 MiB control inflations complete.
+    await drainControl();
+    await drainControl();
 
-    // While unread, the inner inflater must pause instead of buffering the entire 2 MiB output.
+    // Inner inflater must be paused with buffered output capped at highWaterMark + 1 chunk.
+    expect(decoder.readableEnded).toBe(false);
     expect(decoder.readableLength).toBeGreaterThan(0);
-    expect(decoder.readableLength).toBeLessThan(256 * 1024);
+    expect(decoder.readableLength).toBeLessThanOrEqual(highWaterMark * 2);
 
+    // Release the consumer and verify the entire 2 MiB payload arrives intact.
     let received = 0;
-    let maxBuffered = decoder.readableLength;
-    await new Promise<void>((resolve, reject) => {
-      decoder.on("error", reject);
-      decoder.on("end", resolve);
-      const drainSlowly = () => {
-        const chunk = decoder.read(highWaterMark) as Buffer | null;
-        if (chunk !== null) {
-          received += chunk.length;
-          maxBuffered = Math.max(maxBuffered, decoder.readableLength);
-          queueMicrotask(drainSlowly);
-        }
-      };
-      decoder.on("readable", drainSlowly);
-      drainSlowly();
-    });
-
+    let allMatch = true;
+    for await (const chunk of decoder) {
+      const buf = chunk as Buffer;
+      received += buf.length;
+      if (allMatch && buf.some((byte) => byte !== 0x41)) allMatch = false;
+    }
     expect(received).toBe(totalBytes);
-    expect(maxBuffered).toBeLessThan(256 * 1024);
+    expect(allMatch).toBe(true);
   });
 
   it("rejects all IANA non-global IPv4 and IPv6 ranges including 2001::/23 reserved space while allowing IANA global exceptions", () => {
@@ -2487,6 +2488,23 @@ describe("Library, Zotero, SSRF guard, and citations", () => {
       legacyMissingCol.exec("CREATE TABLE citationkey(oldKey TEXT);");
       legacyMissingCol.close();
       expect(readZotero(location)).toHaveLength(3);
+
+      // 5. EACCES on better-bibtex.sqlite stat must throw instead of silently dropping BBT keys.
+      const baseFs = nodeFileSystem();
+      const eaccesFs: FileSystem = {
+        ...baseFs,
+        existsSync(filePath) {
+          if (filePath.endsWith("better-bibtex.sqlite")) return false;
+          return baseFs.existsSync(filePath);
+        },
+        statSync(filePath) {
+          if (filePath.endsWith("better-bibtex.sqlite")) {
+            throw Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
+          }
+          return baseFs.statSync(filePath);
+        },
+      };
+      expect(() => readZotero(location, eaccesFs)).toThrow(/EACCES/);
     } finally {
       library.stop();
       NodeFS.rmSync(home, { recursive: true, force: true });

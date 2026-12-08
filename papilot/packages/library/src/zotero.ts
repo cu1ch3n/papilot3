@@ -319,7 +319,7 @@ export function readZotero(
       if (file && fs.existsSync(file)) item.pdfs.push(file);
     }
     const betterBibtex = NodePath.join(location.dataDir, "better-bibtex.sqlite");
-    if (fs.existsSync(betterBibtex)) {
+    if (fileStamp(betterBibtex, fs).state === "present") {
       const keys = new Map(
         [...items.values()].map((item) => [`${item.libraryID}/${item.key}`, item]),
       );
