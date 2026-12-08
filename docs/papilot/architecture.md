@@ -94,7 +94,7 @@ papilot/
 │   └── src/
 │       ├── register.ts                  # Single entry module registered into apps/web extension seam
 │       ├── styles.css                   # @source "./"; + minimal imperative CSS (PDF text layer, CodeMirror)
-│       ├── surfaces/                    # Right-panel surfaces: manuscript, review, source, library, history
+│       ├── surfaces/                    # Main-area tabs (manuscript, review, source) and panel surfaces (library, history)
 │       ├── routes/                      # Programmatic TanStack routes (activity, skills, settings/*)
 │       ├── settings/                    # Settings panels & search index items
 │       ├── composer/                    # Pending-notes pill, quick-note bar, skill picker, import/create dialogs
@@ -180,6 +180,7 @@ Every upstream edit must be a **generic, empty-default extension seam** containi
 | W6  | `apps/web/src/components/chat/ChatComposer.tsx` & `ChatView.tsx`                                                                             | Renders optional `extension.composerSlots` (`beforeInput`, `toolbarActions`, `slashCommandProviders`, `onBeforeSend`) and `extension.threadHeaderActions`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | Adds pending manuscript annotations pill/attachment, `/skill` paper skills, Compile status badge, and quick open-PDF / open-Review buttons.                                                                 | **Yes**                             |
 | W7  | `apps/web/src/branding.ts` & `apps/web/vite.config.ts`                                                                                       | Reads default `baseName`, `desktopDownloadUrl`, `mobileAppUrl`, and `<title>` from a generic `AppBranding` seam (defaults to upstream T3 Code values when unregistered).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | Supplies `"Papilot"`, `https://papilot.ai` links, Papilot icons, and the `TRADEMARK.md` fork notice.                                                                                                        | **Yes**                             |
 | W8  | `apps/web/src/main.tsx`                                                                                                                      | Single side-effect import `import "@papilot/web/register";` before `startAppServices()`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | Registers `@papilot/web` and loads `papilot/web/src/styles.css`.                                                                                                                                            | Fork entry glue (1 line).           |
+| W9  | `apps/web/src/components/ThreadRouteView.tsx` (+ `ChatView.tsx` docked prop) | `WebExtension.threadLayout?: (ctx: { target: ThreadRouteTarget; projectId: ProjectId }) => ComponentType<{ chat: ReactNode }> \| null`. `ThreadRouteView` asks registered extensions for a layout and, when one claims the thread, renders `<Layout chat={<ChatView docked />} />` instead of a bare `ChatView`. `docked` makes ChatView fill a side column (its own right panel stays available inside that column). | Papilot claims threads of paper projects and renders the PDF workspace as the main view with the chat docked on the right (see 7.1). | Generic layout seam; returns `null` (upstream layout) when no extension claims the thread. |
 
 ### 2.4 Mobile and Desktop Extension Seams (`apps/mobile`, `apps/desktop`)
 
@@ -409,7 +410,29 @@ In Papilot 0.15, Collaboration Mode masqueraded as an `AgentId` (`'collaboration
 
 All Papilot components use Tailwind + T3's `components/ui` primitives (`Button`, `Dialog`, `Menu`, `ScrollArea`, `Tabs`, `InputGroup`, `ComposerBanner`), obey React Compiler (`papilot/web/src/reactCompilerCoverage.test.ts` enforces zero bailouts), and never re-style `components/ui` exports (`shadcn/no-restyle`).
 
-#### Right-Panel Surfaces (registered via Seam W2)
+#### Workspace layout: the PDF is the main view (maintainer decision, 2026-12-08)
+
+Papilot keeps its own workspace layout instead of T3's chat-first layout. For threads of a paper project, the
+Seam W9 layout renders:
+
+- **Main area:** the manuscript workspace, ported from Papilot 0.15 with the same look and behavior:
+  - **Top bar:** sidebar toggle, `PDF` / `Changes` switcher (plus `Source` when opened), change counter
+    (`0 / 1`), history, export PDF, compile (play) button, and the chat panel toggle.
+  - **Floating tool rail** on the left edge of the PDF: collapse, magic pen, pen, mark region, sticky note,
+    strike-through, select, hand, then undo/redo. Narrow desktop panes use the compact tool group; phones use
+    the collapsible bottom capsule, as in 0.15.
+  - The PDF (or the visual review in `Changes`) fills the rest. Build progress, compile problems, find and
+    peeks sit on top of it, not in a separate panel.
+- **Right column:** the T3 chat for the current thread (`ChatView docked`), with thread tabs, the change and
+  note context cards, and the composer. It can be collapsed, resized, or popped out like the 0.15 chat panel.
+  T3's own right-panel surfaces (terminal, diffs, files, browser) stay reachable inside this column.
+- **Non-paper projects and chat-only mode** fall back to T3's upstream layout unchanged.
+- **Mobile:** the PDF is full screen with the bottom tool capsule; chat opens as a sheet or tab (see 7.2).
+
+The surfaces below therefore split into **main-area tabs** (`manuscript`, `review`, `source`) rendered by the
+Papilot layout, and **panel surfaces** (`library`, `history`) registered through Seam W2.
+
+#### Main-Area Tabs and Panel Surfaces
 
 | Extension Surface Kind | Tab Role & Features                                                                                                                                                                                                                                                                                                                                             | Relationship to Upstream T3                                                                                                                                                                                                                                  |
 | ---------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -649,7 +672,7 @@ _3 parallel workstreams after Phase 0:_
 
 - **WS-1.1 (`@papilot/contracts` + `@papilot/latex`):** Owns `papilot/packages/contracts/**` and `papilot/packages/latex/**` (schemas, RPC defs, LaTeX parser, compiler runner, log problems, outline, anchors, BibTeX).
 - **WS-1.2 (`@papilot/server` Core Persistence, Compile & Annotations):** Owns `papilot/server/src/persistence/**`, `services/{ManuscriptService,PdfWorkerService,AnnotationService,PapilotSettingsService}.ts`, `workers/pdfWorker.ts`, `http/manuscriptRoutes.ts`, `rpc/{manuscript,annotations}.ts`.
-- **WS-1.3 (`@papilot/client-runtime` + Manuscript PDF Surface):** Owns `papilot/packages/client-runtime/src/{rpc,manuscript,urls}.ts`, `papilot/web/src/surfaces/manuscript/**`, `papilot/web/src/composer/PendingNotesBar.tsx`, `papilot/web/src/settings/{LatexSettings,QuickNoteSettings,FeatureFlagsSettings}.tsx`.
+- **WS-1.3 (`@papilot/client-runtime` + Manuscript workspace):** Implements Seam W9 and the PDF-first layout from 7.1 (top bar, floating tool rail, docked chat column, mobile capsule), matching Papilot 0.15 screenshots side by side. Owns `papilot/packages/client-runtime/src/{rpc,manuscript,urls}.ts`, `papilot/web/src/surfaces/manuscript/**`, `papilot/web/src/composer/PendingNotesBar.tsx`, `papilot/web/src/settings/{LatexSettings,QuickNoteSettings,FeatureFlagsSettings}.tsx`.
 
 ### Phase 2 — Review Engine Port & Native Review Surface
 

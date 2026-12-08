@@ -55,6 +55,12 @@ Tasks only the maintainer can do. Agents append to this list; the integrator kee
 Collected from the open questions in `parity.md` and `architecture.md`. Work proceeds on the
 proposed default unless the maintainer changes it.
 
+Decided by the maintainer:
+
+- **2026-12-08:** the PDF workspace is the main view for paper projects, with Papilot 0.15's top bar and
+  floating tool rail kept as they are; the chat docks on the right. See "Workspace layout" in
+  `architecture.md` section 7.1.
+
 | #   | Question                                                                        | Proposed default                                                                                                               |
 | --- | ------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
 | 1   | Papers vs. code projects                                                        | A project is a paper when a `.tex` root is detected on add; toggle in project settings. Papilot surfaces appear only on papers |
