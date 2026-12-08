@@ -66,6 +66,8 @@
     "@formatjs/intl-pluralrules": "catalog:",
     "@legendapp/list": "catalog:",
     "@material/material-color-utilities": "0.3.0",
+    "@papilot/branding": "workspace:*",
+    "@papilot/mobile": "workspace:*",
     "@pierre/diffs": "catalog:",
     "@pierre/highlights": "catalog:",
     "@react-native-menu/menu": "^2.0.0",

@@ -11,6 +11,7 @@ import "react-native-gesture-handler";
 import { LogBox } from "react-native";
 import { featureFlags } from "react-native-screens";
 
+import "@papilot/mobile";
 import App from "./src/App";
 
 // Enables iOS FormSheet sizing for nested native stacks in non-fitToContents sheets.
