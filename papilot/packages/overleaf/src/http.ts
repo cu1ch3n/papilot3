@@ -146,10 +146,12 @@ export function parseCookies(header: string): Cookies {
   return cookies;
 }
 
-function absorb(cookies: Cookies, headers: string[] | undefined, now: number): CookieDelta | null {
-  const set: Record<string, string> = {};
-  const deleted = new Set<string>();
-  let changed = false;
+function cookieDelta(
+  cookies: Cookies,
+  headers: string[] | undefined,
+  now: number,
+): CookieDelta | null {
+  const working: Cookies = { ...cookies };
   for (const line of headers || []) {
     const [pair = "", ...attributes] = line.split(";");
     const at = pair.indexOf("=");
@@ -164,20 +166,20 @@ function absorb(cookies: Cookies, headers: string[] | undefined, now: number): C
       );
     });
     if (expired) {
-      if (name in cookies) {
-        delete cookies[name];
-        delete set[name];
-        deleted.add(name);
-        changed = true;
-      }
-    } else if (cookies[name] !== value) {
-      cookies[name] = value;
-      deleted.delete(name);
-      set[name] = value;
-      changed = true;
+      delete working[name];
+    } else {
+      working[name] = value;
     }
   }
-  return changed ? { set, deleted: [...deleted] } : null;
+  const set: Record<string, string> = {};
+  const deleted: string[] = [];
+  for (const [name, value] of Object.entries(working)) {
+    if (cookies[name] !== value) set[name] = value;
+  }
+  for (const name of Object.keys(cookies)) {
+    if (!(name in working)) deleted.push(name);
+  }
+  return Object.keys(set).length || deleted.length ? { set, deleted } : null;
 }
 
 /** The ol-* values Overleaf puts in a page's meta tags. */
@@ -312,8 +314,12 @@ export class OverleafHttp {
   }
 
   absorb(headers: string[] | undefined) {
-    const delta = absorb(this.cookies, headers, this.clock.now());
-    if (delta) this.saved(delta);
+    const delta = cookieDelta(this.cookies, headers, this.clock.now());
+    if (!delta) return;
+    this.saved(delta);
+    // Mutate the live jar only after persistence succeeds so a failed save retries next time.
+    for (const name of delta.deleted) delete this.cookies[name];
+    Object.assign(this.cookies, delta.set);
   }
 
   async request(

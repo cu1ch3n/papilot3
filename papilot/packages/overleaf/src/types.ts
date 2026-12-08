@@ -208,7 +208,7 @@ export interface OverleafFileSystem {
   writeFileSync(
     filePath: string,
     data: Buffer | string,
-    options?: { mode?: number; flag?: number | string },
+    options?: { mode?: number; flag?: number | string; onStat?: (stat: OverleafStat) => void },
   ): void;
   mkdirSync(dirPath: string, options?: { recursive?: boolean; mode?: number }): void;
   renameSync(fromPath: string, toPath: string): void;
@@ -325,6 +325,7 @@ export const nodeFileSystem: OverleafFileSystem = {
       const fd = NodeFS.openSync(filePath, options.flag, options.mode);
       try {
         NodeFS.writeFileSync(fd, data);
+        options.onStat?.(NodeFS.fstatSync(fd));
       } finally {
         NodeFS.closeSync(fd);
       }
@@ -334,6 +335,7 @@ export const nodeFileSystem: OverleafFileSystem = {
       ...(options?.mode !== undefined ? { mode: options.mode } : {}),
       ...(options?.flag !== undefined ? { flag: options.flag } : {}),
     });
+    if (options?.onStat) options.onStat(NodeFS.lstatSync(filePath));
   },
   mkdirSync: (dirPath, options) => {
     NodeFS.mkdirSync(dirPath, options);

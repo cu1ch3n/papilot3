@@ -290,3 +290,84 @@ test("concurrent cookie updates merge deltas instead of overwriting another sync
     NodeFS.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("failed cookie persistence leaves live jar unchanged so an identical later rotation retries", () => {
+  const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-cookie-retry-"));
+  const origin = "https://www.overleaf.com";
+  try {
+    let failWrites = true;
+    const flakyFs = {
+      ...nodeFileSystem,
+      writeFileSync(filePath: string, data: Buffer | string, options?: { mode?: number }) {
+        if (failWrites) {
+          throw Object.assign(new Error("read-only file system"), { code: "EROFS" });
+        }
+        nodeFileSystem.writeFileSync(filePath, data, options);
+      },
+    };
+    const seedStore = new OverleafStore(dir);
+    seedStore.saveAccount({
+      origin,
+      cookies: { overleaf_session2: "initial" },
+      userId: "user-1",
+      email: "author@example.com",
+      savedAt: 1,
+    });
+    const store = new OverleafStore(dir, { fs: flakyFs });
+    const account = store.account(origin)!;
+    const http = new OverleafHttp(origin, account.cookies, (delta) =>
+      store.updateCookies(account, delta),
+    );
+
+    NodeAssert.throws(
+      () => http.absorb(["overleaf_session2=rotated; Path=/"]),
+      (error: NodeJS.ErrnoException) => error.code === "EROFS",
+    );
+    NodeAssert.equal(
+      http.cookies.overleaf_session2,
+      "initial",
+      "live cookie jar is not mutated when persistence fails",
+    );
+    NodeAssert.equal(store.account(origin)?.cookies.overleaf_session2, "initial");
+
+    // Once disk writes succeed, an identical Set-Cookie rotation is persisted instead of suppressed.
+    failWrites = false;
+    http.absorb(["overleaf_session2=rotated; Path=/"]);
+    NodeAssert.equal(http.cookies.overleaf_session2, "rotated");
+    NodeAssert.equal(store.account(origin)?.cookies.overleaf_session2, "rotated");
+  } finally {
+    NodeFS.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("saveBase cleans up object temp files when writing fails with ENOSPC", () => {
+  const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-base-enospc-"));
+  try {
+    const enospcFs = {
+      ...nodeFileSystem,
+      writeFileSync(filePath: string, _data: Buffer | string, options?: { mode?: number }) {
+        nodeFileSystem.writeFileSync(filePath, "partial", options);
+        throw Object.assign(new Error("no space left on device"), { code: "ENOSPC" });
+      },
+    };
+    const linkId = "00000000-0000-0000-0000-000000000001";
+    const store = new OverleafStore(dir, { fs: enospcFs });
+    NodeAssert.throws(
+      () =>
+        store.saveBase(
+          linkId,
+          { "main.tex": { kind: "doc", hash: "abc123" } },
+          new Map([["main.tex", "Hello\\n"]]),
+        ),
+      (error: NodeJS.ErrnoException) => error.code === "ENOSPC",
+    );
+    const objectsDir = NodePath.join(dir, "links", linkId, "objects");
+    NodeAssert.deepEqual(
+      NodeFS.readdirSync(objectsDir),
+      [],
+      "saveBase removes partial .tmp files from objects/ on failure",
+    );
+  } finally {
+    NodeFS.rmSync(dir, { recursive: true, force: true });
+  }
+});

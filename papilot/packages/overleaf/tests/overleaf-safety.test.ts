@@ -4,7 +4,7 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { test } from "vite-plus/test";
-import { TEMP_FILE_WRITE_FLAGS, write as writeSafe } from "../src/files.ts";
+import { TEMP_FILE_WRITE_FLAGS, move as moveSafe, write as writeSafe } from "../src/files.ts";
 import { defaultPlatform, nodeFileSystem, type OverleafFileSystem } from "../src/types.ts";
 import { insert, pause, setup, startTimer, until } from "./fixtures/overleaf-sync-setup.ts";
 
@@ -482,6 +482,31 @@ test("write refuses a parent directory replaced by a symlink between validation 
       "post-rename containment check removes a redirected file outside root",
     );
 
+    // Case 3b: ancestor swapped onto an unrelated existing file (different inode) -> preserved, still fails.
+    NodeFS.rmSync(NodePath.join(root, "sections"), { force: true });
+    NodeFS.mkdirSync(NodePath.join(root, "sections"), { recursive: true });
+    const unrelatedVictim = NodePath.join(outside, "victim.tex");
+    NodeFS.writeFileSync(unrelatedVictim, "UNRELATED VICTIM\n");
+    const swapOntoUnrelatedFs: OverleafFileSystem = {
+      ...nodeFileSystem,
+      renameSync(fromPath, toPath) {
+        NodeFS.rmSync(fromPath, { force: true });
+        const parent = NodePath.join(root, "sections");
+        NodeFS.rmSync(parent, { recursive: true, force: true });
+        NodeFS.symlinkSync(outside, parent, "junction");
+        void toPath;
+      },
+    };
+    NodeAssert.throws(
+      () => writeSafe(root, "sections/victim.tex", "REDIRECTED\n", swapOntoUnrelatedFs),
+      /Invalid file path/,
+    );
+    NodeAssert.equal(
+      NodeFS.readFileSync(unrelatedVictim, "utf8"),
+      "UNRELATED VICTIM\n",
+      "post-rename containment check never deletes an unrelated swapped-in file",
+    );
+
     // Case 4: partial write throwing ENOSPC cleans up the temp file instead of leaking it.
     NodeFS.rmSync(NodePath.join(root, "sections"), { force: true });
     NodeFS.mkdirSync(NodePath.join(root, "sections"), { recursive: true });
@@ -506,16 +531,25 @@ test("write refuses a parent directory replaced by a symlink between validation 
   }
 });
 
-test("remote directory rename moves only tracked entries and leaves untracked, folder-ignored, localOnly, and symlink children behind", async () => {
+test("remote directory rename checks git-ignore at destination, leaves unsafe untracked/symlink children with a warning, and keeps skipped paths excluded across restart", async () => {
+  const warnings: unknown[][] = [];
   const t = await setup(
     (server) => {
       server.addDoc("main.tex", "Main\n");
-      server.addDoc("draft/a.tex", "Tracked draft\n");
+      server.addDoc("draft/a.tex", "Tracked ignored dest\n");
       server.addDoc("draft/other.tex", "Other tracked\n");
+      server.addDoc("notes/keep.tex", "Safe whole-dir move\n");
     },
-    { ignored: ["draft/private.tex"] },
+    {
+      ignored: ["draft/private.tex", "published/a.tex"],
+      deps: {
+        logger: {
+          warn: (...args) => warnings.push(args),
+        },
+      },
+    },
   );
-  const sync = t.sync().start();
+  let sync = t.sync().start();
   try {
     await until(() => sync.state === "synced", "the first sync");
     const outside = NodePath.join(NodePath.dirname(t.root), "outside-dir");
@@ -523,19 +557,38 @@ test("remote directory rename moves only tracked entries and leaves untracked, f
     NodeFS.writeFileSync(NodePath.join(outside, "secret.txt"), "OUTSIDE\n");
     t.write("draft/private.tex", "FOLDER-IGNORED SECRET\n");
     t.write("draft/build.aux", "AUX OUTPUT\n");
+    t.write("notes/build.aux", "SAFE AUX\n");
     NodeFS.symlinkSync(outside, NodePath.join(t.root, "draft/ext"), "junction");
     await pause(1200);
-    // Remote folder rename moves tracked docs only; untracked/ignored/localOnly/symlink children stay in draft/.
+    // Remote folder rename checks git-ignore at destination (published/a.tex), moves non-excluded tracked files,
+    // and leaves untracked/symlinked entries in draft/ with a warning.
     t.server.rename("draft", "published");
-    await until(() => t.read("published/a.tex") === "Tracked draft\n", "tracked child relocated");
-    await pause(2000);
+    await until(
+      () =>
+        t.read("published/other.tex") === "Other tracked\n" &&
+        sync.status("paper").skipped.includes("published/a.tex"),
+      "tracked non-excluded child relocated and git-ignored destination skipped",
+    );
+    await pause(1500);
+    NodeAssert.equal(t.read("published/a.tex"), undefined);
     NodeAssert.equal(t.read("draft/private.tex"), "FOLDER-IGNORED SECRET\n");
     NodeAssert.equal(t.read("published/private.tex"), undefined);
     NodeAssert.equal(t.read("draft/build.aux"), "AUX OUTPUT\n");
     NodeAssert.equal(t.read("published/build.aux"), undefined);
     NodeAssert.equal(NodeFS.lstatSync(NodePath.join(t.root, "draft/ext")).isSymbolicLink(), true);
     NodeAssert.equal(NodeFS.existsSync(NodePath.join(t.root, "published/ext")), false);
-    NodeAssert.deepEqual(t.server.paths(), ["main.tex", "published/a.tex", "published/other.tex"]);
+    NodeAssert.ok(warnings.length > 0, "logs a warning when untracked/symlink entries stay behind");
+
+    // A folder whose untracked child stays excluded at the destination moves as a whole directory.
+    t.server.rename("notes", "archive");
+    await until(
+      () => t.read("archive/keep.tex") === "Safe whole-dir move\n",
+      "whole-dir rename completed",
+    );
+    NodeAssert.equal(t.read("archive/build.aux"), "SAFE AUX\n");
+    NodeAssert.equal(NodeFS.existsSync(NodePath.join(t.root, "notes")), false);
+    NodeAssert.ok(!t.server.paths().includes("archive/build.aux"));
+
     // Renaming a tracked file to a localOnly secret name stops syncing it rather than writing/syncing it.
     t.server.rename("published/other.tex", "secret.key");
     await until(
@@ -543,6 +596,55 @@ test("remote directory rename moves only tracked entries and leaves untracked, f
       "localOnly rename destination skipped",
     );
     NodeAssert.equal(t.read("published/secret.key"), undefined);
+
+    // Restarting sync must keep both the secret.key and git-ignored destination excluded (never downloaded).
+    await sync.stop();
+    sync = t.sync().start();
+    await until(() => sync.state === "synced", "reconcile after restart");
+    await pause(1500);
+    NodeAssert.equal(t.read("published/secret.key"), undefined);
+    NodeAssert.equal(t.read("published/a.tex"), undefined);
+    NodeAssert.ok(sync.status("paper").skipped.includes("published/secret.key"));
+    NodeAssert.ok(sync.status("paper").skipped.includes("published/a.tex"));
+  } finally {
+    await t.close(sync);
+  }
+});
+
+test("case-only folder rename updates on-disk casing and never reverts on later sync or restart", async () => {
+  const t = await setup((server) => {
+    server.addDoc("main.tex", "Main\n");
+    server.addDoc("chap/a.tex", "Chapter A\n");
+  });
+  let sync = t.sync().start();
+  try {
+    await until(() => sync.state === "synced", "the first sync");
+    t.server.rename("chap", "Chap");
+    await until(
+      () => NodeFS.readdirSync(t.root).includes("Chap"),
+      "folder renamed to Chap on disk",
+    );
+    NodeAssert.ok(!NodeFS.readdirSync(t.root).includes("chap"));
+    await pause(2500);
+    NodeAssert.deepEqual(t.server.paths(), ["Chap/a.tex", "main.tex"]);
+    await sync.stop();
+    sync = t.sync().start();
+    await until(() => sync.state === "synced", "reconcile after case-only folder rename");
+    await pause(1500);
+    NodeAssert.ok(NodeFS.readdirSync(t.root).includes("Chap"));
+    NodeAssert.deepEqual(t.server.paths(), ["Chap/a.tex", "main.tex"]);
+
+    // File-level helper also updates ancestor folder casing when only case differs.
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-case-move-"));
+    try {
+      NodeFS.mkdirSync(NodePath.join(dir, "sub"), { recursive: true });
+      NodeFS.writeFileSync(NodePath.join(dir, "sub/only.tex"), "Only\n");
+      moveSafe(dir, "sub/only.tex", "Sub/only.tex");
+      NodeAssert.deepEqual(NodeFS.readdirSync(dir), ["Sub"]);
+      NodeAssert.equal(NodeFS.readFileSync(NodePath.join(dir, "Sub/only.tex"), "utf8"), "Only\n");
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
   } finally {
     await t.close(sync);
   }

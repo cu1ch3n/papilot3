@@ -38,13 +38,13 @@ export class OverleafStore implements OverleafPersistence {
     this.clock = options.clock ?? systemClock;
   }
 
-  private writeJson(file: string, value: unknown) {
+  private writeAtomic(file: string, content: string) {
     this.fs.mkdirSync(NodePath.dirname(file), { recursive: true, mode: 0o700 });
     const temporary = `${file}.${NodeCrypto.randomUUID().slice(0, 8)}.tmp`;
     let created = false;
     try {
       created = true;
-      this.fs.writeFileSync(temporary, JSON.stringify(value), { mode: 0o600 });
+      this.fs.writeFileSync(temporary, content, { mode: 0o600 });
       this.fs.renameSync(temporary, file);
       created = false;
     } finally {
@@ -56,6 +56,10 @@ export class OverleafStore implements OverleafPersistence {
         }
       }
     }
+  }
+
+  private writeJson(file: string, value: unknown) {
+    this.writeAtomic(file, JSON.stringify(value));
   }
 
   private readJson<T>(file: string): T | undefined {
@@ -166,8 +170,7 @@ export class OverleafStore implements OverleafPersistence {
       wanted.add(hash);
       const target = NodePath.join(objects, hash);
       if (text !== undefined && !this.fs.existsSync(target)) {
-        this.fs.writeFileSync(`${target}.tmp`, text, { mode: 0o600 });
-        this.fs.renameSync(`${target}.tmp`, target);
+        this.writeAtomic(target, text);
       }
     };
     for (const [file, entry] of Object.entries(base)) {
