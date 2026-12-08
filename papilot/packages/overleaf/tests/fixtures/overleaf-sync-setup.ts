@@ -36,6 +36,8 @@ export async function setup(
     busy?: () => boolean;
     ignored?: string[] | Set<string>;
     deps?: PaperSyncDeps;
+    compileRoots?: string[];
+    uploadBbl?: boolean;
   } = {},
 ) {
   const server = await new FakeOverleaf().start();
@@ -57,6 +59,8 @@ export async function setup(
     origin: server.origin,
     overleafId: server.projectId,
     name: "Fake paper",
+    ...(options.compileRoots ? { compileRoots: options.compileRoots } : {}),
+    ...(options.uploadBbl !== undefined ? { uploadBbl: options.uploadBbl } : {}),
   });
   let changed = 0;
   const sync = (

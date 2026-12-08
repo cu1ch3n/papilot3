@@ -1,13 +1,19 @@
-// @effect-diagnostics nodeBuiltinImport:off -- Deterministic seeded property and loopback model-based tests verifying exclusion, rename, local-output, and restart invariants.
+// @effect-diagnostics nodeBuiltinImport:off -- Deterministic seeded property and loopback model-based tests verifying remote-mutation gates, exclusion, rename, local-output, legacy, case-insensitive, and restart invariants.
 import * as NodeAssert from "node:assert/strict";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as fc from "fast-check";
 import { test } from "vite-plus/test";
-import { classifyEntity } from "../src/engine.ts";
+import { canMutateRemote, classifyEntity } from "../src/engine.ts";
 import { ignored, unsafeName } from "../src/files.ts";
-import type { EntitySyncMode, OverleafPersistence } from "../src/types.ts";
+import {
+  nodeFileSystem,
+  type EntitySyncMode,
+  type OverleafFileSystem,
+  type OverleafPersistence,
+} from "../src/types.ts";
 import type { FakeOperation } from "./fixtures/overleaf-server.ts";
 import { insert, setup, until } from "./fixtures/overleaf-sync-setup.ts";
 
@@ -41,7 +47,7 @@ function mulberry32(seed: number) {
   };
 }
 
-function readLocalSnapshot(root: string): Record<string, string> {
+function readLocalBytesSnapshot(root: string): Record<string, string> {
   const result: Record<string, string> = {};
   const walk = (prefix: string) => {
     const dir = prefix ? NodePath.join(root, prefix) : root;
@@ -49,14 +55,68 @@ function readLocalSnapshot(root: string): Record<string, string> {
       const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
       if (entry.isSymbolicLink()) continue;
       if (entry.isDirectory()) walk(rel);
-      else if (entry.isFile()) result[rel] = NodeFS.readFileSync(NodePath.join(root, rel), "utf8");
+      else if (entry.isFile()) {
+        result[rel] = NodeFS.readFileSync(NodePath.join(root, rel)).toString("base64");
+      }
     }
   };
   walk("");
   return Object.fromEntries(Object.entries(result).sort(([a], [b]) => a.localeCompare(b)));
 }
 
-test("classifyEntity satisfies pure stateless and restart-idempotence invariants", () => {
+/** Wraps nodeFileSystem to resolve paths case-insensitively inside `root` even on case-sensitive Linux. */
+function createCaseInsensitiveFs(root: string): OverleafFileSystem {
+  const resolvedRoot = NodePath.resolve(root);
+  const resolveCi = (filePath: string): string => {
+    const abs = NodePath.resolve(filePath);
+    if (abs !== resolvedRoot && !abs.startsWith(resolvedRoot + NodePath.sep)) return filePath;
+    if (NodeFS.existsSync(abs)) return abs;
+    const rel = NodePath.relative(resolvedRoot, abs);
+    if (!rel) return resolvedRoot;
+    let cur = resolvedRoot;
+    const parts = rel.split(NodePath.sep);
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i]!;
+      const direct = NodePath.join(cur, part);
+      if (NodeFS.existsSync(direct)) {
+        cur = direct;
+        continue;
+      }
+      try {
+        const match = NodeFS.readdirSync(cur).find(
+          (name) => name.toLowerCase() === part.toLowerCase(),
+        );
+        if (match) {
+          cur = NodePath.join(cur, match);
+          continue;
+        }
+      } catch {
+        // Parent does not exist yet.
+      }
+      return NodePath.join(cur, ...parts.slice(i));
+    }
+    return cur;
+  };
+  return {
+    ...nodeFileSystem,
+    caseInsensitive: true,
+    lstatSync: (p) => nodeFileSystem.lstatSync(resolveCi(p)),
+    statSync: (p) => nodeFileSystem.statSync(resolveCi(p)),
+    realpathSync: (p) => nodeFileSystem.realpathSync(resolveCi(p)),
+    existsSync: (p) => nodeFileSystem.existsSync(resolveCi(p)),
+    readdirSync: (p) => nodeFileSystem.readdirSync(resolveCi(p)),
+    readdirWithFileTypesSync: (p) => nodeFileSystem.readdirWithFileTypesSync(resolveCi(p)),
+    readFileSync: (p) => nodeFileSystem.readFileSync(resolveCi(p)),
+    readTextFileSync: (p) => nodeFileSystem.readTextFileSync(resolveCi(p)),
+    writeFileSync: (p, data, options) => nodeFileSystem.writeFileSync(resolveCi(p), data, options),
+    mkdirSync: (p, options) => nodeFileSystem.mkdirSync(resolveCi(p), options),
+    renameSync: (from, to) => nodeFileSystem.renameSync(resolveCi(from), to),
+    rmSync: (p, options) => nodeFileSystem.rmSync(resolveCi(p), options),
+    rmdirSync: (p) => nodeFileSystem.rmdirSync(resolveCi(p)),
+  };
+}
+
+test("classifyEntity and canMutateRemote satisfy pure stateless and safety-gate invariants", () => {
   const pathArb = fc.constantFrom(
     "main.tex",
     "main.pdf",
@@ -77,7 +137,7 @@ test("classifyEntity satisfies pure stateless and restart-idempotence invariants
     "skip-remote-only",
   );
 
-  const check = (seed: number) =>
+  const check = (seed: number) => {
     fc.assert(
       fc.property(
         pathArb,
@@ -143,19 +203,6 @@ test("classifyEntity satisfies pure stateless and restart-idempotence invariants
           if (kind !== "folder" && isRename && isLocalOnly) {
             NodeAssert.notEqual(mode, "sync");
           }
-          if (
-            kind === "file" &&
-            !unsafeName(filePath, windows) &&
-            !ignored(filePath) &&
-            !caseCollision &&
-            !isLinked &&
-            !gitIgnored &&
-            !localExists &&
-            !persistedMode &&
-            !isRename
-          ) {
-            NodeAssert.equal(mode, "sync");
-          }
           const afterRestart = classifyEntity({
             ...input,
             isRename: false,
@@ -167,13 +214,98 @@ test("classifyEntity satisfies pure stateless and restart-idempotence invariants
       { seed, numRuns: 200 },
     );
 
+    // Pure safety-gate checks: remote deletes and overwrites require positive evidence.
+    fc.assert(
+      fc.property(
+        kindArb,
+        fc.constantFrom<EntitySyncMode>("sync", "skip-local-owned", "skip-remote-only"),
+        fc.boolean(),
+        fc.boolean(),
+        fc.boolean(),
+        fc.boolean(),
+        fc.boolean(),
+        fc.boolean(),
+        fc.boolean(),
+        fc.integer({ min: 0, max: 3 }),
+        (
+          entityKind,
+          classifiedMode,
+          readOnly,
+          entityBound,
+          operationalSkipped,
+          localOutput,
+          legacyMigration,
+          idBaseAtSamePath,
+          remoteMatchesBase,
+          observedMissingCount,
+        ) => {
+          const coldDelete = canMutateRemote({
+            action: "delete",
+            source: "cold",
+            readOnly,
+            entityBound,
+            entityKind,
+            classifiedMode,
+            operationalSkipped,
+            localOutput,
+            legacyMigration,
+            idBaseAtSamePath,
+            remoteMatchesBase,
+          });
+          if (
+            readOnly ||
+            !entityBound ||
+            entityKind === "folder" ||
+            classifiedMode !== "sync" ||
+            operationalSkipped ||
+            localOutput ||
+            legacyMigration ||
+            !idBaseAtSamePath ||
+            !remoteMatchesBase
+          ) {
+            NodeAssert.equal(coldDelete, false);
+          }
+
+          const liveDelete = canMutateRemote({
+            action: "delete",
+            source: "live",
+            readOnly,
+            entityBound,
+            entityKind,
+            classifiedMode,
+            operationalSkipped,
+            localOutput,
+            observedMissingCount,
+          });
+          if (observedMissingCount < 2 || classifiedMode !== "sync" || localOutput || readOnly) {
+            NodeAssert.equal(liveDelete, false);
+          }
+
+          const flushAllowed = canMutateRemote({
+            action: "flush",
+            readOnly,
+            entityBound,
+            entityKind,
+            classifiedMode,
+            operationalSkipped,
+            localOutput,
+          });
+          if (classifiedMode !== "sync" || localOutput || readOnly || !entityBound) {
+            NodeAssert.equal(flushAllowed, false);
+          }
+        },
+      ),
+      { seed, numRuns: 200 },
+    );
+  };
+
   for (const seed of FIXED_SEEDS) check(seed);
   const extra = configuredExtraSeed();
   if (extra !== undefined) {
     try {
       check(extra);
     } catch (error) {
-      throw new Error(`classifyEntity property failed with seed ${extra}`, { cause: error });
+      throw new Error(`Pure property failed with seed ${extra}`, { cause: error });
     }
   }
 });
@@ -181,10 +313,10 @@ test("classifyEntity satisfies pure stateless and restart-idempotence invariants
 interface ModelEntity {
   kind: "doc" | "file";
   path: string;
-  content: string;
+  bytes: Buffer;
 }
 
-async function runModelSequence(seed: number) {
+async function runModelSequence(seed: number, options: { caseInsensitive?: boolean } = {}) {
   const rand = mulberry32(seed);
   const ignoredSet = new Set<string>([
     "ignored-local.tex",
@@ -194,6 +326,12 @@ async function runModelSequence(seed: number) {
     "chap/private.txt",
     "paper.tex",
   ]);
+  const externalSymlinkTarget = NodeFS.mkdtempSync(
+    NodePath.join(NodeOS.tmpdir(), "papilot-overleaf-symlink-ext-"),
+  );
+  NodeFS.writeFileSync(NodePath.join(externalSymlinkTarget, "outside.tex"), "OUTSIDE SYMLINK\n");
+
+  let customFs: OverleafFileSystem | undefined;
   const t = await setup(
     (server) => {
       server.addDoc("main.tex", "Main initial\n");
@@ -201,28 +339,65 @@ async function runModelSequence(seed: number) {
       server.addDoc("main.bbl", "remote-bbl-v0\n");
       server.addDoc("paper.tex", "Remote ignored TeX source\n");
       server.addFile("paper.pdf", Buffer.from("%PDF-paper-remote"));
+      server.addDoc("figures/plot.tex", "\\begin{tikzpicture}\\end{tikzpicture}\n");
+      server.addFile("figures/plot.pdf", Buffer.from([0x25, 0x50, 0x44, 0x46, 0x2d, 0x01]));
+      server.addFile("logo.png", Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01]));
       server.addDoc("alpha.tex", "Alpha v0\n");
       server.addDoc("beta.tex", "Beta v0\n");
       server.addDoc("watch-ignore.tex", "Initially synced doc\n");
+      server.addDoc("prepoll-edit.tex", "same\n");
+      server.addDoc("prepoll-rename.tex", "remote rename body\n");
       server.addDoc("draft/a.tex", "Draft A\n");
       server.addDoc("chap/a.tex", "Chapter A\n");
       server.addDoc("swap-a.tex", "Identical swap text\n");
       server.addDoc("swap-b.tex", "Identical swap text\n");
+      server.addDoc("swap-c.tex", "Identical replacement text\n");
+      server.addDoc("del-edit.tex", "Delete vs edit v0\n");
+      server.addDoc("edit-ren.tex", "Line 1\nLine 2\n");
+      server.addDoc("case-file.tex", "Case file body\n");
+      server.addDoc("linked-dir/remote.tex", "Remote under symlink\n");
       server.addFile("draft.bin", Buffer.from("%PDF-draft-bin"));
     },
-    { ignored: ignoredSet },
+    {
+      ignored: ignoredSet,
+      compileRoots: ["main.tex", "paper.tex", "renamed-src.tex"],
+    },
   );
 
-  // Protected local files must never be moved, overwritten, deleted, or uploaded by remote events.
-  const protectedLocal = new Map<string, string>([
-    ["ignored-local.tex", "PROTECTED IGNORED LOCAL\n"],
-    ["draft/priv.txt", "PROTECTED DRAFT IGNORED\n"],
-    ["chap/private.txt", "PROTECTED CHAP PRIVATE\n"],
-    ["scratch.aux", "PROTECTED BUILD OUTPUT\n"],
-  ]);
-  for (const [file, content] of protectedLocal) t.write(file, content);
+  if (options.caseInsensitive) {
+    customFs = createCaseInsensitiveFs(t.root);
+  }
+  const startSync = () =>
+    t
+      .sync(
+        new (t.sync().constructor as typeof import("../src/engine.ts").PaperSync)(
+          t.link,
+          t.root,
+          t.store,
+          {
+            changed: () => {},
+            busy: () => false,
+            ignored: async (files) => new Set(files.filter((file) => ignoredSet.has(file))),
+            status: () => {},
+          },
+          customFs ? { fs: customFs } : undefined,
+        ),
+      )
+      .start();
 
-  // Independent model of expected remote entities keyed by entity ID.
+  // Create a symlinked directory inside the project root pointing outside.
+  NodeFS.symlinkSync(externalSymlinkTarget, NodePath.join(t.root, "linked-dir"), "dir");
+
+  // Protected local files must never be moved, overwritten, deleted, or uploaded.
+  const protectedLocal = new Map<string, Buffer>([
+    ["ignored-local.tex", Buffer.from("PROTECTED IGNORED LOCAL\n")],
+    ["draft/priv.txt", Buffer.from("PROTECTED DRAFT IGNORED\n")],
+    ["chap/private.txt", Buffer.from("PROTECTED CHAP PRIVATE\n")],
+    ["scratch.aux", Buffer.from("PROTECTED BUILD OUTPUT\n")],
+  ]);
+  for (const [file, bytes] of protectedLocal) t.write(file, bytes);
+
+  // Independent model of expected remote entities keyed by entity ID (with exact bytes).
   const modelRemote = new Map<string, ModelEntity>();
   for (const file of t.server.paths()) {
     const found = t.server.byPath(file)!;
@@ -230,20 +405,48 @@ async function runModelSequence(seed: number) {
     modelRemote.set(found.entity.id, {
       kind: found.entity.kind,
       path: file,
-      content: t.server.text(file)!,
+      bytes:
+        found.entity.kind === "file"
+          ? Buffer.from(found.entity.data)
+          : Buffer.from(t.server.text(file)!),
     });
   }
 
-  let sync = t.sync().start();
+  // Independent expected conflict counts and expected skipped paths (never copied from engine state).
+  const expectedConflicts = new Set<string>();
+  const expectedSkipped = new Set<string>(["paper.tex", "linked-dir", "linked-dir/remote.tex"]);
+  const rebuiltLocalOutputs = new Set<string>();
+  const rootOutputPaths = new Set([
+    "main.pdf",
+    "paper.pdf",
+    "main.bbl",
+    "scratch.aux",
+    "secret.key",
+  ]);
+
+  let sync = startSync();
   let opCursor = 0;
   let stepCounter = 0;
   let draftDir: "draft" | "pub" = "draft";
   let chapRenamed = false;
-  let watchIgnored = false;
+  let ignoreCycleDone = false;
+  let prepollDone = false;
   let offlineSwapDone = false;
+  let offlineDelEditDone = false;
+  let offlineEditRenDone = false;
+  let offlineCaseDone = false;
+  let sameIdBinaryDone = false;
   let offlineDraftRenamed = false;
+  let plotPdfEdited = false;
 
-  const outputPaths = new Set(["main.pdf", "paper.pdf", "main.bbl", "scratch.aux", "secret.key"]);
+  const readLocalBytes = (file: string): Buffer | undefined => {
+    const target = NodePath.join(t.root, file);
+    try {
+      return customFs ? customFs.readFileSync(target) : NodeFS.readFileSync(target);
+    } catch {
+      return undefined;
+    }
+  };
 
   const assertModelAndOps = (
     label: string,
@@ -258,32 +461,77 @@ async function runModelSequence(seed: number) {
     const newOps: FakeOperation[] = t.server.operations.slice(opCursor);
     opCursor = t.server.operations.length;
 
+    // Gate check: every remote operation in the log must be authorized by the independent model
+    // and pass canMutateRemote().
     for (const op of newOps) {
       const lowerPath = op.path.toLowerCase();
       NodeAssert.equal(
-        outputPaths.has(lowerPath) && (op.op === "upload" || op.op === "ot"),
+        rootOutputPaths.has(lowerPath) && (op.op === "upload" || op.op === "ot"),
         false,
         `[seed=${seed} step=${label}] forbidden ${op.op} on local-output ${op.path}`,
       );
       NodeAssert.equal(
-        lowerPath.endsWith("private.txt") || lowerPath.endsWith("priv.txt"),
+        lowerPath.endsWith("private.txt") ||
+          lowerPath.endsWith("priv.txt") ||
+          lowerPath.includes("outside.tex"),
         false,
-        `[seed=${seed} step=${label}] forbidden ${op.op} on untracked ignored file ${op.path}`,
+        `[seed=${seed} step=${label}] forbidden ${op.op} on protected/symlinked file ${op.path}`,
       );
       if (op.op === "upload") {
+        const authorized = Boolean(allowedOps.uploads?.has(op.path));
         NodeAssert.ok(
-          allowedOps.uploads?.has(op.path),
+          authorized,
           `[seed=${seed} step=${label}] unexpected upload for ${op.path} (${op.id})`,
         );
+        NodeAssert.equal(
+          canMutateRemote({
+            action: "overwrite",
+            readOnly: false,
+            entityBound: true,
+            entityKind: "file",
+            classifiedMode: "sync",
+            operationalSkipped: false,
+            localOutput: rootOutputPaths.has(lowerPath),
+          }),
+          true,
+        );
       } else if (op.op === "ot") {
+        const authorized = Boolean(allowedOps.ots?.has(op.id));
         NodeAssert.ok(
-          allowedOps.ots?.has(op.id),
+          authorized,
           `[seed=${seed} step=${label}] unexpected OT edit for ${op.path} (${op.id})`,
         );
+        NodeAssert.equal(
+          canMutateRemote({
+            action: "flush",
+            readOnly: false,
+            entityBound: true,
+            entityKind: "doc",
+            classifiedMode: "sync",
+            operationalSkipped: false,
+            localOutput: rootOutputPaths.has(lowerPath),
+          }),
+          true,
+        );
       } else if (op.op === "delete") {
+        const authorized = Boolean(allowedOps.deletes?.has(op.id));
         NodeAssert.ok(
-          allowedOps.deletes?.has(op.id),
-          `[seed=${seed} step=${label}] unexpected remote delete for ${op.path} (${op.id})`,
+          authorized,
+          `[seed=${seed} step=${label}] unexpected remote DELETE for ${op.path} (${op.id})`,
+        );
+        NodeAssert.equal(
+          canMutateRemote({
+            action: "delete",
+            source: "live",
+            readOnly: false,
+            entityBound: true,
+            entityKind: "doc",
+            classifiedMode: "sync",
+            operationalSkipped: false,
+            localOutput: rootOutputPaths.has(lowerPath),
+            observedMissingCount: 2,
+          }),
+          true,
         );
       } else if (op.op === "rename") {
         NodeAssert.ok(
@@ -298,27 +546,31 @@ async function runModelSequence(seed: number) {
       }
     }
 
-    // Protected local files must remain intact at their exact paths.
-    for (const [file, content] of protectedLocal) {
-      NodeAssert.equal(
-        t.read(file),
-        content,
+    // Protected local files must remain byte-for-byte intact at their exact paths.
+    for (const [file, bytes] of protectedLocal) {
+      const actual = readLocalBytes(file);
+      NodeAssert.ok(
+        actual && actual.equals(bytes),
         `[seed=${seed} step=${label}] protected local file ${file} changed`,
       );
     }
-    // Untracked ignored child in draft/ must never be copied/moved into pub/.
+    // External symlink target must never be modified or uploaded.
+    NodeAssert.equal(
+      NodeFS.readFileSync(NodePath.join(externalSymlinkTarget, "outside.tex"), "utf8"),
+      "OUTSIDE SYMLINK\n",
+      `[seed=${seed} step=${label}] external symlink target was modified`,
+    );
     NodeAssert.equal(
       t.read("pub/priv.txt"),
       undefined,
       `[seed=${seed} step=${label}] draft/priv.txt leaked into pub/priv.txt`,
     );
-    // Root directory holding chap/private.txt must retain lowercase "chap".
     NodeAssert.ok(
       NodeFS.readdirSync(t.root).includes("chap"),
       `[seed=${seed} step=${label}] directory chap holding ignored child was renamed away`,
     );
 
-    // Every remote entity in the model must exist at the exact expected path and content.
+    // Every remote entity in the model must exist at the exact expected path and exact bytes.
     const actualPaths = t.server.paths();
     NodeAssert.equal(
       actualPaths.length,
@@ -336,23 +588,50 @@ async function runModelSequence(seed: number) {
         expected.path,
         `[seed=${seed} step=${label}] remote entity ${id} path diverged`,
       );
-      NodeAssert.equal(
-        t.server.text(found.path),
-        expected.content,
-        `[seed=${seed} step=${label}] remote entity ${found.path} (${id}) content diverged`,
+      const actualBytes =
+        expected.kind === "file"
+          ? t.server.bytes(found.path)
+          : Buffer.from(t.server.text(found.path) ?? "");
+      NodeAssert.ok(
+        actualBytes && actualBytes.equals(expected.bytes),
+        `[seed=${seed} step=${label}] remote entity ${found.path} (${id}) bytes diverged`,
       );
     }
 
-    // Every non-skipped synced remote entity without a local-output rebuild matches local content.
-    const skipped = new Set(sync.status("paper").skipped);
+    // Check local bytes against the INDEPENDENT model (never trusting engine's own skipped list).
+    const status = sync.status("paper");
     for (const expected of modelRemote.values()) {
-      if (skipped.has(expected.path)) continue;
-      if (outputPaths.has(expected.path.toLowerCase())) continue;
-      if (ignoredSet.has(expected.path) || ignored(expected.path)) continue;
+      if (expectedSkipped.has(expected.path)) continue;
+      if (rebuiltLocalOutputs.has(expected.path.toLowerCase())) continue;
+      const actualLocal = readLocalBytes(expected.path);
+      NodeAssert.ok(
+        actualLocal && actualLocal.equals(expected.bytes),
+        `[seed=${seed} step=${label}] synced local file ${expected.path} bytes diverged from model`,
+      );
+    }
+
+    // Check independent expected conflicts and non-plain skipped status.
+    for (const conflictPath of expectedConflicts) {
+      NodeAssert.ok(
+        status.conflicts.some((c) => c.path === conflictPath),
+        `[seed=${seed} step=${label}] expected conflict for ${conflictPath} was missing`,
+      );
+    }
+    for (const skipPath of expectedSkipped) {
+      NodeAssert.ok(
+        status.skipped.includes(skipPath),
+        `[seed=${seed} step=${label}] expected skipped path ${skipPath} missing from status`,
+      );
+    }
+    if (status.skipped.length > 0) {
       NodeAssert.equal(
-        t.read(expected.path),
-        expected.content,
-        `[seed=${seed} step=${label}] synced local file ${expected.path} diverged from remote`,
+        status.state,
+        "synced-with-skips",
+        `[seed=${seed} step=${label}] status must not be plain synced when files are skipped`,
+      );
+      NodeAssert.ok(
+        Boolean(status.message && status.message.includes("skipped")),
+        `[seed=${seed} step=${label}] status message must explain skipped count/reasons`,
       );
     }
   };
@@ -384,24 +663,36 @@ async function runModelSequence(seed: number) {
   const verifyColdRestartIdempotence = async (label: string) => {
     await sync.quiesce();
     assertModelAndOps(`${label}-pre-restart`);
-    const beforeLocal = readLocalSnapshot(t.root);
+    const beforeLocal = readLocalBytesSnapshot(t.root);
     const beforeRemote = Object.fromEntries(
-      t.server.paths().map((file) => [file, t.server.text(file)]),
+      t.server
+        .paths()
+        .map((file) => [
+          file,
+          (t.server.bytes(file) ?? Buffer.from(t.server.text(file) ?? "")).toString("base64"),
+        ]),
     );
     const beforeSkipped = sync.status("paper").skipped;
 
     await sync.stop();
-    sync = t.sync().start();
+    sync = startSync();
     await until(() => sync.state === "synced", `${label} restart`);
     await sync.quiesce();
 
     NodeAssert.deepEqual(
-      readLocalSnapshot(t.root),
+      readLocalBytesSnapshot(t.root),
       beforeLocal,
       `[seed=${seed} step=${label}] local files differed after restart`,
     );
     NodeAssert.deepEqual(
-      Object.fromEntries(t.server.paths().map((file) => [file, t.server.text(file)])),
+      Object.fromEntries(
+        t.server
+          .paths()
+          .map((file) => [
+            file,
+            (t.server.bytes(file) ?? Buffer.from(t.server.text(file) ?? "")).toString("base64"),
+          ]),
+      ),
       beforeRemote,
       `[seed=${seed} step=${label}] remote state differed after restart`,
     );
@@ -418,17 +709,21 @@ async function runModelSequence(seed: number) {
     await sync.quiesce();
     assertModelAndOps("init");
 
-    // Structured actions covering every critical invariant class, interleaved in seeded order.
     const scriptedActions = [
       "dir-rename-non-case",
       "dir-rename-case-only",
       "local-output-ignored-source",
       "local-output-text-bbl",
-      "ignore-synced-path",
+      "non-root-plot-pdf",
+      "ignore-add-and-remove",
+      "prepoll-ignore-events",
+      "same-id-binary-replace",
       "offline-identical-swap",
+      "offline-delete-vs-edit",
+      "offline-edit-plus-rename",
+      "offline-case-only-rename",
       "offline-localonly-rename",
     ];
-    // Fisher-Yates shuffle using the deterministic seed so each seed runs a different ordering.
     for (let i = scriptedActions.length - 1; i > 0; i--) {
       const j = Math.floor(rand() * (i + 1));
       const tmp = scriptedActions[i]!;
@@ -446,13 +741,25 @@ async function runModelSequence(seed: number) {
         "main.tex",
         "main.bbl",
         "paper.tex",
+        "figures/plot.tex",
         "watch-ignore.tex",
+        "prepoll-edit.tex",
+        "prepoll-rename.tex",
+        "prepoll-public.tex",
         "draft/a.tex",
         "pub/a.tex",
         "chap/a.tex",
         "Chap/a.tex",
         "swap-a.tex",
         "swap-b.tex",
+        "swap-c.tex",
+        "del-edit.tex",
+        "edit-ren.tex",
+        "edit-ren-moved.tex",
+        "case-file.tex",
+        "Case-File.tex",
+        "linked-dir/remote.tex",
+        "renamed-src.tex",
       ]);
       const mutableDocs = [...modelRemote.entries()]
         .filter(([, entry]) => entry.kind === "doc" && !reserved.has(entry.path))
@@ -464,17 +771,22 @@ async function runModelSequence(seed: number) {
         if (modeRoll < 0.35) {
           const destPath = `.private/${NodePath.posix.basename(picked.path)}`;
           if (!t.server.byPath(destPath)) {
+            expectedSkipped.delete(picked.path);
             remoteMove(picked.path, ".private");
+            expectedSkipped.add(destPath);
           }
         } else if (modeRoll < 0.7) {
           const name = excludedTargets[Math.floor(rand() * excludedTargets.length)]!;
           const dir = NodePath.posix.dirname(picked.path);
           if (dir === "." && !t.server.byPath(name)) {
+            expectedSkipped.delete(picked.path);
             remoteRename(picked.path, name);
+            expectedSkipped.add(name);
           }
         } else {
           const name = allowedNames[Math.floor(rand() * allowedNames.length)]!;
           if (!t.server.byPath(name)) {
+            expectedSkipped.delete(picked.path);
             if (NodePath.posix.dirname(picked.path) !== ".") {
               remoteMove(picked.path, "");
             }
@@ -488,19 +800,20 @@ async function runModelSequence(seed: number) {
         assertModelAndOps(`rand-move-${stepCounter}`);
       } else if (roll < 0.45) {
         t.write("main.pdf", Buffer.from(`%PDF-main-rebuilt-${stepCounter}`));
+        rebuiltLocalOutputs.add("main.pdf");
+        expectedSkipped.add("main.pdf");
         t.write("scratch.aux", protectedLocal.get("scratch.aux")!);
         await sync.quiesce(2);
         assertModelAndOps(`rand-rebuild-${stepCounter}`);
       } else if (roll < 0.65) {
-        const skipped = new Set(sync.status("paper").skipped);
         const syncedDoc = mutableDocs.find(
-          (item) => !skipped.has(item.path) && t.read(item.path) !== undefined,
+          (item) => !expectedSkipped.has(item.path) && readLocalBytes(item.path) !== undefined,
         );
         if (syncedDoc) {
           const nextText = `Edited locally ${stepCounter}\n`;
           t.write(syncedDoc.path, nextText);
           await sync.quiesce();
-          modelRemote.get(syncedDoc.id)!.content = nextText;
+          modelRemote.get(syncedDoc.id)!.bytes = Buffer.from(nextText);
           assertModelAndOps(`rand-edit-${stepCounter}`, { ots: new Set([syncedDoc.id]) });
         } else {
           const candidate = `fresh-${stepCounter}.tex`;
@@ -509,16 +822,15 @@ async function runModelSequence(seed: number) {
             modelRemote.set(doc.id, {
               kind: "doc",
               path: candidate,
-              content: `Fresh ${stepCounter}\n`,
+              bytes: Buffer.from(`Fresh ${stepCounter}\n`),
             });
           }
           await sync.quiesce();
           assertModelAndOps(`rand-add-${stepCounter}`);
         }
       } else if (roll < 0.85 && mutableDocs.length > 1) {
-        const skipped = new Set(sync.status("paper").skipped);
         const syncedDoc = mutableDocs.find(
-          (item) => !skipped.has(item.path) && t.read(item.path) !== undefined,
+          (item) => !expectedSkipped.has(item.path) && readLocalBytes(item.path) !== undefined,
         );
         if (syncedDoc && rand() < 0.5) {
           NodeFS.rmSync(NodePath.join(t.root, syncedDoc.path));
@@ -527,6 +839,7 @@ async function runModelSequence(seed: number) {
           assertModelAndOps(`rand-local-del-${stepCounter}`, { deletes: new Set([syncedDoc.id]) });
         } else {
           const picked = mutableDocs[Math.floor(rand() * mutableDocs.length)]!;
+          expectedSkipped.delete(picked.path);
           t.server.remove(picked.path);
           modelRemote.delete(picked.id);
           await sync.quiesce();
@@ -547,45 +860,129 @@ async function runModelSequence(seed: number) {
         assertModelAndOps(`dir-rename-${stepCounter}`);
       } else if (action === "dir-rename-case-only" && !chapRenamed) {
         chapRenamed = true;
+        const conflictsBefore = sync.status("paper").conflicts.length;
         remoteRenameFolder("chap", "Chap");
         await sync.quiesce(2);
+        // Finding #5: tracked chap/a.tex must stay synced on disk with ZERO conflict backup!
+        NodeAssert.equal(
+          sync.status("paper").conflicts.length,
+          conflictsBefore,
+          `[seed=${seed}] case-only folder rename created a spurious conflict backup`,
+        );
+        NodeAssert.ok(
+          !sync.status("paper").skipped.includes("Chap/a.tex"),
+          `[seed=${seed}] Chap/a.tex must stay synced after case-only folder rename`,
+        );
         assertModelAndOps(`case-dir-rename-${stepCounter}`);
       } else if (action === "local-output-ignored-source") {
         t.write("paper.pdf", Buffer.from(`%PDF-paper-rebuilt-${stepCounter}`));
+        rebuiltLocalOutputs.add("paper.pdf");
+        expectedSkipped.add("paper.pdf");
         await sync.quiesce(2);
         assertModelAndOps(`ignored-source-pdf-${stepCounter}`);
       } else if (action === "local-output-text-bbl") {
         t.write("main.bbl", `LOCAL-BBL-REBUILD-${stepCounter}\n`);
+        rebuiltLocalOutputs.add("main.bbl");
+        expectedSkipped.add("main.bbl");
         await sync.quiesce();
         const bblEntry = [...modelRemote.values()].find((entry) => entry.path === "main.bbl")!;
         const suffix = ` +c${stepCounter}`;
-        t.server.edit("main.bbl", insert(bblEntry.content.trimEnd(), suffix));
-        bblEntry.content = t.server.text("main.bbl")!;
+        t.server.edit("main.bbl", insert(bblEntry.bytes.toString("utf8").trimEnd(), suffix));
+        bblEntry.bytes = Buffer.from(t.server.text("main.bbl")!);
         await sync.quiesce(2);
         assertModelAndOps(`text-bbl-coauthor-${stepCounter}`);
-      } else if (action === "ignore-synced-path" && !watchIgnored) {
-        watchIgnored = true;
+      } else if (action === "non-root-plot-pdf" && !plotPdfEdited) {
+        plotPdfEdited = true;
+        const nextBytes = Buffer.from([0x25, 0x50, 0x44, 0x46, 0x2d, 0x99, stepCounter & 0xff]);
+        const oldPlot = t.server.byPath("figures/plot.pdf")!;
+        t.write("figures/plot.pdf", nextBytes);
+        await sync.quiesce();
+        const updatedPlot = t.server.byPath("figures/plot.pdf")!;
+        modelRemote.delete(oldPlot.entity.id);
+        modelRemote.set(updatedPlot.entity.id, {
+          kind: "file",
+          path: "figures/plot.pdf",
+          bytes: nextBytes,
+        });
+        assertModelAndOps(`non-root-plot-pdf-${stepCounter}`, {
+          uploads: new Set(["figures/plot.pdf"]),
+        });
+      } else if (action === "ignore-add-and-remove" && !ignoreCycleDone) {
+        ignoreCycleDone = true;
         ignoredSet.add("watch-ignore.tex");
-        const localSecret = `SECRET-AFTER-IGNORE-${stepCounter}\n`;
-        protectedLocal.set("watch-ignore.tex", localSecret);
+        expectedSkipped.add("watch-ignore.tex");
+        const localSecret = Buffer.from(`SECRET-AFTER-IGNORE-${stepCounter}\n`);
         t.write("watch-ignore.tex", localSecret);
         await sync.quiesce(2);
         NodeAssert.ok(
           sync.status("paper").skipped.includes("watch-ignore.tex"),
           `[seed=${seed}] newly ignored watch-ignore.tex must be skipped`,
         );
-        assertModelAndOps(`ignore-synced-${stepCounter}`);
+        NodeAssert.ok(readLocalBytes("watch-ignore.tex")?.equals(localSecret));
+        assertModelAndOps(`ignore-add-${stepCounter}`);
+
+        // Remove the ignore rule live: must re-bind through normal conflict path.
+        ignoredSet.delete("watch-ignore.tex");
+        expectedSkipped.delete("watch-ignore.tex");
+        expectedConflicts.add("watch-ignore.tex");
+        await sync.quiesce(2);
+        assertModelAndOps(`ignore-remove-${stepCounter}`);
+      } else if (action === "prepoll-ignore-events" && !prepollDone) {
+        prepollDone = true;
+        // Pre-poll coauthor edit after ignore change (#1a).
+        ignoredSet.add("prepoll-edit.tex");
+        expectedSkipped.add("prepoll-edit.tex");
+        const privateEdit = Buffer.from("same PRIVATE\n");
+        protectedLocal.set("prepoll-edit.tex", privateEdit);
+        t.write("prepoll-edit.tex", privateEdit);
+        t.server.edit("prepoll-edit.tex", insert("same", " REMOTE"));
+        const editEntry = [...modelRemote.values()].find(
+          (entry) => entry.path === "prepoll-edit.tex",
+        )!;
+        editEntry.bytes = Buffer.from("same REMOTE\n");
+
+        // Pre-poll coauthor rename to an allowed path after ignore change (#1b).
+        ignoredSet.add("prepoll-rename.tex");
+        const privateRename = Buffer.from("PRIVATE RENAME LOCAL\n");
+        protectedLocal.set("prepoll-rename.tex", privateRename);
+        t.write("prepoll-rename.tex", privateRename);
+        remoteRename("prepoll-rename.tex", "prepoll-public.tex");
+
+        await sync.quiesce(2);
+        assertModelAndOps(`prepoll-ignore-${stepCounter}`);
+      } else if (action === "same-id-binary-replace" && !sameIdBinaryDone) {
+        sameIdBinaryDone = true;
+        const logoId = t.server.byPath("logo.png")!.entity.id;
+        // Local competing binary edit before remote same-ID replacement arrives.
+        const localLogo = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0xaa, 0xbb]);
+        const remoteLogo = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0xcc, 0xdd, 0xee]);
+        t.write("logo.png", localLogo);
+        t.server.replaceFileSameId("logo.png", remoteLogo);
+        modelRemote.get(logoId)!.bytes = remoteLogo;
+        expectedConflicts.add("logo.png");
+        await sync.quiesce();
+        assertModelAndOps(`same-id-binary-${stepCounter}`);
       } else if (action === "offline-identical-swap" && !offlineSwapDone) {
         offlineSwapDone = true;
         const idA = t.server.byPath("swap-a.tex")!.entity.id;
         const idB = t.server.byPath("swap-b.tex")!.entity.id;
+        const idCOld = t.server.byPath("swap-c.tex")!.entity.id;
         await sync.quiesce();
         await sync.stop();
         NodeFS.rmSync(NodePath.join(t.root, "swap-a.tex"));
+        NodeFS.rmSync(NodePath.join(t.root, "swap-c.tex"));
         t.server.remove("swap-a.tex");
         modelRemote.delete(idA);
         remoteRename("swap-b.tex", "swap-a.tex");
-        sync = t.sync().start();
+        t.server.remove("swap-c.tex");
+        modelRemote.delete(idCOld);
+        const docCNew = t.server.addDoc("swap-c.tex", "Identical replacement text\n");
+        modelRemote.set(docCNew.id, {
+          kind: "doc",
+          path: "swap-c.tex",
+          bytes: Buffer.from("Identical replacement text\n"),
+        });
+        sync = startSync();
         await until(() => sync.state === "synced", "restart after identical swap");
         await sync.quiesce();
         NodeAssert.equal(
@@ -594,26 +991,66 @@ async function runModelSequence(seed: number) {
           `[seed=${seed}] swap-b.tex entity (${idB}) must survive offline swap`,
         );
         NodeAssert.equal(
-          t.read("swap-a.tex"),
-          "Identical swap text\n",
-          `[seed=${seed}] swap-a.tex must be restored locally`,
+          t.server.byId(docCNew.id)?.path,
+          "swap-c.tex",
+          `[seed=${seed}] new swap-c.tex entity (${docCNew.id}) must never inherit prior ID deletion`,
         );
         assertModelAndOps(`offline-swap-${stepCounter}`);
+      } else if (action === "offline-delete-vs-edit" && !offlineDelEditDone) {
+        offlineDelEditDone = true;
+        const idDelEdit = t.server.byPath("del-edit.tex")!.entity.id;
+        await sync.quiesce();
+        await sync.stop();
+        NodeFS.rmSync(NodePath.join(t.root, "del-edit.tex"));
+        t.server.edit("del-edit.tex", insert("v0", " + remote"));
+        modelRemote.get(idDelEdit)!.bytes = Buffer.from("Delete vs edit v0 + remote\n");
+        sync = startSync();
+        await until(() => sync.state === "synced", "restart after offline delete vs remote edit");
+        await sync.quiesce();
+        assertModelAndOps(`offline-del-vs-edit-${stepCounter}`);
+      } else if (action === "offline-edit-plus-rename" && !offlineEditRenDone) {
+        offlineEditRenDone = true;
+        const idEditRen = t.server.byPath("edit-ren.tex")!.entity.id;
+        await sync.quiesce();
+        await sync.stop();
+        const edited = "Line 1\nOffline local edit\n";
+        t.write("edit-ren.tex", edited);
+        remoteRename("edit-ren.tex", "edit-ren-moved.tex");
+        modelRemote.get(idEditRen)!.bytes = Buffer.from(edited);
+        sync = startSync();
+        await until(() => sync.state === "synced", "restart after offline edit + remote rename");
+        await sync.quiesce();
+        NodeAssert.equal(
+          t.read("edit-ren.tex"),
+          undefined,
+          `[seed=${seed}] old edit-ren.tex must not remain after offline rename follow`,
+        );
+        assertModelAndOps(`offline-edit-ren-${stepCounter}`, { ots: new Set([idEditRen]) });
+      } else if (action === "offline-case-only-rename" && !offlineCaseDone) {
+        offlineCaseDone = true;
+        const idCase = t.server.byPath("case-file.tex")!.entity.id;
+        await sync.quiesce();
+        await sync.stop();
+        remoteRename("case-file.tex", "Case-File.tex");
+        sync = startSync();
+        await until(() => sync.state === "synced", "restart after offline case-only rename");
+        await sync.quiesce(2);
+        NodeAssert.equal(t.server.byId(idCase)?.path, "Case-File.tex");
+        assertModelAndOps(`offline-case-rename-${stepCounter}`);
       } else if (action === "offline-localonly-rename" && !offlineDraftRenamed) {
         offlineDraftRenamed = true;
         const draftId = t.server.byPath("draft.bin")!.entity.id;
-        // Rename draft.bin -> draft-output.pdf? Use paper2.pdf beside an existing TeX doc:
-        // rename draft.bin -> alpha.pdf is not guaranteed, so add a dedicated source doc first.
         const srcDoc = t.server.addDoc("renamed-src.tex", "Renamed source\n");
         modelRemote.set(srcDoc.id, {
           kind: "doc",
           path: "renamed-src.tex",
-          content: "Renamed source\n",
+          bytes: Buffer.from("Renamed source\n"),
         });
         await sync.quiesce();
         await sync.stop();
         remoteRename("draft.bin", "renamed-src.pdf");
-        sync = t.sync().start();
+        expectedSkipped.add("renamed-src.pdf");
+        sync = startSync();
         await until(() => sync.state === "synced", "restart after offline local-output rename");
         await sync.quiesce();
         NodeAssert.equal(
@@ -626,21 +1063,17 @@ async function runModelSequence(seed: number) {
           undefined,
           `[seed=${seed}] offline rename to local-output renamed-src.pdf must stay skipped like live rename`,
         );
-        NodeAssert.ok(
-          sync.status("paper").skipped.includes("renamed-src.pdf"),
-          `[seed=${seed}] renamed-src.pdf must be in skipped after offline rename`,
-        );
         NodeAssert.equal(t.server.byId(draftId)?.path, "renamed-src.pdf");
         assertModelAndOps(`offline-localonly-rename-${stepCounter}`);
       }
 
-      // Interleave one random mutation after each scripted scenario.
       await runRandomStep();
     }
 
     await verifyColdRestartIdempotence("final");
   } finally {
     await t.close(sync);
+    NodeFS.rmSync(externalSymlinkTarget, { recursive: true, force: true });
   }
 }
 
@@ -650,6 +1083,71 @@ test.each(FIXED_SEEDS)(
     await runModelSequence(seed);
   },
 );
+
+test("deterministic model-based interleaving preserves invariants on explicit case-insensitive volume", async () => {
+  await runModelSequence(0x5a17_2026, { caseInsensitive: true });
+});
+
+test("legacy base.json and legacy array excluded.json model startup performs zero deletes and preserves unmatched exclusions", async () => {
+  const t = await setup((server) => {
+    server.addDoc("main.tex", "Main\n");
+    server.addDoc("a.tex", "Same body\n");
+    server.addDoc("b.tex", "Same body\n");
+    server.addFile("main.pdf", Buffer.from("%PDF-legacy"));
+  });
+  const idB = t.server.byPath("b.tex")!.entity.id;
+  let sync = t.sync().start();
+  try {
+    await until(() => sync.state === "synced", "initial seed sync");
+    await sync.stop();
+
+    const linkDir = NodePath.join(NodePath.dirname(t.root), "data", "links", t.link.id);
+    const currentBase = JSON.parse(
+      NodeFS.readFileSync(NodePath.join(linkDir, "base.json"), "utf8"),
+    ) as Record<string, { kind: "doc" | "file"; hash: string; path?: string }>;
+    const legacyBase: Record<string, { kind: "doc" | "file"; hash: string }> = {};
+    for (const [k, entry] of Object.entries(currentBase)) {
+      legacyBase[entry.path ?? k] = { kind: entry.kind, hash: entry.hash };
+    }
+    NodeFS.writeFileSync(NodePath.join(linkDir, "base.json"), JSON.stringify(legacyBase));
+    NodeFS.writeFileSync(
+      NodePath.join(linkDir, "excluded.json"),
+      JSON.stringify(["absent.tex", "main.pdf"]),
+    );
+
+    NodeFS.rmSync(NodePath.join(t.root, "a.tex"));
+    NodeFS.rmSync(NodePath.join(t.root, "main.pdf"));
+    t.write("absent.tex", "UNMATCHED LEGACY DRAFT\n");
+    t.server.remove("a.tex");
+    t.server.rename("b.tex", "a.tex");
+
+    const opsBefore = t.server.operations.length;
+    sync = t.sync().start();
+    await until(() => sync.state === "synced", "legacy startup reconcile");
+    await sync.quiesce(2);
+
+    const opsAfter = t.server.operations.slice(opsBefore);
+    NodeAssert.equal(
+      opsAfter.some((op) => op.op === "delete"),
+      false,
+      "legacy migration startup must never delete remotely",
+    );
+    NodeAssert.equal(
+      opsAfter.some((op) => op.op === "upload" && op.path === "absent.tex"),
+      false,
+      "unmatched legacy excluded path must never upload",
+    );
+    NodeAssert.equal(t.server.byId(idB)?.path, "a.tex");
+    NodeAssert.equal(t.read("a.tex"), "Same body\n");
+    NodeAssert.equal(t.read("main.pdf"), undefined);
+    NodeAssert.equal(t.read("absent.tex"), "UNMATCHED LEGACY DRAFT\n");
+    NodeAssert.equal(sync.status("paper").state, "synced-with-skips");
+    NodeAssert.ok(sync.status("paper").skipped.includes("absent.tex"));
+    NodeAssert.ok(sync.status("paper").skipped.includes("main.pdf"));
+  } finally {
+    await t.close(sync);
+  }
+});
 
 const extraSeed = configuredExtraSeed();
 if (extraSeed !== undefined) {

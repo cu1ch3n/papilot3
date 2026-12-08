@@ -198,6 +198,12 @@ export class FakeOverleaf {
     return created;
   }
 
+  bytes(filePath: string): Buffer | undefined {
+    const found = this.byPath(filePath);
+    if (!found || found.entity.kind !== "file") return undefined;
+    return Buffer.from(found.entity.data);
+  }
+
   text(filePath: string) {
     const found = this.byPath(filePath);
     if (!found) return undefined;
@@ -279,6 +285,24 @@ export class FakeOverleaf {
       this.userId,
     ]);
     return file;
+  }
+
+  /** Replaces an existing binary file in place, preserving its Overleaf entity ID. */
+  replaceFileSameId(filePath: string, data: Buffer) {
+    const found = this.byPath(filePath);
+    if (!found || found.entity.kind !== "file") {
+      throw new Error(`No binary file at ${filePath}`);
+    }
+    found.entity.data = data;
+    found.entity.hash = blobHash(data);
+    this.broadcast("reciveNewFile", [
+      found.parent.id,
+      { _id: found.entity.id, name: found.entity.name, hash: found.entity.hash },
+      "upload",
+      null,
+      this.userId,
+    ]);
+    return found.entity;
   }
 
   rename(filePath: string, name: string) {

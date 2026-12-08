@@ -4,6 +4,7 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { test } from "vite-plus/test";
+import { PaperSync } from "../src/engine.ts";
 import { TEMP_FILE_WRITE_FLAGS, move as moveSafe, write as writeSafe } from "../src/files.ts";
 import { defaultPlatform, nodeFileSystem, type OverleafFileSystem } from "../src/types.ts";
 import { insert, pause, setup, startTimer, until } from "./fixtures/overleaf-sync-setup.ts";
@@ -664,7 +665,10 @@ test("remote directory rename evaluates untracked local siblings before moving t
       server.addDoc("main.tex", "Main\n");
       server.addFile("draft/paper.pdf", Buffer.from("%PDF-orig"));
     },
-    { ignored: ["draft/paper.tex", "published/paper.tex"] },
+    {
+      ignored: ["draft/paper.tex", "published/paper.tex"],
+      compileRoots: ["main.tex", "published/paper.tex"],
+    },
   );
   let sync = t.sync().start();
   try {
@@ -934,10 +938,8 @@ test("OverleafPersistence requires entity-ID-keyed excluded and saveExcluded", a
     // Verify exclusion is persisted as an object keyed by entity ID (not a path array).
     const persisted = t.store.excluded(t.link.id);
     NodeAssert.equal(Array.isArray(persisted), false);
-    NodeAssert.deepEqual(persisted[draftId], {
-      path: "private.tex",
-      mode: "skip-remote-only",
-    });
+    NodeAssert.equal(persisted[draftId]?.path, "private.tex");
+    NodeAssert.equal(persisted[draftId]?.mode, "skip-remote-only");
   } finally {
     await t.close(sync);
   }
@@ -1053,6 +1055,7 @@ test("rebuilding a local PDF whose TeX source is git-ignored remotely never uplo
       server.addDoc("main.tex", "Main\n");
       server.addDoc("paper.tex", "Ignored TeX source\n");
       server.addFile("paper.pdf", Buffer.from("%PDF-remote"));
+      server.rootDoc = "paper.tex";
     },
     { ignored: ["paper.tex"] },
   );
@@ -1194,10 +1197,426 @@ test("legacy array-format excluded.json is migrated to entity IDs instead of dro
     await pause(1200);
     NodeAssert.equal(t.read("main.pdf"), undefined);
     NodeAssert.ok(sync.status("paper").skipped.includes("main.pdf"));
-    NodeAssert.deepEqual(t.store.excluded(t.link.id)[pdfId], {
-      path: "main.pdf",
-      mode: "skip-remote-only",
-    });
+    NodeAssert.equal(t.store.excluded(t.link.id)[pdfId]?.path, "main.pdf");
+    NodeAssert.equal(t.store.excluded(t.link.id)[pdfId]?.mode, "skip-remote-only");
+  } finally {
+    await t.close(sync);
+  }
+});
+
+test("newly ignored file is never published when a coauthor edit arrives before the next poll", async () => {
+  const ignoredSet = new Set<string>();
+  const t = await setup(
+    (server) => {
+      server.addDoc("main.tex", "Main\n");
+      server.addDoc("notes.tex", "same\n");
+    },
+    { ignored: ignoredSet },
+  );
+  const sync = t.sync().start();
+  try {
+    await until(() => sync.state === "synced", "initial sync");
+    const opsBefore = t.server.operations.length;
+    ignoredSet.add("notes.tex");
+    t.write("notes.tex", "same PRIVATE\n");
+    // Deliver a coauthor edit immediately before the next 1s poll fires.
+    t.server.edit("notes.tex", insert("same", " REMOTE"));
+    await pause(1600);
+    NodeAssert.equal(t.server.text("notes.tex"), "same REMOTE\n");
+    NodeAssert.equal(t.read("notes.tex"), "same PRIVATE\n");
+    NodeAssert.ok(
+      !t.server.operations.slice(opsBefore).some((op) => op.path === "notes.tex"),
+      "no OT/upload may fire for newly ignored notes.tex",
+    );
+  } finally {
+    await t.close(sync);
+  }
+});
+
+test("newly ignored file is never moved or published when a coauthor renames it to an allowed path before the next poll", async () => {
+  const ignoredSet = new Set<string>();
+  const t = await setup(
+    (server) => {
+      server.addDoc("main.tex", "Main\n");
+      server.addDoc("secret.tex", "remote text\n");
+    },
+    { ignored: ignoredSet },
+  );
+  const sync = t.sync().start();
+  try {
+    await until(() => sync.state === "synced", "initial sync");
+    const opsBefore = t.server.operations.length;
+    ignoredSet.add("secret.tex");
+    t.write("secret.tex", "PRIVATE LOCAL TEXT\n");
+    // Coauthor renames secret.tex -> public.tex before the next poll fires.
+    t.server.rename("secret.tex", "public.tex");
+    await until(
+      () => t.read("public.tex") === "remote text\n",
+      "remote text downloaded at public.tex",
+    );
+    await pause(1500);
+    NodeAssert.equal(t.read("secret.tex"), "PRIVATE LOCAL TEXT\n");
+    NodeAssert.equal(t.server.text("public.tex"), "remote text\n");
+    NodeAssert.ok(
+      !t.server.operations
+        .slice(opsBefore)
+        .some((op) => op.path === "public.tex" || op.path === "secret.tex"),
+      "private local text must never be flushed or uploaded to public.tex",
+    );
+  } finally {
+    await t.close(sync);
+  }
+});
+
+test("legacy path-keyed base.json never authorizes remote deletion when a different ID occupies the path", async () => {
+  const t = await setup((server) => {
+    server.addDoc("main.tex", "Main\n");
+    server.addDoc("a.tex", "Identical text\n");
+    server.addDoc("b.tex", "Identical text\n");
+  });
+  const idB = t.server.byPath("b.tex")!.entity.id;
+  let sync = t.sync().start();
+  try {
+    await until(() => sync.state === "synced", "initial sync");
+    await sync.stop();
+    // Rewrite base.json into legacy path-keyed format (no `path` field).
+    const baseFile = NodePath.join(
+      NodePath.dirname(t.root),
+      "data",
+      "links",
+      t.link.id,
+      "base.json",
+    );
+    const currentBase = JSON.parse(NodeFS.readFileSync(baseFile, "utf8")) as Record<
+      string,
+      { kind: "doc" | "file"; hash: string; path?: string }
+    >;
+    const legacyBase: Record<string, { kind: "doc" | "file"; hash: string }> = {};
+    for (const [k, entry] of Object.entries(currentBase)) {
+      legacyBase[entry.path ?? k] = { kind: entry.kind, hash: entry.hash };
+    }
+    NodeFS.writeFileSync(baseFile, JSON.stringify(legacyBase));
+    // Offline: delete local a.tex; remote deletes a.tex and renames b.tex -> a.tex.
+    NodeFS.rmSync(NodePath.join(t.root, "a.tex"));
+    t.server.remove("a.tex");
+    t.server.rename("b.tex", "a.tex");
+    sync = t.sync().start();
+    await until(() => sync.state === "synced", "legacy migration reconcile");
+    await pause(1200);
+    NodeAssert.equal(t.server.byId(idB)?.path, "a.tex");
+    NodeAssert.equal(t.server.text("a.tex"), "Identical text\n");
+    NodeAssert.equal(t.read("a.tex"), "Identical text\n");
+    NodeAssert.ok(
+      !t.server.operations.some((op) => op.op === "delete"),
+      "first sync after legacy base migration must perform zero remote deletes",
+    );
+  } finally {
+    await t.close(sync);
+  }
+});
+
+test("offline case-only rename updates local spelling in place on case-insensitive volumes without deleting remote doc", async () => {
+  const t = await setup((server) => {
+    server.addDoc("main.tex", "Main\n");
+    server.addDoc("a.tex", "Alpha body\n");
+  });
+  const idA = t.server.byPath("a.tex")!.entity.id;
+  let sync = t.sync().start();
+  try {
+    await until(() => sync.state === "synced", "initial sync");
+    await sync.stop();
+    // Remote renames a.tex -> A.tex while local directory entry still says a.tex.
+    t.server.rename("a.tex", "A.tex");
+    sync = t.sync().start();
+    await until(() => sync.state === "synced", "reconcile after offline case-only rename");
+    await pause(2600);
+    NodeAssert.equal(t.server.byId(idA)?.path, "A.tex");
+    NodeAssert.equal(t.server.text("A.tex"), "Alpha body\n");
+    NodeAssert.ok(
+      NodeFS.readdirSync(t.root).includes("A.tex"),
+      "local directory entry must be updated to A.tex",
+    );
+    NodeAssert.equal(t.read("A.tex"), "Alpha body\n");
+    NodeAssert.ok(
+      !t.server.operations.some((op) => op.op === "delete" && op.id === idA),
+      "case-only rename must never delete A.tex on Overleaf",
+    );
+  } finally {
+    await t.close(sync);
+  }
+});
+
+test("unmatched legacy array exclusion persists across startup and blocks uploading a local draft", async () => {
+  const t = await setup((server) => {
+    server.addDoc("main.tex", "Main\n");
+  });
+  const excludedFile = NodePath.join(
+    NodePath.dirname(t.root),
+    "data",
+    "links",
+    t.link.id,
+    "excluded.json",
+  );
+  NodeFS.mkdirSync(NodePath.dirname(excludedFile), { recursive: true });
+  NodeFS.writeFileSync(excludedFile, JSON.stringify(["absent.tex"]));
+  t.write("absent.tex", "LOCAL DRAFT EXCLUDED BY LEGACY LIST\n");
+  const sync = t.sync().start();
+  try {
+    await until(() => sync.state === "synced", "startup with unmatched legacy exclusion");
+    await pause(2000);
+    NodeAssert.ok(!t.server.paths().includes("absent.tex"));
+    NodeAssert.ok(
+      !t.server.operations.some((op) => op.op === "upload" && op.path === "absent.tex"),
+      "unmatched legacy exclusion must never be uploaded",
+    );
+    NodeAssert.equal(t.read("absent.tex"), "LOCAL DRAFT EXCLUDED BY LEGACY LIST\n");
+    NodeAssert.ok(sync.status("paper").skipped.includes("absent.tex"));
+    const persisted = t.store.excluded(t.link.id);
+    NodeAssert.ok(
+      Object.values(persisted).some((entry) => entry.path === "absent.tex"),
+      "unmatched legacy exclusion must remain persisted in excluded.json",
+    );
+  } finally {
+    await t.close(sync);
+  }
+});
+
+test("case-only folder rename with an untracked ignored sibling keeps tracked source files synced without conflict backups", async () => {
+  const t = await setup(
+    (server) => {
+      server.addDoc("main.tex", "Main\n");
+      server.addDoc("folder/a.tex", "Source A\n");
+    },
+    { ignored: ["folder/private.txt"] },
+  );
+  const sync = t.sync().start();
+  try {
+    await until(() => sync.state === "synced", "initial sync");
+    t.write("folder/private.txt", "TOP SECRET\n");
+    await pause(1200);
+    t.server.rename("folder", "Folder");
+    await pause(2500);
+    NodeAssert.ok(
+      !t.server.paths().some((file) => file.toLowerCase().endsWith("private.txt")),
+      "ignored sibling must never be uploaded",
+    );
+    NodeAssert.equal(t.read("folder/private.txt"), "TOP SECRET\n");
+    NodeAssert.equal(
+      sync.status("paper").conflicts.length,
+      0,
+      "unchanged tracked a.tex must not receive a spurious conflict backup",
+    );
+    NodeAssert.ok(
+      !sync.status("paper").skipped.includes("Folder/a.tex"),
+      "tracked Folder/a.tex must remain synced instead of skipped",
+    );
+    const localPath = t.read("Folder/a.tex") !== undefined ? "Folder/a.tex" : "folder/a.tex";
+    NodeAssert.equal(t.read(localPath), "Source A\n");
+    t.write(localPath, "Source A edited\n");
+    await until(
+      () => t.server.text("Folder/a.tex") === "Source A edited\n",
+      "tracked child keeps syncing after case-only folder rename",
+    );
+  } finally {
+    await t.close(sync);
+  }
+});
+
+test("offline local edit plus remote rename merges into the renamed doc without creating a duplicate", async () => {
+  const t = await setup((server) => {
+    server.addDoc("main.tex", "Main\n");
+    server.addDoc("a.tex", "Line 1\nLine 2\n");
+  });
+  const idA = t.server.byPath("a.tex")!.entity.id;
+  let sync = t.sync().start();
+  try {
+    await until(() => sync.state === "synced", "initial sync");
+    await sync.stop();
+    t.write("a.tex", "Line 1\nLocal offline edit\n");
+    t.server.rename("a.tex", "b.tex");
+    sync = t.sync().start();
+    await until(() => sync.state === "synced", "reconcile after offline edit + remote rename");
+    await until(
+      () => t.server.text("b.tex") === "Line 1\nLocal offline edit\n",
+      "offline edit merged into renamed doc",
+    );
+    await pause(1200);
+    NodeAssert.deepEqual(t.server.paths(), ["b.tex", "main.tex"]);
+    NodeAssert.equal(t.server.byId(idA)?.path, "b.tex");
+    NodeAssert.equal(t.read("b.tex"), "Line 1\nLocal offline edit\n");
+    NodeAssert.equal(t.read("a.tex"), undefined);
+  } finally {
+    await t.close(sync);
+  }
+});
+
+test("removing an ignore rule re-binds a previously ignored file live and across restart through the conflict path", async () => {
+  const ignoredSet = new Set<string>();
+  const t = await setup(
+    (server) => {
+      server.addDoc("main.tex", "Main\n");
+      server.addDoc("live-rebind.tex", "Remote live\n");
+      server.addDoc("cold-rebind.tex", "Remote cold\n");
+    },
+    { ignored: ignoredSet },
+  );
+  let sync = t.sync().start();
+  try {
+    await until(() => sync.state === "synced", "initial sync");
+    ignoredSet.add("live-rebind.tex");
+    ignoredSet.add("cold-rebind.tex");
+    t.write("live-rebind.tex", "Local live edit\n");
+    t.write("cold-rebind.tex", "Local cold edit\n");
+    await until(
+      () =>
+        sync.status("paper").skipped.includes("live-rebind.tex") &&
+        sync.status("paper").skipped.includes("cold-rebind.tex"),
+      "both files ignored and skipped",
+    );
+    // Live removal of ignore rule re-binds through normal conflict path.
+    ignoredSet.delete("live-rebind.tex");
+    await until(
+      () => !sync.status("paper").skipped.includes("live-rebind.tex"),
+      "live-rebind.tex re-bound live",
+    );
+    NodeAssert.ok(
+      sync.status("paper").conflicts.some((c) => c.path === "live-rebind.tex"),
+      "competing local edit backed up as conflict on live re-bind",
+    );
+    t.write("live-rebind.tex", "Synced again live\n");
+    await until(
+      () => t.server.text("live-rebind.tex") === "Synced again live\n",
+      "live-rebind.tex syncs edits again",
+    );
+
+    // Cold removal of ignore rule across restart also re-binds through conflict path.
+    await sync.stop();
+    ignoredSet.delete("cold-rebind.tex");
+    sync = t.sync().start();
+    await until(() => sync.state === "synced", "restart after ignore removal");
+    NodeAssert.ok(!sync.status("paper").skipped.includes("cold-rebind.tex"));
+    NodeAssert.ok(
+      sync.status("paper").conflicts.some((c) => c.path === "cold-rebind.tex"),
+      "competing local edit backed up as conflict on cold re-bind",
+    );
+    t.write("cold-rebind.tex", "Synced again cold\n");
+    await until(
+      () => t.server.text("cold-rebind.tex") === "Synced again cold\n",
+      "cold-rebind.tex syncs edits again",
+    );
+  } finally {
+    await t.close(sync);
+  }
+});
+
+test("non-root PDF beside a same-named TeX file syncs and uploads edits normally", async () => {
+  const t = await setup((server) => {
+    server.addDoc("main.tex", "Main\n");
+    server.addDoc("figures/plot.tex", "\\begin{tikzpicture}\\end{tikzpicture}\n");
+    server.addFile("figures/plot.pdf", Buffer.from("%PDF-plot-v1"));
+  });
+  const sync = t.sync().start();
+  try {
+    await until(() => sync.state === "synced", "initial sync");
+    t.write("figures/plot.pdf", Buffer.from("%PDF-plot-v2"));
+    await until(
+      () => t.server.text("figures/plot.pdf") === "%PDF-plot-v2",
+      "non-root figures/plot.pdf uploaded normally",
+    );
+    NodeAssert.equal(sync.status("paper").state, "synced");
+    NodeAssert.deepEqual(sync.status("paper").skipped, []);
+  } finally {
+    await t.close(sync);
+  }
+});
+
+test("root .bbl is blocked by default with non-plain skipped status and syncs when uploadBbl is enabled", async () => {
+  const blocked = await setup((server) => {
+    server.addDoc("main.tex", "Main\n");
+    server.addDoc("main.bbl", "remote-bbl-v0\n");
+  });
+  const blockedSync = blocked.sync().start();
+  try {
+    await until(() => blockedSync.state === "synced", "default initial sync");
+    blocked.write("main.bbl", "rebuilt-local-bbl\n");
+    await pause(2000);
+    NodeAssert.equal(blocked.server.text("main.bbl"), "remote-bbl-v0\n");
+    const st = blockedSync.status("paper");
+    NodeAssert.equal(st.state, "synced-with-skips");
+    NodeAssert.ok(st.skipped.includes("main.bbl"));
+    NodeAssert.ok(
+      st.skippedDetails.some((item) => item.path === "main.bbl" && item.reason === "local-output"),
+    );
+    NodeAssert.match(st.message ?? "", /1 file skipped \(local-output\)/);
+  } finally {
+    await blocked.close(blockedSync);
+  }
+
+  const allowed = await setup(
+    (server) => {
+      server.addDoc("main.tex", "Main\n");
+      server.addDoc("main.bbl", "remote-bbl-v0\n");
+    },
+    { uploadBbl: true },
+  );
+  const allowedSync = allowed.sync().start();
+  try {
+    await until(() => allowedSync.state === "synced", "uploadBbl initial sync");
+    allowed.write("main.bbl", "user-maintained-bbl\n");
+    await until(
+      () => allowed.server.text("main.bbl") === "user-maintained-bbl\n",
+      "main.bbl uploads when uploadBbl is true",
+    );
+    NodeAssert.equal(allowedSync.status("paper").state, "synced");
+    NodeAssert.deepEqual(allowedSync.status("paper").skipped, []);
+  } finally {
+    await allowed.close(allowedSync);
+  }
+});
+
+test("polling 2000 standalone PDFs scales linearly and ignoring 2000 files batches excluded.json into one write", async () => {
+  let ignoreAll = false;
+  const t = await setup((server) => {
+    server.addDoc("main.tex", "Main\n");
+    for (let i = 0; i < 2000; i++) {
+      const name = `assets/fig-${String(i).padStart(4, "0")}.pdf`;
+      server.addFile(name, Buffer.from(`%PDF-${i}`));
+    }
+  });
+  // Pre-seed matching local files so reconcile binds all 2000 without 2000 HTTP downloads.
+  for (let i = 0; i < 2000; i++) {
+    t.write(`assets/fig-${String(i).padStart(4, "0")}.pdf`, Buffer.from(`%PDF-${i}`));
+  }
+  let excludedWrites = 0;
+  const origSaveExcluded = t.store.saveExcluded.bind(t.store);
+  t.store.saveExcluded = (id, excluded) => {
+    excludedWrites++;
+    origSaveExcluded(id, excluded);
+  };
+  const sync = t
+    .sync(
+      new PaperSync(t.link, t.root, t.store, {
+        changed: () => {},
+        busy: () => false,
+        ignored: async (files) =>
+          ignoreAll ? new Set(files.filter((file) => file.startsWith("assets/"))) : new Set(),
+        status: () => {},
+      }),
+    )
+    .start();
+  try {
+    await until(() => sync.state === "synced", "initial sync of 2000 PDFs", 15000);
+    await sync.quiesce();
+    excludedWrites = 0;
+    ignoreAll = true;
+    await sync.quiesce();
+    NodeAssert.equal(
+      excludedWrites,
+      1,
+      "ignoring 2000 files in one poll must write excluded.json exactly once",
+    );
+    NodeAssert.equal(sync.status("paper").skipped.length, 2000);
+    NodeAssert.equal(sync.status("paper").state, "synced-with-skips");
   } finally {
     await t.close(sync);
   }

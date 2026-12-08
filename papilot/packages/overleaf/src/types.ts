@@ -45,10 +45,25 @@ export type OverleafSyncState =
   | "connecting"
   | "syncing"
   | "synced"
+  | "synced-with-skips"
   | "offline"
   | "paused"
   | "signed-out"
   | "no-access";
+
+export type SkipReason =
+  | "git-ignored"
+  | "linked"
+  | "local-output"
+  | "local-collision"
+  | "unsafe"
+  | "legacy"
+  | "error";
+
+export interface OverleafSkippedItem {
+  path: string;
+  reason: SkipReason;
+}
 
 export interface OverleafSync {
   projectId: string;
@@ -66,6 +81,7 @@ export interface OverleafSync {
   cursors: OverleafCursor[];
   conflicts: OverleafConflict[];
   skipped: string[];
+  skippedDetails: OverleafSkippedItem[];
 }
 
 export interface OverleafAccount {
@@ -127,6 +143,10 @@ export interface Link {
   createdAt: number;
   /** Whose version stays where both sides differ, until the first sync completes. */
   choice?: "overleaf" | "local";
+  /** Configured compile root `.tex` documents whose outputs (`.pdf`/`.bbl`) stay local by default. */
+  compileRoots?: string[] | undefined;
+  /** When true, compile-root `.bbl` files sync/upload normally (for Overleaf projects without biber). */
+  uploadBbl?: boolean | undefined;
 }
 
 export interface BaseEntry {
@@ -136,7 +156,7 @@ export interface BaseEntry {
   path?: string | undefined;
 }
 
-/** Keyed by Overleaf entity ID (legacy path-keyed records without `path` are migrated on load). */
+/** Keyed by Overleaf entity ID (legacy path-keyed records without `path` are advisory-only on migration). */
 export type Base = Record<string, BaseEntry>;
 
 export type EntitySyncMode = "sync" | "skip-local-owned" | "skip-remote-only";
@@ -144,6 +164,7 @@ export type EntitySyncMode = "sync" | "skip-local-owned" | "skip-remote-only";
 export interface ExcludedEntity {
   path: string;
   mode: Exclude<EntitySyncMode, "sync">;
+  reason?: SkipReason | undefined;
 }
 
 export type ExcludedEntities = Record<string, ExcludedEntity>;
@@ -214,6 +235,8 @@ export interface OverleafStat {
 
 export interface OverleafFileSystem {
   readonly platform?: NodeJS.Platform;
+  /** Optional explicit volume case-sensitivity override (primarily for deterministic cross-OS testing). */
+  readonly caseInsensitive?: boolean | undefined;
   lstatSync(filePath: string): OverleafStat;
   statSync(filePath: string): OverleafStat;
   realpathSync(filePath: string): string;

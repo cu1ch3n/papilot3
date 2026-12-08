@@ -30,12 +30,37 @@ export function ignored(file: string) {
     );
 }
 
+export interface LocalOnlyOptions {
+  /** Configured compile root `.tex` paths (e.g. `["main.tex"]` or `["paper/main.tex"]`). */
+  compileRoots?: ReadonlySet<string> | readonly string[] | undefined;
+  /** When true, compile-root `.bbl` files sync normally instead of staying local-only. */
+  uploadBbl?: boolean | undefined;
+}
+
 /** Whether a local file stays local unless Overleaf already has it. */
-export function localOnly(file: string, exists: (sibling: string) => boolean) {
+export function localOnly(
+  file: string,
+  exists: (sibling: string) => boolean,
+  options?: LocalOnlyOptions,
+) {
   const name = NodePath.posix.basename(file);
   if (BUILD_OUTPUT.test(name) || SECRET.test(name)) return true;
-  const output = /^(.*)\.(?:pdf|bbl)$/i.exec(file);
-  return Boolean(output && exists(`${output[1]}.tex`));
+  const output = /^(.*)\.(pdf|bbl)$/i.exec(file);
+  if (!output) return false;
+  const ext = output[2]!.toLowerCase();
+  if (ext === "bbl" && options?.uploadBbl) return false;
+  const sourceTex = `${output[1]!}.tex`;
+  if (options?.compileRoots !== undefined) {
+    const lowerSource = sourceTex.toLowerCase();
+    if (options.compileRoots instanceof Set) {
+      return options.compileRoots.has(lowerSource) && exists(sourceTex);
+    }
+    for (const root of options.compileRoots) {
+      if (root.toLowerCase() === lowerSource) return exists(sourceTex);
+    }
+    return false;
+  }
+  return exists(sourceTex);
 }
 
 /** A name Overleaf may hold but this computer cannot. */
@@ -85,6 +110,38 @@ export function sameFile(a: string, b: string, fs: OverleafFileSystem = nodeFile
   }
 }
 
+/** Detects whether the filesystem holding `root` treats paths case-insensitively. */
+export function isCaseInsensitive(root: string, fs: OverleafFileSystem = nodeFileSystem): boolean {
+  if (fs.caseInsensitive !== undefined) return fs.caseInsensitive;
+  try {
+    for (const name of fs.readdirSync(root)) {
+      if (!/[a-zA-Z]/.test(name)) continue;
+      const flipped = name.replace(/[a-zA-Z]/, (ch) =>
+        ch === ch.toLowerCase() ? ch.toUpperCase() : ch.toLowerCase(),
+      );
+      if (flipped !== name) {
+        return sameFile(NodePath.join(root, name), NodePath.join(root, flipped), fs);
+      }
+    }
+    const probeName = `.papilot-case-${NodeCrypto.randomUUID().slice(0, 8)}-a`;
+    const probeLower = NodePath.join(root, probeName);
+    const probeUpper = NodePath.join(root, `${probeName.slice(0, -1)}A`);
+    try {
+      fs.writeFileSync(probeLower, "", { mode: 0o600, flag: TEMP_FILE_WRITE_FLAGS });
+      return sameFile(probeLower, probeUpper, fs);
+    } finally {
+      try {
+        fs.rmSync(probeLower, { force: true });
+      } catch {
+        // Ignore cleanup failures on read-only or removed roots.
+      }
+    }
+  } catch {
+    const platform = fs.platform ?? defaultPlatform();
+    return platform === "darwin" || platform === "win32";
+  }
+}
+
 /** Every synchronizable file of the folder and its symbolic links. */
 export function scan(root: string, fs: OverleafFileSystem = nodeFileSystem) {
   const files = new Map<string, LocalFile>();
@@ -111,8 +168,24 @@ export function scan(root: string, fs: OverleafFileSystem = nodeFileSystem) {
 }
 
 /** Whether a path is, or lies under, one of the folder's symbolic links. */
-export const linked = (links: Set<string>, file: string) =>
-  file.split("/").some((_, index, parts) => links.has(parts.slice(0, index + 1).join("/")));
+export function linked(links: Set<string>, file: string, caseInsensitive = false) {
+  if (!links.size) return false;
+  if (!caseInsensitive) {
+    return file
+      .split("/")
+      .some((_, index, parts) => links.has(parts.slice(0, index + 1).join("/")));
+  }
+  const lowerLinks = new Set<string>();
+  for (const item of links) lowerLinks.add(item.toLowerCase());
+  return file.split("/").some((_, index, parts) =>
+    lowerLinks.has(
+      parts
+        .slice(0, index + 1)
+        .join("/")
+        .toLowerCase(),
+    ),
+  );
+}
 
 // Rejects paths escaping `root` or traversing symlinks so remote names stay contained.
 function inside(root: string, file: string, fs: OverleafFileSystem) {

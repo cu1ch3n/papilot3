@@ -213,6 +213,7 @@ export class OverleafStore implements OverleafPersistence {
           migrated[`${LEGACY_EXCLUDED_PREFIX}${item.toLowerCase()}`] = {
             path: item,
             mode: "skip-remote-only",
+            reason: "legacy",
           };
         }
       }
