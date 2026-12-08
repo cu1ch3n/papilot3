@@ -154,9 +154,23 @@ export class OverleafSocket extends NodeEvents.EventEmitter {
     });
     return new Promise<{ socket: OverleafWebSocket; timeout: number; early: string[] }>(
       (resolve, reject) => {
-        socket.once("upgrade", (response) => this.http.absorb(response.headers["set-cookie"]));
-        // Match Overleaf's client: allow 30s for frame 1:: before replacing a silent socket.
         let quiet: OverleafTimerHandle | undefined;
+        socket.once("upgrade", (response) => {
+          try {
+            this.http.absorb(response.headers["set-cookie"]);
+          } catch (error) {
+            this.clock.clearTimeout(quiet);
+            reject(
+              error instanceof ConnectionError
+                ? error
+                : new ConnectionError("Could not reach Overleaf. Papilot keeps trying.", {
+                    cause: error,
+                  }),
+            );
+            socket.terminate();
+          }
+        });
+        // Match Overleaf's client: allow 30s for frame 1:: before replacing a silent socket.
         socket.once("open", () => {
           quiet = this.clock.setTimeout(() => {
             socket.terminate();

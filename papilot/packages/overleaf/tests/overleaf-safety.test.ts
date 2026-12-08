@@ -4,7 +4,7 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { test } from "vite-plus/test";
-import { write as writeSafe } from "../src/files.ts";
+import { TEMP_FILE_WRITE_FLAGS, write as writeSafe } from "../src/files.ts";
 import { defaultPlatform, nodeFileSystem, type OverleafFileSystem } from "../src/types.ts";
 import { insert, pause, setup, startTimer, until } from "./fixtures/overleaf-sync-setup.ts";
 
@@ -429,9 +429,11 @@ test("write refuses a parent directory replaced by a symlink between validation 
     NodeFS.rmSync(NodePath.join(root, "sections"), { force: true });
     NodeFS.mkdirSync(NodePath.join(root, "sections"), { recursive: true });
     let swappedBeforeRename = false;
+    let seenWriteFlags: number | string | undefined;
     const swapOnWriteFs: OverleafFileSystem = {
       ...nodeFileSystem,
       writeFileSync(filePath, data, options) {
+        if (filePath.includes(".papilot")) seenWriteFlags = options?.flag;
         nodeFileSystem.writeFileSync(filePath, data, options);
         if (!swappedBeforeRename && filePath.includes(".papilot")) {
           swappedBeforeRename = true;
@@ -446,11 +448,139 @@ test("write refuses a parent directory replaced by a symlink between validation 
       /Invalid file path/,
     );
     NodeAssert.equal(
+      seenWriteFlags,
+      TEMP_FILE_WRITE_FLAGS,
+      "temp file creation uses O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW",
+    );
+    NodeAssert.equal(
       NodeFS.readFileSync(NodePath.join(outside, "intro.tex"), "utf8"),
       "OUTSIDE SECRET\n",
     );
     NodeAssert.deepEqual(NodeFS.readdirSync(outside), ["intro.tex"]);
+
+    // Case 3: ancestor swapped during renameSync so final realpath escapes root -> removed and rejected.
+    NodeFS.rmSync(NodePath.join(root, "sections"), { force: true });
+    NodeFS.mkdirSync(NodePath.join(root, "sections"), { recursive: true });
+    const escapedTarget = NodePath.join(outside, "escaped.tex");
+    const swapDuringRenameFs: OverleafFileSystem = {
+      ...nodeFileSystem,
+      renameSync(fromPath, toPath) {
+        nodeFileSystem.renameSync(fromPath, escapedTarget);
+        const parent = NodePath.join(root, "sections");
+        NodeFS.rmSync(parent, { recursive: true, force: true });
+        NodeFS.symlinkSync(outside, parent, "junction");
+        void toPath;
+      },
+    };
+    NodeAssert.throws(
+      () => writeSafe(root, "sections/escaped.tex", "REDIRECTED\n", swapDuringRenameFs),
+      /Invalid file path/,
+    );
+    NodeAssert.equal(
+      NodeFS.existsSync(escapedTarget),
+      false,
+      "post-rename containment check removes a redirected file outside root",
+    );
+
+    // Case 4: partial write throwing ENOSPC cleans up the temp file instead of leaking it.
+    NodeFS.rmSync(NodePath.join(root, "sections"), { force: true });
+    NodeFS.mkdirSync(NodePath.join(root, "sections"), { recursive: true });
+    const enospcFs: OverleafFileSystem = {
+      ...nodeFileSystem,
+      writeFileSync(filePath, _data, options) {
+        nodeFileSystem.writeFileSync(filePath, "partial", options);
+        throw Object.assign(new Error("no space left on device"), { code: "ENOSPC" });
+      },
+    };
+    NodeAssert.throws(
+      () => writeSafe(root, "sections/new.tex", "FULL CONTENT\n", enospcFs),
+      (error: NodeJS.ErrnoException) => error.code === "ENOSPC",
+    );
+    NodeAssert.deepEqual(
+      NodeFS.readdirSync(NodePath.join(root, "sections")),
+      [],
+      "partial ENOSPC temp file is cleaned up",
+    );
   } finally {
     NodeFS.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("remote directory rename moves only tracked entries and leaves untracked, folder-ignored, localOnly, and symlink children behind", async () => {
+  const t = await setup(
+    (server) => {
+      server.addDoc("main.tex", "Main\n");
+      server.addDoc("draft/a.tex", "Tracked draft\n");
+      server.addDoc("draft/other.tex", "Other tracked\n");
+    },
+    { ignored: ["draft/private.tex"] },
+  );
+  const sync = t.sync().start();
+  try {
+    await until(() => sync.state === "synced", "the first sync");
+    const outside = NodePath.join(NodePath.dirname(t.root), "outside-dir");
+    NodeFS.mkdirSync(outside);
+    NodeFS.writeFileSync(NodePath.join(outside, "secret.txt"), "OUTSIDE\n");
+    t.write("draft/private.tex", "FOLDER-IGNORED SECRET\n");
+    t.write("draft/build.aux", "AUX OUTPUT\n");
+    NodeFS.symlinkSync(outside, NodePath.join(t.root, "draft/ext"), "junction");
+    await pause(1200);
+    // Remote folder rename moves tracked docs only; untracked/ignored/localOnly/symlink children stay in draft/.
+    t.server.rename("draft", "published");
+    await until(() => t.read("published/a.tex") === "Tracked draft\n", "tracked child relocated");
+    await pause(2000);
+    NodeAssert.equal(t.read("draft/private.tex"), "FOLDER-IGNORED SECRET\n");
+    NodeAssert.equal(t.read("published/private.tex"), undefined);
+    NodeAssert.equal(t.read("draft/build.aux"), "AUX OUTPUT\n");
+    NodeAssert.equal(t.read("published/build.aux"), undefined);
+    NodeAssert.equal(NodeFS.lstatSync(NodePath.join(t.root, "draft/ext")).isSymbolicLink(), true);
+    NodeAssert.equal(NodeFS.existsSync(NodePath.join(t.root, "published/ext")), false);
+    NodeAssert.deepEqual(t.server.paths(), ["main.tex", "published/a.tex", "published/other.tex"]);
+    // Renaming a tracked file to a localOnly secret name stops syncing it rather than writing/syncing it.
+    t.server.rename("published/other.tex", "secret.key");
+    await until(
+      () => sync.status("paper").skipped.includes("published/secret.key"),
+      "localOnly rename destination skipped",
+    );
+    NodeAssert.equal(t.read("published/secret.key"), undefined);
+  } finally {
+    await t.close(sync);
+  }
+});
+
+test("offline hash-based rename detection skips git-ignored and localOnly destinations", async () => {
+  const t = await setup(
+    (server) => {
+      server.addDoc("main.tex", "Main\n");
+      server.addDoc("draft.tex", "Draft body\n");
+      server.addDoc("extra.tex", "Extra body\n");
+    },
+    { ignored: ["private/draft.tex"] },
+  );
+  let sync = t.sync().start();
+  try {
+    await until(() => sync.state === "synced", "the first sync");
+    await sync.stop();
+    // Move draft.tex to a git-ignored path and extra.tex to a localOnly secret path while offline.
+    NodeFS.mkdirSync(NodePath.join(t.root, "private"), { recursive: true });
+    NodeFS.renameSync(
+      NodePath.join(t.root, "draft.tex"),
+      NodePath.join(t.root, "private/draft.tex"),
+    );
+    NodeFS.renameSync(NodePath.join(t.root, "extra.tex"), NodePath.join(t.root, "secret.key"));
+    sync = t.sync().start();
+    await until(() => sync.state === "synced", "reconcile after offline moves");
+    await pause(1500);
+    NodeAssert.equal(t.read("private/draft.tex"), "Draft body\n");
+    NodeAssert.equal(t.read("secret.key"), "Extra body\n");
+    NodeAssert.deepEqual(t.server.paths(), ["main.tex"]);
+    NodeAssert.ok(
+      !t.server.requests.some(
+        (request) => request.endsWith("/rename") || request.endsWith("/move"),
+      ),
+      "excluded destinations are never paired as remote renames",
+    );
+  } finally {
+    await t.close(sync);
   }
 });

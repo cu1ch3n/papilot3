@@ -248,7 +248,7 @@ export class OverleafCoordinator {
     return new OverleafHttp(
       origin,
       account.cookies,
-      () => this.store.updateCookies(account),
+      (delta) => this.store.updateCookies(account, delta),
       undefined,
       this.httpOptions(),
     );

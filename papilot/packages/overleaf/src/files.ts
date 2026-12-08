@@ -1,7 +1,14 @@
 // @effect-diagnostics nodeBuiltinImport:off cryptoRandomUUID:off -- Pure filesystem helpers accept injected OverleafFileSystem with Node defaults.
 import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import { defaultPlatform, nodeFileSystem, type OverleafFileSystem } from "./types.ts";
+
+export const TEMP_FILE_WRITE_FLAGS =
+  NodeFS.constants.O_WRONLY |
+  NodeFS.constants.O_CREAT |
+  NodeFS.constants.O_EXCL |
+  (NodeFS.constants.O_NOFOLLOW ?? 0);
 
 const BUILD_OUTPUT =
   /\.(?:aux|log|out|toc|lof|lot|loa|lol|fls|fdb_latexmk|synctex|synctex\.gz|synctex\(busy\)|blg|bcf|run\.xml|nav|snm|vrb|xdv|dvi|ilg|ind|idx|glg|glo|gls|acn|acr|alg|ist|thm|brf|nlo|nls|xwm|maf|mtc\d*|ptc|upa|upb|bak)$/i;
@@ -198,14 +205,23 @@ export function write(
     verifiedParent,
     `.${baseName}.${NodeCrypto.randomUUID().slice(0, 8)}.papilot`,
   );
-  let wroteTemp = false;
+  let tempOwned = false;
   try {
-    // Re-check before writing and before renaming so a swapped parent cannot redirect I/O.
     if (verifyParentInside(root, file, fs) !== verifiedParent) {
       throw new Error("Invalid file path.");
     }
-    fs.writeFileSync(temporary, data, { mode: mode ?? 0o644 });
-    wroteTemp = true;
+    // Own cleanup before writing so partial writes (e.g. ENOSPC) still remove the temp file.
+    tempOwned = true;
+    try {
+      fs.writeFileSync(temporary, data, {
+        mode: mode ?? 0o644,
+        flag: TEMP_FILE_WRITE_FLAGS,
+      });
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "EEXIST" || code === "ELOOP") tempOwned = false;
+      throw error;
+    }
     if (verifyParentInside(root, file, fs) !== verifiedParent) {
       throw new Error("Invalid file path.");
     }
@@ -216,15 +232,27 @@ export function write(
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
     fs.renameSync(temporary, anchoredTarget);
-    wroteTemp = false;
+    tempOwned = false;
+    // Post-rename containment check: if a concurrent ancestor swap redirected it, remove and fail.
+    const realRoot = fs.realpathSync(root);
+    const realFinal = fs.realpathSync(anchoredTarget);
+    if (realFinal === realRoot || !realFinal.startsWith(realRoot + NodePath.sep)) {
+      try {
+        fs.rmSync(realFinal, { force: true });
+      } catch {
+        // Best-effort cleanup if the redirected file is removable.
+      }
+      throw new Error("Invalid file path.");
+    }
   } finally {
-    if (wroteTemp) {
+    if (tempOwned) {
       try {
         if (verifyParentInside(root, file, fs) === verifiedParent) {
-          fs.rmSync(temporary, { force: true });
+          const statTemp = fs.lstatSync(temporary);
+          if (!statTemp.isSymbolicLink()) fs.rmSync(temporary, { force: true });
         }
       } catch {
-        // Parent was replaced or removed; do not follow it with rmSync.
+        // Temp file absent or parent was replaced; do not follow symlinks.
       }
     }
   }

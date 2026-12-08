@@ -1,9 +1,19 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Tests OverleafHttp proxy routing and header-time cookie rotation against a local server.
 import * as NodeAssert from "node:assert/strict";
+import * as NodeEvents from "node:events";
+import * as NodeFS from "node:fs";
 import * as NodeHttp from "node:http";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
 import { test } from "vite-plus/test";
 import { ConnectionError, OverleafHttp, getProxyForUrl } from "../src/http.ts";
-import type { OverleafHttpTransport } from "../src/types.ts";
+import { OverleafSocket } from "../src/socket.ts";
+import { OverleafStore } from "../src/store.ts";
+import {
+  nodeFileSystem,
+  type OverleafHttpTransport,
+  type OverleafWebSocket,
+} from "../src/types.ts";
 
 function withEnv<T>(patch: Record<string, string | undefined>, fn: () => T): T {
   const previous: Record<string, string | undefined> = {};
@@ -144,4 +154,139 @@ test("custom injected OverleafHttpTransport preserves rotated cookies via onHead
   await NodeAssert.rejects(http.request("/project"), ConnectionError);
   NodeAssert.equal(cookies.overleaf_session2, "from-fake-headers");
   NodeAssert.equal(saves, 1);
+});
+
+test("cookie persistence failures in response headers reject the request instead of crashing the host", async () => {
+  const server = NodeHttp.createServer((_request, response) => {
+    response.writeHead(200, {
+      "Content-Type": "text/plain",
+      "Set-Cookie": "overleaf_session2=rotated; Path=/",
+    });
+    response.end("ok");
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-cookie-err-"));
+  try {
+    const failingFs = {
+      ...nodeFileSystem,
+      writeFileSync() {
+        throw Object.assign(new Error("read-only file system"), { code: "EROFS" });
+      },
+    };
+    const store = new OverleafStore(dir);
+    store.saveAccount({
+      origin,
+      cookies: { overleaf_session2: "initial" },
+      userId: "user-1",
+      email: "author@example.com",
+      savedAt: 1,
+    });
+    const readonlyStore = new OverleafStore(dir, { fs: failingFs });
+    const account = readonlyStore.account(origin)!;
+    const http = new OverleafHttp(origin, account.cookies, (delta) =>
+      readonlyStore.updateCookies(account, delta),
+    );
+    await NodeAssert.rejects(
+      http.request("/project"),
+      (error: Error & { cause?: NodeJS.ErrnoException }) =>
+        error instanceof ConnectionError && error.cause?.code === "EROFS",
+    );
+
+    // WebSocket upgrade Set-Cookie persistence failures also reject instead of crashing the host.
+    const handshakeTransport: OverleafHttpTransport = {
+      async request() {
+        return {
+          status: 200,
+          headers: {},
+          data: Buffer.from("sid-1:60:60:websocket"),
+        };
+      },
+    };
+    let terminated = false;
+    const wsHttp = new OverleafHttp(
+      origin,
+      { overleaf_session2: "initial" },
+      (delta) => readonlyStore.updateCookies(account, delta),
+      undefined,
+      { transport: handshakeTransport },
+    );
+    const socket = new OverleafSocket(wsHttp, "proj-1", "/socket.io", {
+      webSocketFactory() {
+        const emitter = new NodeEvents.EventEmitter();
+        const fake = Object.assign(emitter, {
+          readyState: 1,
+          OPEN: 1,
+          send() {},
+          close() {},
+          terminate() {
+            terminated = true;
+            emitter.emit("close", 1006, Buffer.alloc(0));
+          },
+        }) as unknown as OverleafWebSocket;
+        queueMicrotask(() => {
+          emitter.emit("upgrade", {
+            headers: { "set-cookie": ["overleaf_session2=rotated-ws; Path=/"] },
+          });
+        });
+        return fake;
+      },
+    });
+    await NodeAssert.rejects(
+      socket.connect(),
+      (error: Error & { cause?: NodeJS.ErrnoException }) =>
+        error instanceof ConnectionError && error.cause?.code === "EROFS",
+    );
+    NodeAssert.equal(terminated, true);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    NodeFS.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("concurrent cookie updates merge deltas instead of overwriting another sync’s rotated session", async () => {
+  const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-cookie-merge-"));
+  const origin = "https://www.overleaf.com";
+  try {
+    const store = new OverleafStore(dir);
+    store.saveAccount({
+      origin,
+      cookies: { overleaf_session2: "s1", GCLB: "a" },
+      userId: "user-1",
+      email: "author@example.com",
+      savedAt: 1,
+    });
+    // Two independent syncs read the same initial account snapshot.
+    const accountA = store.account(origin)!;
+    const accountB = store.account(origin)!;
+    const httpA = new OverleafHttp(origin, accountA.cookies, (delta) =>
+      store.updateCookies(accountA, delta),
+    );
+    const httpB = new OverleafHttp(origin, accountB.cookies, (delta) =>
+      store.updateCookies(accountB, delta),
+    );
+
+    // Sync B rotates the session cookie.
+    httpB.absorb(["overleaf_session2=s2; Path=/"]);
+    NodeAssert.deepEqual(store.account(origin)?.cookies, { overleaf_session2: "s2", GCLB: "a" });
+
+    // Sync A receives a load-balancer affinity update while holding the older snapshot.
+    httpA.absorb(["GCLB=b; Path=/"]);
+    NodeAssert.deepEqual(
+      store.account(origin)?.cookies,
+      { overleaf_session2: "s2", GCLB: "b" },
+      "Sync A merges only its delta and preserves Sync B’s rotated session cookie",
+    );
+    NodeAssert.deepEqual(
+      httpA.cookies,
+      { overleaf_session2: "s2", GCLB: "b" },
+      "Sync A’s in-memory jar also receives the latest rotated session cookie",
+    );
+
+    // Expiring one cookie deletes only that key while keeping other cookies intact.
+    httpB.absorb(["GCLB=; Max-Age=0; Path=/"]);
+    NodeAssert.deepEqual(store.account(origin)?.cookies, { overleaf_session2: "s2" });
+  } finally {
+    NodeFS.rmSync(dir, { recursive: true, force: true });
+  }
 });

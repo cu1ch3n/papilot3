@@ -4,6 +4,11 @@ import type * as NodeHttp from "node:http";
 
 export type Cookies = Record<string, string>;
 
+export interface CookieDelta {
+  set: Record<string, string>;
+  deleted: string[];
+}
+
 export interface OverleafConflict {
   id: string;
   path: string;
@@ -149,7 +154,7 @@ export interface OverleafPersistence {
   account(origin: string): Account | undefined;
   saveAccount(account: Account): void;
   removeAccount(origin: string): void;
-  updateCookies(account: Account): void;
+  updateCookies(account: Account, delta?: CookieDelta): void;
   links(): Link[];
   link(id: string): Link | undefined;
   createLink(value: Omit<Link, "id" | "createdAt">): Link;
@@ -200,7 +205,11 @@ export interface OverleafFileSystem {
   readdirWithFileTypesSync(dirPath: string): OverleafDirEntry[];
   readFileSync(filePath: string): Buffer;
   readTextFileSync(filePath: string): string;
-  writeFileSync(filePath: string, data: Buffer | string, options?: { mode?: number }): void;
+  writeFileSync(
+    filePath: string,
+    data: Buffer | string,
+    options?: { mode?: number; flag?: number | string },
+  ): void;
   mkdirSync(dirPath: string, options?: { recursive?: boolean; mode?: number }): void;
   renameSync(fromPath: string, toPath: string): void;
   rmSync(filePath: string, options?: { recursive?: boolean; force?: boolean }): void;
@@ -311,7 +320,21 @@ export const nodeFileSystem: OverleafFileSystem = {
   readdirWithFileTypesSync: (dirPath) => NodeFS.readdirSync(dirPath, { withFileTypes: true }),
   readFileSync: (filePath) => NodeFS.readFileSync(filePath),
   readTextFileSync: (filePath) => NodeFS.readFileSync(filePath, "utf8"),
-  writeFileSync: (filePath, data, options) => NodeFS.writeFileSync(filePath, data, options),
+  writeFileSync: (filePath, data, options) => {
+    if (typeof options?.flag === "number") {
+      const fd = NodeFS.openSync(filePath, options.flag, options.mode);
+      try {
+        NodeFS.writeFileSync(fd, data);
+      } finally {
+        NodeFS.closeSync(fd);
+      }
+      return;
+    }
+    NodeFS.writeFileSync(filePath, data, {
+      ...(options?.mode !== undefined ? { mode: options.mode } : {}),
+      ...(options?.flag !== undefined ? { flag: options.flag } : {}),
+    });
+  },
   mkdirSync: (dirPath, options) => {
     NodeFS.mkdirSync(dirPath, options);
   },

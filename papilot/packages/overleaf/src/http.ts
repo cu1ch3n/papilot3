@@ -7,6 +7,7 @@ import { parse, type DefaultTreeAdapterMap } from "parse5";
 import { getProxyForUrl } from "proxy-from-env";
 import {
   systemClock,
+  type CookieDelta,
   type Cookies,
   type OverleafClock,
   type OverleafHttpResponse,
@@ -14,7 +15,7 @@ import {
   type ProjectLink,
 } from "./types.ts";
 
-export type { Cookies, OverleafHttpResponse as Response };
+export type { CookieDelta, Cookies, OverleafHttpResponse as Response };
 
 export const OVERLEAF = "https://www.overleaf.com";
 export const FILE_LIMIT = 50 * 1024 * 1024;
@@ -35,8 +36,8 @@ export class AccessError extends Error {
 }
 
 export class ConnectionError extends Error {
-  constructor(message: string) {
-    super(message);
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
     this.name = "ConnectionError";
   }
 }
@@ -145,7 +146,9 @@ export function parseCookies(header: string): Cookies {
   return cookies;
 }
 
-function absorb(cookies: Cookies, headers: string[] | undefined, now: number) {
+function absorb(cookies: Cookies, headers: string[] | undefined, now: number): CookieDelta | null {
+  const set: Record<string, string> = {};
+  const deleted = new Set<string>();
   let changed = false;
   for (const line of headers || []) {
     const [pair = "", ...attributes] = line.split(";");
@@ -163,14 +166,18 @@ function absorb(cookies: Cookies, headers: string[] | undefined, now: number) {
     if (expired) {
       if (name in cookies) {
         delete cookies[name];
+        delete set[name];
+        deleted.add(name);
         changed = true;
       }
     } else if (cookies[name] !== value) {
       cookies[name] = value;
+      deleted.delete(name);
+      set[name] = value;
       changed = true;
     }
   }
-  return changed;
+  return changed ? { set, deleted: [...deleted] } : null;
 }
 
 /** The ol-* values Overleaf puts in a page's meta tags. */
@@ -216,7 +223,13 @@ export const nodeHttpTransport: OverleafHttpTransport = {
           ...(options.signal ? { signal: options.signal } : {}),
         },
         (response) => {
-          options.onHeaders?.(response.headers);
+          try {
+            options.onHeaders?.(response.headers);
+          } catch (error) {
+            reject(error);
+            response.destroy();
+            return;
+          }
           const chunks: Buffer[] = [];
           let size = 0;
           response.on("data", (chunk: Buffer) => {
@@ -266,7 +279,7 @@ type Body =
 export class OverleafHttp {
   readonly origin: string;
   readonly cookies: Cookies;
-  private readonly saved: () => void;
+  private readonly saved: (delta?: CookieDelta) => void;
   private readonly signal: AbortSignal | undefined;
   private readonly transport: OverleafHttpTransport;
   private readonly clock: OverleafClock;
@@ -276,7 +289,7 @@ export class OverleafHttp {
   constructor(
     origin: string,
     cookies: Cookies,
-    saved: () => void = () => {},
+    saved: (delta?: CookieDelta) => void = () => {},
     signal?: AbortSignal,
     options: OverleafHttpOptions = {},
   ) {
@@ -299,7 +312,8 @@ export class OverleafHttp {
   }
 
   absorb(headers: string[] | undefined) {
-    if (absorb(this.cookies, headers, this.clock.now())) this.saved();
+    const delta = absorb(this.cookies, headers, this.clock.now());
+    if (delta) this.saved(delta);
   }
 
   async request(
@@ -383,7 +397,7 @@ export class OverleafHttp {
       }
       throw error instanceof Error && error.message === "Overleaf sent more data than expected."
         ? error
-        : new ConnectionError("Could not reach Overleaf. Papilot keeps trying.");
+        : new ConnectionError("Could not reach Overleaf. Papilot keeps trying.", { cause: error });
     } finally {
       agent?.destroy();
     }

@@ -8,6 +8,7 @@ import {
   type Account,
   type Base,
   type BaseEntry,
+  type CookieDelta,
   type Link,
   type OverleafClock,
   type OverleafFileSystem,
@@ -40,8 +41,21 @@ export class OverleafStore implements OverleafPersistence {
   private writeJson(file: string, value: unknown) {
     this.fs.mkdirSync(NodePath.dirname(file), { recursive: true, mode: 0o700 });
     const temporary = `${file}.${NodeCrypto.randomUUID().slice(0, 8)}.tmp`;
-    this.fs.writeFileSync(temporary, JSON.stringify(value), { mode: 0o600 });
-    this.fs.renameSync(temporary, file);
+    let created = false;
+    try {
+      created = true;
+      this.fs.writeFileSync(temporary, JSON.stringify(value), { mode: 0o600 });
+      this.fs.renameSync(temporary, file);
+      created = false;
+    } finally {
+      if (created) {
+        try {
+          this.fs.rmSync(temporary, { force: true });
+        } catch {
+          // Best-effort cleanup of partial temp file.
+        }
+      }
+    }
   }
 
   private readJson<T>(file: string): T | undefined {
@@ -74,12 +88,21 @@ export class OverleafStore implements OverleafPersistence {
     this.writeJson(this.accountsFile, accounts);
   }
 
-  /** Keeps renewed cookies unless the user signed out or switched accounts. */
-  updateCookies(account: Account) {
+  /** Merges changed cookies into the latest stored jar unless the account changed. */
+  updateCookies(account: Account, delta?: CookieDelta) {
     const current = this.account(account.origin);
-    if (current?.userId === account.userId) {
-      this.saveAccount({ ...current, cookies: { ...account.cookies } });
+    if (current?.userId !== account.userId) return;
+    const merged = delta ? { ...current.cookies } : { ...account.cookies };
+    if (delta) {
+      for (const name of delta.deleted) delete merged[name];
+      Object.assign(merged, delta.set);
     }
+    this.saveAccount({ ...current, cookies: merged });
+    // Sync the merged jar back so this caller picks up rotations from other syncs.
+    for (const key of Object.keys(account.cookies)) {
+      if (!(key in merged)) delete account.cookies[key];
+    }
+    Object.assign(account.cookies, merged);
   }
 
   private dir(id: string) {
