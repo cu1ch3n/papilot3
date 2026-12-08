@@ -13,6 +13,11 @@ import { m } from "~/i18n/messages";
 
 import { useProjects, useThreadShell } from "~/state/entities";
 import { usePullRequestLinking } from "~/hooks/usePullRequestLinking";
+import {
+  isFeatureFlagEnabled,
+  PULL_REQUESTS_AND_ISSUES_FLAG_ID,
+  useFeatureFlag,
+} from "~/extensions/featureFlags";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { registerThreadOverlay } from "../chat/threadOverlayRetention";
 import { Atom } from "effect/reactivity";
@@ -42,6 +47,7 @@ registerThreadOverlay((threadKey) => {
 });
 
 export function openLinkPullRequestDialog(threadRef: ScopedThreadRef): void {
+  if (!isFeatureFlagEnabled(PULL_REQUESTS_AND_ISSUES_FLAG_ID)) return;
   const current = appAtomRegistry.get(linkPullRequestDialogThreadAtom);
   if (current !== null && scopedThreadKey(current) === scopedThreadKey(threadRef)) return;
   appAtomRegistry.set(linkPullRequestDialogThreadAtom, { ...threadRef });
@@ -55,10 +61,13 @@ interface LinkPullRequestDialogProps {
 }
 
 export function LinkPullRequestDialogHost() {
+  const showPullRequestsAndIssues = useFeatureFlag(PULL_REQUESTS_AND_ISSUES_FLAG_ID);
   const threadRef = useAtomValue(linkPullRequestDialogThreadAtom);
   const thread = useThreadShell(threadRef);
   const linking = usePullRequestLinking(threadRef?.environmentId);
-  if (threadRef === null || linking.mode === "unsupported") return null;
+  if (!showPullRequestsAndIssues || threadRef === null || linking.mode === "unsupported") {
+    return null;
+  }
   return (
     <LinkPullRequestDialog
       open

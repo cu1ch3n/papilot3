@@ -15,6 +15,11 @@ import { useRightPanelStore } from "~/rightPanelStore";
 import { DeviceSetup } from "../device/DeviceSetup";
 import { PullRequestThreadDialog } from "../PullRequestThreadDialog";
 import {
+  isFeatureFlagEnabled,
+  PULL_REQUESTS_AND_ISSUES_FLAG_ID,
+  useFeatureFlag,
+} from "../../extensions/featureFlags";
+import {
   AlertDialog,
   AlertDialogClose,
   AlertDialogDescription,
@@ -67,6 +72,7 @@ const pullRequestThreadDialogAtom = makeThreadOverlayAtom<{
 }>("pull-request-thread-dialog");
 
 export function openPullRequestThreadDialog(threadKey: string, reference?: string): void {
+  if (!isFeatureFlagEnabled(PULL_REQUESTS_AND_ISSUES_FLAG_ID)) return;
   appAtomRegistry.set(pullRequestThreadDialogAtom, {
     threadKey,
     value: { initialReference: reference ?? null, key: Date.now() },
@@ -84,8 +90,9 @@ export function PullRequestThreadDialogHost(props: {
     pullRequestUrl: string;
   }) => Promise<void> | void;
 }) {
+  const showPullRequestsAndIssues = useFeatureFlag(PULL_REQUESTS_AND_ISSUES_FLAG_ID);
   const state = useThreadOverlay(pullRequestThreadDialogAtom, props.threadKey);
-  if (state === null) return null;
+  if (!showPullRequestsAndIssues || state === null) return null;
   // A checkout can finish after its dialog was replaced or its route left; ignore it then.
   const isCurrent = () => appAtomRegistry.get(pullRequestThreadDialogAtom)?.value === state;
   return (

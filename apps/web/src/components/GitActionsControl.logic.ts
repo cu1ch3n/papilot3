@@ -126,6 +126,7 @@ export function buildMenuItems(
   isBusy: boolean,
   hasPrimaryRemote = true,
   resolve: MessageResolver = m,
+  allowPullRequests = true,
 ): GitActionMenuItem[] {
   if (!gitStatus) return [];
   const terminology = changeRequestTerminologyFor(gitStatus);
@@ -173,7 +174,7 @@ export function buildMenuItems(
     dialogAction: "push",
   };
 
-  if (hasOpenPr) {
+  if (!allowPullRequests || hasOpenPr) {
     return [commitItem, pushItem];
   }
 
@@ -326,6 +327,7 @@ export function resolveQuickAction(
   isDefaultRef = false,
   hasPrimaryRemote = true,
   resolve: MessageResolver = m,
+  allowPullRequests = true,
 ): GitQuickAction {
   if (isBusy) {
     return {
@@ -381,7 +383,7 @@ export function resolveQuickAction(
         action: "commit",
       };
     }
-    if (hasOpenPr || isDefaultRef) {
+    if (!allowPullRequests || hasOpenPr || isDefaultRef) {
       return {
         label: resolve(msg("Commit & push")),
         disabled: false,
@@ -430,7 +432,7 @@ export function resolveQuickAction(
         hint: resolve(msg("No local commits to push.")),
       };
     }
-    if (hasOpenPr || isDefaultRef) {
+    if (!allowPullRequests || hasOpenPr || isDefaultRef) {
       return {
         label: resolve(msg({ context: "verb, git action" })`Push`),
         disabled: false,
@@ -473,7 +475,7 @@ export function resolveQuickAction(
   }
 
   if (isAhead) {
-    if (hasOpenPr || isDefaultRef) {
+    if (!allowPullRequests || hasOpenPr || isDefaultRef) {
       return {
         label: resolve(msg({ context: "verb, git action" })`Push`),
         disabled: false,
@@ -507,7 +509,7 @@ export function resolveQuickAction(
     };
   }
 
-  if (hasDefaultBranchDelta && !isDefaultRef) {
+  if (allowPullRequests && hasDefaultBranchDelta && !isDefaultRef) {
     return {
       label: resolve(
         msg`Create ${select(

@@ -3,6 +3,7 @@ import { sourceControlInstallHintText } from "@t3tools/client-runtime/contract-l
 import { msg, T, useGT, useMessages, Var, select } from "gt-react";
 import { m, type MessageResolver } from "../i18n/messages";
 import { changeRequestTermKind } from "./pullRequest/changeRequestTerm";
+import { PULL_REQUESTS_AND_ISSUES_FLAG_ID, useFeatureFlag } from "../extensions/featureFlags";
 import { ThreadDetailsControl } from "./chat/ThreadDetailsControl";
 import { useAtomMount, useAtomValue } from "@effect/atom-react";
 import {
@@ -1170,11 +1171,13 @@ function CheckoutGitActionsControl({
   );
   const isDefaultRef = gitStatusForActions?.isDefaultRef ?? false;
 
+  const showPullRequestsAndIssues = useFeatureFlag(PULL_REQUESTS_AND_ISSUES_FLAG_ID);
   const gitActionMenuItems = buildMenuItems(
     gitStatusForActions,
     isGitActionRunning,
     hasPrimaryRemote,
     messages,
+    showPullRequestsAndIssues,
   );
   const quickAction = resolveQuickAction(
     gitStatusForActions,
@@ -1182,6 +1185,7 @@ function CheckoutGitActionsControl({
     isDefaultRef,
     hasPrimaryRemote,
     messages,
+    showPullRequestsAndIssues,
   );
   const quickActionDisabledReason = !canWriteSourceControl
     ? gt`This connection cannot change source control.`

@@ -1,7 +1,8 @@
 import { EnvironmentId, ProjectId } from "@t3tools/contracts";
-import { createFileRoute } from "@tanstack/react-router";
+import { createFileRoute, redirect } from "@tanstack/react-router";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import { isFeatureFlagEnabled, PULL_REQUESTS_AND_ISSUES_FLAG_ID } from "../extensions/featureFlags";
 
 import {
   boundPullRequestFilterText,
@@ -41,6 +42,11 @@ function pullRequestSearchLabels(raw: unknown): PullRequestsSearch["labels"] {
 }
 
 export const Route = createFileRoute("/_chat/pull-requests")({
+  beforeLoad: () => {
+    if (!isFeatureFlagEnabled(PULL_REQUESTS_AND_ISSUES_FLAG_ID)) {
+      throw redirect({ to: "/", replace: true });
+    }
+  },
   // Include every optional key as explicit undefined when invalid so raw parent search values do
   // not survive the router's search merge.
   validateSearch: (raw: Record<string, unknown>): PullRequestsSearch => ({

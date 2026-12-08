@@ -43,6 +43,7 @@ import {
   usePullRequestList,
   type EnvironmentQueryTarget,
 } from "~/state/pullRequests";
+import { PULL_REQUESTS_AND_ISSUES_FLAG_ID, useFeatureFlag } from "~/extensions/featureFlags";
 import { useEnvironmentQuery } from "~/state/query";
 import { useComposerPathSearch, useDebouncedValue, useThreadSearch } from "~/state/queries";
 import {
@@ -110,9 +111,13 @@ export function useComposerMenuItems({
 }) {
   const gt = useGT();
   const messages = useMessages();
+  const showPullRequestsAndIssues = useFeatureFlag(PULL_REQUESTS_AND_ISSUES_FLAG_ID);
   // Thread mentions rank by recency as of when the composer mounted.
   const [now] = useState(() => Date.now());
-  const composerTriggerKind = composerTrigger?.kind ?? null;
+  const composerTriggerKind =
+    !showPullRequestsAndIssues && composerTrigger?.kind === "pull-request"
+      ? null
+      : (composerTrigger?.kind ?? null);
   const pathTriggerQuery = composerTrigger?.kind === "path" ? composerTrigger.query : "";
   const pullRequestTriggerQuery =
     composerTrigger?.kind === "pull-request" ? composerTrigger.query : "";
@@ -356,6 +361,7 @@ export function useComposerMenuItems({
       }));
     }
     if (
+      showPullRequestsAndIssues &&
       composerTrigger.kind === "pull-request" &&
       pullRequestProjectId !== null &&
       pullRequestRepository !== null

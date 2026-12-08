@@ -30,6 +30,7 @@ import {
   COMPOSER_CONTEXT_CLIPBOARD_MIME,
   encodeComposerContextClipboardHtml,
 } from "@t3tools/shared/composerContextClipboard";
+import { PULL_REQUESTS_AND_ISSUES_FLAG_ID, useFeatureFlag } from "../extensions/featureFlags";
 import {
   Code2Icon,
   EyeIcon,
@@ -749,14 +750,17 @@ function useChatMarkdownState(
       },
     );
   };
+  const showPullRequestsAndIssues = useFeatureFlag(PULL_REQUESTS_AND_ISSUES_FLAG_ID);
   const {
-    pullRequestsEnabled,
-    issuesEnabled,
+    pullRequestsEnabled: serverPullRequestsEnabled,
+    issuesEnabled: serverIssuesEnabled,
     availableEditors,
     revealInFileManager,
     isMacOS,
     serverBrowser,
   } = useAtomValue(markdownServerConfigFieldsAtom(environmentId));
+  const pullRequestsEnabled = showPullRequestsAndIssues && serverPullRequestsEnabled;
+  const issuesEnabled = showPullRequestsAndIssues && serverIssuesEnabled;
   const canPreviewFiles =
     threadRef !== undefined &&
     canOperatePreview &&

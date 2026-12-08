@@ -18,6 +18,7 @@ import type { PullRequestContextDisplayState } from "~/lib/composerContextRecord
 import { PierreEntryIcon } from "./chat/PierreEntryIcon";
 import { middleTruncateAttachmentName } from "./composerInlineChip";
 import { PullRequestContextDetails } from "./PullRequestContextDetails";
+import { PULL_REQUESTS_AND_ISSUES_FLAG_ID, useFeatureFlag } from "../extensions/featureFlags";
 import { ContextChip, ContextChipLabel, type ContextChipKind } from "./ContextChip";
 import { Popover, PopoverPopup, PopoverTitle, PopoverTrigger } from "./ui/popover";
 import { PullRequestLinkPreview } from "./pullRequest/PullRequestLinkPreview";
@@ -100,6 +101,19 @@ export function ContextChipPopover(props: {
 }
 
 export function PullRequestChip(props: {
+  metadata: PullRequestContextMetadata;
+  environmentId: EnvironmentId | null;
+  label: string;
+  kindLabel: string;
+  kind: ContextChipKind;
+  copyMarkdown?: string;
+  onOpen: (event: MouseEvent<HTMLElement>, url: string) => void;
+}) {
+  if (!useFeatureFlag(PULL_REQUESTS_AND_ISSUES_FLAG_ID)) return null;
+  return <PullRequestChipInner {...props} />;
+}
+
+function PullRequestChipInner(props: {
   metadata: PullRequestContextMetadata;
   environmentId: EnvironmentId | null;
   label: string;

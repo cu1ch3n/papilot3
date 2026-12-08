@@ -26,6 +26,7 @@ import {
   getSourceControlPresentationForKind,
 } from "~/sourceControlPresentation";
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
+import { PULL_REQUESTS_AND_ISSUES_FLAG_ID, useFeatureFlag } from "~/extensions/featureFlags";
 import { useEnvironmentQuery } from "~/state/query";
 import { readEnvironmentScope, useEnvironmentScope } from "~/state/session";
 import { vcsEnvironment } from "~/state/vcs";
@@ -71,7 +72,12 @@ function pullRequestStatusTone(state: string | undefined): string {
   }
 }
 
-export function PullRequestThreadDialog({
+export function PullRequestThreadDialog(props: PullRequestThreadDialogProps) {
+  if (!useFeatureFlag(PULL_REQUESTS_AND_ISSUES_FLAG_ID)) return null;
+  return <PullRequestThreadDialogInner {...props} />;
+}
+
+function PullRequestThreadDialogInner({
   open,
   environmentId,
   threadId,

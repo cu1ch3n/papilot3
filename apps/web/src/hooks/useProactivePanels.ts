@@ -101,7 +101,7 @@ export function useProactivePanels(input: {
     );
     // Following the selected linked PR does not open an unrelated panel, so it
     // remains available with proactive panels off. It still respects a later choice.
-    if (followSelectedPullRequest && linkedThreadPullRequest !== null) {
+    if (supportsPullRequests && followSelectedPullRequest && linkedThreadPullRequest !== null) {
       panels.openProactive(
         threadRef,
         pullRequestSurface(withPullRequestUrlHost(linkedThreadPullRequest)),

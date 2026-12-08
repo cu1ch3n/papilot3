@@ -9,6 +9,7 @@ import { msg, T, useGT, useMessages, type Msg } from "gt-react";
 import { useState } from "react";
 
 import { environmentCatalog } from "~/connection/catalog";
+import { PULL_REQUESTS_AND_ISSUES_FLAG_ID, useFeatureFlag } from "~/extensions/featureFlags";
 import type { MessageResolver } from "~/i18n/messages";
 import type { EnvironmentPresentation } from "~/state/environments";
 import { useAtomCommand } from "~/state/use-atom-command";
@@ -56,6 +57,7 @@ export function PullRequestRoutingSettings({
 }: {
   readonly environments: ReadonlyArray<EnvironmentPresentation>;
 }) {
+  const showPullRequestsAndIssues = useFeatureFlag(PULL_REQUESTS_AND_ISSUES_FLAG_ID);
   const searchableSetting = useSearchableSetting();
   const permissions = useAtomValue(environmentCatalog.pullRequestRoutingPermissionsValueAtom);
   const catalog = useAtomValue(environmentCatalog.catalogValueAtom);
@@ -65,7 +67,7 @@ export function PullRequestRoutingSettings({
   const m = useMessages();
   const items = options.map((option) => ({ ...option, label: m(option.label) }));
 
-  if (environments.length < 2) return null;
+  if (!showPullRequestsAndIssues || environments.length < 2) return null;
 
   const { id, title } = searchableSetting("pull-request-routing");
   return (

@@ -5,6 +5,11 @@ import { CircleAlertIcon, CircleCheckIcon } from "lucide-react";
 import { AsyncResult, type AtomRegistry } from "effect/reactivity";
 
 import { getClientSettings } from "~/hooks/useSettings";
+import {
+  isFeatureFlagEnabled,
+  PULL_REQUESTS_AND_ISSUES_FLAG_ID,
+  subscribeFeatureFlags,
+} from "~/extensions/featureFlags";
 import { observedPullRequestTitle, pullRequestEnvironment } from "~/state/pullRequests";
 import {
   hasDesktopNotifications,
@@ -32,11 +37,13 @@ export function startGuideRunNotifications(
 ): () => void {
   const running = new Map<string, () => void>();
   const sync = (watches: Readonly<Record<string, GuideRunWatch>>) => {
+    const enabled = isFeatureFlagEnabled(PULL_REQUESTS_AND_ISSUES_FLAG_ID);
     for (const [key, stop] of running) {
-      if (watches[key] !== undefined) continue;
+      if (enabled && watches[key] !== undefined) continue;
       running.delete(key);
       stop();
     }
+    if (!enabled) return;
     for (const [key, watch] of Object.entries(watches)) {
       if (running.has(key)) continue;
       const stop = watchGuideRun(registry, router, key, watch);
@@ -49,8 +56,10 @@ export function startGuideRunNotifications(
   const unsubscribe = useGuideRunStore.subscribe((state, previous) => {
     if (state.watches !== previous.watches) sync(state.watches);
   });
+  const unsubscribeFlags = subscribeFeatureFlags(() => sync(useGuideRunStore.getState().watches));
   return () => {
     unsubscribe();
+    unsubscribeFlags();
     for (const stop of running.values()) stop();
     running.clear();
   };

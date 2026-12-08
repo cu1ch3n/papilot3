@@ -8,6 +8,14 @@
       "types": "./src/navigationEntries.ts",
       "default": "./src/navigationEntries.ts"
     },
+    "./feature-flags": {
+      "types": "./src/featureFlags.ts",
+      "default": "./src/featureFlags.ts"
+    },
+    "./extension-translations": {
+      "types": "./src/extensionTranslations.ts",
+      "default": "./src/extensionTranslations.ts"
+    },
     "./search-query-history": {
       "types": "./src/searchQueryHistory.ts",
       "default": "./src/searchQueryHistory.ts"

@@ -1,4 +1,5 @@
 import { useGT } from "gt-react";
+import { PULL_REQUESTS_AND_ISSUES_FLAG_ID, useFeatureFlag } from "../../extensions/featureFlags";
 import type {
   EditorId,
   EnvironmentId,
@@ -102,6 +103,7 @@ export function RightPanelSurfaceContent(props: {
 }) {
   const { surface, threadRef, visible, onCloseSurface } = props;
   const gt = useGT();
+  const showPullRequestsAndIssues = useFeatureFlag(PULL_REQUESTS_AND_ISSUES_FLAG_ID);
   if (surface === null) return null;
   switch (surface.kind) {
     case "preview":
@@ -139,6 +141,7 @@ export function RightPanelSurfaceContent(props: {
         </Suspense>
       );
     case "pull-request": {
+      if (!showPullRequestsAndIssues) return null;
       const pullRequest = props.pullRequest;
       if (!pullRequest.capabilityKnown) return <PullRequestDetailGhost />;
       if (!pullRequest.supported) {
@@ -202,6 +205,7 @@ export function RightPanelSurfaceContent(props: {
       );
     }
     case "issue":
+      if (!showPullRequestsAndIssues) return null;
       if (!props.pullRequest.capabilityKnown) return <PullRequestDetailGhost />;
       if (!props.issuesSupported) {
         return (
@@ -250,6 +254,7 @@ export function RightPanelSurfaceContent(props: {
         </Suspense>
       );
     case "pull-requests":
+      if (!showPullRequestsAndIssues) return null;
       return (
         <Suspense fallback={null}>
           <ThreadPullRequestsPanel threadRef={threadRef} />
