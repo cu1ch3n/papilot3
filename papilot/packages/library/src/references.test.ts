@@ -1,10 +1,11 @@
-// @effect-diagnostics nodeBuiltinImport:off -- Uses temp paper fixture directory to test PaperReferences.
+// @effect-diagnostics nodeBuiltinImport:off -- Uses temp paper fixture directory and bounded child process for FIFO test.
+import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { describe, expect, it } from "vite-plus/test";
 import { Library } from "./library.ts";
-import { nodeFileSystem } from "./node.ts";
+import { nodeFileSystem, nodePlatform } from "./node.ts";
 import { PaperReferences } from "./references.ts";
 import { buildTestOutline, createFakeClock } from "./test-helpers.ts";
 import { ReferenceChecker } from "./verify.ts";
@@ -188,63 +189,169 @@ describe("PaperReferences", () => {
     }
   });
 
-  it("opens resolved files with O_NOFOLLOW on a single fd so a leaf symlink swap after realpathSync is rejected", async () => {
-    const root = createPaperFixture();
-    const outside = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-outside-race-"));
-    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-references-race-"));
-    const stateDir = NodePath.join(root, ".papilot-state");
-    const clock = createFakeClock();
-    const baseFs = nodeFileSystem();
-    const secretFile = NodePath.join(outside, "secret.tex");
-    NodeFS.writeFileSync(secretFile, String.raw`Swapped \cite{leakedByRace}.`);
+  it("rejects leaf symlink swaps after realpathSync using O_NOFOLLOW or lstat+dev/ino fallback", async () => {
+    const strategies: ReadonlyArray<"auto" | "lstat-fallback"> =
+      typeof NodeFS.constants.O_NOFOLLOW === "number" && NodeFS.constants.O_NOFOLLOW !== 0
+        ? ["auto", "lstat-fallback"]
+        : ["lstat-fallback"];
 
-    const bodyPath = NodeFS.realpathSync(NodePath.join(root, "sections", "body.tex"));
-    let swapped = false;
-    // Simulate an attacker replacing the leaf file with an external symlink immediately after realpathSync.
-    const racingFs = {
-      ...baseFs,
-      realpathSync(filePath: string) {
-        const resolved = baseFs.realpathSync(filePath);
-        if (!swapped && resolved === bodyPath) {
-          swapped = true;
-          NodeFS.rmSync(bodyPath);
-          NodeFS.symlinkSync(secretFile, bodyPath);
-        }
-        return resolved;
-      },
-    };
+    for (const noFollowStrategy of strategies) {
+      const root = createPaperFixture();
+      const outside = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-outside-race-"));
+      const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-references-race-"));
+      const stateDir = NodePath.join(root, ".papilot-state");
+      const clock = createFakeClock();
+      const baseFs = nodeFileSystem({ noFollowStrategy });
+      const secretFile = NodePath.join(outside, "secret.tex");
+      NodeFS.writeFileSync(secretFile, String.raw`Swapped \cite{leakedByRace}.`);
 
-    const library = new Library(dir, {
-      pdfTextExtractor: {
-        extract: async () => {
-          throw new Error("unused");
+      const bodyPath = NodeFS.realpathSync(NodePath.join(root, "sections", "body.tex"));
+      const regularRead = baseFs.readNoFollowSync(bodyPath);
+      expect(regularRead?.content).toContain("\\cite{knuth}");
+
+      let swapped = false;
+      // Simulate replacing the leaf file with an external symlink immediately after realpathSync.
+      const racingFs = {
+        ...baseFs,
+        realpathSync(filePath: string) {
+          const resolved = baseFs.realpathSync(filePath);
+          if (!swapped && resolved === bodyPath) {
+            swapped = true;
+            NodeFS.rmSync(bodyPath);
+            NodeFS.symlinkSync(secretFile, bodyPath);
+          }
+          return resolved;
         },
-      },
-      findZotero: () => null,
-      clock,
-    });
-    const checker = new ReferenceChecker(null, { clock });
-    const references = new PaperReferences({
-      projectReader: {
-        resolveMainDocument: () => "main.tex",
-        resolveStateDir: () => stateDir,
-        buildOutline: buildTestOutline,
-      },
-      checker,
-      library,
-      clock,
-      fs: racingFs,
-    });
-    try {
-      const report = await references.libraryReport(root, { online: false, zotero: false });
-      expect(swapped).toBe(true);
-      expect(baseFs.readNoFollowSync(bodyPath)).toBeNull();
-      expect(report.missing.map((cite) => cite.key)).not.toContain("leakedByRace");
-    } finally {
-      library.stop();
-      NodeFS.rmSync(root, { recursive: true, force: true });
-      NodeFS.rmSync(outside, { recursive: true, force: true });
-      NodeFS.rmSync(dir, { recursive: true, force: true });
+      };
+
+      const library = new Library(dir, {
+        pdfTextExtractor: {
+          extract: async () => {
+            throw new Error("unused");
+          },
+        },
+        findZotero: () => null,
+        clock,
+      });
+      const checker = new ReferenceChecker(null, { clock });
+      const references = new PaperReferences({
+        projectReader: {
+          resolveMainDocument: () => "main.tex",
+          resolveStateDir: () => stateDir,
+          buildOutline: buildTestOutline,
+        },
+        checker,
+        library,
+        clock,
+        fs: racingFs,
+      });
+      try {
+        const report = await references.libraryReport(root, { online: false, zotero: false });
+        expect(swapped).toBe(true);
+        expect(baseFs.readNoFollowSync(bodyPath)).toBeNull();
+        expect(baseFs.statNoFollowSync(bodyPath)).toBeNull();
+        expect(report.missing.map((cite) => cite.key)).not.toContain("leakedByRace");
+      } finally {
+        library.stop();
+        NodeFS.rmSync(root, { recursive: true, force: true });
+        NodeFS.rmSync(outside, { recursive: true, force: true });
+        NodeFS.rmSync(dir, { recursive: true, force: true });
+      }
     }
   });
+
+  it.skipIf(nodePlatform() === "win32")(
+    "rejects a FIFO named pipe without blocking the process",
+    () => {
+      const root = createPaperFixture();
+      const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-references-fifo-"));
+      try {
+        const pipeTex = NodePath.join(root, "sections", "pipe.tex");
+        const pipeBib = NodePath.join(root, "pipe.bib");
+        NodeChildProcess.execFileSync("mkfifo", [pipeTex, pipeBib]);
+        NodeFS.writeFileSync(
+          NodePath.join(root, "main.tex"),
+          String.raw`\documentclass{article}
+\begin{document}
+\section{Intro}
+\input{sections/body}
+\input{sections/pipe}
+\bibliography{refs,pipe}
+\end{document}
+`,
+        );
+
+        const script = `
+          import * as NodePath from "node:path";
+          import { Library } from "./src/library.ts";
+          import { nodeFileSystem } from "./src/node.ts";
+          import { PaperReferences } from "./src/references.ts";
+          import { buildTestOutline, createFakeClock } from "./src/test-helpers.ts";
+          import { ReferenceChecker } from "./src/verify.ts";
+
+          const root = ${JSON.stringify(root)};
+          const dir = ${JSON.stringify(dir)};
+          const pipeTex = ${JSON.stringify(pipeTex)};
+          const autoFs = nodeFileSystem();
+          const fallbackFs = nodeFileSystem({ noFollowStrategy: "lstat-fallback" });
+          const readAuto = autoFs.readNoFollowSync(pipeTex);
+          const statAuto = autoFs.statNoFollowSync(pipeTex);
+          const readFallback = fallbackFs.readNoFollowSync(pipeTex);
+          const clock = createFakeClock();
+          const library = new Library(dir, {
+            pdfTextExtractor: { extract: async () => { throw new Error("unused"); } },
+            findZotero: () => null,
+            clock,
+          });
+          try {
+            const references = new PaperReferences({
+              projectReader: {
+                resolveMainDocument: () => "main.tex",
+                resolveStateDir: () => NodePath.join(root, ".papilot-state"),
+                buildOutline: buildTestOutline,
+              },
+              checker: new ReferenceChecker(null, { clock }),
+              library,
+              clock,
+            });
+            const report = await references.libraryReport(root, { online: false, zotero: false });
+            console.log(JSON.stringify({
+              readAuto,
+              statAuto,
+              readFallback,
+              bibs: report.bibs,
+              absent: report.absent,
+            }));
+          } finally {
+            library.stop();
+          }
+        `;
+        const packageDir = NodePath.resolve(import.meta.dirname, "..");
+        const child = NodeChildProcess.spawnSync(
+          process.execPath,
+          ["--input-type=module", "-e", script],
+          { cwd: packageDir, timeout: 5000, encoding: "utf8" },
+        );
+        expect(child.error).toBeUndefined();
+        expect(child.status, child.stderr).toBe(0);
+        const parsed = JSON.parse(child.stdout.trim()) as {
+          readAuto: unknown;
+          statAuto: unknown;
+          readFallback: unknown;
+          bibs: string[];
+          absent: string[];
+        };
+        expect(parsed).toEqual({
+          readAuto: null,
+          statAuto: null,
+          readFallback: null,
+          bibs: ["refs.bib", "pipe.bib"],
+          absent: ["pipe.bib"],
+        });
+      } finally {
+        NodeFS.rmSync(root, { recursive: true, force: true });
+        NodeFS.rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
 });

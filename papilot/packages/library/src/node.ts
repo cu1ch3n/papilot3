@@ -89,6 +89,76 @@ function createPinnedLookup(pinned: ReadonlyArray<ResolvedAddress>) {
   };
 }
 
+function isZlibHeader(buf: Buffer): boolean {
+  if (buf.length < 2) return false;
+  const cmf = buf[0]!;
+  const flg = buf[1]!;
+  return (cmf & 0x0f) === 8 && cmf >>> 4 <= 7 && ((cmf << 8) | flg) % 31 === 0;
+}
+
+// HTTP Content-Encoding: deflate may be zlib-wrapped (RFC 1950) or raw deflate (RFC 1951).
+function createAutoDeflateDecoder(): NodeStream.Transform {
+  let inner: NodeZlib.Inflate | NodeZlib.InflateRaw | null = null;
+  let pending: Buffer = Buffer.alloc(0);
+
+  const attach = (
+    target: NodeStream.Transform,
+    first: Buffer,
+  ): NodeZlib.Inflate | NodeZlib.InflateRaw => {
+    const decoder = isZlibHeader(first) ? NodeZlib.createInflate() : NodeZlib.createInflateRaw();
+    decoder.on("data", (chunk: Buffer) => {
+      target.push(chunk);
+    });
+    decoder.on("error", (error: Error) => {
+      target.destroy(error);
+    });
+    return decoder;
+  };
+
+  return new NodeStream.Transform({
+    transform(chunk, _encoding, callback) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
+      if (!inner) {
+        pending = pending.length ? Buffer.concat([pending, buf]) : buf;
+        if (pending.length < 2) {
+          callback();
+          return;
+        }
+        inner = attach(this, pending);
+        const initial = pending;
+        pending = Buffer.alloc(0);
+        inner.write(initial, callback);
+        return;
+      }
+      inner.write(buf, callback);
+    },
+    flush(callback) {
+      if (!inner) {
+        if (pending.length === 0) {
+          callback();
+          return;
+        }
+        inner = attach(this, pending);
+        inner.write(pending);
+        pending = Buffer.alloc(0);
+      }
+      let settled = false;
+      const finish = (error?: Error | null) => {
+        if (settled) return;
+        settled = true;
+        callback(error ?? undefined);
+      };
+      inner.once("end", () => finish());
+      inner.once("error", (error: Error) => finish(error));
+      inner.end();
+    },
+    destroy(error, callback) {
+      inner?.destroy();
+      callback(error);
+    },
+  });
+}
+
 function decodeBodyStream(res: NodeHttp.IncomingMessage, headers: Headers): NodeStream.Readable {
   const rawEncoding = headers.get("content-encoding");
   if (!rawEncoding) return res;
@@ -102,7 +172,7 @@ function decodeBodyStream(res: NodeHttp.IncomingMessage, headers: Headers): Node
     if (encoding === "gzip" || encoding === "x-gzip") {
       decoders.push(NodeZlib.createGunzip());
     } else if (encoding === "deflate") {
-      decoders.push(NodeZlib.createInflate());
+      decoders.push(createAutoDeflateDecoder());
     } else if (encoding === "br") {
       decoders.push(NodeZlib.createBrotliDecompress());
     } else if (encoding === "zstd" && typeof NodeZlib.createZstdDecompress === "function") {
@@ -249,7 +319,62 @@ export function nodeClock(): Clock {
   };
 }
 
-export function nodeFileSystem(): FileSystem {
+export interface NodeFileSystemOptions {
+  readonly noFollowStrategy?: "auto" | "lstat-fallback" | undefined;
+}
+
+function openRegularNoFollow(
+  filePath: string,
+  strategy: "auto" | "lstat-fallback" = "auto",
+): { readonly fd: number; readonly stat: { size: number; mtimeMs: number } } | null {
+  const hasNoFollow =
+    strategy !== "lstat-fallback" &&
+    typeof NodeFS.constants.O_NOFOLLOW === "number" &&
+    NodeFS.constants.O_NOFOLLOW !== 0;
+  const nonBlock =
+    typeof NodeFS.constants.O_NONBLOCK === "number" ? NodeFS.constants.O_NONBLOCK : 0;
+  let fd: number | undefined;
+  try {
+    if (hasNoFollow) {
+      // O_NONBLOCK prevents blocking indefinitely on a FIFO before fstat rejects non-regular files.
+      fd = NodeFS.openSync(
+        filePath,
+        NodeFS.constants.O_RDONLY | NodeFS.constants.O_NOFOLLOW | nonBlock,
+      );
+      const stat = NodeFS.fstatSync(fd);
+      if (!stat.isFile()) {
+        NodeFS.closeSync(fd);
+        return null;
+      }
+      return { fd, stat: { size: stat.size, mtimeMs: stat.mtimeMs } };
+    }
+    // Fallback when O_NOFOLLOW is unsupported: lstat -> open(O_NONBLOCK) -> fstat verifying dev/ino.
+    const lstat = NodeFS.lstatSync(filePath, { bigint: true });
+    if (!lstat.isFile() || lstat.isSymbolicLink()) return null;
+    fd = NodeFS.openSync(filePath, NodeFS.constants.O_RDONLY | nonBlock);
+    const fstat = NodeFS.fstatSync(fd, { bigint: true });
+    if (!fstat.isFile() || fstat.dev !== lstat.dev || fstat.ino !== lstat.ino) {
+      NodeFS.closeSync(fd);
+      return null;
+    }
+    return {
+      fd,
+      stat: { size: Number(fstat.size), mtimeMs: Number(fstat.mtimeNs) / 1e6 },
+    };
+  } catch {
+    if (fd !== undefined) {
+      try {
+        NodeFS.closeSync(fd);
+      } catch {
+        // Ignore cleanup errors.
+      }
+    }
+    return null;
+  }
+}
+
+export function nodeFileSystem(options?: NodeFileSystemOptions): FileSystem {
+  const strategy = options?.noFollowStrategy ?? "auto";
   return {
     existsSync: (filePath) => NodeFS.existsSync(filePath),
     statSync: (filePath) => {
@@ -262,34 +387,24 @@ export function nodeFileSystem(): FileSystem {
     },
     realpathSync: (filePath) => NodeFS.realpathSync(filePath),
     readNoFollowSync: (filePath) => {
-      const flags = NodeFS.constants.O_RDONLY | (NodeFS.constants.O_NOFOLLOW ?? 0);
-      let fd: number | undefined;
+      const opened = openRegularNoFollow(filePath, strategy);
+      if (!opened) return null;
       try {
-        fd = NodeFS.openSync(filePath, flags);
-        const stat = NodeFS.fstatSync(fd);
-        if (!stat.isFile()) return null;
         return {
-          content: NodeFS.readFileSync(fd, "utf8"),
-          stat: { size: stat.size, mtimeMs: stat.mtimeMs, isFile: true },
+          content: NodeFS.readFileSync(opened.fd, "utf8"),
+          stat: { size: opened.stat.size, mtimeMs: opened.stat.mtimeMs, isFile: true },
         };
       } catch {
         return null;
       } finally {
-        if (fd !== undefined) NodeFS.closeSync(fd);
+        NodeFS.closeSync(opened.fd);
       }
     },
     statNoFollowSync: (filePath) => {
-      const flags = NodeFS.constants.O_RDONLY | (NodeFS.constants.O_NOFOLLOW ?? 0);
-      let fd: number | undefined;
-      try {
-        fd = NodeFS.openSync(filePath, flags);
-        const stat = NodeFS.fstatSync(fd);
-        return { size: stat.size, mtimeMs: stat.mtimeMs, isFile: stat.isFile() };
-      } catch {
-        return null;
-      } finally {
-        if (fd !== undefined) NodeFS.closeSync(fd);
-      }
+      const opened = openRegularNoFollow(filePath, strategy);
+      if (!opened) return null;
+      NodeFS.closeSync(opened.fd);
+      return { size: opened.stat.size, mtimeMs: opened.stat.mtimeMs, isFile: true };
     },
     readFileSync: (filePath, encoding) => NodeFS.readFileSync(filePath, encoding),
     readFile: (filePath, encoding) => NodeFS.promises.readFile(filePath, encoding),

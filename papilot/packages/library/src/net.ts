@@ -69,6 +69,11 @@ function cidrV6(cidr: string): CidrV6 {
 }
 
 // IANA IPv4 Special-Purpose Address Registry non-global ranges (RFC 6890 / RFC 8190).
+const GLOBAL_EXCEPTIONS_V4: ReadonlyArray<CidrV4> = [
+  "192.0.0.9/32", // Port Control Protocol Anycast (RFC 7723)
+  "192.0.0.10/32", // Traversal Using Relays around NAT Anycast (RFC 8155)
+].map(cidrV4);
+
 const NON_GLOBAL_V4: ReadonlyArray<CidrV4> = [
   "0.0.0.0/8", // "This host on this network"
   "10.0.0.0/8", // Private-Use (RFC 1918)
@@ -76,7 +81,7 @@ const NON_GLOBAL_V4: ReadonlyArray<CidrV4> = [
   "127.0.0.0/8", // Loopback
   "169.254.0.0/16", // Link-Local / Cloud Metadata
   "172.16.0.0/12", // Private-Use (RFC 1918)
-  "192.0.0.0/24", // IETF Protocol Assignments
+  "192.0.0.0/24", // IETF Protocol Assignments (exceptions above)
   "192.0.2.0/24", // Documentation (TEST-NET-1)
   "192.88.99.0/24", // Deprecated 6to4 Relay Anycast
   "192.168.0.0/16", // Private-Use (RFC 1918)
@@ -87,8 +92,18 @@ const NON_GLOBAL_V4: ReadonlyArray<CidrV4> = [
   "240.0.0.0/4", // Reserved for Future Use + Broadcast (255.255.255.255/32)
 ].map(cidrV4);
 
-// IANA IPv6 Special-Purpose & non-global ranges (RFC 4291 / RFC 6890 / RFC 8190 / RFC 9637).
+// IANA IPv6 Special-Purpose & non-global ranges (RFC 4291 / RFC 6890 / RFC 8190 / RFC 9637 / RFC 9665).
 const GLOBAL_UNICAST_V6 = cidrV6("2000::/3");
+const GLOBAL_EXCEPTIONS_V6: ReadonlyArray<CidrV6> = [
+  "2001:1::1/128", // Port Control Protocol Anycast (RFC 7723)
+  "2001:1::2/128", // Traversal Using Relays around NAT Anycast (RFC 8155)
+  "2001:1::3/128", // DNS-SD Service Registration Protocol Anycast (RFC 9665)
+  "2001:3::/32", // AMT (RFC 7450)
+  "2001:4:112::/48", // AS112-v6 (RFC 7535)
+  "2001:20::/28", // ORCHIDv2 (RFC 7343)
+  "2001:30::/28", // Drone Remote ID Protocol Entity Tags (RFC 9374)
+].map(cidrV6);
+
 const NON_GLOBAL_V6: ReadonlyArray<CidrV6> = [
   "::/128", // Unspecified
   "::1/128", // Loopback
@@ -98,10 +113,7 @@ const NON_GLOBAL_V6: ReadonlyArray<CidrV6> = [
   "64:ff9b::/96", // IPv4/IPv6 Translation (RFC 6052)
   "64:ff9b:1::/48", // Local-Use IPv4/IPv6 Translation (RFC 8215)
   "100::/64", // Discard-Only (RFC 6666)
-  "2001::/32", // Teredo (embeds IPv4)
-  "2001:2::/48", // Benchmarking (RFC 5180)
-  "2001:10::/28", // Deprecated ORCHID
-  "2001:20::/28", // ORCHIDv2
+  "2001::/23", // IETF Protocol Assignments (covers Teredo, Benchmarking, ORCHID, reserved; exceptions above)
   "2001:db8::/32", // Documentation (RFC 3849)
   "2002::/16", // 6to4 (embeds IPv4)
   "3fff::/20", // Documentation (RFC 9637)
@@ -120,10 +132,16 @@ export function publicAddress(address: string): boolean {
     .toLowerCase();
   const v4 = parseIpv4(host);
   if (v4 !== null) {
+    if (GLOBAL_EXCEPTIONS_V4.some((range) => (v4 & range.mask) >>> 0 === range.network)) {
+      return true;
+    }
     return !NON_GLOBAL_V4.some((range) => (v4 & range.mask) >>> 0 === range.network);
   }
   const v6 = parseIpv6(host);
   if (v6 !== null) {
+    if (GLOBAL_EXCEPTIONS_V6.some((range) => (v6 & range.mask) === range.network)) {
+      return true;
+    }
     if ((v6 & GLOBAL_UNICAST_V6.mask) !== GLOBAL_UNICAST_V6.network) return false;
     return !NON_GLOBAL_V6.some((range) => (v6 & range.mask) === range.network);
   }

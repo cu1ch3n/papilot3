@@ -266,7 +266,7 @@ export class Library {
   private readonly changeListeners = new Set<(event: LibraryChangeEvent) => void>();
   private readonly last = new Map<string, number>();
   private zotero?: ZoteroIndex;
-  private local?: LocalZotero;
+  private local: LocalZotero | undefined;
   private localBusy = false;
   private readonly texts = new Map<string, Promise<PdfSnapshot | null>>();
   private readonly declined = new Map<string, number>();
@@ -647,19 +647,28 @@ export class Library {
       this.localBusy = false;
       return null;
     }
-    const stamp =
-      ["zotero.sqlite", "zotero.sqlite-wal", "better-bibtex.sqlite", "better-bibtex.sqlite-wal"]
-        .map((name) => {
-          try {
-            const stat = this.fs.statSync(NodePath.join(location.dataDir, name));
-            return `${stat.size}:${stat.mtimeMs}`;
-          } catch {
-            return "0:0";
-          }
-        })
-        .join("|") +
-      "|" +
-      location.dataDir;
+    const parts: string[] = [];
+    for (const name of [
+      "zotero.sqlite",
+      "zotero.sqlite-wal",
+      "better-bibtex.sqlite",
+      "better-bibtex.sqlite-wal",
+    ]) {
+      try {
+        const stat = this.fs.statSync(NodePath.join(location.dataDir, name));
+        parts.push(`${stat.size}:${stat.mtimeMs}`);
+      } catch (error) {
+        if (error && typeof error === "object" && (error as { code?: unknown }).code === "ENOENT") {
+          parts.push("0:0");
+          continue;
+        }
+        // Non-ENOENT stat failure (e.g. EIO/EACCES): never serve a stale cache as ready.
+        this.localBusy = false;
+        if (this.local?.dataDir === location.dataDir) this.local = undefined;
+        return null;
+      }
+    }
+    const stamp = `${parts.join("|")}|${location.dataDir}`;
     if (this.local?.stamp === stamp) {
       this.localBusy = false;
       return this.local;
@@ -672,8 +681,10 @@ export class Library {
         this.localBusy = true;
         return null;
       }
+      // Unreadable or I/O error: invalidate matching cache so callers see "unreadable", not stale "ready".
       this.localBusy = false;
-      return this.local ?? null;
+      if (this.local?.dataDir === location.dataDir) this.local = undefined;
+      return null;
     }
     this.localBusy = false;
     const items = all.filter((item) => item.pdfs.length);

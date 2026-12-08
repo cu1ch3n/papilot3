@@ -2080,7 +2080,7 @@ describe("Library, Zotero, SSRF guard, and citations", () => {
     }
   });
 
-  it("decompresses gzip, deflate, and brotli response bodies in createPinnedNodeFetch", async () => {
+  it("decompresses gzip, zlib-wrapped deflate, raw deflate, and brotli response bodies in createPinnedNodeFetch", async () => {
     const payload = JSON.stringify({ title: "Compressed Paper", year: 2026 });
     let seenAcceptEncoding: string | undefined;
     const server = NodeHttp.createServer((req, res) => {
@@ -2093,6 +2093,19 @@ describe("Library, Zotero, SSRF guard, and citations", () => {
       if (req.url === "/deflate") {
         res.writeHead(200, { "content-type": "application/json", "content-encoding": "deflate" });
         res.end(NodeZlib.deflateSync(payload));
+        return;
+      }
+      if (req.url === "/deflate-raw") {
+        res.writeHead(200, { "content-type": "application/json", "content-encoding": "deflate" });
+        res.end(NodeZlib.deflateRawSync(payload));
+        return;
+      }
+      if (req.url === "/deflate-raw-chunked") {
+        res.writeHead(200, { "content-type": "application/json", "content-encoding": "deflate" });
+        const raw = NodeZlib.deflateRawSync(payload);
+        // Send 1 byte first to exercise the 2-byte zlib-header sniffer across chunk boundaries.
+        res.write(raw.subarray(0, 1));
+        res.end(raw.subarray(1));
         return;
       }
       if (req.url === "/br") {
@@ -2110,14 +2123,11 @@ describe("Library, Zotero, SSRF guard, and citations", () => {
       const address = server.address();
       if (!address || typeof address === "string") throw new Error("Expected TCP address");
       const pinnedFetch = createPinnedNodeFetch();
-      for (const encoding of ["gzip", "deflate", "br"]) {
-        const response = await pinnedFetch(
-          `http://compressed.invalid:${address.port}/${encoding}`,
-          {
-            redirect: "manual",
-            pinnedAddresses: [{ address: "127.0.0.1", family: 4 }],
-          },
-        );
+      for (const route of ["gzip", "deflate", "deflate-raw", "deflate-raw-chunked", "br"]) {
+        const response = await pinnedFetch(`http://compressed.invalid:${address.port}/${route}`, {
+          redirect: "manual",
+          pinnedAddresses: [{ address: "127.0.0.1", family: 4 }],
+        });
         expect(response.status).toBe(200);
         expect(response.headers.get("content-encoding")).toBeNull();
         expect(await response.text()).toBe(payload);
@@ -2131,19 +2141,33 @@ describe("Library, Zotero, SSRF guard, and citations", () => {
     }
   });
 
-  it("rejects all IANA non-global IPv4 and IPv6 ranges including multicast and deprecated site-local", () => {
+  it("rejects all IANA non-global IPv4 and IPv6 ranges including 2001::/23 reserved space while allowing IANA global exceptions", () => {
     for (const valid of [
       "93.184.215.14",
       "1.1.1.1",
       "151.101.1.69",
+      // IANA globally reachable exceptions inside 192.0.0.0/24
+      "192.0.0.9",
+      "192.0.0.10",
+      // Standard global unicast IPv6
       "2606:2800:220:1:248:1893:25c8:1946",
       "2001:4860:4860::8888",
       "2606:4700:4700::1111",
+      // First address after 2001::/23
+      "2001:200::1",
+      // IANA globally reachable exceptions inside 2001::/23
+      "2001:1::1",
+      "2001:1::2",
+      "2001:1::3",
+      "2001:3::1",
+      "2001:4:112::1",
+      "2001:20::1",
+      "2001:30::1",
     ]) {
       expect(publicAddress(valid), valid).toBe(true);
     }
     for (const blocked of [
-      // IPv4 non-global ranges
+      // IPv4 non-global ranges & 192.0.0.0/24 boundaries
       "0.0.0.0",
       "10.0.0.1",
       "100.64.0.1",
@@ -2151,6 +2175,8 @@ describe("Library, Zotero, SSRF guard, and citations", () => {
       "169.254.169.254",
       "172.16.0.1",
       "192.0.0.1",
+      "192.0.0.8",
+      "192.0.0.11",
       "192.0.2.1",
       "192.88.99.1",
       "192.168.1.1",
@@ -2160,7 +2186,7 @@ describe("Library, Zotero, SSRF guard, and citations", () => {
       "224.0.0.1",
       "240.0.0.1",
       "255.255.255.255",
-      // IPv6 non-global ranges
+      // IPv6 non-global ranges & 2001::/23 reserved boundaries
       "::",
       "::1",
       "::7f00:1",
@@ -2171,9 +2197,14 @@ describe("Library, Zotero, SSRF guard, and citations", () => {
       "64:ff9b:1::1",
       "100::1",
       "2001::1",
+      "2001:1::",
+      "2001:1::4",
       "2001:2::1",
+      "2001:4:113::1",
       "2001:10::1",
-      "2001:20::1",
+      "2001:40::1",
+      "2001:1ff::1",
+      "2001:1ff:ffff:ffff:ffff:ffff:ffff:ffff",
       "2001:db8::1",
       "2002:7f00:1::1",
       "3fff::1",
@@ -2193,6 +2224,7 @@ describe("Library, Zotero, SSRF guard, and citations", () => {
     }
     expect(publicUrl("http://[ff02::1]/x")).toBe(false);
     expect(publicUrl("http://[fec0::1]/x")).toBe(false);
+    expect(publicUrl("http://[2001:1ff::1]/x")).toBe(false);
     expect(publicUrl("http://[2001:db8::1]/x")).toBe(false);
     expect(publicUrl("https://[2606:2800:220:1:248:1893:25c8:1946]/paper.pdf")).toBe(true);
   });
@@ -2261,6 +2293,90 @@ describe("Library, Zotero, SSRF guard, and citations", () => {
         dataDir: data,
         items: 3,
       });
+    } finally {
+      library.stop();
+      liveZotero.close();
+      NodeFS.rmSync(home, { recursive: true, force: true });
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not treat non-ENOENT WAL stat errors as absent and never serves stale cache as ready on EIO", () => {
+    const home = temporary("zotero-eio");
+    const dir = temporary("library-eio");
+    const { data, base } = createDisposableZotero(home);
+    const zoteroDbPath = NodePath.join(data, "zotero.sqlite");
+    const liveZotero = new NodeSqlite.DatabaseSync(zoteroDbPath);
+    liveZotero.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;");
+
+    const baseFs = nodeFileSystem();
+    let failMode: "none" | "stamp" | "reader" = "none";
+    const stampFs: FileSystem = {
+      ...baseFs,
+      statSync(filePath) {
+        if (failMode === "stamp" && filePath.endsWith("zotero.sqlite-wal")) {
+          throw Object.assign(new Error("EIO: i/o error on WAL"), { code: "EIO" });
+        }
+        return baseFs.statSync(filePath);
+      },
+    };
+    const readerFs: FileSystem = {
+      ...baseFs,
+      statSync(filePath) {
+        if (failMode !== "none" && filePath.endsWith("zotero.sqlite-wal")) {
+          throw Object.assign(new Error("EIO: i/o error on WAL"), { code: "EIO" });
+        }
+        return baseFs.statSync(filePath);
+      },
+    };
+
+    const location = { dataDir: data, base };
+    const library = new Library(dir, {
+      pdfTextExtractor: createTestExtractor(),
+      lookup,
+      clock: createFakeClock(),
+      fs: stampFs,
+      zotero: {
+        find: () => location,
+        read: (loc) => readZotero(loc, readerFs),
+      },
+    });
+    try {
+      // Populate initial cache while healthy.
+      expect(library.zoteroStatus().local).toMatchObject({ state: "ready", items: 3 });
+
+      // Commit a new item strictly in WAL (uncheckpointed).
+      liveZotero.exec(`
+        INSERT INTO items VALUES (20, 1, 1, 'FFFF6666');
+        INSERT INTO itemDataValues VALUES (30, 'Committed In WAL Under EIO');
+        INSERT INTO itemData VALUES (20, 1, 30);
+      `);
+      expect(NodeFS.statSync(`${zoteroDbPath}-wal`).size).toBeGreaterThan(0);
+
+      // 1. Direct readZotero must throw EIO rather than treating WAL as absent and losing the committed row.
+      failMode = "reader";
+      expect(() => readZotero(location, readerFs)).toThrow(/EIO/);
+
+      // 2. When reader hits EIO, Library must report "unreadable" instead of serving its prior 3-item cache as ready.
+      expect(library.zoteroStatus().local).toEqual({
+        chosen: null,
+        state: "unreadable",
+        dataDir: data,
+      });
+
+      // Re-populate cache while healthy, then fail statSync directly in localZotero's stamp check.
+      failMode = "none";
+      expect(library.zoteroStatus().local).toMatchObject({ state: "ready", items: 4 });
+      failMode = "stamp";
+      expect(library.zoteroStatus().local).toEqual({
+        chosen: null,
+        state: "unreadable",
+        dataDir: data,
+      });
+
+      // Recovery once I/O error clears.
+      failMode = "none";
+      expect(library.zoteroStatus().local).toMatchObject({ state: "ready", items: 4 });
     } finally {
       library.stop();
       liveZotero.close();

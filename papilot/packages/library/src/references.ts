@@ -123,8 +123,8 @@ export class PaperReferences {
     }
   }
 
-  // Node lacks openat2: realpathSync + O_NOFOLLOW + single-fd fstat/read closes leaf swaps;
-  // an intermediate-directory swap between realpathSync and open still requires local write access.
+  // Node lacks openat2: realpathSync + O_NOFOLLOW/O_NONBLOCK (or lstat+dev/ino fallback) + single-fd
+  // fstat/read closes leaf swaps and FIFO blocks; intermediate-dir swaps still need local write access.
   private reader(base: string, seen: Map<string, string>) {
     return (file: string) => {
       const target = NodePath.resolve(base, file);

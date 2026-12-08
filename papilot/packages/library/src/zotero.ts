@@ -100,19 +100,37 @@ export function isZoteroBusyError(error: unknown): error is ZoteroBusyError {
   );
 }
 
-function fileStamp(file: string, fs: FileSystem): { size: number; mtimeMs: number } | null {
+type FileStampResult =
+  | { readonly state: "present"; readonly size: number; readonly mtimeMs: number }
+  | { readonly state: "absent" };
+
+function isEnoent(error: unknown): boolean {
+  return Boolean(
+    error && typeof error === "object" && (error as { code?: unknown }).code === "ENOENT",
+  );
+}
+
+function isErrnoError(error: unknown): boolean {
+  const code = error && typeof error === "object" ? (error as { code?: unknown }).code : undefined;
+  return typeof code === "string" && /^E[A-Z0-9_]+$/.test(code);
+}
+
+function fileStamp(file: string, fs: FileSystem): FileStampResult {
   try {
     const stat = fs.statSync(file);
-    return stat.isFile ? { size: stat.size, mtimeMs: stat.mtimeMs } : null;
-  } catch {
-    return null;
+    if (!stat.isFile) {
+      throw new Error(`Expected regular Zotero file: ${NodePath.basename(file)}`);
+    }
+    return { state: "present", size: stat.size, mtimeMs: stat.mtimeMs };
+  } catch (error) {
+    // Only ENOENT means the file is absent; surface I/O or permission errors so WAL rows are never silently dropped.
+    if (isEnoent(error)) return { state: "absent" };
+    throw error;
   }
 }
 
-const sameStamp = (
-  a: { size: number; mtimeMs: number } | null,
-  b: { size: number; mtimeMs: number } | null,
-) => a !== null && b !== null && a.size === b.size && a.mtimeMs === b.mtimeMs;
+const sameStamp = (a: FileStampResult, b: FileStampResult) =>
+  a.state === "present" && b.state === "present" && a.size === b.size && a.mtimeMs === b.mtimeMs;
 
 // Open immutable so reading never contends with a running Zotero process's locks.
 const openImmutable = (file: string) =>
@@ -128,7 +146,7 @@ function withZoteroDatabase<T>(
 ): T {
   const walFile = `${file}-wal`;
   const wal = fileStamp(walFile, fs);
-  if (!wal || wal.size === 0) {
+  if (wal.state === "absent" || wal.size === 0) {
     const db = openImmutable(file);
     try {
       return run(db);
@@ -145,8 +163,8 @@ function withZoteroDatabase<T>(
     for (let attempt = 0; attempt < SNAPSHOT_ATTEMPTS; attempt++) {
       const beforeMain = fileStamp(file, fs);
       const beforeWal = fileStamp(walFile, fs);
-      if (!beforeMain) break;
-      if (!beforeWal || beforeWal.size === 0) {
+      if (beforeMain.state === "absent") break;
+      if (beforeWal.state === "absent" || beforeWal.size === 0) {
         const db = openImmutable(file);
         try {
           return run(db);
@@ -160,9 +178,10 @@ function withZoteroDatabase<T>(
       NodeFS.copyFileSync(file, tempMain);
       try {
         NodeFS.copyFileSync(walFile, tempWal);
-      } catch {
-        // The writer may have checkpointed and removed the WAL mid-copy; re-check.
-        continue;
+      } catch (error) {
+        // Retry only when the writer checkpointed and removed the WAL mid-copy; surface other I/O errors.
+        if (isEnoent(error)) continue;
+        throw error;
       }
       const afterMain = fileStamp(file, fs);
       const afterWal = fileStamp(walFile, fs);
@@ -314,7 +333,7 @@ export function readZotero(
           }
         });
       } catch (error) {
-        if (isZoteroBusyError(error)) throw error;
+        if (isZoteroBusyError(error) || isErrnoError(error)) throw error;
         // Better BibTeX schemas older than v6 store keys differently.
       }
     }
