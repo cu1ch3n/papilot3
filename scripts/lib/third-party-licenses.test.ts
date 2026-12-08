@@ -7,9 +7,13 @@ import * as NodePath from "node:path";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 
 import {
+  auditShippedLicenses,
+  classifySpdxLicenseExpression,
   generateThirdPartyLicenseManifest,
   isCopyleftLicenseExpression,
+  readCopyleftAllowlist,
 } from "./third-party-licenses.js";
+import { isRuntimeExternalCliDependency } from "./cli-external-packages.js";
 
 const tempDirectories: string[] = [];
 
@@ -278,5 +282,174 @@ describe("third-party license generation", () => {
     expect(crossSpawnEntry?.bundles).toEqual(["server"]);
 
     expect(manifest.entries.find((entry) => entry.name === "mupdf")).toBeUndefined();
+  });
+
+  it("fails closed on malformed SPDX expressions and unknown or missing licenses", async () => {
+    for (const malformed of [
+      "GPL-3.0-only OR",
+      "MIT) AND GPL-3.0-only",
+      "((MIT)",
+      "MIT OR",
+      "OR MIT",
+      "MIT BSD-3-Clause",
+      "MIT WITH",
+      "",
+      "UNKNOWN-CUSTOM-LICENSE",
+      "SEE LICENSE IN README.md",
+    ]) {
+      expect(classifySpdxLicenseExpression(malformed).status, malformed).toBe("invalid");
+      expect(isCopyleftLicenseExpression(malformed), malformed).toBe(true);
+    }
+
+    const fixture = await createFixture();
+    await writeJson(NodePath.join(fixture.dependencyRoot, "package.json"), {
+      name: "demo-dependency",
+      version: "1.2.3",
+      license: "GPL-3.0-only OR",
+      main: "index.js",
+    });
+
+    await expect(
+      generateThirdPartyLicenseManifest({
+        configFile: fixture.configFile,
+        bundleName: "web",
+        disallowCopyleftLicenses: true,
+        packageManifests: [{ bundle: "web", path: fixture.appManifest }],
+      }),
+    ).rejects.toThrow(/Invalid or unrecognized third-party license/s);
+  });
+
+  it("rejects packages declaring a permissive license while shipping exclusively copyleft notice text", async () => {
+    const fixture = await createFixture();
+    await NodeFSP.writeFile(
+      NodePath.join(fixture.dependencyRoot, "LICENSE"),
+      "GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\nCopyright (C) 2007 Free Software Foundation, Inc.\n",
+      "utf8",
+    );
+
+    await expect(
+      generateThirdPartyLicenseManifest({
+        configFile: fixture.configFile,
+        bundleName: "web",
+        disallowCopyleftLicenses: true,
+        packageManifests: [{ bundle: "web", path: fixture.appManifest }],
+      }),
+    ).rejects.toThrow(/undeclared copyleft text in notice/s);
+  });
+
+  it("rejects unresolved non-sibling optional dependencies whose licenses cannot be verified", async () => {
+    const fixture = await createFixture();
+    await writeJson(fixture.appManifest, {
+      name: "fixture-app",
+      dependencies: { "demo-dependency": "1.2.3" },
+      optionalDependencies: { "uninstalled-mystery-optional": "1.0.0" },
+    });
+
+    await expect(
+      generateThirdPartyLicenseManifest({
+        configFile: fixture.configFile,
+        bundleName: "server",
+        disallowCopyleftLicenses: true,
+        packageManifests: [{ bundle: "server", path: fixture.appManifest }],
+      }),
+    ).rejects.toThrow(/Unresolved dependency license check failed.*uninstalled-mystery-optional/s);
+  });
+
+  it("enforces the exact 4-entry copyleft allowlist and rejects any 5th copyleft component", async () => {
+    const repoRoot = NodePath.resolve(import.meta.dirname, "../..");
+    const allowlist = await readCopyleftAllowlist(
+      NodePath.join(repoRoot, "third-party-copyleft-allowlist.json"),
+    );
+    expect(allowlist.entries.map((entry) => entry.id)).toEqual([
+      "heic-to",
+      "@breezystack/lamejs",
+      "libatomic",
+      "libffmpeg",
+    ]);
+    for (const entry of allowlist.entries) {
+      expect(entry.version.length).toBeGreaterThan(0);
+      expect(entry.license.length).toBeGreaterThan(0);
+      expect(entry.reason.length).toBeGreaterThan(0);
+      expect(entry.reason.toLowerCase()).not.toContain("pending");
+    }
+
+    // Any 5th copyleft component (not in the 4-entry allowlist) MUST fail.
+    const fixture = await createFixture();
+    const extraCopyleftRoot = NodePath.join(fixture.root, "node_modules", "fifth-copyleft-pkg");
+    await writeJson(fixture.appManifest, {
+      name: "fixture-app",
+      dependencies: { "demo-dependency": "1.2.3", "fifth-copyleft-pkg": "1.0.0" },
+    });
+    await writeJson(NodePath.join(extraCopyleftRoot, "package.json"), {
+      name: "fifth-copyleft-pkg",
+      version: "1.0.0",
+      license: "LGPL-2.1-only",
+      main: "index.js",
+    });
+    await NodeFSP.writeFile(NodePath.join(extraCopyleftRoot, "index.js"), "export {};\n", "utf8");
+    await NodeFSP.writeFile(
+      NodePath.join(extraCopyleftRoot, "LICENSE"),
+      "GNU LESSER GENERAL PUBLIC LICENSE Version 2.1\n",
+      "utf8",
+    );
+
+    await expect(
+      generateThirdPartyLicenseManifest({
+        configFile: fixture.configFile,
+        copyleftAllowlistFile: NodePath.join(repoRoot, "third-party-copyleft-allowlist.json"),
+        bundleName: "web",
+        disallowCopyleftLicenses: true,
+        packageManifests: [{ bundle: "web", path: fixture.appManifest }],
+      }),
+    ).rejects.toThrow(/Disallowed copyleft license.*fifth-copyleft-pkg/s);
+  });
+
+  it("ships libatomic, libffmpeg, and full PDFium embedded library notices (including libpng) with exact versioned LGPL source links", async () => {
+    const repoRoot = NodePath.resolve(import.meta.dirname, "../..");
+    const webDistDir = NodePath.join(repoRoot, "apps/web/dist");
+    const hasWebDist = await NodeFSP.access(NodePath.join(webDistDir, "third-party-licenses.json"))
+      .then(() => true)
+      .catch(() => false);
+
+    const audited = await auditShippedLicenses({
+      repoRoot,
+      ...(hasWebDist ? { webDistDir } : {}),
+    });
+
+    // pdfium.wasm.LICENSE must inventory libpng and other embedded PDFium libraries.
+    const pdfiumEntry = audited.manifest.entries.find(
+      (entry) => entry.name === "PDFium WebAssembly runtime (pdfium.wasm)",
+    );
+    expect(pdfiumEntry?.noticeText).toContain("libpng");
+    expect(pdfiumEntry?.noticeText).toContain("FreeType");
+    expect(pdfiumEntry?.noticeText).toContain("HarfBuzz");
+    expect(pdfiumEntry?.noticeText).toContain("OpenJPEG");
+
+    // Approved native copyleft components must have shipped notices.
+    const libatomic = audited.manifest.entries.find(
+      (entry) => entry.kind === "custom" && entry.name === "libatomic",
+    );
+    expect(libatomic?.license).toBe("GPL-3.0-or-later WITH GCC-exception-3.1");
+    expect(libatomic?.noticeText).toContain("GCC RUNTIME LIBRARY EXCEPTION");
+
+    const libffmpeg = audited.manifest.entries.find(
+      (entry) => entry.kind === "custom" && entry.name === "libffmpeg",
+    );
+    expect(libffmpeg?.license).toBe("LGPL-2.1-or-later");
+    expect(libffmpeg?.noticeText).toContain("GNU LESSER GENERAL PUBLIC LICENSE");
+
+    // LGPL packages must link to exact versioned source URLs, not bare repo homepages.
+    const heicTo = audited.manifest.entries.find((entry) => entry.name === "heic-to");
+    expect(heicTo?.version).toBe("1.5.2");
+    expect(heicTo?.sourceUrl).toContain("1.5.2");
+    expect(heicTo?.sourceUrl).not.toBe("https://github.com/hoppergee/heic-to");
+    expect(heicTo?.noticeText).toContain("GNU LESSER GENERAL PUBLIC LICENSE");
+
+    const lamejs = audited.manifest.entries.find((entry) => entry.name === "@breezystack/lamejs");
+    expect(lamejs?.version).toBe("1.2.7");
+    expect(lamejs?.sourceUrl).toContain("1.2.7");
+    expect(lamejs?.sourceUrl).not.toBe("https://github.com/shijinyu/lamejs#readme");
+    expect(lamejs?.noticeText).toContain("GNU LESSER GENERAL PUBLIC LICENSE");
+    expect(isRuntimeExternalCliDependency("@breezystack/lamejs")).toBe(true);
   });
 });

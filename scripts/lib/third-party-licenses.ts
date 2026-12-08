@@ -32,8 +32,31 @@ export interface ThirdPartyLicensePackageManifest {
   readonly path: string | URL;
 }
 
+export interface CopyleftAllowlistEntry {
+  readonly id: string;
+  readonly kind: "custom" | "package";
+  readonly version: string;
+  readonly license: string;
+  readonly bundles: ReadonlyArray<string>;
+  readonly sourceUrl: string;
+  readonly reason: string;
+}
+
+export interface CopyleftAllowlist {
+  readonly schemaVersion: 1;
+  readonly entries: ReadonlyArray<CopyleftAllowlistEntry>;
+}
+
+export interface SpdxLicenseClassification {
+  readonly status: "permissive" | "copyleft" | "invalid";
+  readonly reason?: string;
+}
+
 export interface ThirdPartyLicensesPluginOptions {
   readonly configFile?: string | URL;
+  readonly copyleftAllowlistFile?: string | URL;
+  readonly copyleftAllowlist?: ReadonlyArray<CopyleftAllowlistEntry>;
+  readonly lockfilePath?: string | URL;
   readonly packageManifests: ReadonlyArray<ThirdPartyLicensePackageManifest>;
   readonly bundleName: string;
   readonly disallowedPackagesByBundle?: Readonly<Record<string, ReadonlyArray<string>>>;
@@ -105,8 +128,19 @@ interface CollectedPackage {
   readonly packageRoot: string;
 }
 
+interface UnresolvedDependency {
+  readonly bundle: string;
+  readonly dependencyName: string;
+  readonly fromLicense: string | null;
+  readonly fromName: string;
+  readonly fromVersion: string | null;
+  readonly optional: boolean;
+  readonly specifier: string;
+}
+
 interface PackageCollection {
   readonly byIdentity: Map<string, CollectedPackage>;
+  readonly unresolved: UnresolvedDependency[];
 }
 
 const EMPTY_CONFIG: ThirdPartyLicensesConfig = {
@@ -587,14 +621,43 @@ async function collectProductionDependencyPackages(
 ): Promise<PackageCollection> {
   const collection: PackageCollection = {
     byIdentity: new Map(),
+    unresolved: [],
   };
   const visited = new Set<string>();
+  const unresolvedKeys = new Set<string>();
 
   const visitManifest = async (packageJsonPath: string, bundle: string): Promise<void> => {
     const packageJson = await readPackageJson(packageJsonPath);
+    const optionalSet = new Set(Object.keys(packageJson.optionalDependencies ?? {}));
+    const allSpecs: Record<string, string> = {
+      ...packageJson.optionalDependencies,
+      ...packageJson.dependencies,
+    };
+    const fromName =
+      typeof packageJson.name === "string"
+        ? packageJson.name
+        : NodePath.basename(NodePath.dirname(packageJsonPath));
+    const fromVersion = typeof packageJson.version === "string" ? packageJson.version : null;
+    const fromLicense = normalizeLicense(packageJson);
+
     for (const dependencyName of dependencyNames(packageJson)) {
       const resolved = await resolveDependencyPackage(dependencyName, packageJsonPath);
-      if (!resolved) continue;
+      if (!resolved) {
+        const key = `${bundle}:${fromName}:${dependencyName}`;
+        if (!unresolvedKeys.has(key)) {
+          unresolvedKeys.add(key);
+          collection.unresolved.push({
+            bundle,
+            dependencyName,
+            fromLicense,
+            fromName,
+            fromVersion,
+            optional: optionalSet.has(dependencyName),
+            specifier: allSpecs[dependencyName] ?? "",
+          });
+        }
+        continue;
+      }
       const visitKey = `${bundle}:${resolved.packageRoot}`;
       if (visited.has(visitKey)) continue;
       visited.add(visitKey);
@@ -722,7 +785,21 @@ function normalizeRepositoryUrl(value: unknown): string | null {
   return normalized;
 }
 
-function packageSourceUrl(packageJson: PackageJson): string | null {
+function versionedNpmTarballUrl(name: string, version: string): string {
+  const unscoped = name.includes("/") ? name.slice(name.lastIndexOf("/") + 1) : name;
+  return `https://registry.npmjs.org/${name}/-/${unscoped}-${version}.tgz`;
+}
+
+function packageSourceUrl(packageJson: PackageJson, license?: string | null): string | null {
+  if (
+    license &&
+    classifySpdxLicenseExpression(license).status === "copyleft" &&
+    typeof packageJson.name === "string" &&
+    typeof packageJson.version === "string" &&
+    packageJson.version.trim().length > 0
+  ) {
+    return versionedNpmTarballUrl(packageJson.name.trim(), packageJson.version.trim());
+  }
   if (typeof packageJson.homepage === "string" && packageJson.homepage.trim().length > 0) {
     return packageJson.homepage.trim();
   }
@@ -792,12 +869,27 @@ function repositoryNoticeKey(packageJson: PackageJson, license: string): string 
 
 async function collectRepositoryNotices(
   collection: PackageCollection,
+  config: ThirdPartyLicensesConfig,
   packageNotices: Map<string, Promise<string | null>>,
 ): Promise<ReadonlyMap<string, string>> {
   const notices = new Map<string, string>();
   const candidates = await Promise.all(
     [...collection.byIdentity.values()].map(async (collected) => {
-      const license = normalizeLicense(collected.packageJson);
+      const name =
+        typeof collected.packageJson.name === "string"
+          ? collected.packageJson.name
+          : NodePath.basename(collected.packageRoot);
+      const version =
+        typeof collected.packageJson.version === "string"
+          ? collected.packageJson.version
+          : "unknown";
+      const override = findPackageOverride(
+        config.packageOverrides,
+        name,
+        version,
+        collected.packageJson,
+      );
+      const license = override?.license ?? normalizeLicense(collected.packageJson);
       if (!license) return null;
       const key = repositoryNoticeKey(collected.packageJson, license);
       if (!key) return null;
@@ -888,7 +980,7 @@ async function packageEntry(
     license,
     name,
     noticeText,
-    sourceUrl: override?.sourceUrl ?? packageSourceUrl(collected.packageJson),
+    sourceUrl: override?.sourceUrl ?? packageSourceUrl(collected.packageJson, license),
     version,
   };
 }
@@ -1016,8 +1108,66 @@ function assertAllowedBundlePackages(
   }
 }
 
-const COPYLEFT_TOKEN_PATTERN =
-  /^(?:A|L)?GPL(?:[-.\s0-9]|$)|\b(?:affero|lesser|library)?\s*general\s+public\s+license\b/i;
+const COPYLEFT_LICENSE_ID_PATTERN =
+  /^(?:(?:A|L)?GPL(?:[-.][0-9]+(?:\.[0-9]+)?(?:-(?:only|or-later))?\+?)?|SSPL(?:-[0-9.]+)?|EUPL(?:-[0-9.]+)?|OSL(?:-[0-9.]+)?|CC-BY-SA(?:-[0-9.]+)?|CDDL(?:-[0-9.]+)?|EPL(?:-[0-9.]+)?|CPL(?:-[0-9.]+)?)$/i;
+
+const PERMISSIVE_SPDX_LICENSE_IDS = new Set([
+  "0bsd",
+  "apache-2.0",
+  "artistic-2.0",
+  "blueoak-1.0.0",
+  "bsd",
+  "bsd-1-clause",
+  "bsd-2-clause",
+  "bsd-2-clause-patent",
+  "bsd-2-clause-views",
+  "bsd-3-clause",
+  "bsd-3-clause-clear",
+  "bsd-4-clause",
+  "bsl-1.0",
+  "bzip2-1.0.6",
+  "cc-by-3.0",
+  "cc-by-4.0",
+  "cc0-1.0",
+  "ftl",
+  "hpnd",
+  "icu",
+  "ijg",
+  "isc",
+  "json",
+  "khronos",
+  "libpng",
+  "libpng-2.0",
+  "licenseref-anthropic-commercial",
+  "licenseref-cursor-sdk",
+  "mit",
+  "mit-0",
+  "mit-modern-variant",
+  "mpl-2.0",
+  "ncsa",
+  "ofl-1.1",
+  "openssl",
+  "postgresql",
+  "psf-2.0",
+  "python-2.0",
+  "ruby",
+  "ssleay",
+  "unicode-3.0",
+  "unicode-dfs-2016",
+  "unlicense",
+  "upl-1.0",
+  "w3c",
+  "wtfpl",
+  "x11",
+  "zlib",
+]);
+
+const VALID_SPDX_EXCEPTION_PATTERN = /^[A-Za-z0-9][A-Za-z0-9.+-]*$/;
+
+const STANDALONE_COPYLEFT_NOTICE_PATTERN =
+  /GNU\s+(?:AFFERO\s+|LESSER\s+|LIBRARY\s+)?GENERAL\s+PUBLIC\s+LICENSE\s+Version\s+[0-9]/i;
+const PERMISSIVE_NOTICE_INDICATOR_PATTERN =
+  /MIT\s+License|Permission\s+is\s+hereby\s+granted|Apache\s+License|Redistribution\s+and\s+use\s+in\s+source|ISC\s+License|BSD\s+[23]-Clause|FreeType\s+License|Mozilla\s+Public\s+License|zlib\s+License|Public\s+Domain|Creative\s+Commons\s+Zero|Unlicense|Boost\s+Software\s+License|Unicode\s+License/i;
 
 function tokenizeSpdx(expression: string): string[] {
   const tokens: string[] = [];
@@ -1040,85 +1190,370 @@ function tokenizeSpdx(expression: string): string[] {
 }
 
 /**
- * Returns true if the SPDX license expression requires copyleft (AGPL, GPL, or LGPL).
- * Dual-licensed `OR` expressions with at least one non-copyleft branch are permitted.
+ * Strictly parses and classifies an SPDX license expression, failing closed on malformed
+ * syntax (e.g. `GPL-3.0-only OR`, `MIT) AND GPL-3.0-only`, unmatched parentheses) or
+ * unrecognized license identifiers.
  */
-export function isCopyleftLicenseExpression(expression: string): boolean {
+export function classifySpdxLicenseExpression(expression: string): SpdxLicenseClassification {
   const trimmed = expression.trim();
-  if (trimmed.length === 0) return false;
+  if (trimmed.length === 0) {
+    return { status: "invalid", reason: "Empty license expression" };
+  }
   const tokens = tokenizeSpdx(trimmed);
+  if (tokens.length === 0) {
+    return { status: "invalid", reason: "Empty license expression" };
+  }
   let pos = 0;
 
-  const parseOr = (): boolean => {
-    let allCopyleft = parseAnd();
+  const parseOr = (): SpdxLicenseClassification => {
+    let result = parseAnd();
+    if (result.status === "invalid") return result;
     while (pos < tokens.length && tokens[pos]!.toUpperCase() === "OR") {
       pos += 1;
       const right = parseAnd();
-      allCopyleft = allCopyleft && right;
+      if (right.status === "invalid") return right;
+      result =
+        result.status === "permissive" || right.status === "permissive"
+          ? { status: "permissive" }
+          : { status: "copyleft" };
     }
-    return allCopyleft;
+    return result;
   };
 
-  const parseAnd = (): boolean => {
-    let anyCopyleft = parsePrimary();
+  const parseAnd = (): SpdxLicenseClassification => {
+    let result = parsePrimary();
+    if (result.status === "invalid") return result;
     while (pos < tokens.length && tokens[pos]!.toUpperCase() === "AND") {
       pos += 1;
       const right = parsePrimary();
-      anyCopyleft = anyCopyleft || right;
+      if (right.status === "invalid") return right;
+      result =
+        result.status === "copyleft" || right.status === "copyleft"
+          ? { status: "copyleft" }
+          : { status: "permissive" };
     }
-    return anyCopyleft;
+    return result;
   };
 
-  const parsePrimary = (): boolean => {
-    if (pos >= tokens.length) return false;
-    if (tokens[pos] === "(") {
-      pos += 1;
-      const value = parseOr();
-      if (pos < tokens.length && tokens[pos] === ")") pos += 1;
-      return value;
+  const parsePrimary = (): SpdxLicenseClassification => {
+    if (pos >= tokens.length) {
+      return { status: "invalid", reason: `Unexpected end of SPDX expression "${trimmed}"` };
     }
-    const parts: string[] = [];
-    while (
-      pos < tokens.length &&
-      tokens[pos] !== "(" &&
-      tokens[pos] !== ")" &&
-      tokens[pos]!.toUpperCase() !== "AND" &&
-      tokens[pos]!.toUpperCase() !== "OR"
-    ) {
-      parts.push(tokens[pos]!);
+    const token = tokens[pos]!;
+    if (token === "(") {
+      pos += 1;
+      const inner = parseOr();
+      if (inner.status === "invalid") return inner;
+      if (pos >= tokens.length || tokens[pos] !== ")") {
+        return { status: "invalid", reason: `Unmatched "(" in SPDX expression "${trimmed}"` };
+      }
+      pos += 1;
+      return inner;
+    }
+    if (token === ")" || /^(?:AND|OR|WITH)$/i.test(token)) {
+      return {
+        status: "invalid",
+        reason: `Unexpected token "${token}" in SPDX expression "${trimmed}"`,
+      };
+    }
+
+    pos += 1;
+    // Consume optional `WITH <exception-id>` clause.
+    if (pos < tokens.length && tokens[pos]!.toUpperCase() === "WITH") {
+      pos += 1;
+      if (pos >= tokens.length) {
+        return {
+          status: "invalid",
+          reason: `Missing exception identifier after WITH in "${trimmed}"`,
+        };
+      }
+      const exceptionToken = tokens[pos]!;
+      if (
+        exceptionToken === "(" ||
+        exceptionToken === ")" ||
+        /^(?:AND|OR|WITH)$/i.test(exceptionToken) ||
+        !VALID_SPDX_EXCEPTION_PATTERN.test(exceptionToken)
+      ) {
+        return {
+          status: "invalid",
+          reason: `Invalid exception identifier "${exceptionToken}" in "${trimmed}"`,
+        };
+      }
       pos += 1;
     }
-    const baseLicense = parts.join(" ").split(/\s+WITH\s+/i, 1)[0] ?? "";
-    return COPYLEFT_TOKEN_PATTERN.test(baseLicense.trim());
+
+    if (COPYLEFT_LICENSE_ID_PATTERN.test(token)) {
+      return { status: "copyleft" };
+    }
+    if (PERMISSIVE_SPDX_LICENSE_IDS.has(token.toLowerCase())) {
+      return { status: "permissive" };
+    }
+    return {
+      status: "invalid",
+      reason: `Unrecognized or non-SPDX license identifier "${token}" in "${trimmed}"`,
+    };
   };
 
-  return parseOr();
+  const result = parseOr();
+  if (result.status === "invalid") return result;
+  if (pos < tokens.length) {
+    return {
+      status: "invalid",
+      reason: `Unexpected trailing token "${tokens[pos]}" in SPDX expression "${trimmed}"`,
+    };
+  }
+  return result;
+}
+
+/**
+ * Returns true if the SPDX license expression requires copyleft (AGPL, GPL, LGPL, etc.)
+ * OR is malformed/unrecognized (fail-closed). Dual-licensed `OR` expressions with at least
+ * one valid permissive branch and no syntax errors are permitted.
+ */
+export function isCopyleftLicenseExpression(expression: string): boolean {
+  return classifySpdxLicenseExpression(expression).status !== "permissive";
+}
+
+export async function readCopyleftAllowlist(
+  allowlistFile: string | URL,
+): Promise<CopyleftAllowlist> {
+  const filePath = asPath(allowlistFile);
+  const raw = JSON.parse(await NodeFSP.readFile(filePath, "utf8")) as unknown;
+  if (!isRecord(raw) || raw.schemaVersion !== 1 || !Array.isArray(raw.entries)) {
+    throw new Error(`Invalid copyleft allowlist format in ${filePath}.`);
+  }
+  const entries: CopyleftAllowlistEntry[] = raw.entries.map((item, index) => {
+    const context = `Copyleft allowlist entry at index ${String(index)}`;
+    if (!isRecord(item)) throw new Error(`${context} must be an object.`);
+    const kind = readRequiredString(item, "kind", context);
+    if (kind !== "package" && kind !== "custom") {
+      throw new Error(`${context} must define "kind" as "package" or "custom".`);
+    }
+    if ("status" in item && String(item.status).toLowerCase() === "pending") {
+      throw new Error(`${context} must not be marked "pending".`);
+    }
+    const reason = readRequiredString(item, "reason", context);
+    if (/\bpending\b/i.test(reason)) {
+      throw new Error(`${context} reason must be a final approval, not pending.`);
+    }
+    const bundles = readOptionalStringArray(item, "bundles", context);
+    if (!bundles) throw new Error(`${context} must define a non-empty "bundles" array.`);
+    return {
+      id: readRequiredString(item, "id", context),
+      kind,
+      version: readRequiredString(item, "version", context),
+      license: readRequiredString(item, "license", context),
+      bundles,
+      sourceUrl: readRequiredString(item, "sourceUrl", context),
+      reason,
+    };
+  });
+  return { schemaVersion: 1, entries };
+}
+
+function isAllowlistedCopyleftEntry(
+  entry: ThirdPartyLicenseEntry,
+  allowlistEntries: ReadonlyArray<CopyleftAllowlistEntry>,
+  legacyAllowedPackages: ReadonlySet<string>,
+): boolean {
+  if (entry.kind === "package" && legacyAllowedPackages.has(entry.name)) {
+    return true;
+  }
+  return allowlistEntries.some((allowed) => {
+    if (allowed.kind !== entry.kind || allowed.id !== entry.name) return false;
+    if (allowed.license.toLowerCase() !== entry.license.toLowerCase()) return false;
+    if (entry.kind === "package" && entry.version !== null && allowed.version !== entry.version) {
+      return false;
+    }
+    return true;
+  });
 }
 
 function assertNoCopyleftLicenses(
   entries: ReadonlyArray<ThirdPartyLicenseEntry>,
   disallowCopyleftLicenses: boolean | undefined,
-  allowedCopyleftPackages: ReadonlyArray<string> | undefined,
+  allowlistEntries: ReadonlyArray<CopyleftAllowlistEntry>,
+  legacyAllowedPackages: ReadonlyArray<string> | undefined,
 ): void {
   if (!disallowCopyleftLicenses) return;
-  const allowlist = new Set(allowedCopyleftPackages ?? []);
-  const violations: string[] = [];
+  const legacySet = new Set(legacyAllowedPackages ?? []);
+  const invalidViolations: string[] = [];
+  const copyleftViolations: string[] = [];
+
   for (const entry of entries) {
-    if (!isCopyleftLicenseExpression(entry.license)) continue;
-    if (entry.kind === "package" && allowlist.has(entry.name)) continue;
-    violations.push(
-      `${entry.name}${entry.version ? `@${entry.version}` : ""} (${entry.license}, ${entry.kind}, bundles: ${entry.bundles.join(",")})`,
+    const label = `${entry.name}${entry.version ? `@${entry.version}` : ""} (${entry.license}, ${entry.kind}, bundles: ${entry.bundles.join(",")})`;
+    const classified = classifySpdxLicenseExpression(entry.license);
+    if (classified.status === "invalid") {
+      invalidViolations.push(`${label}: ${classified.reason ?? "invalid SPDX expression"}`);
+      continue;
+    }
+    if (classified.status === "copyleft") {
+      if (!isAllowlistedCopyleftEntry(entry, allowlistEntries, legacySet)) {
+        copyleftViolations.push(label);
+      }
+      continue;
+    }
+    // Cross-check notice text so a package declaring a permissive license while shipping
+    // an exclusively GPL/AGPL/LGPL license text cannot bypass the guard.
+    if (
+      STANDALONE_COPYLEFT_NOTICE_PATTERN.test(entry.noticeText) &&
+      !PERMISSIVE_NOTICE_INDICATOR_PATTERN.test(entry.noticeText) &&
+      !isAllowlistedCopyleftEntry(entry, allowlistEntries, legacySet)
+    ) {
+      copyleftViolations.push(`${label} [undeclared copyleft text in notice]`);
+    }
+  }
+
+  if (invalidViolations.length > 0) {
+    throw new Error(
+      `Invalid or unrecognized third-party license expression(s) detected:\n${invalidViolations.map((v) => `- ${v}`).join("\n")}`,
     );
   }
+  if (copyleftViolations.length > 0) {
+    throw new Error(
+      `Disallowed copyleft license(s) (AGPL/GPL/LGPL) detected:\n${copyleftViolations.map((v) => `- ${v}`).join("\n")}`,
+    );
+  }
+}
+
+const PLATFORM_BINARY_SUFFIX_PATTERN =
+  /[/-](?:darwin|linux|win32|freebsd|openbsd|android|sunos|aix)-(?:x64|arm64|arm|ia32|ppc64|riscv64|s390x|loong64|mips|cpu|vulkan)/i;
+
+function isPlatformSiblingOfParent(dep: UnresolvedDependency): boolean {
+  if (!dep.optional) return false;
+  if (PLATFORM_BINARY_SUFFIX_PATTERN.test(dep.dependencyName)) {
+    const parentBase = dep.fromName.includes("/")
+      ? dep.fromName.slice(dep.fromName.indexOf("/") + 1)
+      : dep.fromName;
+    const depBase = dep.dependencyName.includes("/")
+      ? dep.dependencyName.slice(dep.dependencyName.indexOf("/") + 1)
+      : dep.dependencyName;
+    if (
+      dep.dependencyName.startsWith(`${dep.fromName}-`) ||
+      dep.dependencyName.startsWith(`@${parentBase}/`) ||
+      depBase.startsWith(`${parentBase}-`) ||
+      (dep.fromVersion !== null && dep.specifier.replace(/^[~^=]/, "") === dep.fromVersion)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function readLockfileOverrides(lockfilePath: string | null): Promise<{
+  readonly excluded: ReadonlySet<string>;
+  readonly aliases: ReadonlyMap<string, string>;
+}> {
+  const excluded = new Set<string>();
+  const aliases = new Map<string, string>();
+  if (!lockfilePath) return { excluded, aliases };
+  try {
+    const content = await NodeFSP.readFile(lockfilePath, "utf8");
+    for (const match of content.matchAll(
+      /['"]?([^'":\s]+>[^'":\s]+)['"]?\s*:\s*['"]?(-|npm:[^'"\s]+)['"]?/g,
+    )) {
+      const key = match[1];
+      const value = match[2];
+      if (!key || !value) continue;
+      if (value === "-") {
+        excluded.add(key);
+      } else if (value.startsWith("npm:")) {
+        const rest = value.slice(4);
+        const atIdx = rest.lastIndexOf("@");
+        const targetName = atIdx > 0 ? rest.slice(0, atIdx) : rest;
+        aliases.set(key, targetName);
+      }
+    }
+  } catch {
+    // No lockfile present.
+  }
+  return { excluded, aliases };
+}
+
+async function assertUnresolvedDependenciesSafe(
+  unresolved: ReadonlyArray<UnresolvedDependency>,
+  config: ThirdPartyLicensesConfig,
+  manifestEntries: ReadonlyArray<ThirdPartyLicenseEntry>,
+  allowlistEntries: ReadonlyArray<CopyleftAllowlistEntry>,
+  legacyAllowedPackages: ReadonlyArray<string> | undefined,
+  lockfilePath: string | null,
+): Promise<void> {
+  if (unresolved.length === 0) return;
+  const { excluded, aliases } = await readLockfileOverrides(lockfilePath);
+  const legacySet = new Set(legacyAllowedPackages ?? []);
+  const auditedNames = new Set(manifestEntries.map((entry) => entry.name));
+  const permissiveCustomNoticeNames = new Set(
+    config.customNotices
+      .filter((notice) => classifySpdxLicenseExpression(notice.license).status === "permissive")
+      .map((notice) => notice.name),
+  );
+  const violations: string[] = [];
+
+  for (const dep of unresolved) {
+    const edgeKey = `${dep.fromName}>${dep.dependencyName}`;
+    if (excluded.has(edgeKey)) continue;
+    const aliasedTo = aliases.get(edgeKey);
+    if (aliasedTo && (auditedNames.has(aliasedTo) || permissiveCustomNoticeNames.has(aliasedTo))) {
+      continue;
+    }
+    const override = config.packageOverrides.find(
+      (o) =>
+        o.name === dep.dependencyName &&
+        (o.version === undefined || o.version === dep.specifier.replace(/^[~^=]/, "")),
+    );
+    if (override?.license) {
+      const classified = classifySpdxLicenseExpression(override.license);
+      if (classified.status === "permissive") continue;
+      const synthetic: ThirdPartyLicenseEntry = {
+        bundles: [dep.bundle],
+        kind: "package",
+        license: override.license,
+        name: dep.dependencyName,
+        noticeText: "",
+        sourceUrl: override.sourceUrl ?? null,
+        version: dep.specifier.replace(/^[~^=]/, "") || null,
+      };
+      if (
+        classified.status === "copyleft" &&
+        isAllowlistedCopyleftEntry(synthetic, allowlistEntries, legacySet)
+      ) {
+        continue;
+      }
+      violations.push(
+        `${dep.dependencyName}@${dep.specifier} (from ${dep.fromName} in ${dep.bundle}): override license "${override.license}" is ${classified.status}`,
+      );
+      continue;
+    }
+
+    const parentOverride = config.packageOverrides.find(
+      (o) => o.name === dep.fromName && (o.version === undefined || o.version === dep.fromVersion),
+    );
+    const effectiveParentLicense = parentOverride?.license ?? dep.fromLicense;
+    if (
+      isPlatformSiblingOfParent(dep) &&
+      effectiveParentLicense !== null &&
+      classifySpdxLicenseExpression(effectiveParentLicense).status === "permissive"
+    ) {
+      continue;
+    }
+
+    violations.push(
+      `${dep.dependencyName}@${dep.specifier} (unresolved ${dep.optional ? "optional " : ""}dependency of ${dep.fromName} in "${dep.bundle}") has unverified license`,
+    );
+  }
+
   if (violations.length > 0) {
     throw new Error(
-      `Disallowed copyleft license(s) (AGPL/GPL/LGPL) detected:\n${violations.map((v) => `- ${v}`).join("\n")}`,
+      `Unresolved dependency license check failed:\n${violations.map((v) => `- ${v}`).join("\n")}`,
     );
   }
 }
 
 export async function generateThirdPartyLicenseManifest(input: {
   readonly configFile?: string | URL;
+  readonly copyleftAllowlistFile?: string | URL;
+  readonly copyleftAllowlist?: ReadonlyArray<CopyleftAllowlistEntry>;
+  readonly lockfilePath?: string | URL;
   readonly packageManifests: ReadonlyArray<ThirdPartyLicensePackageManifest>;
   readonly bundledModuleIds?: ReadonlyArray<string>;
   readonly bundleName?: string;
@@ -1140,8 +1575,27 @@ export async function generateThirdPartyLicenseManifest(input: {
     input.disallowedPackagesByBundle,
   );
 
+  let allowlistEntries: ReadonlyArray<CopyleftAllowlistEntry> = [];
+  if (input.copyleftAllowlist !== undefined) {
+    allowlistEntries = input.copyleftAllowlist;
+  } else if (input.copyleftAllowlistFile !== undefined) {
+    allowlistEntries = (await readCopyleftAllowlist(input.copyleftAllowlistFile)).entries;
+  } else if (input.allowedCopyleftPackages === undefined) {
+    const defaultAllowlistPath = NodePath.join(directory, "third-party-copyleft-allowlist.json");
+    if (await fileExists(defaultAllowlistPath)) {
+      allowlistEntries = (await readCopyleftAllowlist(defaultAllowlistPath)).entries;
+    }
+  }
+
+  const resolvedLockfilePath =
+    input.lockfilePath !== undefined
+      ? asPath(input.lockfilePath)
+      : (await fileExists(NodePath.join(directory, "pnpm-lock.yaml")))
+        ? NodePath.join(directory, "pnpm-lock.yaml")
+        : null;
+
   const packageNotices = new Map<string, Promise<string | null>>();
-  const repositoryNotices = await collectRepositoryNotices(collection, packageNotices);
+  const repositoryNotices = await collectRepositoryNotices(collection, config, packageNotices);
 
   const packageEntryResults = await Promise.allSettled(
     [...collection.byIdentity.values()].map((collected) =>
@@ -1166,11 +1620,208 @@ export async function generateThirdPartyLicenseManifest(input: {
   const manualEntries = await customEntries(config, directory, includedBundles);
   const entries = [...packageEntries, ...manualEntries].sort(entrySort);
   assertUniqueEntries(entries);
-  assertNoCopyleftLicenses(entries, input.disallowCopyleftLicenses, input.allowedCopyleftPackages);
+  assertNoCopyleftLicenses(
+    entries,
+    input.disallowCopyleftLicenses,
+    allowlistEntries,
+    input.allowedCopyleftPackages,
+  );
+  if (input.disallowCopyleftLicenses) {
+    await assertUnresolvedDependenciesSafe(
+      collection.unresolved,
+      config,
+      entries,
+      allowlistEntries,
+      input.allowedCopyleftPackages,
+      resolvedLockfilePath,
+    );
+  }
   return {
     schemaVersion: 1,
     entries,
   };
+}
+
+async function listFilesRecursive(dir: string): Promise<string[]> {
+  const results: string[] = [];
+  if (!(await fileExists(dir))) return results;
+  const entries = await NodeFSP.readdir(dir, { withFileTypes: true });
+  for (const entry of entries) {
+    const full = NodePath.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...(await listFilesRecursive(full)));
+    } else if (entry.isFile()) {
+      results.push(full);
+    }
+  }
+  return results;
+}
+
+/**
+ * End-to-end inventory guard across shipped bundles, packaged build-script native binaries,
+ * staged WASM assets, notices, and LGPL compliance (separate replaceable files + exact versioned source).
+ */
+export async function auditShippedLicenses(options: {
+  readonly repoRoot: string;
+  readonly allowlistFile?: string;
+  readonly configFile?: string;
+  readonly webDistDir?: string;
+  readonly serverDistDir?: string;
+}): Promise<{
+  readonly manifest: ThirdPartyLicenseManifest;
+  readonly allowlist: CopyleftAllowlist;
+  readonly wasmFiles: ReadonlyArray<string>;
+}> {
+  const configFile =
+    options.configFile ?? NodePath.join(options.repoRoot, "third-party-licenses.config.json");
+  const allowlistFile =
+    options.allowlistFile ?? NodePath.join(options.repoRoot, "third-party-copyleft-allowlist.json");
+
+  const allowlist = await readCopyleftAllowlist(allowlistFile);
+  const manifest = await generateThirdPartyLicenseManifest({
+    configFile,
+    copyleftAllowlistFile: allowlistFile,
+    lockfilePath: NodePath.join(options.repoRoot, "pnpm-lock.yaml"),
+    bundleName: "web",
+    disallowCopyleftLicenses: true,
+    packageManifests: [
+      { bundle: "web", path: NodePath.join(options.repoRoot, "apps/web/package.json") },
+      { bundle: "server", path: NodePath.join(options.repoRoot, "apps/server/package.json") },
+      { bundle: "desktop", path: NodePath.join(options.repoRoot, "apps/desktop/package.json") },
+    ],
+  });
+
+  // 1. Verify every shipped copyleft native library referenced by build scripts / Electron has both
+  //    an allowlist entry and a shipped notice entry.
+  const cliArchiveScript = await NodeFSP.readFile(
+    NodePath.join(options.repoRoot, "scripts/build-cli-archive.ts"),
+    "utf8",
+  );
+  const shippedNativeCopyleft: Array<{ readonly id: string; readonly bundle: string }> = [];
+  if (cliArchiveScript.includes("libatomic.so.1")) {
+    shippedNativeCopyleft.push({ id: "libatomic", bundle: "server" });
+  }
+  const desktopPkg = JSON.parse(
+    await NodeFSP.readFile(NodePath.join(options.repoRoot, "apps/desktop/package.json"), "utf8"),
+  ) as { dependencies?: Record<string, string> };
+  if (desktopPkg.dependencies?.electron) {
+    shippedNativeCopyleft.push({ id: "libffmpeg", bundle: "desktop" });
+  }
+  for (const nativeLib of shippedNativeCopyleft) {
+    const allowed = allowlist.entries.find(
+      (entry) => entry.kind === "custom" && entry.id === nativeLib.id,
+    );
+    if (!allowed) {
+      throw new Error(
+        `Shipped native copyleft component "${nativeLib.id}" is missing from ${allowlistFile}.`,
+      );
+    }
+    const notice = manifest.entries.find(
+      (entry) => entry.kind === "custom" && entry.name === nativeLib.id,
+    );
+    if (!notice || notice.noticeText.trim().length === 0) {
+      throw new Error(
+        `Shipped native copyleft component "${nativeLib.id}" is missing its notice in generated third-party licenses.`,
+      );
+    }
+  }
+
+  // 2. Verify every WASM asset in Papilot engine and built serverDistDir has a sibling .LICENSE
+  //    and a custom notice in the manifest.
+  const wasmDirs = [NodePath.join(options.repoRoot, "papilot/packages/engine/src/render")];
+  if (options.serverDistDir) wasmDirs.push(options.serverDistDir);
+  const wasmFiles: string[] = [];
+  for (const dir of wasmDirs) {
+    for (const file of await listFilesRecursive(dir)) {
+      if (file.endsWith(".wasm")) wasmFiles.push(file);
+    }
+  }
+  for (const wasmFile of wasmFiles) {
+    const base = NodePath.basename(wasmFile);
+    const siblingNotice = `${wasmFile}.LICENSE`;
+    if (!(await fileExists(siblingNotice))) {
+      throw new Error(
+        `Shipped WASM asset "${wasmFile}" is missing sibling license notice "${siblingNotice}".`,
+      );
+    }
+    const noticeEntry = manifest.entries.find(
+      (entry) => entry.kind === "custom" && entry.name.includes(base),
+    );
+    if (!noticeEntry) {
+      throw new Error(
+        `Shipped WASM asset "${base}" has no matching notice in third-party-licenses.config.json.`,
+      );
+    }
+  }
+
+  // 3. Verify built server/CLI bundle chunks contain no disallowed copyleft packages (e.g. mupdf).
+  if (options.serverDistDir) {
+    for (const file of await listFilesRecursive(options.serverDistDir)) {
+      if (!/\.(?:m?js|cjs)$/.test(file)) continue;
+      const code = await NodeFSP.readFile(file, "utf8");
+      if (/node_modules\/mupdf\/|from\s+["']mupdf["']|require\(["']mupdf["']\)/.test(code)) {
+        throw new Error(`Built server chunk "${file}" references disallowed AGPL package "mupdf".`);
+      }
+    }
+  }
+
+  // 4. Verify LGPL compliance for @breezystack/lamejs and heic-to notices (exact versioned source URLs).
+  for (const lgplName of ["heic-to", "@breezystack/lamejs"]) {
+    const entry = manifest.entries.find((e) => e.kind === "package" && e.name === lgplName);
+    if (!entry) {
+      throw new Error(`Expected allowlisted LGPL package "${lgplName}" in third-party manifest.`);
+    }
+    if (!entry.version || !entry.sourceUrl || !entry.sourceUrl.includes(entry.version)) {
+      throw new Error(
+        `LGPL package "${lgplName}@${entry.version ?? "unknown"}" must link to an exact versioned source URL (got "${entry.sourceUrl ?? "null"}").`,
+      );
+    }
+    if (!/GNU LESSER GENERAL PUBLIC LICENSE/i.test(entry.noticeText)) {
+      throw new Error(`LGPL package "${lgplName}" notice is missing the LGPL license text.`);
+    }
+  }
+
+  // 5. When webDistDir is provided, verify built third-party-licenses.json and separate unminified heic-to file.
+  if (options.webDistDir) {
+    const builtManifestPath = NodePath.join(options.webDistDir, THIRD_PARTY_LICENSES_FILE_NAME);
+    const builtManifest = JSON.parse(
+      await NodeFSP.readFile(builtManifestPath, "utf8"),
+    ) as ThirdPartyLicenseManifest;
+    assertNoCopyleftLicenses(builtManifest.entries, true, allowlist.entries, undefined);
+
+    const heicEntry = builtManifest.entries.find(
+      (e) => e.kind === "package" && e.name === "heic-to",
+    );
+    if (!heicEntry?.version || !heicEntry.sourceUrl?.includes(heicEntry.version)) {
+      throw new Error(
+        `Built web third-party-licenses.json must link heic-to to its exact versioned source URL.`,
+      );
+    }
+
+    const expectedHeicAsset = NodePath.join(
+      options.webDistDir,
+      "assets",
+      `heic-to-${heicEntry.version}.js`,
+    );
+    if (!(await fileExists(expectedHeicAsset))) {
+      throw new Error(
+        `Built web output is missing separate replaceable LGPL asset "${expectedHeicAsset}".`,
+      );
+    }
+    const heicSource = await NodeFSP.readFile(expectedHeicAsset, "utf8");
+    const lines = heicSource.split("\n").length;
+    if (
+      lines < 50 ||
+      !heicSource.includes("const isHeic = async") ||
+      !heicSource.includes("const heicTo = async")
+    ) {
+      throw new Error(
+        `Built heic-to asset "${expectedHeicAsset}" must be unminified/readable for LGPL replaceability (found ${lines} lines).`,
+      );
+    }
+  }
+
+  return { manifest, allowlist, wasmFiles };
 }
 
 function moduleIdsFromBundle(bundle: unknown): ReadonlyArray<string> {
@@ -1201,6 +1852,13 @@ export function thirdPartyLicensesPlugin(options: ThirdPartyLicensesPluginOption
           packageManifests: options.packageManifests,
           bundleName: options.bundleName,
           ...(options.configFile !== undefined ? { configFile: options.configFile } : {}),
+          ...(options.copyleftAllowlistFile !== undefined
+            ? { copyleftAllowlistFile: options.copyleftAllowlistFile }
+            : {}),
+          ...(options.copyleftAllowlist !== undefined
+            ? { copyleftAllowlist: options.copyleftAllowlist }
+            : {}),
+          ...(options.lockfilePath !== undefined ? { lockfilePath: options.lockfilePath } : {}),
           ...(options.disallowedPackagesByBundle !== undefined
             ? { disallowedPackagesByBundle: options.disallowedPackagesByBundle }
             : {}),
@@ -1233,6 +1891,13 @@ export function thirdPartyLicensesPlugin(options: ThirdPartyLicensesPluginOption
         bundledModuleIds: moduleIdsFromBundle(bundle),
         bundleName: options.bundleName,
         ...(options.configFile !== undefined ? { configFile: options.configFile } : {}),
+        ...(options.copyleftAllowlistFile !== undefined
+          ? { copyleftAllowlistFile: options.copyleftAllowlistFile }
+          : {}),
+        ...(options.copyleftAllowlist !== undefined
+          ? { copyleftAllowlist: options.copyleftAllowlist }
+          : {}),
+        ...(options.lockfilePath !== undefined ? { lockfilePath: options.lockfilePath } : {}),
         ...(options.disallowedPackagesByBundle !== undefined
           ? { disallowedPackagesByBundle: options.disallowedPackagesByBundle }
           : {}),

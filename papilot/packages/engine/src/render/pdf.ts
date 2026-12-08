@@ -1,5 +1,6 @@
-// @effect-diagnostics nodeBuiltinImport:off -- Reads PDF files synchronously when opened by path.
+// @effect-diagnostics nodeBuiltinImport:off -- Reads PDF files synchronously and inflates FlateDecode streams for CMap inspection.
 import * as NodeFS from "node:fs";
+import * as NodeZlib from "node:zlib";
 import { characterAppearance } from "./glyphs.ts";
 import { encodePng } from "./png.ts";
 import { renderPageSvg } from "./svg.ts";
@@ -17,16 +18,20 @@ import {
   FPDF_PAGEOBJ_IMAGE,
   FPDF_PAGEOBJ_PATH,
   FPDF_PAGEOBJ_SHADING,
+  type PageDisplayTransform,
   allocBytes,
   allocUtf16,
+  applyMatrix,
   concatMatrix,
   free,
   getDouble,
   getFloat,
   getInt32,
   malloc,
-  pdfBoxToTopDown,
+  pdfPointToDisplay,
+  pdfRectToDisplay,
   pdfium,
+  readPageDisplayTransform,
   readPageObjectBoundsPdf,
   readPageObjectMatrix,
   readPathSegments,
@@ -34,6 +39,7 @@ import {
   readUtf16,
   renderPageRegion,
   setInt32,
+  snapToPageScale,
   transformRect,
 } from "./pdfiumRuntime.ts";
 import type { Rect, Span } from "../types.ts";
@@ -62,6 +68,7 @@ export type {
 } from "./pdfAdapter.ts";
 
 const IDENTITY: PdfMatrix = [1, 0, 0, 1, 0, 0];
+const NON_NORMAL_BLEND_RE = /\/BM\s*\/(?!Normal\b|Compatible\b)[A-Za-z]+/;
 
 export const union = (a: Rect, b: Rect): Rect => [
   Math.min(a[0], b[0]),
@@ -120,20 +127,169 @@ export interface Raster {
   pixels: Uint8Array;
 }
 
+function decodeHexToSingleCodePoint(hex: string): number | null {
+  const clean = hex.replace(/\s+/g, "");
+  if (clean.length === 0 || clean.length % 2 !== 0) return null;
+  if (clean.length <= 4) {
+    const u = Number.parseInt(clean, 16);
+    return Number.isFinite(u) && u > 0 ? u : null;
+  }
+  if (clean.length === 8) {
+    const hi = Number.parseInt(clean.slice(0, 4), 16);
+    const lo = Number.parseInt(clean.slice(4, 8), 16);
+    if (hi >= 0xd800 && hi <= 0xdbff && lo >= 0xdc00 && lo <= 0xdfff) {
+      return 0x10000 + ((hi - 0xd800) << 10) + (lo - 0xdc00);
+    }
+  }
+  return null;
+}
+
+function collectCMapCollisions(cmapText: string, ambiguous: Set<number>): void {
+  const seenUnicode = new Map<number, string>();
+  const record = (srcKey: string, cp: number | null) => {
+    if (cp === null) return;
+    const prev = seenUnicode.get(cp);
+    if (prev !== undefined && prev !== srcKey) {
+      ambiguous.add(cp);
+    } else {
+      seenUnicode.set(cp, srcKey);
+    }
+  };
+
+  for (const match of cmapText.matchAll(/beginbfchar([\s\S]*?)endbfchar/g)) {
+    const body = match[1] ?? "";
+    for (const pair of body.matchAll(/<([0-9A-Fa-f\s]+)>\s*<([0-9A-Fa-f\s]+)>/g)) {
+      const src = (pair[1] ?? "").replace(/\s+/g, "").toUpperCase();
+      const dst = pair[2] ?? "";
+      record(src, decodeHexToSingleCodePoint(dst));
+    }
+  }
+
+  for (const match of cmapText.matchAll(/beginbfrange([\s\S]*?)endbfrange/g)) {
+    const body = match[1] ?? "";
+    for (const entry of body.matchAll(
+      /<([0-9A-Fa-f\s]+)>\s*<([0-9A-Fa-f\s]+)>\s*(?:<([0-9A-Fa-f\s]+)>|\[([\s\S]*?)\])/g,
+    )) {
+      const loHex = (entry[1] ?? "").replace(/\s+/g, "");
+      const hiHex = (entry[2] ?? "").replace(/\s+/g, "");
+      const lo = Number.parseInt(loHex, 16);
+      const hi = Number.parseInt(hiHex, 16);
+      if (!Number.isFinite(lo) || !Number.isFinite(hi) || hi < lo || hi - lo > 0xffff) continue;
+      if (entry[3] !== undefined) {
+        const base = decodeHexToSingleCodePoint(entry[3]);
+        if (base === null) continue;
+        for (let code = lo; code <= hi; code++) {
+          record(code.toString(16).toUpperCase().padStart(loHex.length, "0"), base + (code - lo));
+        }
+      } else if (entry[4] !== undefined) {
+        const items = [...entry[4].matchAll(/<([0-9A-Fa-f\s]+)>/g)];
+        for (let k = 0; k < items.length && lo + k <= hi; k++) {
+          const code = lo + k;
+          record(
+            code.toString(16).toUpperCase().padStart(loHex.length, "0"),
+            decodeHexToSingleCodePoint(items[k]![1] ?? ""),
+          );
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Scans PDF streams (raw and Flate-compressed) for many-to-one `/ToUnicode` CMap collisions
+ * and non-Normal blend modes, so `glyphs.ts` and `svg.ts` avoid reverse-CMap aliasing and
+ * preserve exact blend compositing without an extra PDF parser dependency.
+ */
+function inspectPdfMetadata(bytes: Uint8Array): {
+  readonly ambiguousUnicodes: Set<number>;
+  readonly hasBlendModes: boolean;
+} {
+  const ambiguousUnicodes = new Set<number>();
+  const latin1 = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("latin1");
+  let hasBlendModes = NON_NORMAL_BLEND_RE.test(latin1);
+
+  let pos = 0;
+  while (pos < latin1.length) {
+    const streamIdx = latin1.indexOf("stream", pos);
+    if (streamIdx === -1) break;
+    const prevCh = streamIdx > 0 ? latin1.charCodeAt(streamIdx - 1) : 0x20;
+    const afterIdx = streamIdx + 6;
+    const nextCh = afterIdx < latin1.length ? latin1.charCodeAt(afterIdx) : 0;
+    // Match the PDF keyword `stream` followed by LF or CRLF (not `endstream`).
+    if (
+      prevCh === 0x64 /* 'd' in endstream */ ||
+      (prevCh >= 0x41 && prevCh <= 0x7a) ||
+      (nextCh !== 0x0a && nextCh !== 0x0d)
+    ) {
+      pos = afterIdx;
+      continue;
+    }
+    let dataStart = afterIdx;
+    if (latin1.charCodeAt(dataStart) === 0x0d && latin1.charCodeAt(dataStart + 1) === 0x0a) {
+      dataStart += 2;
+    } else {
+      dataStart += 1;
+    }
+    const endIdx = latin1.indexOf("endstream", dataStart);
+    if (endIdx === -1) break;
+    pos = endIdx + 9;
+
+    let dataEnd = endIdx;
+    if (dataEnd > dataStart && bytes[dataEnd - 1] === 0x0a) dataEnd -= 1;
+    if (dataEnd > dataStart && bytes[dataEnd - 1] === 0x0d) dataEnd -= 1;
+    if (dataEnd <= dataStart) continue;
+
+    const rawSlice = latin1.slice(dataStart, dataEnd);
+    let inspectedText: string | null = null;
+    if (rawSlice.includes("begincmap")) {
+      inspectedText = rawSlice;
+    } else {
+      const headerContext = latin1.slice(Math.max(0, streamIdx - 256), streamIdx);
+      const maybeFlate =
+        headerContext.includes("FlateDecode") ||
+        (bytes[dataStart] === 0x78 &&
+          (bytes[dataStart + 1] === 0x9c ||
+            bytes[dataStart + 1] === 0x01 ||
+            bytes[dataStart + 1] === 0xda ||
+            bytes[dataStart + 1] === 0x5e));
+      if (maybeFlate) {
+        try {
+          const inflated = NodeZlib.inflateSync(bytes.subarray(dataStart, dataEnd));
+          inspectedText = inflated.toString("latin1");
+        } catch {
+          // Ignore non-zlib or predictor-encoded streams.
+        }
+      }
+    }
+
+    if (inspectedText) {
+      if (inspectedText.includes("begincmap")) {
+        collectCMapCollisions(inspectedText, ambiguousUnicodes);
+      }
+      if (!hasBlendModes && NON_NORMAL_BLEND_RE.test(inspectedText)) {
+        hasBlendModes = true;
+      }
+    }
+  }
+
+  return { ambiguousUnicodes, hasBlendModes };
+}
+
 function rgbaLuminance(rgba: readonly [number, number, number, number]): number {
   return (rgba[0] * 0.3 + rgba[1] * 0.59 + rgba[2] * 0.11) / 255;
 }
 
-function readClipBoundsTopDown(
+function readClipBoundsDisplay(
   objHandle: number,
   parentMatrix: PdfMatrix,
-  pageHeight: number,
+  displayTransform: PageDisplayTransform,
 ): Rect | null {
   const clip = pdfium.FPDFPageObj_GetClipPath(objHandle);
   if (!clip) return null;
   const pathCount = pdfium.FPDFClipPath_CountPaths(clip);
   if (pathCount <= 0) return null;
   let result: Rect | null = null;
+  const toDisplay = concatMatrix(parentMatrix, displayTransform.pdfToDisplay);
   for (let p = 0; p < pathCount; p++) {
     const segCount = pdfium.FPDFClipPath_CountPathSegments(clip, p);
     if (segCount <= 0) continue;
@@ -145,12 +301,11 @@ function readClipBoundsTopDown(
     let maxX = -Infinity;
     let maxY = -Infinity;
     const includePoint = (x: number, y: number) => {
-      const px = x * parentMatrix[0] + y * parentMatrix[2] + parentMatrix[4];
-      const py = x * parentMatrix[1] + y * parentMatrix[3] + parentMatrix[5];
-      if (px < minX) minX = px;
-      if (px > maxX) maxX = px;
-      if (py < minY) minY = py;
-      if (py > maxY) maxY = py;
+      const [dx, dy] = applyMatrix(x, y, toDisplay);
+      if (dx < minX) minX = dx;
+      if (dx > maxX) maxX = dx;
+      if (dy < minY) minY = dy;
+      if (dy > maxY) maxY = dy;
     };
     for (const cmd of commands) {
       if (cmd.kind === "M" || cmd.kind === "L") {
@@ -162,21 +317,25 @@ function readClipBoundsTopDown(
       }
     }
     if (Number.isFinite(minX)) {
-      const rect = pdfBoxToTopDown(minX, minY, maxX, maxY, pageHeight);
+      const rect: Rect = [minX, minY, maxX, maxY];
       result = result ? intersect(result, rect) : rect;
     }
   }
   return result;
 }
 
-function collectDrawings(pageHandle: number, pageBounds: Rect, pageHeight: number): Rect[] {
+function collectDrawings(
+  pageHandle: number,
+  pageBounds: Rect,
+  displayTransform: PageDisplayTransform,
+): Rect[] {
   const drawings: Rect[] = [];
-  const fillModePtr = malloc(4);
-  const strokePtr = malloc(4);
+  let fillModePtr = 0;
+  let strokePtr = 0;
 
   const walk = (objHandle: number, parentMatrix: PdfMatrix, ancestorClip: Rect | null): void => {
     const type = pdfium.FPDFPageObj_GetType(objHandle);
-    const ownClip = readClipBoundsTopDown(objHandle, parentMatrix, pageHeight);
+    const ownClip = readClipBoundsDisplay(objHandle, parentMatrix, displayTransform);
     const activeClip =
       ancestorClip && ownClip ? intersect(ancestorClip, ownClip) : (ownClip ?? ancestorClip);
 
@@ -193,7 +352,13 @@ function collectDrawings(pageHandle: number, pageBounds: Rect, pageHeight: numbe
     if (!pdfBounds) return;
     const transformed = transformRect(pdfBounds, parentMatrix);
     let rect = intersect(
-      pdfBoxToTopDown(transformed[0], transformed[1], transformed[2], transformed[3], pageHeight),
+      pdfRectToDisplay(
+        transformed[0],
+        transformed[1],
+        transformed[2],
+        transformed[3],
+        displayTransform,
+      ),
       pageBounds,
     );
     if (activeClip) rect = intersect(rect, activeClip);
@@ -226,13 +391,15 @@ function collectDrawings(pageHandle: number, pageBounds: Rect, pageHeight: numbe
   };
 
   try {
+    fillModePtr = malloc(4);
+    strokePtr = malloc(4);
     const count = pdfium.FPDFPage_CountObjects(pageHandle);
     for (let i = 0; i < count; i++) {
       walk(pdfium.FPDFPage_GetObject(pageHandle, i), IDENTITY, null);
     }
   } finally {
-    free(fillModePtr);
-    free(strokePtr);
+    if (fillModePtr) free(fillModePtr);
+    if (strokePtr) free(strokePtr);
   }
   return drawings;
 }
@@ -245,11 +412,245 @@ interface ExtractedChar {
   readonly isSoftHyphen: boolean;
 }
 
+interface RawExtractedLine {
+  readonly items: ExtractedChar[];
+  readonly rect: Rect;
+  readonly fontSize: number;
+  readonly horizontal: boolean;
+}
+
+function projectRectRange(rect: Rect, ux: number, uy: number): [number, number] {
+  const p0 = rect[0] * ux + rect[1] * uy;
+  const p1 = rect[2] * ux + rect[1] * uy;
+  const p2 = rect[0] * ux + rect[3] * uy;
+  const p3 = rect[2] * ux + rect[3] * uy;
+  return [Math.min(p0, p1, p2, p3), Math.max(p0, p1, p2, p3)];
+}
+
+function buildRawLine(items: ExtractedChar[], horizontal: boolean): RawExtractedLine | null {
+  const trimmed = [...items];
+  while (
+    trimmed.length > 0 &&
+    trimmed[trimmed.length - 1]!.isGenerated &&
+    /^\s+$/u.test(trimmed[trimmed.length - 1]!.char.text)
+  ) {
+    trimmed.pop();
+  }
+  while (trimmed.length > 0 && trimmed[0]!.isGenerated && /^\s+$/u.test(trimmed[0]!.char.text)) {
+    trimmed.shift();
+  }
+  if (trimmed.length === 0) return null;
+
+  let rect = trimmed[0]!.char.rect;
+  let maxSize = 0;
+  for (const item of trimmed) {
+    rect = union(rect, item.char.rect);
+    if (!/^\s+$/u.test(item.char.text) && item.fontSize > maxSize) {
+      maxSize = item.fontSize;
+    }
+  }
+  return { items: trimmed, rect, fontSize: maxSize || trimmed[0]!.fontSize || 12, horizontal };
+}
+
+interface LineGapCandidate {
+  readonly lineIndex: number;
+  readonly splitIndex: number;
+  readonly gapStart: number;
+  readonly gapEnd: number;
+  readonly gapWidth: number;
+  readonly fontSize: number;
+  readonly yMid: number;
+  readonly leftEndX: number;
+  readonly rightStartX: number;
+}
+
+/**
+ * Splits merged horizontal rows at column gutters evidenced by gaps aligned vertically
+ * across multiple rows (e.g. 10pt two-column prose with a 15pt gutter), without splitting
+ * occasional wide inter-word spaces in single-column justified paragraphs.
+ */
+function splitLinesByAlignedGutters(
+  rawLines: RawExtractedLine[],
+  pageWidth: number,
+): RawExtractedLine[] {
+  if (rawLines.length < 3 || pageWidth <= 0) return rawLines;
+
+  const candidates: LineGapCandidate[] = [];
+  for (let lineIndex = 0; lineIndex < rawLines.length; lineIndex++) {
+    const line = rawLines[lineIndex]!;
+    if (!line.horizontal || line.items.length < 6) continue;
+    const minGap = Math.max(line.fontSize * 0.9, 6);
+    const yMid = (line.rect[1] + line.rect[3]) / 2;
+
+    const nonSpaceIndices: number[] = [];
+    for (let i = 0; i < line.items.length; i++) {
+      if (!/^\s+$/u.test(line.items[i]!.char.text)) nonSpaceIndices.push(i);
+    }
+    if (nonSpaceIndices.length < 6) continue;
+
+    for (let k = 0; k < nonSpaceIndices.length - 1; k++) {
+      const leftIdx = nonSpaceIndices[k]!;
+      const rightIdx = nonSpaceIndices[k + 1]!;
+      const leftItem = line.items[leftIdx]!;
+      const rightItem = line.items[rightIdx]!;
+      const gapStart = leftItem.char.rect[2];
+      const gapEnd = rightItem.char.rect[0];
+      const gapWidth = gapEnd - gapStart;
+      if (gapWidth < minGap) continue;
+
+      const leftCount = k + 1;
+      const rightCount = nonSpaceIndices.length - (k + 1);
+      if (leftCount < 3 || rightCount < 3) continue;
+
+      const center = (gapStart + gapEnd) / 2;
+      if (center < pageWidth * 0.18 || center > pageWidth * 0.82) continue;
+
+      const leftSpan = gapStart - line.rect[0];
+      const rightSpan = line.rect[2] - gapEnd;
+      if (leftSpan < pageWidth * 0.12 || rightSpan < pageWidth * 0.12) continue;
+
+      candidates.push({
+        lineIndex,
+        splitIndex: rightIdx,
+        gapStart,
+        gapEnd,
+        gapWidth,
+        fontSize: line.fontSize,
+        yMid,
+        leftEndX: gapStart,
+        rightStartX: gapEnd,
+      });
+    }
+  }
+
+  if (candidates.length < 3) return rawLines;
+
+  // Evaluate each candidate midpoint as a potential vertical gutter axis.
+  const scored: Array<{
+    readonly x: number;
+    readonly bandLeft: number;
+    readonly bandRight: number;
+    readonly rowCount: number;
+  }> = [];
+
+  for (const cand of candidates) {
+    const x = (cand.gapStart + cand.gapEnd) / 2;
+    const matching = candidates.filter((c) => c.gapStart <= x && c.gapEnd >= x);
+    if (matching.length < 3) continue;
+
+    // Count distinct vertical rows sharing this gutter axis.
+    const distinctRows = new Set(matching.map((c) => Math.round(c.yMid / 3)));
+    if (distinctRows.size < 3) continue;
+
+    const widths = matching.map((c) => c.gapWidth).sort((a, b) => a - b);
+    const sizes = matching.map((c) => c.fontSize).sort((a, b) => a - b);
+    const medianGap = widths[Math.floor(widths.length / 2)]!;
+    const medianSize = sizes[Math.floor(sizes.length / 2)]!;
+    if (medianGap < Math.max(medianSize * 1.0, 8)) continue;
+
+    // Verify column-edge alignment: either right-column starts or left-column ends cluster tightly.
+    const edgeTol = Math.max(medianSize * 1.2, 12);
+    const rightStarts = matching.map((c) => c.rightStartX).sort((a, b) => a - b);
+    const leftEnds = matching.map((c) => c.leftEndX).sort((a, b) => a - b);
+    const rightMedian = rightStarts[Math.floor(rightStarts.length / 2)]!;
+    const leftMedian = leftEnds[Math.floor(leftEnds.length / 2)]!;
+    const alignedRight = rightStarts.filter((v) => Math.abs(v - rightMedian) <= edgeTol).length;
+    const alignedLeft = leftEnds.filter((v) => Math.abs(v - leftMedian) <= edgeTol).length;
+    if (Math.max(alignedRight, alignedLeft) < 3) continue;
+
+    const bandLeft = Math.max(...matching.map((c) => c.gapStart));
+    const bandRight = Math.min(...matching.map((c) => c.gapEnd));
+    scored.push({
+      x: (bandLeft + bandRight) / 2,
+      bandLeft,
+      bandRight,
+      rowCount: distinctRows.size,
+    });
+  }
+
+  if (scored.length === 0) return rawLines;
+
+  // Greedily pick well-separated gutter axes (most aligned rows first, tie-break near center).
+  scored.sort(
+    (a, b) =>
+      b.rowCount - a.rowCount || Math.abs(a.x - pageWidth / 2) - Math.abs(b.x - pageWidth / 2),
+  );
+  const gutters: number[] = [];
+  for (const s of scored) {
+    if (gutters.every((gx) => Math.abs(gx - s.x) > pageWidth * 0.15)) {
+      gutters.push(s.x);
+    }
+  }
+  gutters.sort((a, b) => a - b);
+
+  const result: RawExtractedLine[] = [];
+  for (const line of rawLines) {
+    if (!line.horizontal) {
+      result.push(line);
+      continue;
+    }
+    const minSplitGap = Math.max(line.fontSize * 0.85, 5);
+    const splitPoints: number[] = [];
+    for (const gx of gutters) {
+      let prevNonSpaceIdx = -1;
+      for (let i = 0; i < line.items.length; i++) {
+        if (/^\s+$/u.test(line.items[i]!.char.text)) continue;
+        if (prevNonSpaceIdx >= 0) {
+          const prevRect = line.items[prevNonSpaceIdx]!.char.rect;
+          const currRect = line.items[i]!.char.rect;
+          if (prevRect[2] <= gx && currRect[0] >= gx && currRect[0] - prevRect[2] >= minSplitGap) {
+            splitPoints.push(i);
+            break;
+          }
+        }
+        prevNonSpaceIdx = i;
+      }
+    }
+
+    if (splitPoints.length === 0) {
+      result.push(line);
+      continue;
+    }
+
+    let start = 0;
+    for (const splitAt of splitPoints) {
+      const part = buildRawLine(line.items.slice(start, splitAt), true);
+      if (part) result.push(part);
+      start = splitAt;
+    }
+    const tail = buildRawLine(line.items.slice(start), true);
+    if (tail) result.push(tail);
+  }
+  return result;
+}
+
+function finalizeRawLine(raw: RawExtractedLine): {
+  readonly line: Line;
+  readonly inkRect: Rect | null;
+} {
+  let lineRect = raw.items[0]!.char.rect;
+  let inkRect: Rect | null = null;
+  const chars: Character[] = [];
+  let text = "";
+  for (const item of raw.items) {
+    chars.push(item.char);
+    text += item.char.text;
+    lineRect = union(lineRect, item.char.rect);
+    if (item.tightRect && !/^\s+$/u.test(item.char.text)) {
+      inkRect = inkRect ? union(inkRect, item.tightRect) : item.tightRect;
+    }
+  }
+  return {
+    line: { text, rect: lineRect, chars },
+    inkRect: inkRect && inkRect[3] > inkRect[1] ? inkRect : null,
+  };
+}
+
 function extractTextLayout(
-  docHandle: number,
   pageHandle: number,
   textPageHandle: number,
-  pageHeight: number,
+  displayTransform: PageDisplayTransform,
+  ambiguousUnicodes: ReadonlySet<number>,
   shapeCache: Map<string, string>,
 ): {
   readonly blocks: TextBlock[];
@@ -262,63 +663,42 @@ function extractTextLayout(
     return { blocks: [], lines: [], words: [], inkRects: [] };
   }
 
-  const loosePtr = malloc(16);
-  const dL = malloc(8);
-  const dR = malloc(8);
-  const dB = malloc(8);
-  const dT = malloc(8);
-  const oxPtr = malloc(8);
-  const oyPtr = malloc(8);
+  const pageExtent = Math.max(displayTransform.width, displayTransform.height);
+  const rawLines: RawExtractedLine[] = [];
 
-  const lines: Line[] = [];
-  const lineInkRects: Rect[] = [];
+  let loosePtr = 0;
+  let dL = 0;
+  let dR = 0;
+  let dB = 0;
+  let dT = 0;
+  let oxPtr = 0;
+  let oyPtr = 0;
+  let matPtr = 0;
 
   let currentChars: ExtractedChar[] = [];
   let lineFontSize = 12;
-  let lineBaseY = 0;
+  let lineDirX = 1;
+  let lineDirY = 0;
+  let linePerp = 0;
   let lastNonSpaceRect: Rect | null = null;
 
   const flushLine = () => {
-    while (
-      currentChars.length > 0 &&
-      currentChars[currentChars.length - 1]!.isGenerated &&
-      /^\s+$/u.test(currentChars[currentChars.length - 1]!.char.text)
-    ) {
-      currentChars.pop();
-    }
-    while (
-      currentChars.length > 0 &&
-      currentChars[0]!.isGenerated &&
-      /^\s+$/u.test(currentChars[0]!.char.text)
-    ) {
-      currentChars.shift();
-    }
-    if (currentChars.length === 0) {
-      lastNonSpaceRect = null;
-      return;
-    }
-
-    let lineRect = currentChars[0]!.char.rect;
-    let inkRect: Rect | null = null;
-    const chars: Character[] = [];
-    let text = "";
-    for (const item of currentChars) {
-      chars.push(item.char);
-      text += item.char.text;
-      lineRect = union(lineRect, item.char.rect);
-      if (item.tightRect && !/^\s+$/u.test(item.char.text)) {
-        inkRect = inkRect ? union(inkRect, item.tightRect) : item.tightRect;
-      }
-    }
-    lines.push({ text, rect: lineRect, chars });
-    if (inkRect && inkRect[3] > inkRect[1]) {
-      lineInkRects.push(inkRect);
-    }
+    const built = buildRawLine(currentChars, Math.abs(lineDirX) >= Math.abs(lineDirY));
+    if (built) rawLines.push(built);
     currentChars = [];
     lastNonSpaceRect = null;
   };
 
   try {
+    loosePtr = malloc(16);
+    dL = malloc(8);
+    dR = malloc(8);
+    dB = malloc(8);
+    dT = malloc(8);
+    oxPtr = malloc(8);
+    oyPtr = malloc(8);
+    matPtr = malloc(24);
+
     for (let i = 0; i < count; i++) {
       const u = pdfium.FPDFText_GetUnicode(textPageHandle, i);
       if (u === 0) continue;
@@ -348,20 +728,45 @@ function extractTextLayout(
 
       const fontSize = pdfium.FPDFText_GetFontSize(textPageHandle, i) || 12;
       const hasOrigin = pdfium.FPDFText_GetCharOrigin(textPageHandle, i, oxPtr, oyPtr);
-      const originX = hasOrigin ? getDouble(oxPtr) : 0;
-      const originYTop = hasOrigin ? pageHeight - getDouble(oyPtr) : 0;
+      const [originX, originY] = hasOrigin
+        ? pdfPointToDisplay(getDouble(oxPtr), getDouble(oyPtr), displayTransform)
+        : [0, 0];
+
+      // Determine displayed writing-direction unit vector for this character.
+      let ux = 1;
+      let uy = 0;
+      if (pdfium.FPDFText_GetMatrix(textPageHandle, i, matPtr)) {
+        const tm: PdfMatrix = [
+          getFloat(matPtr),
+          getFloat(matPtr + 4),
+          getFloat(matPtr + 8),
+          getFloat(matPtr + 12),
+          0,
+          0,
+        ];
+        const disp = concatMatrix(tm, displayTransform.pdfToDisplay);
+        const len = Math.hypot(disp[0], disp[1]);
+        if (len > 1e-6) {
+          ux = disp[0] / len;
+          uy = disp[1] / len;
+        }
+      } else {
+        const len = Math.hypot(displayTransform.pdfToDisplay[0], displayTransform.pdfToDisplay[1]);
+        if (len > 1e-6) {
+          ux = displayTransform.pdfToDisplay[0] / len;
+          uy = displayTransform.pdfToDisplay[1] / len;
+        }
+      }
+      const perp = originX * -uy + originY * ux;
 
       let looseRect: Rect | null = null;
       if (pdfium.FPDFText_GetLooseCharBox(textPageHandle, i, loosePtr)) {
-        // FPDFText_GetLooseCharBox writes float32 values; snapping to 1e-4 pt removes
-        // float32 ULP drift across translated copies so origin-pinned rasters stay identical.
-        const snap = (v: number) => Math.round(v * 1e4) / 1e4;
-        const l = snap(getFloat(loosePtr));
-        const t = snap(getFloat(loosePtr + 4));
-        const r = snap(getFloat(loosePtr + 8));
-        const b = snap(getFloat(loosePtr + 12));
+        const l = snapToPageScale(getFloat(loosePtr), pageExtent);
+        const t = snapToPageScale(getFloat(loosePtr + 4), pageExtent);
+        const r = snapToPageScale(getFloat(loosePtr + 8), pageExtent);
+        const b = snapToPageScale(getFloat(loosePtr + 12), pageExtent);
         if (r > l || t > b) {
-          looseRect = pdfBoxToTopDown(l, b, r, t, pageHeight);
+          looseRect = pdfRectToDisplay(l, b, r, t, displayTransform);
         }
       }
 
@@ -372,18 +777,18 @@ function extractTextLayout(
         const b = getDouble(dB);
         const t = getDouble(dT);
         if (r > l && t > b) {
-          tightRect = pdfBoxToTopDown(l, b, r, t, pageHeight);
+          tightRect = pdfRectToDisplay(l, b, r, t, displayTransform);
         }
       }
 
       if (endIdx > i) {
         if (pdfium.FPDFText_GetLooseCharBox(textPageHandle, endIdx, loosePtr)) {
-          const l = getFloat(loosePtr);
-          const t = getFloat(loosePtr + 4);
-          const r = getFloat(loosePtr + 8);
-          const b = getFloat(loosePtr + 12);
+          const l = snapToPageScale(getFloat(loosePtr), pageExtent);
+          const t = snapToPageScale(getFloat(loosePtr + 4), pageExtent);
+          const r = snapToPageScale(getFloat(loosePtr + 8), pageExtent);
+          const b = snapToPageScale(getFloat(loosePtr + 12), pageExtent);
           if (r > l || t > b) {
-            const lowRect = pdfBoxToTopDown(l, b, r, t, pageHeight);
+            const lowRect = pdfRectToDisplay(l, b, r, t, displayTransform);
             looseRect = looseRect ? union(looseRect, lowRect) : lowRect;
           }
         }
@@ -393,7 +798,7 @@ function extractTextLayout(
           const b = getDouble(dB);
           const t = getDouble(dT);
           if (r > l && t > b) {
-            const lowTight = pdfBoxToTopDown(l, b, r, t, pageHeight);
+            const lowTight = pdfRectToDisplay(l, b, r, t, displayTransform);
             tightRect = tightRect ? union(tightRect, lowTight) : lowTight;
           }
         }
@@ -402,44 +807,53 @@ function extractTextLayout(
       const rect: Rect = looseRect ??
         tightRect ?? [
           originX,
-          originYTop - fontSize * 0.8,
+          originY - fontSize * 0.8,
           originX + fontSize * 0.25,
-          originYTop + fontSize * 0.2,
+          originY + fontSize * 0.2,
         ];
 
       const isSpace = /^\s+$/u.test(charText);
       const appearance = characterAppearance(
-        docHandle,
         pageHandle,
         textPageHandle,
+        displayTransform,
         i,
         charText,
         fontSize,
+        ambiguousUnicodes,
         shapeCache,
       );
       const charObj: Character = {
         text: charText,
         rect,
-        origin: [originX, originYTop],
+        origin: [originX, originY],
         appearance,
       };
 
       if (!isSpace && currentChars.length > 0) {
         const prev = currentChars[currentChars.length - 1]!;
         const refSize = Math.max(lineFontSize, fontSize, 4);
-        const baselineDelta = Math.abs(originYTop - lineBaseY);
+        const dirChanged = ux * lineDirX + uy * lineDirY < 0.7;
+        const currPerp = originX * -lineDirY + originY * lineDirX;
+        const baselineDelta = Math.abs(currPerp - linePerp);
         const prevBox = lastNonSpaceRect ?? prev.char.rect;
-        const verticalOverlap = Math.min(prevBox[3], rect[3]) - Math.max(prevBox[1], rect[1]);
-        const minHeight = Math.max(1, Math.min(prevBox[3] - prevBox[1], rect[3] - rect[1]));
-        const horizontalGap = rect[0] - prevBox[2];
-        const wrappedBack = rect[0] < prevBox[0] - refSize * 0.5;
-        const farVertical = baselineDelta > refSize * 0.65 && verticalOverlap < minHeight * 0.25;
-        const columnGap = horizontalGap > Math.max(refSize * 1.8, 16);
-        const afterSoftHyphen = prev.isSoftHyphen && (wrappedBack || farVertical || columnGap);
+        const [prevAlong0, prevAlong1] = projectRectRange(prevBox, lineDirX, lineDirY);
+        const [currAlong0, currAlong1] = projectRectRange(rect, lineDirX, lineDirY);
+        const [prevCross0, prevCross1] = projectRectRange(prevBox, -lineDirY, lineDirX);
+        const [currCross0, currCross1] = projectRectRange(rect, -lineDirY, lineDirX);
+        const crossOverlap = Math.min(prevCross1, currCross1) - Math.max(prevCross0, currCross0);
+        const minCross = Math.max(1, Math.min(prevCross1 - prevCross0, currCross1 - currCross0));
+        const advanceGap = currAlong0 - prevAlong1;
+        const wrappedBack = currAlong0 < prevAlong0 - refSize * 0.5 && currAlong1 < prevAlong1;
+        const farPerp = baselineDelta > refSize * 0.65 && crossOverlap < minCross * 0.25;
+        const wideColumnJump = advanceGap > Math.max(refSize * 2.2, 20);
+        const afterSoftHyphen =
+          prev.isSoftHyphen && (wrappedBack || farPerp || wideColumnJump || dirChanged);
 
         if (
-          farVertical ||
-          columnGap ||
+          dirChanged ||
+          farPerp ||
+          wideColumnJump ||
           (wrappedBack && baselineDelta > refSize * 0.25) ||
           afterSoftHyphen
         ) {
@@ -449,7 +863,9 @@ function extractTextLayout(
 
       if (currentChars.length === 0 && !isSpace) {
         lineFontSize = fontSize;
-        lineBaseY = originYTop;
+        lineDirX = ux;
+        lineDirY = uy;
+        linePerp = perp;
       }
 
       if (!(currentChars.length === 0 && isGenerated && isSpace)) {
@@ -464,7 +880,9 @@ function extractTextLayout(
           lastNonSpaceRect = rect;
           if (fontSize > lineFontSize) {
             lineFontSize = fontSize;
-            lineBaseY = originYTop;
+            lineDirX = ux;
+            lineDirY = uy;
+            linePerp = perp;
           }
         }
       }
@@ -475,11 +893,17 @@ function extractTextLayout(
           const nextU = pdfium.FPDFText_GetUnicode(textPageHandle, i + 1);
           if (nextU !== 0x0d && nextU !== 0x0a && nextU !== 0) {
             if (pdfium.FPDFText_GetCharOrigin(textPageHandle, i + 1, oxPtr, oyPtr)) {
-              const nextOx = getDouble(oxPtr);
-              const nextOyTop = pageHeight - getDouble(oyPtr);
+              const [nextOx, nextOy] = pdfPointToDisplay(
+                getDouble(oxPtr),
+                getDouble(oyPtr),
+                displayTransform,
+              );
+              const nextPerp = nextOx * -lineDirY + nextOy * lineDirX;
+              const currAlong = originX * lineDirX + originY * lineDirY;
+              const nextAlong = nextOx * lineDirX + nextOy * lineDirY;
               if (
-                Math.abs(nextOyTop - originYTop) > fontSize * 0.4 ||
-                nextOx < originX - fontSize * 0.5
+                Math.abs(nextPerp - linePerp) > fontSize * 0.4 ||
+                nextAlong < currAlong - fontSize * 0.5
               ) {
                 flushLine();
               }
@@ -492,13 +916,23 @@ function extractTextLayout(
     }
     flushLine();
   } finally {
-    free(loosePtr);
-    free(dL);
-    free(dR);
-    free(dB);
-    free(dT);
-    free(oxPtr);
-    free(oyPtr);
+    if (matPtr) free(matPtr);
+    if (oyPtr) free(oyPtr);
+    if (oxPtr) free(oxPtr);
+    if (dT) free(dT);
+    if (dB) free(dB);
+    if (dR) free(dR);
+    if (dL) free(dL);
+    if (loosePtr) free(loosePtr);
+  }
+
+  const splitRawLines = splitLinesByAlignedGutters(rawLines, displayTransform.width);
+  const lines: Line[] = [];
+  const lineInkRects: Rect[] = [];
+  for (const raw of splitRawLines) {
+    const finalized = finalizeRawLine(raw);
+    lines.push(finalized.line);
+    if (finalized.inkRect) lineInkRects.push(finalized.inkRect);
   }
 
   // Group visual lines into blocks by vertical proximity and column overlap.
@@ -512,9 +946,15 @@ function extractTextLayout(
   for (const line of lines) {
     const prevBlock = blocks.at(-1);
     const prevLine = prevBlock?.lines.at(-1);
+    const sameRowHorizontalSplit =
+      prevLine !== undefined &&
+      Math.min(line.rect[3], prevLine.rect[3]) - Math.max(line.rect[1], prevLine.rect[1]) >
+        medianHeight * 0.4 &&
+      (line.rect[0] >= prevLine.rect[2] || prevLine.rect[0] >= line.rect[2]);
     const sameBlock =
       prevBlock !== undefined &&
       prevLine !== undefined &&
+      !sameRowHorizontalSplit &&
       line.rect[1] >= prevLine.rect[1] - medianHeight * 0.5 &&
       line.rect[1] - prevLine.rect[3] <= medianHeight * 1.5 &&
       line.rect[0] <= prevBlock.rect[2] + medianHeight * 2 &&
@@ -553,15 +993,76 @@ function extractTextLayout(
   return { blocks, lines, words, inkRects: lineInkRects };
 }
 
+function searchExtractedLines(lines: ReadonlyArray<Line>, needle: string): Rect[] {
+  const needleUnits = Array.from(needle.replace(/\s+/gu, " ").trim().toLocaleLowerCase());
+  if (needleUnits.length === 0) return [];
+
+  interface StreamUnit {
+    readonly unit: string;
+    readonly lineIndex: number;
+    readonly rect: Rect | null;
+  }
+
+  const stream: StreamUnit[] = [];
+  for (let lineIndex = 0; lineIndex < lines.length; lineIndex++) {
+    const line = lines[lineIndex]!;
+    if (stream.length > 0 && stream[stream.length - 1]!.unit !== " ") {
+      stream.push({ unit: " ", lineIndex: -1, rect: null });
+    }
+    for (const ch of line.chars) {
+      if (/^\s+$/u.test(ch.text)) {
+        if (stream.length > 0 && stream[stream.length - 1]!.unit !== " ") {
+          stream.push({ unit: " ", lineIndex, rect: ch.rect });
+        }
+        continue;
+      }
+      for (const unit of Array.from(ch.text.toLocaleLowerCase())) {
+        stream.push({ unit, lineIndex, rect: ch.rect });
+      }
+    }
+  }
+
+  const results: Rect[] = [];
+  for (let start = 0; start <= stream.length - needleUnits.length; start++) {
+    let matched = true;
+    for (let k = 0; k < needleUnits.length; k++) {
+      if (stream[start + k]!.unit !== needleUnits[k]) {
+        matched = false;
+        break;
+      }
+    }
+    if (!matched) continue;
+
+    let activeLine = -2;
+    let currentRect: Rect | null = null;
+    for (let k = 0; k < needleUnits.length; k++) {
+      const item = stream[start + k]!;
+      if (!item.rect) continue;
+      if (item.lineIndex === activeLine && currentRect) {
+        currentRect = union(currentRect, item.rect);
+      } else {
+        if (currentRect) results.push(currentRect);
+        activeLine = item.lineIndex;
+        currentRect = [...item.rect];
+      }
+    }
+    if (currentRect) results.push(currentRect);
+  }
+  return results;
+}
+
 export class PdfPage implements PdfPageAdapter {
   private columns?: boolean;
   private bands?: Span[];
   private inkRects: Rect[];
   private rulerLines?: Set<Line>;
   private closed = false;
+  private readonly ambiguousUnicodes: ReadonlySet<number>;
+  private readonly hasBlendModes: boolean;
   readonly docHandle: number;
   readonly pageHandle: number;
   readonly textPageHandle: number;
+  readonly displayTransform: PageDisplayTransform;
   bounds: Rect;
   blocks: TextBlock[] = [];
   lines: Line[] = [];
@@ -576,32 +1077,48 @@ export class PdfPage implements PdfPageAdapter {
     number: number,
     label: string,
     shapeCache = new Map<string, string>(),
+    ambiguousUnicodes: ReadonlySet<number> = new Set(),
+    hasBlendModes = false,
   ) {
     this.docHandle = docHandle;
     this.number = number;
     this.label = label;
-    const pageHandle = pdfium.FPDF_LoadPage(docHandle, number);
-    if (!pageHandle) {
-      throw new Error(`Failed to load PDF page ${number}.`);
-    }
-    this.pageHandle = pageHandle;
-    const width = pdfium.FPDF_GetPageWidthF(pageHandle);
-    const height = pdfium.FPDF_GetPageHeightF(pageHandle);
-    this.bounds = [0, 0, width, height];
+    this.ambiguousUnicodes = ambiguousUnicodes;
+    this.hasBlendModes = hasBlendModes;
 
-    const textPageHandle = pdfium.FPDFText_LoadPage(pageHandle);
-    if (!textPageHandle) {
-      pdfium.FPDF_ClosePage(pageHandle);
-      throw new Error(`Failed to load PDF text page ${number}.`);
-    }
-    this.textPageHandle = textPageHandle;
+    let pageHandle = 0;
+    let textPageHandle = 0;
+    try {
+      pageHandle = pdfium.FPDF_LoadPage(docHandle, number);
+      if (!pageHandle) {
+        throw new Error(`Failed to load PDF page ${number}.`);
+      }
+      textPageHandle = pdfium.FPDFText_LoadPage(pageHandle);
+      if (!textPageHandle) {
+        throw new Error(`Failed to load PDF text page ${number}.`);
+      }
+      this.pageHandle = pageHandle;
+      this.textPageHandle = textPageHandle;
+      this.displayTransform = readPageDisplayTransform(pageHandle);
+      this.bounds = [0, 0, this.displayTransform.width, this.displayTransform.height];
 
-    this.drawings = collectDrawings(pageHandle, this.bounds, height);
-    const extracted = extractTextLayout(docHandle, pageHandle, textPageHandle, height, shapeCache);
-    this.blocks = extracted.blocks;
-    this.lines = extracted.lines;
-    this.words = extracted.words;
-    this.inkRects = extracted.inkRects;
+      this.drawings = collectDrawings(pageHandle, this.bounds, this.displayTransform);
+      const extracted = extractTextLayout(
+        pageHandle,
+        textPageHandle,
+        this.displayTransform,
+        ambiguousUnicodes,
+        shapeCache,
+      );
+      this.blocks = extracted.blocks;
+      this.lines = extracted.lines;
+      this.words = extracted.words;
+      this.inkRects = extracted.inkRects;
+    } catch (error) {
+      if (textPageHandle) pdfium.FPDFText_ClosePage(textPageHandle);
+      if (pageHandle) pdfium.FPDF_ClosePage(pageHandle);
+      throw error;
+    }
   }
 
   get width() {
@@ -750,15 +1267,24 @@ export class PdfPage implements PdfPageAdapter {
 
   search(needle: string): Rect[] {
     if (!needle) return [];
-    const results: Rect[] = [];
-    const needlePtr = allocUtf16(needle);
-    const handle = pdfium.FPDFText_FindStart(this.textPageHandle, needlePtr, 0, 0);
-    free(needlePtr);
-    if (!handle) return results;
+    const hasSupplementary = Array.from(needle).some((ch) => (ch.codePointAt(0) ?? 0) > 0xffff);
+    if (hasSupplementary) {
+      return searchExtractedLines(this.lines, needle);
+    }
 
-    const loosePtr = malloc(16);
-    const snap = (v: number) => Math.round(v * 1e4) / 1e4;
+    const results: Rect[] = [];
+    const pageExtent = Math.max(this.width, this.height);
+    const verticalQuarterTurn =
+      this.displayTransform.rotation === 1 || this.displayTransform.rotation === 3;
+    let needlePtr = 0;
+    let handle = 0;
+    let loosePtr = 0;
     try {
+      needlePtr = allocUtf16(needle);
+      handle = pdfium.FPDFText_FindStart(this.textPageHandle, needlePtr, 0, 0);
+      if (!handle) return results;
+      loosePtr = malloc(16);
+
       while (pdfium.FPDFText_FindNext(handle)) {
         const start = pdfium.FPDFText_GetSchResultIndex(handle);
         const count = pdfium.FPDFText_GetSchCount(handle);
@@ -776,18 +1302,22 @@ export class PdfPage implements PdfPageAdapter {
             continue;
           }
           if (!pdfium.FPDFText_GetLooseCharBox(this.textPageHandle, idx, loosePtr)) continue;
-          const l = snap(getFloat(loosePtr));
-          const t = snap(getFloat(loosePtr + 4));
-          const r = snap(getFloat(loosePtr + 8));
-          const b = snap(getFloat(loosePtr + 12));
+          const l = snapToPageScale(getFloat(loosePtr), pageExtent);
+          const t = snapToPageScale(getFloat(loosePtr + 4), pageExtent);
+          const r = snapToPageScale(getFloat(loosePtr + 8), pageExtent);
+          const b = snapToPageScale(getFloat(loosePtr + 12), pageExtent);
           if (r <= l && t <= b) continue;
-          const rect = pdfBoxToTopDown(l, b, r, t, this.height);
-          if (
-            current &&
+          const rect = pdfRectToDisplay(l, b, r, t, this.displayTransform);
+          const sameHorizontalLine =
+            current !== null &&
             Math.min(current[3], rect[3]) - Math.max(current[1], rect[1]) > 0 &&
-            rect[0] >= current[0] - 4
-          ) {
-            current = union(current, rect);
+            rect[0] >= current[0] - 4;
+          const sameVerticalLine =
+            current !== null &&
+            verticalQuarterTurn &&
+            Math.min(current[2], rect[2]) - Math.max(current[0], rect[0]) > 0;
+          if (sameHorizontalLine || sameVerticalLine) {
+            current = union(current!, rect);
           } else {
             if (current) results.push(current);
             current = rect;
@@ -796,8 +1326,9 @@ export class PdfPage implements PdfPageAdapter {
         if (current) results.push(current);
       }
     } finally {
-      free(loosePtr);
-      pdfium.FPDFText_FindClose(handle);
+      if (loosePtr) free(loosePtr);
+      if (handle) pdfium.FPDFText_FindClose(handle);
+      if (needlePtr) free(needlePtr);
     }
     return results;
   }
@@ -832,11 +1363,13 @@ export class PdfPage implements PdfPageAdapter {
       this.docHandle,
       this.pageHandle,
       this.textPageHandle,
-      this.height,
+      this.displayTransform,
       top,
       bottom,
       left,
       right,
+      this.ambiguousUnicodes,
+      this.hasBlendModes,
     );
   }
 
@@ -857,22 +1390,36 @@ export class PdfDocument implements PdfDocumentAdapter {
   private namedDests = new Map<string, PdfDestination>();
   private namedDestsByLoc = new Map<string, string[]>();
   private pageSizes = new Map<number, { width: number; height: number }>();
+  private pageTransforms = new Map<number, PageDisplayTransform>();
+  private readonly ambiguousUnicodes: ReadonlySet<number>;
+  private readonly hasBlendModes: boolean;
   readonly hasPageLabels: boolean;
   outline: OutlineEntry[] = [];
 
   constructor(input: string | Uint8Array) {
     const bytes = typeof input === "string" ? NodeFS.readFileSync(input) : input;
+    const meta = inspectPdfMetadata(bytes);
+    this.ambiguousUnicodes = meta.ambiguousUnicodes;
+    this.hasBlendModes = meta.hasBlendModes;
     this.docBufPtr = allocBytes(bytes);
-    const docHandle = pdfium.FPDF_LoadMemDocument(this.docBufPtr, bytes.byteLength, "");
-    if (!docHandle) {
-      free(this.docBufPtr);
-      this.docBufPtr = 0;
-      throw new Error("Failed to open PDF document with PDFium.");
+    let docHandle = 0;
+    try {
+      docHandle = pdfium.FPDF_LoadMemDocument(this.docBufPtr, bytes.byteLength, "");
+      if (!docHandle) {
+        throw new Error("Failed to open PDF document with PDFium.");
+      }
+      this.docHandle = docHandle;
+      this.hasPageLabels = this.length > 0 && pdfium.FPDF_GetPageLabel(docHandle, 0, 0, 0) > 0;
+      this.loadNamedDests();
+      this.loadOutline();
+    } catch (error) {
+      if (docHandle) pdfium.FPDF_CloseDocument(docHandle);
+      if (this.docBufPtr) {
+        free(this.docBufPtr);
+        this.docBufPtr = 0;
+      }
+      throw error;
     }
-    this.docHandle = docHandle;
-    this.hasPageLabels = this.length > 0 && pdfium.FPDF_GetPageLabel(docHandle, 0, 0, 0) > 0;
-    this.loadNamedDests();
-    this.loadOutline();
   }
 
   get length() {
@@ -892,6 +1439,22 @@ export class PdfDocument implements PdfDocumentAdapter {
       return { width: 0, height: 0 };
     } finally {
       free(sizePtr);
+    }
+  }
+
+  private pageTransform(number: number): PageDisplayTransform | null {
+    const existingPage = this.pages.get(number);
+    if (existingPage) return existingPage.displayTransform;
+    const cached = this.pageTransforms.get(number);
+    if (cached) return cached;
+    const handle = pdfium.FPDF_LoadPage(this.docHandle, number);
+    if (!handle) return null;
+    try {
+      const transform = readPageDisplayTransform(handle);
+      this.pageTransforms.set(number, transform);
+      return transform;
+    } finally {
+      pdfium.FPDF_ClosePage(handle);
     }
   }
 
@@ -923,15 +1486,31 @@ export class PdfDocument implements PdfDocumentAdapter {
       let x = 0;
       let y = 0;
       if (pdfium.FPDFDest_GetLocationInPage(destHandle, hasX, hasY, hasZ, xPtr, yPtr, zPtr)) {
-        if (getInt32(hasX)) {
-          const val = getFloat(xPtr);
-          if (Number.isFinite(val)) x = val;
-        }
-        if (getInt32(hasY)) {
-          const val = getFloat(yPtr);
-          if (Number.isFinite(val)) {
+        const gotX = getInt32(hasX) !== 0;
+        const gotY = getInt32(hasY) !== 0;
+        const rawX = gotX ? getFloat(xPtr) : Number.NaN;
+        const rawY = gotY ? getFloat(yPtr) : Number.NaN;
+        const transform = this.pageTransform(page);
+        if (transform) {
+          const [cx0, cy0, cx1, cy1] = transform.cropBox;
+          const pdfX = Number.isFinite(rawX)
+            ? rawX
+            : transform.rotation === 2 || transform.rotation === 3
+              ? cx1
+              : cx0;
+          const pdfY = Number.isFinite(rawY)
+            ? rawY
+            : transform.rotation === 1 || transform.rotation === 2
+              ? cy0
+              : cy1;
+          const [dx, dy] = pdfPointToDisplay(pdfX, pdfY, transform);
+          if (gotX || transform.rotation % 2 === 1) x = dx;
+          if (gotY || transform.rotation % 2 === 1) y = dy;
+        } else {
+          if (Number.isFinite(rawX)) x = rawX;
+          if (Number.isFinite(rawY)) {
             const { height } = this.pageSize(page);
-            y = height > 0 ? height - val : val;
+            y = height > 0 ? height - rawY : rawY;
           }
         }
       }
@@ -1026,10 +1605,16 @@ export class PdfDocument implements PdfDocumentAdapter {
 
   page(number: number): PdfPage {
     if (!this.pages.has(number)) {
-      this.pages.set(
+      const page = new PdfPage(
+        this.docHandle,
         number,
-        new PdfPage(this.docHandle, number, this.pageLabel(number), this.shapeCache),
+        this.pageLabel(number),
+        this.shapeCache,
+        this.ambiguousUnicodes,
+        this.hasBlendModes,
       );
+      this.pageTransforms.set(number, page.displayTransform);
+      this.pages.set(number, page);
     }
     return this.pages.get(number)!;
   }

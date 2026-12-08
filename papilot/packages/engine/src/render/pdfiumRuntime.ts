@@ -11,6 +11,10 @@ export const FPDF_BITMAP_BGR = 2;
 export const FPDF_BITMAP_BGRX = 3;
 export const FPDF_BITMAP_BGRA = 4;
 
+export const FPDF_ANNOT = 0x01;
+export const FPDF_ANNOT_FLAG_HIDDEN = 1 << 1;
+export const FPDF_ANNOT_FLAG_NOVIEW = 1 << 5;
+
 export const FPDF_PAGEOBJ_TEXT = 1;
 export const FPDF_PAGEOBJ_PATH = 2;
 export const FPDF_PAGEOBJ_IMAGE = 3;
@@ -157,24 +161,208 @@ export function transformRect(rect: PdfRect, m: PdfMatrix): [number, number, num
   ];
 }
 
-/** Converts a PDF bottom-left rect `[left, bottom, right, top]` to top-down `[x0, y0, x1, y1]`. */
-export function pdfBoxToTopDown(
+export interface PageDisplayTransform {
+  readonly width: number;
+  readonly height: number;
+  readonly cropBox: PdfRect;
+  readonly rotation: 0 | 1 | 2 | 3;
+  readonly pdfToDisplay: PdfMatrix;
+}
+
+function normalizeBox(l: number, b: number, r: number, t: number): PdfRect {
+  return [Math.min(l, r), Math.min(b, t), Math.max(l, r), Math.max(b, t)];
+}
+
+/**
+ * Computes the single affine transform mapping raw PDF user-space coordinates into
+ * displayed top-down page coordinates `[0, width] x [0, height]` after CropBox and `/Rotate`.
+ */
+export function readPageDisplayTransform(pageHandle: number): PageDisplayTransform {
+  const width = pdfium.FPDF_GetPageWidthF(pageHandle);
+  const height = pdfium.FPDF_GetPageHeightF(pageHandle);
+  const rawRotation = pdfium.FPDFPage_GetRotation(pageHandle);
+  const rotation = (((rawRotation % 4) + 4) % 4) as 0 | 1 | 2 | 3;
+
+  const boxPtr = malloc(16);
+  let cropBox: PdfRect;
+  try {
+    let mediaBox: PdfRect | null = null;
+    if (pdfium.FPDFPage_GetMediaBox(pageHandle, boxPtr, boxPtr + 4, boxPtr + 8, boxPtr + 12)) {
+      mediaBox = normalizeBox(
+        getFloat(boxPtr),
+        getFloat(boxPtr + 4),
+        getFloat(boxPtr + 8),
+        getFloat(boxPtr + 12),
+      );
+    }
+    let rawCrop: PdfRect | null = null;
+    if (pdfium.FPDFPage_GetCropBox(pageHandle, boxPtr, boxPtr + 4, boxPtr + 8, boxPtr + 12)) {
+      rawCrop = normalizeBox(
+        getFloat(boxPtr),
+        getFloat(boxPtr + 4),
+        getFloat(boxPtr + 8),
+        getFloat(boxPtr + 12),
+      );
+    }
+    if (mediaBox && rawCrop) {
+      const clipped: PdfRect = [
+        Math.max(mediaBox[0], rawCrop[0]),
+        Math.max(mediaBox[1], rawCrop[1]),
+        Math.min(mediaBox[2], rawCrop[2]),
+        Math.min(mediaBox[3], rawCrop[3]),
+      ];
+      cropBox = clipped[2] > clipped[0] && clipped[3] > clipped[1] ? clipped : mediaBox;
+    } else if (rawCrop) {
+      cropBox = rawCrop;
+    } else if (mediaBox) {
+      cropBox = mediaBox;
+    } else {
+      cropBox = rotation % 2 === 1 ? [0, 0, height, width] : [0, 0, width, height];
+    }
+  } finally {
+    free(boxPtr);
+  }
+
+  const [cx0, cy0, cx1, cy1] = cropBox;
+  let pdfToDisplay: PdfMatrix;
+  if (rotation === 1) {
+    pdfToDisplay = [0, 1, 1, 0, -cy0, -cx0];
+  } else if (rotation === 2) {
+    pdfToDisplay = [-1, 0, 0, 1, cx1, -cy0];
+  } else if (rotation === 3) {
+    pdfToDisplay = [0, -1, -1, 0, cy1, cx1];
+  } else {
+    pdfToDisplay = [1, 0, 0, -1, -cx0, cy1];
+  }
+
+  return { width, height, cropBox, rotation, pdfToDisplay };
+}
+
+export function pdfPointToDisplay(
+  x: number,
+  y: number,
+  transform: PageDisplayTransform,
+): [number, number] {
+  return applyMatrix(x, y, transform.pdfToDisplay);
+}
+
+export function pdfRectToDisplay(
   left: number,
   bottom: number,
   right: number,
   top: number,
-  pageHeight: number,
+  transform: PageDisplayTransform,
 ): [number, number, number, number] {
-  const x0 = Math.min(left, right);
-  const x1 = Math.max(left, right);
-  const y0 = pageHeight - Math.max(bottom, top);
-  const y1 = pageHeight - Math.min(bottom, top);
-  return [x0, y0, x1, y1];
+  return transformRect(normalizeBox(left, bottom, right, top), transform.pdfToDisplay);
 }
 
-/** Converts a PDF bottom-left matrix into a top-down page matrix. */
-export function pdfMatrixToTopDown(m: PdfMatrix, pageHeight: number): PdfMatrix {
-  return [m[0], -m[1], m[2], -m[3], m[4], pageHeight - m[5]];
+/**
+ * One float32 ULP at the page's coordinate magnitude (`extent * 2^-23`).
+ * PDFium exposes float32 coordinates from several APIs (e.g. `GetLooseCharBox`, `GetBounds`).
+ */
+export function float32Ulp(pageExtent: number): number {
+  return Math.max(Math.abs(pageExtent), 1) * 2 ** -23;
+}
+
+/**
+ * Decimal snap step comfortably above float32 ULP (`>= 4 * ULP`, floored at `1e-4` pt)
+ * so translated copies of identical content quantize identically across page scales.
+ */
+export function float32SnapQuantum(pageExtent: number): number {
+  const minStep = float32Ulp(pageExtent) * 4;
+  return Math.max(1e-4, 10 ** Math.ceil(Math.log10(minStep)));
+}
+
+export function snapToPageScale(value: number, pageExtent: number): number {
+  const step = float32SnapQuantum(pageExtent);
+  return Math.round(value / step) * step;
+}
+
+/**
+ * Anchor clip padding derived from raster scale and page float32 precision: at least 1/50 of a
+ * rendered pixel and at least 64 float32 ULPs so ULP drift never crosses PDFium's 0.0 hinting seam.
+ */
+export function anchorClipPad(pageExtent: number, scale = 2): number {
+  return Math.max(1 / (Math.max(scale, 1) * 50), float32Ulp(pageExtent) * 64);
+}
+
+/**
+ * Temporarily deactivates only currently-active page objects and restores their exact prior state,
+ * so objects that were already inactive remain inactive after the callback completes.
+ */
+export function withInactiveObjects<T>(handles: Iterable<number>, fn: () => T): T {
+  const deactivated: number[] = [];
+  const activePtr = malloc(4);
+  try {
+    for (const h of handles) {
+      if (pdfium.FPDFPageObj_GetIsActive(h, activePtr) && getInt32(activePtr) !== 0) {
+        pdfium.FPDFPageObj_SetIsActive(h, false);
+        deactivated.push(h);
+      }
+    }
+  } catch (error) {
+    for (const h of deactivated) pdfium.FPDFPageObj_SetIsActive(h, true);
+    free(activePtr);
+    throw error;
+  }
+  free(activePtr);
+  try {
+    return fn();
+  } finally {
+    for (const h of deactivated) pdfium.FPDFPageObj_SetIsActive(h, true);
+  }
+}
+
+function formContainsObject(formHandle: number, targetObj: number): boolean {
+  const count = pdfium.FPDFFormObj_CountObjects(formHandle);
+  for (let i = 0; i < count; i++) {
+    const child = pdfium.FPDFFormObj_GetObject(formHandle, i);
+    if (child === targetObj) return true;
+    if (pdfium.FPDFPageObj_GetType(child) === FPDF_PAGEOBJ_FORM) {
+      if (formContainsObject(child, targetObj)) return true;
+    }
+  }
+  return false;
+}
+
+function collectOtherObjects(
+  containerCount: number,
+  getChild: (index: number) => number,
+  targetObj: number,
+  out: number[],
+): void {
+  for (let i = 0; i < containerCount; i++) {
+    const child = getChild(i);
+    if (child === targetObj) continue;
+    if (
+      pdfium.FPDFPageObj_GetType(child) === FPDF_PAGEOBJ_FORM &&
+      formContainsObject(child, targetObj)
+    ) {
+      collectOtherObjects(
+        pdfium.FPDFFormObj_CountObjects(child),
+        (k) => pdfium.FPDFFormObj_GetObject(child, k),
+        targetObj,
+        out,
+      );
+    } else {
+      out.push(child);
+    }
+  }
+}
+
+/**
+ * Runs `fn` with only `targetObj` (and any enclosing Form XObjects) left active on `pageHandle`,
+ * preserving the original active state of every page object.
+ */
+export function isolatePageObject<T>(pageHandle: number, targetObj: number, fn: () => T): T {
+  const others: number[] = [];
+  collectOtherObjects(
+    pdfium.FPDFPage_CountObjects(pageHandle),
+    (i) => pdfium.FPDFPage_GetObject(pageHandle, i),
+    targetObj,
+    others,
+  );
+  return withInactiveObjects(others, fn);
 }
 
 export function readPageObjectMatrix(objHandle: number): PdfMatrix {
@@ -354,8 +542,10 @@ export function renderPageRegion(
   let tx: number;
   let ty: number;
   if (origin) {
-    width = Math.ceil((clip[2] - clip[0]) * scale);
-    height = Math.ceil((clip[3] - clip[1]) * scale);
+    // Subtract a sub-ULP float64 guard before ceil so decimal subtractions like
+    // `(98.37 - 36.37) * 2 === 124.00000000000001` do not inflate the bitmap by 1px.
+    width = Math.ceil((clip[2] - clip[0]) * scale - 1e-9);
+    height = Math.ceil((clip[3] - clip[1]) * scale - 1e-9);
     tx = -clip[0] * scale;
     ty = -clip[1] * scale;
   } else {
@@ -373,13 +563,17 @@ export function renderPageRegion(
   }
 
   const format = gray ? FPDF_BITMAP_GRAY : alpha ? FPDF_BITMAP_BGRA : FPDF_BITMAP_BGRX;
-  const bitmap = pdfium.FPDFBitmap_CreateEx(width, height, format, 0, 0);
-  if (!bitmap) {
-    throw new Error(`PDFium FPDFBitmap_CreateEx(${width}, ${height}, ${format}) failed.`);
-  }
-  const matPtr = malloc(24);
-  const clipPtr = malloc(16);
+  let bitmap = 0;
+  let matPtr = 0;
+  let clipPtr = 0;
   try {
+    bitmap = pdfium.FPDFBitmap_CreateEx(width, height, format, 0, 0);
+    if (!bitmap) {
+      throw new Error(`PDFium FPDFBitmap_CreateEx(${width}, ${height}, ${format}) failed.`);
+    }
+    matPtr = malloc(24);
+    clipPtr = malloc(16);
+
     pdfium.FPDFBitmap_FillRect(bitmap, 0, 0, width, height, alpha ? 0x00000000 : 0xffffffff);
     setFloat(matPtr, scale);
     setFloat(matPtr + 4, 0);
@@ -393,11 +587,17 @@ export function renderPageRegion(
     setFloat(clipPtr + 8, width);
     setFloat(clipPtr + 12, height);
 
-    pdfium.FPDF_RenderPageBitmapWithMatrix(bitmap, pageHandle, matPtr, clipPtr, options.flags ?? 0);
+    pdfium.FPDF_RenderPageBitmapWithMatrix(
+      bitmap,
+      pageHandle,
+      matPtr,
+      clipPtr,
+      options.flags ?? FPDF_ANNOT,
+    );
     return readBitmapPixels(bitmap, channels);
   } finally {
-    free(matPtr);
-    free(clipPtr);
-    pdfium.FPDFBitmap_Destroy(bitmap);
+    if (clipPtr) free(clipPtr);
+    if (matPtr) free(matPtr);
+    if (bitmap) pdfium.FPDFBitmap_Destroy(bitmap);
   }
 }

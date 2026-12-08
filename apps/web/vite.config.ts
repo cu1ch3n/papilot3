@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Vite build config reads brand assets synchronously from disk.
 import * as NodeFS from "node:fs";
+import * as NodeModule from "node:module";
 import * as NodePath from "node:path";
 import * as NodeZlib from "node:zlib";
 
@@ -340,6 +341,119 @@ function dropUnreferencedAssetsPlugin(): Plugin {
   };
 }
 
+// Emit LGPL-licensed heic-to/csp as a separate, unminified, replaceable asset assembled directly
+// from the unmodified upstream package's src/ files (rather than its minified dist/csp bundle).
+function unminifiedHeicToAssetPlugin(sourcemap: boolean | "hidden"): Plugin {
+  const virtualId = "\0t3code:heic-to-csp-url";
+  const requireFromWeb = NodeModule.createRequire(import.meta.url);
+  let isServe = false;
+  let cached:
+    | {
+        readonly fileName: string;
+        readonly mapFileName: string;
+        readonly source: string;
+        readonly map: string;
+      }
+    | undefined;
+
+  const buildAsset = () => {
+    if (cached) return cached;
+    const entryPath = requireFromWeb.resolve("heic-to");
+    let pkgDir = NodePath.dirname(entryPath);
+    while (pkgDir !== NodePath.parse(pkgDir).root) {
+      if (NodeFS.existsSync(NodePath.join(pkgDir, "package.json"))) break;
+      pkgDir = NodePath.dirname(pkgDir);
+    }
+    const heicPkg = JSON.parse(
+      NodeFS.readFileSync(NodePath.join(pkgDir, "package.json"), "utf8"),
+    ) as { version?: string };
+    const version = typeof heicPkg.version === "string" ? heicPkg.version : "0.0.0";
+    const fileName = `assets/heic-to-${version}.js`;
+    const mapFileName = `${fileName}.map`;
+
+    const indexSource = NodeFS.readFileSync(NodePath.join(pkgDir, "src/index.js"), "utf8");
+    const workerSource = NodeFS.readFileSync(NodePath.join(pkgDir, "src/worker.js"), "utf8");
+    const libheifSource = NodeFS.readFileSync(
+      NodePath.join(pkgDir, "src/lib/libheif-without-unsafe-eval.js"),
+      "utf8",
+    );
+
+    const workerBody = workerSource.replace(
+      /^\s*import\s+buildLibheif\s+from\s+LIB_HEIF_PATH;?\s*/m,
+      "",
+    );
+    const libheifBody = libheifSource.replace(/\bexport\s+default\s+buildLibheif\s*;?\s*$/, "");
+    const cspWorkerSource = `${libheifBody}\n${workerBody}`;
+    const assembled = indexSource.replace("WORKER_FILE_CONTENT", () =>
+      JSON.stringify(cspWorkerSource),
+    );
+    const withMapComment =
+      sourcemap === true
+        ? `${assembled}\n//# sourceMappingURL=${NodePath.basename(mapFileName)}\n`
+        : `${assembled}\n`;
+    const lineCount = assembled.split("\n").length;
+    const map = JSON.stringify({
+      version: 3,
+      file: NodePath.basename(fileName),
+      sources: [`heic-to@${version}/src/index.js`],
+      sourcesContent: [indexSource],
+      names: [],
+      mappings: Array.from({ length: lineCount }, (_, i) => (i === 0 ? "AAAA" : "AACA")).join(";"),
+    });
+    cached = { fileName, mapFileName, source: withMapComment, map };
+    return cached;
+  };
+
+  return {
+    name: "t3code:unminified-heic-to-asset",
+    enforce: "pre",
+    configResolved(config) {
+      isServe = config.command === "serve";
+    },
+    configureServer(server) {
+      const asset = buildAsset();
+      server.middlewares.use((req, res, next) => {
+        const pathname = req.url?.split("?")[0];
+        if (pathname === `/${asset.fileName}`) {
+          res.setHeader("Content-Type", "application/javascript; charset=utf-8");
+          res.end(asset.source);
+          return;
+        }
+        if (sourcemap !== false && pathname === `/${asset.mapFileName}`) {
+          res.setHeader("Content-Type", "application/json; charset=utf-8");
+          res.end(asset.map);
+          return;
+        }
+        next();
+      });
+    },
+    resolveId(source) {
+      if (source === "heic-to/csp?url") return virtualId;
+      return null;
+    },
+    load(id) {
+      if (id !== virtualId) return null;
+      const asset = buildAsset();
+      if (isServe) {
+        return `export default ${JSON.stringify(`/${asset.fileName}`)};`;
+      }
+      const refId = this.emitFile({
+        type: "asset",
+        fileName: asset.fileName,
+        source: asset.source,
+      });
+      if (sourcemap !== false) {
+        this.emitFile({
+          type: "asset",
+          fileName: asset.mapFileName,
+          source: asset.map,
+        });
+      }
+      return `export default import.meta.ROLLUP_FILE_URL_${refId};`;
+    },
+  };
+}
+
 // @betteroffice/fonts-cjk lists each CJK face twice: whole (`<Face>.otf.zst`) and as progressive
 // slices (`<Face>/...`), 27 MB each. Our Office previews hand the engines whole faces through
 // `loadBundledFontBytes` and never a sliced provider, so only the whole files are ever fetched.
@@ -557,15 +671,18 @@ export default defineConfig(({ command, mode }) => {
       devCompressionPlugin(),
       chunkCycleGuardPlugin(),
       dropUnreferencedAssetsPlugin(),
+      unminifiedHeicToAssetPlugin(buildSourcemap),
       wholeCjkFontsOnlyPlugin(),
       builtDev
         ? undefined
         : thirdPartyLicensesPlugin({
             bundleName: "web",
             configFile: new URL("../../third-party-licenses.config.json", import.meta.url),
-            // Reject AGPL/GPL/LGPL across all bundles and custom WASM/assets; only pre-existing upstream LGPL-3.0 packages are grandfathered.
+            copyleftAllowlistFile: new URL(
+              "../../third-party-copyleft-allowlist.json",
+              import.meta.url,
+            ),
             disallowCopyleftLicenses: true,
-            allowedCopyleftPackages: ["@breezystack/lamejs", "heic-to"],
             packageManifests: [
               { bundle: "web", path: new URL("./package.json", import.meta.url) },
               { bundle: "server", path: new URL("../server/package.json", import.meta.url) },

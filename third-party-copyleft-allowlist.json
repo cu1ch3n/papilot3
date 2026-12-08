@@ -1,0 +1,41 @@
+{
+  "schemaVersion": 1,
+  "entries": [
+    {
+      "id": "heic-to",
+      "kind": "package",
+      "version": "1.5.2",
+      "license": "LGPL-3.0",
+      "bundles": ["web"],
+      "sourceUrl": "https://registry.npmjs.org/heic-to/-/heic-to-1.5.2.tgz",
+      "reason": "Upstream T3 Code HEIC browser decoder (LGPL-3.0), kept unmodified and emitted as a separate unminified replaceable asset with license notice and exact versioned source link."
+    },
+    {
+      "id": "@breezystack/lamejs",
+      "kind": "package",
+      "version": "1.2.7",
+      "license": "LGPL-3.0",
+      "bundles": ["server"],
+      "sourceUrl": "https://registry.npmjs.org/@breezystack/lamejs/-/lamejs-1.2.7.tgz",
+      "reason": "Upstream T3 Code MP3 speech encoder (LGPL-3.0), kept unmodified as an external replaceable runtime dependency in CLI_RUNTIME_EXTERNAL_PREFIXES with license notice and exact versioned source link."
+    },
+    {
+      "id": "libatomic",
+      "kind": "custom",
+      "version": "GCC runtime (libatomic.so.1)",
+      "license": "GPL-3.0-or-later WITH GCC-exception-3.1",
+      "bundles": ["server"],
+      "sourceUrl": "https://gcc.gnu.org/git/?p=gcc.git;a=tree;f=libatomic",
+      "reason": "GCC runtime library bundled with Linux CLI archives for Ubuntu and container compatibility; licensed under GPL-3.0-or-later WITH GCC-exception-3.1 (which exempts programs linked against it), unmodified with full notice shipped."
+    },
+    {
+      "id": "libffmpeg",
+      "kind": "custom",
+      "version": "Electron 44.10.1",
+      "license": "LGPL-2.1-or-later",
+      "bundles": ["desktop"],
+      "sourceUrl": "https://github.com/electron/electron/releases/tag/v44.10.1",
+      "reason": "Electron dynamically linked, replaceable libffmpeg shared library (LGPL-2.1-or-later), kept unmodified with full notice shipped."
+    }
+  ]
+}

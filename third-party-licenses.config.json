@@ -241,7 +241,7 @@
     },
     {
       "bundles": ["server", "desktop"],
-      "license": "MIT AND BSD-3-Clause AND Apache-2.0",
+      "license": "MIT AND BSD-3-Clause AND Apache-2.0 AND Zlib AND libpng-2.0 AND FTL AND Unicode-3.0 AND IJG AND BSD-2-Clause AND BSL-1.0",
       "name": "PDFium WebAssembly runtime (pdfium.wasm)",
       "noticeFile": "papilot/packages/engine/src/render/pdfium.wasm.LICENSE",
       "sourceUrl": "https://pdfium.googlesource.com/pdfium/"
@@ -252,6 +252,22 @@
       "name": "SyncTeX parser (synctex.wasm) and zlib",
       "noticeFile": "papilot/packages/engine/src/render/synctex.wasm.LICENSE",
       "sourceUrl": "https://github.com/jlaurens/synctex"
+    },
+    {
+      "bundles": ["server"],
+      "license": "GPL-3.0-or-later WITH GCC-exception-3.1",
+      "name": "libatomic",
+      "noticeFile": "scripts/licenses/libatomic.LICENSE",
+      "sourceUrl": "https://gcc.gnu.org/git/?p=gcc.git;a=tree;f=libatomic",
+      "version": "GCC runtime (libatomic.so.1)"
+    },
+    {
+      "bundles": ["desktop"],
+      "license": "LGPL-2.1-or-later",
+      "name": "libffmpeg",
+      "noticeFile": "scripts/licenses/libffmpeg.LICENSE",
+      "sourceUrl": "https://github.com/electron/electron/releases/tag/v44.10.1",
+      "version": "Electron 44.10.1"
     }
   ],
   "packageOverrides": [
@@ -824,6 +840,41 @@
       "name": "iobuffer",
       "license": "MIT",
       "sourceUrl": "https://github.com/image-js/iobuffer"
+    },
+    {
+      "name": "heic-to",
+      "version": "1.5.2",
+      "license": "LGPL-3.0",
+      "sourceUrl": "https://registry.npmjs.org/heic-to/-/heic-to-1.5.2.tgz"
+    },
+    {
+      "name": "@breezystack/lamejs",
+      "version": "1.2.7",
+      "license": "LGPL-3.0",
+      "noticeFile": "scripts/licenses/lamejs.LICENSE",
+      "sourceUrl": "https://registry.npmjs.org/@breezystack/lamejs/-/lamejs-1.2.7.tgz"
+    },
+    {
+      "name": "@nornagon/put",
+      "version": "0.0.8",
+      "license": "MIT"
+    },
+    {
+      "name": "pause-stream",
+      "version": "0.0.11",
+      "license": "MIT OR Apache-2.0"
+    },
+    {
+      "name": "@anthropic-ai/claude-agent-sdk",
+      "license": "LicenseRef-Anthropic-Commercial"
+    },
+    {
+      "name": "@cursor/sdk",
+      "license": "LicenseRef-Cursor-SDK"
+    },
+    {
+      "name": "@cursor/sdk-darwin-arm64",
+      "license": "LicenseRef-Cursor-SDK"
     }
   ]
 }

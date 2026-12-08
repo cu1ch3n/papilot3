@@ -3,19 +3,23 @@ import * as NodeCrypto from "node:crypto";
 import { intersect, union, type PdfDocument, type PdfPage, type Raster } from "./pdf.ts";
 import type { PdfMatrix, PdfPathCommand } from "./pdfAdapter.ts";
 import {
+  FPDF_ANNOT,
   FPDF_FILLMODE_NONE,
   FPDF_PAGEOBJ_FORM,
   FPDF_PAGEOBJ_IMAGE,
   FPDF_PAGEOBJ_PATH,
   FPDF_PAGEOBJ_SHADING,
   FPDF_PAGEOBJ_TEXT,
+  type PageDisplayTransform,
+  anchorClipPad,
   applyMatrix,
   concatMatrix,
   free,
   getFloat,
   getInt32,
   malloc,
-  pdfBoxToTopDown,
+  pdfPointToDisplay,
+  pdfRectToDisplay,
   pdfium,
   readBitmapPixels,
   readPageObjectBoundsPdf,
@@ -23,7 +27,9 @@ import {
   readPathSegments,
   readRgbaColor,
   renderPageRegion,
+  snapToPageScale,
   transformRect,
+  withInactiveObjects,
 } from "./pdfiumRuntime.ts";
 import type { PaintArea, PaintEffect, Rect } from "../types.ts";
 
@@ -61,25 +67,25 @@ const rounded = (n: number) => Math.round(n * 1000) / 1000;
 
 const overlaps = (a: Rect, b: Rect) => a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3];
 
-function withInactive<T>(handles: Iterable<number>, fn: () => T): T {
-  const list = [...handles];
-  for (const h of list) pdfium.FPDFPageObj_SetIsActive(h, false);
-  try {
-    return fn();
-  } finally {
-    for (const h of list) pdfium.FPDFPageObj_SetIsActive(h, true);
-  }
-}
-
 function paintLayerRaster(layer: PagePaint, clip: Rect): Raster {
-  return withInactive(layer.textHandles, () =>
-    renderPageRegion(layer.page.pageHandle, clip, { scale: 2, alpha: true, origin: true }),
+  return withInactiveObjects(layer.textHandles, () =>
+    renderPageRegion(layer.page.pageHandle, clip, {
+      scale: 2,
+      alpha: true,
+      origin: true,
+      flags: 0,
+    }),
   );
 }
 
 function withoutRaster(layer: PagePaint, omitHandles: ReadonlySet<number>, clip: Rect): Raster {
-  return withInactive(omitHandles, () =>
-    renderPageRegion(layer.page.pageHandle, clip, { scale: 2, alpha: false, origin: true }),
+  return withInactiveObjects(omitHandles, () =>
+    renderPageRegion(layer.page.pageHandle, clip, {
+      scale: 2,
+      alpha: false,
+      origin: true,
+      flags: FPDF_ANNOT,
+    }),
   );
 }
 
@@ -88,20 +94,26 @@ function isolatedObjectRaster(layer: PagePaint, targetHandle: number, clip: Rect
   for (const op of layer.operations) {
     if (op.handle !== targetHandle) inactive.push(op.handle);
   }
-  return withInactive(inactive, () =>
-    renderPageRegion(layer.page.pageHandle, clip, { scale: 2, alpha: true, origin: true }),
+  return withInactiveObjects(inactive, () =>
+    renderPageRegion(layer.page.pageHandle, clip, {
+      scale: 2,
+      alpha: true,
+      origin: true,
+      flags: 0,
+    }),
   );
 }
 
 function transformCommandsTopDown(
   commands: ReadonlyArray<PdfPathCommand>,
   pdfMatrix: PdfMatrix,
-  pageHeight: number,
+  displayTransform: PageDisplayTransform,
   origin: Rect,
 ): unknown[] {
+  const toDisplay = concatMatrix(pdfMatrix, displayTransform.pdfToDisplay);
   const rel = (x: number, y: number): [number, number] => {
-    const [px, py] = applyMatrix(x, y, pdfMatrix);
-    return [rounded(px - origin[0]), rounded(pageHeight - py - origin[1])];
+    const [dx, dy] = applyMatrix(x, y, toDisplay);
+    return [rounded(dx - origin[0]), rounded(dy - origin[1])];
   };
   return commands.map((cmd) => {
     if (cmd.kind === "Z") return ["Z"];
@@ -113,7 +125,7 @@ function transformCommandsTopDown(
 function readClipInfo(
   objHandle: number,
   parentMatrix: PdfMatrix,
-  pageHeight: number,
+  displayTransform: PageDisplayTransform,
 ): { readonly rect: Rect | null; readonly paths: PdfPathCommand[][] } {
   const clip = pdfium.FPDFPageObj_GetClipPath(objHandle);
   if (!clip) return { rect: null, paths: [] };
@@ -121,6 +133,7 @@ function readClipInfo(
   if (pathCount <= 0) return { rect: null, paths: [] };
   const paths: PdfPathCommand[][] = [];
   let clipRect: Rect | null = null;
+  const toDisplay = concatMatrix(parentMatrix, displayTransform.pdfToDisplay);
   for (let p = 0; p < pathCount; p++) {
     const segCount = pdfium.FPDFClipPath_CountPathSegments(clip, p);
     if (segCount <= 0) continue;
@@ -133,11 +146,11 @@ function readClipInfo(
     let maxX = -Infinity;
     let maxY = -Infinity;
     const includePoint = (x: number, y: number) => {
-      const [px, py] = applyMatrix(x, y, parentMatrix);
-      if (px < minX) minX = px;
-      if (px > maxX) maxX = px;
-      if (py < minY) minY = py;
-      if (py > maxY) maxY = py;
+      const [dx, dy] = applyMatrix(x, y, toDisplay);
+      if (dx < minX) minX = dx;
+      if (dx > maxX) maxX = dx;
+      if (dy < minY) minY = dy;
+      if (dy > maxY) maxY = dy;
     };
     for (const cmd of commands) {
       if (cmd.kind === "M" || cmd.kind === "L") {
@@ -149,7 +162,7 @@ function readClipInfo(
       }
     }
     if (Number.isFinite(minX)) {
-      const r = pdfBoxToTopDown(minX, minY, maxX, maxY, pageHeight);
+      const r: Rect = [minX, minY, maxX, maxY];
       clipRect = clipRect ? intersect(clipRect, r) : r;
     }
   }
@@ -204,13 +217,20 @@ function readStrokeDescriptor(objHandle: number, fullMatrix: PdfMatrix): unknown
 function collect(document: PdfDocument, pageNumber: number): PagePaint {
   const page = document.page(pageNumber);
   const bounds = page.bounds;
-  const pageHeight = page.height;
+  const displayTransform = page.displayTransform;
+  const pageExtent = Math.max(displayTransform.width, displayTransform.height);
+  const snapRect = (r: Rect): Rect => [
+    snapToPageScale(r[0], pageExtent),
+    snapToPageScale(r[1], pageExtent),
+    snapToPageScale(r[2], pageExtent),
+    snapToPageScale(r[3], pageExtent),
+  ];
   const operations: Operation[] = [];
   const textHandles: number[] = [];
   let sequence = 0;
 
-  const fillModePtr = malloc(4);
-  const strokePtr = malloc(4);
+  let fillModePtr = 0;
+  let strokePtr = 0;
   const imageCache = new Map<number, string>();
 
   const imageHash = (objHandle: number): string => {
@@ -254,7 +274,7 @@ function collect(document: PdfDocument, pageNumber: number): PagePaint {
       return;
     }
 
-    const ownClip = readClipInfo(objHandle, parentMatrix, pageHeight);
+    const ownClip = readClipInfo(objHandle, parentMatrix, displayTransform);
     const nextClips =
       ownClip.rect !== null
         ? [...ancestorClips, { rect: ownClip.rect, paths: ownClip.paths, matrix: parentMatrix }]
@@ -266,12 +286,12 @@ function collect(document: PdfDocument, pageNumber: number): PagePaint {
       if (!nextFrame && pdfBounds) {
         const transformed = transformRect(pdfBounds, parentMatrix);
         const formRect = intersect(
-          pdfBoxToTopDown(
+          pdfRectToDisplay(
             transformed[0],
             transformed[1],
             transformed[2],
             transformed[3],
-            pageHeight,
+            displayTransform,
           ),
           bounds,
         );
@@ -298,7 +318,15 @@ function collect(document: PdfDocument, pageNumber: number): PagePaint {
     if (pdfBounds) {
       const transformed = transformRect(pdfBounds, parentMatrix);
       rect = intersect(
-        pdfBoxToTopDown(transformed[0], transformed[1], transformed[2], transformed[3], pageHeight),
+        snapRect(
+          pdfRectToDisplay(
+            transformed[0],
+            transformed[1],
+            transformed[2],
+            transformed[3],
+            displayTransform,
+          ),
+        ),
         bounds,
       );
     } else if (type === FPDF_PAGEOBJ_SHADING) {
@@ -313,7 +341,7 @@ function collect(document: PdfDocument, pageNumber: number): PagePaint {
     if (rect[2] <= rect[0] || rect[3] <= rect[1]) return;
 
     const clipDescriptor = nextClips.map((c) =>
-      c.paths.map((p) => transformCommandsTopDown(p, c.matrix, pageHeight, rect)),
+      c.paths.map((p) => transformCommandsTopDown(p, c.matrix, displayTransform, rect)),
     );
     const frame =
       frameScope?.rect ??
@@ -339,13 +367,14 @@ function collect(document: PdfDocument, pageNumber: number): PagePaint {
       const strokeColor = stroked
         ? readRgbaColor((r, g, b, a) => pdfium.FPDFPageObj_GetStrokeColor(objHandle, r, g, b, a))
         : null;
+      const displayFullMatrix = concatMatrix(fullMatrix, displayTransform.pdfToDisplay);
       const descriptor = [
         "path",
         fillMode,
         fillColor,
-        stroked ? readStrokeDescriptor(objHandle, fullMatrix) : null,
+        stroked ? readStrokeDescriptor(objHandle, displayFullMatrix) : null,
         strokeColor,
-        transformCommandsTopDown(commands, fullMatrix, pageHeight, rect),
+        transformCommandsTopDown(commands, fullMatrix, displayTransform, rect),
         clipDescriptor,
         hasTransparency,
       ];
@@ -372,7 +401,8 @@ function collect(document: PdfDocument, pageNumber: number): PagePaint {
         ] as const
       ).map(([x, y]) => {
         const [px, py] = applyMatrix(x, y, fullMatrix);
-        return [rounded(px - rect[0]), rounded(pageHeight - py - rect[1])];
+        const [dx, dy] = pdfPointToDisplay(px, py, displayTransform);
+        return [rounded(dx - rect[0]), rounded(dy - rect[1])];
       });
       const descriptor = ["image", imageHash(objHandle), corners, clipDescriptor, hasTransparency];
       operations.push({
@@ -407,13 +437,15 @@ function collect(document: PdfDocument, pageNumber: number): PagePaint {
   };
 
   try {
+    fillModePtr = malloc(4);
+    strokePtr = malloc(4);
     const count = pdfium.FPDFPage_CountObjects(page.pageHandle);
     for (let i = 0; i < count; i++) {
       walk(pdfium.FPDFPage_GetObject(page.pageHandle, i), IDENTITY, [], null, false);
     }
   } finally {
-    free(fillModePtr);
-    free(strokePtr);
+    if (fillModePtr) free(fillModePtr);
+    if (strokePtr) free(strokePtr);
   }
 
   const pagePaint: PagePaint = { page, bounds, operations, textHandles };
@@ -674,22 +706,27 @@ export function paintChanges(
     x.channels === y.channels &&
     x.pixels.every((v, i) => v === y.pixels[i]);
 
-  // Offset anchor clips slightly inside their origin so float32 ULP drift across
-  // translations cannot straddle PDFium's 0.0 integer-pixel glyph hinting boundary.
-  const padAnchor = (r: Rect): Rect => [r[0] - 0.01, r[1] - 0.01, r[2] + 0.01, r[3] + 0.01];
+  const padAnchor = (r: Rect, page: PdfPage): Rect => {
+    const pad = anchorClipPad(Math.max(page.width, page.height), 2);
+    return [r[0] - pad, r[1] - pad, r[2] + pad, r[3] + pad];
+  };
 
   for (const anchor of anchors) {
     const aa = touched(anchor.before, indexA);
     const bb = touched(anchor.after, indexB);
     if (!aa.length && !bb.length) continue;
-    const p = old.page(anchor.before.page).raster(padAnchor(anchor.before.rect), 2, false, true);
-    const q = next.page(anchor.after.page).raster(padAnchor(anchor.after.rect), 2, false, true);
+    const beforePage = old.page(anchor.before.page);
+    const afterPage = next.page(anchor.after.page);
+    const beforeClip = padAnchor(anchor.before.rect, beforePage);
+    const afterClip = padAnchor(anchor.after.rect, afterPage);
+    const p = beforePage.raster(beforeClip, 2, false, true);
+    const q = afterPage.raster(afterClip, 2, false, true);
     if (sameRaster(p, q)) continue;
     if (
       anchor.before.appearance !== anchor.after.appearance &&
       sameRaster(
-        paintLayerRaster(left[anchor.before.page]!, padAnchor(anchor.before.rect)),
-        paintLayerRaster(right[anchor.after.page]!, padAnchor(anchor.after.rect)),
+        paintLayerRaster(left[anchor.before.page]!, beforeClip),
+        paintLayerRaster(right[anchor.after.page]!, afterClip),
       )
     ) {
       continue;
