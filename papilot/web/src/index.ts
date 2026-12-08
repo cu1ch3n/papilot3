@@ -1,3 +1,5 @@
+import "./styles.css";
+
 import { registerPapilotBranding } from "@papilot/branding";
 import { registerExtensionTranslationLoader } from "@t3tools/client-runtime/extension-translations";
 import {
@@ -5,6 +7,17 @@ import {
   registerFeatureFlag,
 } from "@t3tools/client-runtime/feature-flags";
 import { msg } from "gt-i18n";
+import { createElement, lazy, Suspense } from "react";
+import {
+  notifyThreadLayoutsChanged,
+  registerThreadLayout,
+  type ThreadLayoutProps,
+} from "~/extensions/threadLayout";
+import {
+  isPaperThread,
+  PAPER_WORKSPACE_FLAG_ID,
+  setPaperWorkspaceFeatureFlagReader,
+} from "./client/paperThreadMode";
 
 export const PAPILOT_PULL_REQUESTS_AND_ISSUES_FLAG = {
   id: PULL_REQUESTS_AND_ISSUES_FLAG_ID,
@@ -15,6 +28,17 @@ export const PAPILOT_PULL_REQUESTS_AND_ISSUES_FLAG = {
   ),
   settingsPlacement: "general",
   searchTerms: ["pull requests", "pr", "issues", "github", "gitlab", "linear", "jira"],
+} as const;
+
+export const PAPILOT_PAPER_WORKSPACE_FLAG = {
+  id: PAPER_WORKSPACE_FLAG_ID,
+  defaultEnabled: false,
+  label: msg("Paper workspace (preview)"),
+  description: msg(
+    "Open threads in the PDF-first paper workspace using the sample manuscript fixture.",
+  ),
+  settingsPlacement: "labs",
+  searchTerms: ["papilot", "paper", "pdf", "manuscript", "latex", "workspace"],
 } as const;
 
 const PAPILOT_TRANSLATION_LOADERS: Readonly<
@@ -39,13 +63,51 @@ async function loadPapilotTranslations(locale: string): Promise<Readonly<Record<
   return module.default;
 }
 
+const LazyPaperWorkspaceLayout = lazy(() =>
+  import("./surfaces/manuscript/PaperWorkspaceLayout").then((module) => ({
+    default: module.PaperWorkspaceLayout,
+  })),
+);
+
+function renderPaperThreadLayout(props: ThreadLayoutProps) {
+  return createElement(
+    Suspense,
+    { fallback: props.chat },
+    createElement(LazyPaperWorkspaceLayout, props),
+  );
+}
+
 export function registerPapilotWeb(): () => void {
   const unregisterBranding = registerPapilotBranding();
-  const unregisterFlag = registerFeatureFlag(PAPILOT_PULL_REQUESTS_AND_ISSUES_FLAG);
+  const unregisterPrFlag = registerFeatureFlag(PAPILOT_PULL_REQUESTS_AND_ISSUES_FLAG);
+  const unregisterPaperFlag = registerFeatureFlag(PAPILOT_PAPER_WORKSPACE_FLAG);
   const unregisterTranslations = registerExtensionTranslationLoader(loadPapilotTranslations);
+  const unregisterThreadLayout = registerThreadLayout("papilot-manuscript", (context) =>
+    isPaperThread(context) ? renderPaperThreadLayout : null,
+  );
+
+  let disposed = false;
+  let unsubscribeWebFeatureFlags: (() => void) | null = null;
+  if (typeof window !== "undefined") {
+    void import("~/extensions/featureFlags")
+      .then(({ isFeatureFlagEnabled, subscribeFeatureFlags }) => {
+        if (disposed) return;
+        setPaperWorkspaceFeatureFlagReader(isFeatureFlagEnabled);
+        unsubscribeWebFeatureFlags = subscribeFeatureFlags(() => {
+          notifyThreadLayoutsChanged();
+        });
+        notifyThreadLayoutsChanged();
+      })
+      .catch(() => undefined);
+  }
+
   return () => {
+    disposed = true;
+    unsubscribeWebFeatureFlags?.();
+    unregisterThreadLayout();
     unregisterBranding();
-    unregisterFlag();
+    unregisterPaperFlag();
+    unregisterPrFlag();
     unregisterTranslations();
   };
 }

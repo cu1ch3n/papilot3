@@ -1,0 +1,147 @@
+import { describe, expect, it } from "vite-plus/test";
+import type { ManuscriptAnnotation } from "../../client/manuscriptClient";
+import {
+  EMPTY_ANNOTATION_HISTORY,
+  popRedoEntry,
+  popUndoEntry,
+  PRESET_STAMPS,
+  pushAnnotationHistory,
+  resolveToolShortcut,
+  type ShortcutKeyEventLike,
+} from "./toolRailLogic";
+
+function makeKey(overrides: Partial<ShortcutKeyEventLike> & { key: string }): ShortcutKeyEventLike {
+  return {
+    code: overrides.code ?? `Key${overrides.key.toUpperCase()}`,
+    ctrlKey: false,
+    metaKey: false,
+    altKey: false,
+    shiftKey: false,
+    ...overrides,
+  };
+}
+
+const baseState = {
+  tool: "select" as const,
+  lockedStamp: null,
+  stampCount: PRESET_STAMPS.length,
+  sourceToolEnabled: true,
+};
+
+const sampleAnnotation: ManuscriptAnnotation = {
+  id: "n-1",
+  page: 0,
+  rect: [0.1, 0.2, 0.5, 0.3],
+  rects: [[0.1, 0.2, 0.5, 0.3]],
+  quote: "Sample quote",
+  comment: "Fix phrasing",
+  kind: "text",
+  createdAt: "2026-12-08T09:00:00.000Z",
+  updatedAt: "2026-12-08T09:00:00.000Z",
+};
+
+describe("toolRailLogic", () => {
+  it("resolves all 0.15 single-key tool shortcuts", () => {
+    expect(resolveToolShortcut(makeKey({ key: "v" }), baseState)).toEqual({
+      kind: "tool",
+      tool: "select",
+    });
+    expect(resolveToolShortcut(makeKey({ key: "t" }), baseState)).toEqual({
+      kind: "tool",
+      tool: "note",
+    });
+    expect(resolveToolShortcut(makeKey({ key: "q" }), baseState)).toEqual({
+      kind: "tool",
+      tool: "magic",
+    });
+    expect(resolveToolShortcut(makeKey({ key: "m" }), baseState)).toEqual({
+      kind: "tool",
+      tool: "region",
+    });
+    expect(resolveToolShortcut(makeKey({ key: "p" }), baseState)).toEqual({
+      kind: "tool",
+      tool: "point",
+    });
+    expect(resolveToolShortcut(makeKey({ key: "d" }), baseState)).toEqual({
+      kind: "tool",
+      tool: "delete",
+    });
+    expect(resolveToolShortcut(makeKey({ key: "e" }), baseState)).toEqual({
+      kind: "tool",
+      tool: "source",
+    });
+    expect(resolveToolShortcut(makeKey({ key: "h" }), baseState)).toEqual({
+      kind: "tool",
+      tool: "hand",
+    });
+  });
+
+  it("handles Space hand-hold, Escape reset, digit stamp locks, and undo/redo", () => {
+    expect(resolveToolShortcut(makeKey({ key: " ", code: "Space" }), baseState)).toEqual({
+      kind: "hand-hold",
+    });
+    expect(
+      resolveToolShortcut(makeKey({ key: " ", code: "Space" }), {
+        ...baseState,
+        isButtonTarget: true,
+      }),
+    ).toBeNull();
+
+    expect(
+      resolveToolShortcut(makeKey({ key: "Escape", code: "Escape" }), {
+        ...baseState,
+        tool: "region",
+      }),
+    ).toEqual({ kind: "reset" });
+    expect(resolveToolShortcut(makeKey({ key: "Escape", code: "Escape" }), baseState)).toBeNull();
+
+    expect(
+      resolveToolShortcut(makeKey({ key: "2", code: "Digit2" }), {
+        ...baseState,
+        tool: "magic",
+      }),
+    ).toEqual({ kind: "stamp-lock", slot: 1 });
+    expect(
+      resolveToolShortcut(makeKey({ key: "0", code: "Digit0" }), {
+        ...baseState,
+        tool: "magic",
+        lockedStamp: 1,
+      }),
+    ).toEqual({ kind: "stamp-lock", slot: null });
+
+    expect(resolveToolShortcut(makeKey({ key: "z", metaKey: true }), baseState)).toEqual({
+      kind: "undo",
+    });
+    expect(resolveToolShortcut(makeKey({ key: "z", ctrlKey: true }), baseState)).toEqual({
+      kind: "undo",
+    });
+    expect(
+      resolveToolShortcut(makeKey({ key: "z", metaKey: true, shiftKey: true }), baseState),
+    ).toEqual({ kind: "redo" });
+    expect(
+      resolveToolShortcut(makeKey({ key: "z", ctrlKey: true, shiftKey: true }), baseState),
+    ).toEqual({ kind: "redo" });
+    expect(resolveToolShortcut(makeKey({ key: "y", ctrlKey: true }), baseState)).toEqual({
+      kind: "redo",
+    });
+  });
+
+  it("tracks undo and redo annotation history cleanly", () => {
+    const pushed = pushAnnotationHistory(EMPTY_ANNOTATION_HISTORY, {
+      kind: "create",
+      annotation: sampleAnnotation,
+    });
+    expect(pushed.past).toHaveLength(1);
+    expect(pushed.future).toHaveLength(0);
+
+    const undone = popUndoEntry(pushed);
+    expect(undone.entry?.kind).toBe("create");
+    expect(undone.next.past).toHaveLength(0);
+    expect(undone.next.future).toHaveLength(1);
+
+    const redone = popRedoEntry(undone.next);
+    expect(redone.entry?.annotation.id).toBe("n-1");
+    expect(redone.next.past).toHaveLength(1);
+    expect(redone.next.future).toHaveLength(0);
+  });
+});

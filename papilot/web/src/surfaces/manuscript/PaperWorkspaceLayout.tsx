@@ -1,0 +1,767 @@
+import { T, useGT } from "gt-react";
+import {
+  BookOpenIcon,
+  CheckIcon,
+  Code2Icon,
+  FileDiffIcon,
+  FileTextIcon,
+  HistoryIcon,
+  MessageSquareIcon,
+  SquarePenIcon,
+  XIcon,
+} from "lucide-react";
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { Badge } from "~/components/ui/badge";
+import { Button } from "~/components/ui/button";
+import {
+  Empty,
+  EmptyContent,
+  EmptyDescription,
+  EmptyHeader,
+  EmptyTitle,
+} from "~/components/ui/empty";
+import type { ThreadLayoutProps } from "~/extensions/threadLayout";
+import { cn } from "~/lib/utils";
+import { getDefaultFixtureManuscriptClient } from "../../client/fixtureManuscriptClient";
+import {
+  getActiveManuscriptClient,
+  subscribeActiveManuscriptClient,
+  type AnnotationColorGroup,
+  type BuildProblem,
+  type CreateAnnotationInput,
+  type ManuscriptAnnotation,
+  type ManuscriptClient,
+  type OutlineItem,
+} from "../../client/manuscriptClient";
+import {
+  chatTab,
+  HISTORY,
+  LIBRARY,
+  NEW_TASK,
+  PanelGroups,
+  SOURCE,
+  usePanelLayout,
+  type PanelTab,
+} from "../../layout";
+import { ManuscriptPdfViewer, type ManuscriptPdfHandle } from "./ManuscriptPdfViewer";
+import { ManuscriptTopBar, type ManuscriptMode } from "./ManuscriptTopBar";
+import { CompactToolGroup, PdfToolRail } from "./PdfToolRail";
+import {
+  EMPTY_ANNOTATION_HISTORY,
+  hasOpenModalDialog,
+  isEditableTarget,
+  popRedoEntry,
+  popUndoEntry,
+  PRESET_STAMPS,
+  pushAnnotationHistory,
+  resolveToolShortcut,
+  type AnnotationHistoryState,
+  type PdfTool,
+} from "./toolRailLogic";
+
+export interface PaperWorkspaceLayoutProps extends ThreadLayoutProps {
+  readonly client?: ManuscriptClient | undefined;
+  readonly storageKey?: string | undefined;
+  readonly onToggleSidebar?: (() => void) | undefined;
+  readonly initialMode?: ManuscriptMode | undefined;
+  readonly initialOpenPanels?: ReadonlyArray<"source" | "library" | "history"> | undefined;
+}
+
+function useActiveClient(override?: ManuscriptClient): ManuscriptClient {
+  const registered = useSyncExternalStore(
+    subscribeActiveManuscriptClient,
+    getActiveManuscriptClient,
+    getActiveManuscriptClient,
+  );
+  return override ?? registered ?? getDefaultFixtureManuscriptClient();
+}
+
+function resolveThreadKey(target: ThreadLayoutProps["target"]): string {
+  return target.kind === "server" ? target.threadRef.threadId : target.draftId;
+}
+
+export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
+  const gt = useGT();
+  const {
+    chat,
+    target,
+    projectId,
+    threadTitle,
+    client: clientOverride,
+    storageKey,
+    onToggleSidebar,
+    initialMode = "pdf",
+    initialOpenPanels,
+  } = props;
+
+  const client = useActiveClient(clientOverride);
+  const currentThreadKey = resolveThreadKey(target);
+  const currentChatTabId = chatTab(currentThreadKey);
+
+  const panels = usePanelLayout({
+    ...(storageKey !== undefined ? { storageKey } : {}),
+    initialChatTab: currentChatTabId,
+  });
+
+  const [mode, setMode] = useState<ManuscriptMode>(initialMode);
+  const [tool, setTool] = useState<PdfTool>("select");
+  const [spaceHand, setSpaceHand] = useState(false);
+  const [group, setGroup] = useState<AnnotationColorGroup | null>(null);
+  const [lockedStamp, setLockedStamp] = useState<number | null>(null);
+  const [findOpen, setFindOpen] = useState(false);
+  const [problemsOpen, setProblemsOpen] = useState(false);
+  const [currentPage, setCurrentPage] = useState(1);
+  const [outline, setOutline] = useState<ReadonlyArray<OutlineItem>>([]);
+  const [pdfFetch, setPdfFetch] = useState<{
+    readonly key: string;
+    readonly bytes: ArrayBuffer | null;
+    readonly error: string | null;
+  } | null>(null);
+  const buildState = useSyncExternalStore(
+    (listener) => client.subscribeBuildState(projectId, listener),
+    () => client.getBuildState(projectId),
+    () => client.getBuildState(projectId),
+  );
+  const annotations = useSyncExternalStore(
+    (listener) => client.subscribeAnnotations(projectId, listener),
+    () => client.listAnnotations(projectId),
+    () => client.listAnnotations(projectId),
+  );
+  const pdfFetchKey = `${projectId ?? ""}:${buildState.buildKey ?? ""}`;
+  const pdfLoading = pdfFetch?.key !== pdfFetchKey;
+  const pdfBytes = pdfFetch?.key === pdfFetchKey ? pdfFetch.bytes : null;
+  const pdfLoadError = pdfFetch?.key === pdfFetchKey ? pdfFetch.error : null;
+
+  const [historyState, setHistoryState] =
+    useState<AnnotationHistoryState>(EMPTY_ANNOTATION_HISTORY);
+  const [openExtraTabs, setOpenExtraTabs] = useState<ReadonlySet<"source" | "library" | "history">>(
+    () => new Set(initialOpenPanels ?? []),
+  );
+  const [isDesktopDock, setIsDesktopDock] = useState(
+    () => typeof window === "undefined" || window.matchMedia("(min-width: 768px)").matches,
+  );
+  const [isPhone, setIsPhone] = useState(
+    () => typeof window !== "undefined" && window.matchMedia("(max-width: 680px)").matches,
+  );
+  const [mobileSurface, setMobileSurface] = useState<"pdf" | "chat">("pdf");
+
+  const pdfRef = useRef<ManuscriptPdfHandle>(null);
+
+  useEffect(() => {
+    const desktopQuery = window.matchMedia("(min-width: 768px)");
+    const phoneQuery = window.matchMedia("(max-width: 680px)");
+    const sync = () => {
+      setIsDesktopDock(desktopQuery.matches);
+      setIsPhone(phoneQuery.matches);
+    };
+    sync();
+    desktopQuery.addEventListener("change", sync);
+    phoneQuery.addEventListener("change", sync);
+    return () => {
+      desktopQuery.removeEventListener("change", sync);
+      phoneQuery.removeEventListener("change", sync);
+    };
+  }, []);
+
+  const { reveal } = panels;
+  useEffect(() => {
+    reveal(currentChatTabId, { preserveHidden: true });
+  }, [currentChatTabId, reveal]);
+
+  useEffect(() => {
+    let alive = true;
+    void client.getOutline(projectId).then((items) => {
+      if (alive && items.length > 0) setOutline(items);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [client, projectId]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void client
+      .loadPdfBytes(projectId, buildState.buildKey)
+      .then((bytes) => {
+        if (cancelled) return;
+        setPdfFetch({ key: pdfFetchKey, bytes, error: null });
+      })
+      .catch((cause: unknown) => {
+        if (cancelled) return;
+        setPdfFetch({
+          key: pdfFetchKey,
+          bytes: null,
+          error: cause instanceof Error ? cause.message : String(cause),
+        });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [client, projectId, buildState.buildKey, pdfFetchKey]);
+
+  const handleCreateAnnotation = async (input: CreateAnnotationInput) => {
+    const created = await client.createAnnotation(projectId, input);
+    setHistoryState((current) =>
+      pushAnnotationHistory(current, { kind: "create", annotation: created }),
+    );
+  };
+
+  const handleUpdateAnnotation = async (id: string, comment: string) => {
+    await client.updateAnnotation(projectId, id, { comment });
+  };
+
+  const handleDeleteAnnotation = async (annotation: ManuscriptAnnotation) => {
+    const removed = await client.deleteAnnotation(projectId, annotation.id);
+    if (removed) {
+      setHistoryState((current) => pushAnnotationHistory(current, { kind: "delete", annotation }));
+    }
+  };
+
+  const handleUndo = () => {
+    const { entry, next } = popUndoEntry(historyState);
+    if (!entry) return;
+    setHistoryState(next);
+    if (entry.kind === "create") {
+      void client.deleteAnnotation(projectId, entry.annotation.id);
+    } else {
+      void client.restoreAnnotation(projectId, entry.annotation);
+    }
+  };
+
+  const handleRedo = () => {
+    const { entry, next } = popRedoEntry(historyState);
+    if (!entry) return;
+    setHistoryState(next);
+    if (entry.kind === "create") {
+      void client.restoreAnnotation(projectId, entry.annotation);
+    } else {
+      void client.deleteAnnotation(projectId, entry.annotation.id);
+    }
+  };
+
+  const openExtraPanel = (panel: "source" | "library" | "history") => {
+    setOpenExtraTabs((prev) => {
+      if (prev.has(panel)) return prev;
+      const next = new Set(prev);
+      next.add(panel);
+      return next;
+    });
+    const tabId = panel === "source" ? SOURCE : panel === "library" ? LIBRARY : HISTORY;
+    panels.reveal(tabId, { show: true });
+    if (isPhone) setMobileSurface("chat");
+  };
+
+  const closeExtraPanel = (panel: "source" | "library" | "history") => {
+    setOpenExtraTabs((prev) => {
+      if (!prev.has(panel)) return prev;
+      const next = new Set(prev);
+      next.delete(panel);
+      return next;
+    });
+    const tabId = panel === "source" ? SOURCE : panel === "library" ? LIBRARY : HISTORY;
+    panels.close(tabId);
+  };
+
+  const handleExportPdf = () => {
+    if (!pdfBytes) return;
+    const blob = new Blob([pdfBytes], { type: "application/pdf" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "manuscript.pdf";
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  const handleJumpProblem = (problem: BuildProblem) => {
+    setMode("pdf");
+    if (problem.page !== undefined) {
+      pdfRef.current?.flashLocation(problem.page, problem.rect);
+    }
+  };
+
+  const shortcutStateRef = useRef({
+    tool,
+    lockedStamp,
+    mode,
+    handleUndo,
+    handleRedo,
+    openExtraPanel,
+  });
+  useLayoutEffect(() => {
+    shortcutStateRef.current = {
+      tool,
+      lockedStamp,
+      mode,
+      handleUndo,
+      handleRedo,
+      openExtraPanel,
+    };
+  });
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      const state = shortcutStateRef.current;
+      if (hasOpenModalDialog(document)) return;
+
+      if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === "f") {
+        if (state.mode === "pdf") {
+          event.preventDefault();
+          setFindOpen(true);
+        }
+        return;
+      }
+
+      if (isEditableTarget(event.target)) return;
+
+      const isButtonTarget =
+        event.target instanceof Element &&
+        Boolean(event.target.closest('button, a, [role="button"]'));
+      const action = resolveToolShortcut(event, {
+        tool: state.tool,
+        lockedStamp: state.lockedStamp,
+        stampCount: PRESET_STAMPS.length,
+        sourceToolEnabled: true,
+        isButtonTarget,
+      });
+      if (!action) return;
+
+      event.preventDefault();
+      switch (action.kind) {
+        case "tool":
+          setTool(action.tool);
+          if (action.tool === "source") {
+            state.openExtraPanel("source");
+          }
+          break;
+        case "hand-hold":
+          setSpaceHand(true);
+          break;
+        case "reset":
+          setLockedStamp(null);
+          setTool("select");
+          break;
+        case "stamp-lock":
+          setLockedStamp(action.slot);
+          break;
+        case "undo":
+          state.handleUndo();
+          break;
+        case "redo":
+          state.handleRedo();
+          break;
+      }
+    };
+
+    const releaseSpace = () => setSpaceHand(false);
+    const onKeyUp = (event: KeyboardEvent) => {
+      if (event.code === "Space") releaseSpace();
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", releaseSpace);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", releaseSpace);
+    };
+  }, []);
+
+  const historyActions = {
+    canUndo: historyState.past.length > 0,
+    canRedo: historyState.future.length > 0,
+    undo: handleUndo,
+    redo: handleRedo,
+  };
+
+  const panelTabs: PanelTab[] = [
+    {
+      id: NEW_TASK,
+      label: gt`New task`,
+      tooltip: gt`New task`,
+      icon: <SquarePenIcon className="size-3.5" />,
+      pinned: true,
+      content: (
+        <div className="flex flex-1 flex-col justify-between gap-4 overflow-y-auto p-4">
+          <div className="flex flex-col gap-3">
+            <div className="flex items-center justify-between">
+              <h2 className="text-sm font-semibold text-foreground">
+                <T>New paper task</T>
+              </h2>
+              <Badge size="sm" variant="secondary">
+                {gt`${{ count: String(annotations.length) }} notes`}
+              </Badge>
+            </div>
+            <p className="text-xs leading-relaxed text-muted-foreground">
+              <T>
+                Mark passages on the PDF, then open or switch to a task chat to send them to your
+                agent.
+              </T>
+            </p>
+            <div className="flex flex-wrap gap-2 pt-1">
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                onClick={() => openExtraPanel("source")}
+              >
+                <Code2Icon className="size-3.5" />
+                <T>Source editor</T>
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                onClick={() => openExtraPanel("library")}
+              >
+                <BookOpenIcon className="size-3.5" />
+                <T>Library</T>
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                onClick={() => openExtraPanel("history")}
+              >
+                <HistoryIcon className="size-3.5" />
+                <T>History</T>
+              </Button>
+            </div>
+          </div>
+
+          {annotations.length > 0 ? (
+            <div className="flex flex-col gap-2 border-t border-border pt-3">
+              <span className="text-xs font-medium text-muted-foreground">
+                <T>Notes on the PDF</T>
+              </span>
+              <ul className="flex flex-col gap-1.5">
+                {annotations.map((note, idx) => (
+                  <li
+                    key={note.id}
+                    className="rounded-lg border border-border bg-muted/40 p-2.5 text-xs"
+                  >
+                    <div className="mb-1 flex items-center gap-1.5 text-muted-foreground">
+                      <span className="inline-flex size-4 items-center justify-center rounded-full bg-amber-500/20 text-[10px] font-semibold text-amber-700 dark:text-amber-300">
+                        {idx + 1}
+                      </span>
+                      <span>{gt`Page ${{ page: String(note.page + 1) }}`}</span>
+                    </div>
+                    {note.quote ? (
+                      <p className="mb-1 line-clamp-1 italic text-muted-foreground">{note.quote}</p>
+                    ) : null}
+                    <p className="text-foreground">{note.comment}</p>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
+        </div>
+      ),
+    },
+    {
+      id: currentChatTabId,
+      label: threadTitle?.trim() || gt`Chat`,
+      tooltip: threadTitle?.trim() || gt`Chat`,
+      icon: <MessageSquareIcon className="size-3.5" />,
+      keep: true,
+      content: <div className="flex min-h-0 flex-1 flex-col">{chat}</div>,
+    },
+    ...(openExtraTabs.has("source")
+      ? [
+          {
+            id: SOURCE,
+            label: gt`Source`,
+            tooltip: gt`LaTeX source editor`,
+            icon: <Code2Icon className="size-3.5" />,
+            onClose: () => closeExtraPanel("source"),
+            content: (
+              <Empty className="flex-1">
+                <EmptyHeader>
+                  <EmptyTitle>
+                    <T>LaTeX source editor</T>
+                  </EmptyTitle>
+                  <EmptyDescription>
+                    <T>
+                      Bidirectional SyncTeX editing with CodeMirror will attach to this panel in
+                      Phase 3.
+                    </T>
+                  </EmptyDescription>
+                </EmptyHeader>
+                <EmptyContent>
+                  <Badge variant="secondary">main.tex</Badge>
+                </EmptyContent>
+              </Empty>
+            ),
+          } satisfies PanelTab,
+        ]
+      : []),
+    ...(openExtraTabs.has("library")
+      ? [
+          {
+            id: LIBRARY,
+            label: gt`Library`,
+            tooltip: gt`Literature library`,
+            icon: <BookOpenIcon className="size-3.5" />,
+            onClose: () => closeExtraPanel("library"),
+            content: (
+              <Empty className="flex-1">
+                <EmptyHeader>
+                  <EmptyTitle>
+                    <T>Literature library</T>
+                  </EmptyTitle>
+                  <EmptyDescription>
+                    <T>
+                      BibTeX verification, Zotero sync, and citation evidence checks will connect
+                      here in Phase 4.
+                    </T>
+                  </EmptyDescription>
+                </EmptyHeader>
+              </Empty>
+            ),
+          } satisfies PanelTab,
+        ]
+      : []),
+    ...(openExtraTabs.has("history")
+      ? [
+          {
+            id: HISTORY,
+            label: gt`History`,
+            tooltip: gt`Paper history`,
+            icon: <HistoryIcon className="size-3.5" />,
+            onClose: () => closeExtraPanel("history"),
+            content: (
+              <Empty className="flex-1">
+                <EmptyHeader>
+                  <EmptyTitle>
+                    <T>Paper version history</T>
+                  </EmptyTitle>
+                  <EmptyDescription>
+                    <T>
+                      Commit timeline and visual PDF-to-PDF version comparisons will connect here in
+                      Phase 3.
+                    </T>
+                  </EmptyDescription>
+                </EmptyHeader>
+              </Empty>
+            ),
+          } satisfies PanelTab,
+        ]
+      : []),
+  ];
+
+  const mainArea = (
+    <section
+      data-papilot-manuscript-workspace
+      aria-label={gt`Manuscript workspace`}
+      className="papilot-manuscript-main flex min-h-0 min-w-0 flex-1 flex-col bg-background"
+    >
+      <ManuscriptTopBar
+        mode={mode}
+        onModeChange={setMode}
+        changeCount={{ reviewed: 0, total: Math.max(1, annotations.length) }}
+        buildState={buildState}
+        outline={outline}
+        currentPage={currentPage}
+        onSelectOutline={(item) => {
+          setMode("pdf");
+          pdfRef.current?.goToPage(item.page);
+        }}
+        onOpenHistory={() => openExtraPanel("history")}
+        onExportPdf={handleExportPdf}
+        onCompile={() => {
+          void client.compile(projectId);
+        }}
+        onJumpProblem={handleJumpProblem}
+        panelsHidden={panels.hidden}
+        onTogglePanels={() => {
+          if (isPhone) {
+            setMobileSurface((current) => (current === "pdf" ? "chat" : "pdf"));
+            return;
+          }
+          panels.setHidden(!panels.hidden);
+        }}
+        findOpen={findOpen}
+        onToggleFind={() => setFindOpen((open) => !open)}
+        onToggleSidebar={onToggleSidebar}
+        sidebarInset={!isPhone}
+        problemsOpen={problemsOpen}
+        onProblemsOpenChange={setProblemsOpen}
+        compactTools={
+          mode === "pdf" ? (
+            <CompactToolGroup
+              tool={tool}
+              onTool={(next) => {
+                setTool(next);
+                if (next === "source") openExtraPanel("source");
+              }}
+              history={historyActions}
+            />
+          ) : null
+        }
+      />
+
+      {mode === "changes" ? (
+        <div
+          data-manuscript-changes-view
+          className="scrollbar-gutter-both flex min-h-0 flex-1 flex-col items-center overflow-auto bg-muted/50 p-6 dark:bg-zinc-950/75"
+        >
+          <div className="w-full max-w-2xl overflow-hidden rounded-xl border border-primary/40 bg-card shadow-sm">
+            <div className="flex items-center justify-between border-b border-primary/20 bg-primary/10 px-4 py-2 text-xs">
+              <div className="flex items-center gap-2">
+                <FileDiffIcon className="size-3.5 text-primary" />
+                <span className="font-semibold text-foreground">
+                  <T>Change 1</T>
+                </span>
+                <span className="font-mono text-muted-foreground">main.tex:19</span>
+              </div>
+              <div className="flex items-center gap-1">
+                <Button type="button" variant="ghost" size="icon-xs" aria-label={gt`Accept change`}>
+                  <CheckIcon className="size-3.5 text-emerald-600 dark:text-emerald-400" />
+                </Button>
+                <Button type="button" variant="ghost" size="icon-xs" aria-label={gt`Reject change`}>
+                  <XIcon className="size-3.5 text-destructive" />
+                </Button>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-xs"
+                  aria-label={gt`Inspect LaTeX source`}
+                  onClick={() => openExtraPanel("source")}
+                >
+                  <Code2Icon className="size-3.5" />
+                </Button>
+              </div>
+            </div>
+            <div className="divide-y divide-border text-sm">
+              <div className="flex items-start justify-between gap-4 bg-rose-500/10 px-4 py-3">
+                <p className="font-serif text-foreground">
+                  <T>Write on the page your readers will see, then hunt in source.</T>
+                </p>
+                <span className="shrink-0 text-[11px] font-medium text-rose-600 dark:text-rose-400">
+                  <T>Before</T>
+                </span>
+              </div>
+              <div className="flex items-start justify-between gap-4 bg-emerald-500/10 px-4 py-3">
+                <p className="font-serif text-foreground">
+                  <T>
+                    Write on the page your readers will see. Review every edit typeset in place.
+                  </T>
+                </p>
+                <span className="shrink-0 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
+                  <T>After</T>
+                </span>
+              </div>
+            </div>
+          </div>
+          <p className="mt-4 text-xs text-muted-foreground">
+            <T>Full visual PDF diff review connects in Phase 2.</T>
+          </p>
+        </div>
+      ) : (
+        <ManuscriptPdfViewer
+          ref={pdfRef}
+          pdfBytes={pdfBytes}
+          loading={pdfLoading}
+          loadError={pdfLoadError}
+          buildState={buildState}
+          tool={tool}
+          spaceHand={spaceHand}
+          group={group}
+          lockedStamp={lockedStamp}
+          annotations={annotations}
+          onCreateAnnotation={handleCreateAnnotation}
+          onUpdateAnnotation={handleUpdateAnnotation}
+          onDeleteAnnotation={handleDeleteAnnotation}
+          onOutlineLoaded={setOutline}
+          onPageChange={setCurrentPage}
+          onOpenProblems={() => setProblemsOpen(true)}
+          findOpen={findOpen}
+          onFindOpenChange={setFindOpen}
+          rail={
+            <PdfToolRail
+              tool={spaceHand ? "hand" : tool}
+              onTool={(next) => {
+                setTool(next);
+                if (next === "source") openExtraPanel("source");
+              }}
+              group={group}
+              onGroup={setGroup}
+              lockedStamp={lockedStamp}
+              onLockStamp={setLockedStamp}
+              history={historyActions}
+            />
+          }
+        />
+      )}
+    </section>
+  );
+
+  return (
+    <div
+      data-papilot-workspace
+      data-mobile-surface={isPhone ? mobileSurface : undefined}
+      className="flex h-full min-h-0 w-full min-w-0 flex-1 flex-col overflow-hidden bg-background"
+    >
+      {isPhone ? (
+        <div className="flex h-10 shrink-0 items-center justify-center border-b border-border bg-background px-3">
+          <div
+            role="group"
+            aria-label={gt`Workspace view`}
+            className="inline-grid grid-cols-2 rounded-lg bg-muted p-0.5"
+          >
+            <button
+              type="button"
+              aria-pressed={mobileSurface === "pdf"}
+              onClick={() => setMobileSurface("pdf")}
+              className={cn(
+                "inline-flex h-7 cursor-pointer items-center justify-center gap-1.5 rounded-md px-3 text-xs font-medium",
+                mobileSurface === "pdf"
+                  ? "bg-background text-foreground shadow-xs"
+                  : "text-muted-foreground",
+              )}
+            >
+              <FileTextIcon className="size-3.5" />
+              <span>PDF</span>
+            </button>
+            <button
+              type="button"
+              aria-pressed={mobileSurface === "chat"}
+              onClick={() => setMobileSurface("chat")}
+              className={cn(
+                "inline-flex h-7 cursor-pointer items-center justify-center gap-1.5 rounded-md px-3 text-xs font-medium",
+                mobileSurface === "chat"
+                  ? "bg-background text-foreground shadow-xs"
+                  : "text-muted-foreground",
+              )}
+            >
+              <MessageSquareIcon className="size-3.5" />
+              <span>
+                <T>Chat</T>
+              </span>
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      <PanelGroups
+        panels={panels}
+        tabs={panelTabs}
+        enabled={isDesktopDock}
+        middle={mainArea}
+        label={gt`Workspace panels`}
+        show={isPhone ? currentChatTabId : undefined}
+        className={isPhone ? (mobileSurface === "pdf" ? "show-middle" : "show-panel") : undefined}
+        onResize={() => pdfRef.current?.fitWidth()}
+        lead={
+          <Button type="button" variant="ghost" size="xs" onClick={() => panels.setFilled(null)}>
+            <FileTextIcon className="size-3.5" />
+            <T>Show PDF</T>
+          </Button>
+        }
+      />
+    </div>
+  );
+}
