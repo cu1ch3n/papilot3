@@ -1,0 +1,68 @@
+{
+  "name": "@papilot/library",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./bib": {
+      "types": "./src/bib.ts",
+      "default": "./src/bib.ts"
+    },
+    "./verify": {
+      "types": "./src/verify.ts",
+      "default": "./src/verify.ts"
+    },
+    "./zotero": {
+      "types": "./src/zotero.ts",
+      "default": "./src/zotero.ts"
+    },
+    "./zotero-web": {
+      "types": "./src/zotero-web.ts",
+      "default": "./src/zotero-web.ts"
+    },
+    "./library": {
+      "types": "./src/library.ts",
+      "default": "./src/library.ts"
+    },
+    "./citations": {
+      "types": "./src/citations.ts",
+      "default": "./src/citations.ts"
+    },
+    "./citation-support": {
+      "types": "./src/citation-support.ts",
+      "default": "./src/citation-support.ts"
+    },
+    "./citation-check": {
+      "types": "./src/citation-check.ts",
+      "default": "./src/citation-check.ts"
+    },
+    "./evidence-marks": {
+      "types": "./src/evidence-marks.ts",
+      "default": "./src/evidence-marks.ts"
+    },
+    "./references": {
+      "types": "./src/references.ts",
+      "default": "./src/references.ts"
+    },
+    "./node": {
+      "types": "./src/node.ts",
+      "default": "./src/node.ts"
+    },
+    "./net": {
+      "types": "./src/net.ts",
+      "default": "./src/net.ts"
+    }
+  },
+  "scripts": {
+    "typecheck": "effect-tsgo tsrs --noEmit",
+    "test": "vp test run --config ../../../vite.config.ts --dir ."
+  },
+  "devDependencies": {
+    "@types/node": "catalog:",
+    "vite-plus": "catalog:"
+  }
+}
