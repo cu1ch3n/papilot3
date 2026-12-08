@@ -59,10 +59,10 @@ export const managedEndpointCleanupConcurrencyConfig = Config.String(
   Config.mapEffect((value) =>
     Option.isSome(value)
       ? decodePositiveInt(value.value).pipe(
-          Effect.map(Option.some),
+          Effect.asSome,
           Effect.mapError((error) => new Config.ConfigError(error)),
         )
-      : Effect.succeed(Option.none()),
+      : Effect.succeedNone,
   ),
 );
 

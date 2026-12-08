@@ -174,9 +174,9 @@ Papilot-only UI strings live in `papilot/web/src/i18n/translations/*.json` (with
 
 Deploy `prod` once before creating `staging`: Alchemy's `prod` stage owns the retained Cloudflare DNS zones and PlanetScale database, and `staging` references them (`infra/relay/README.md`).
 
-| GitHub Actions Variable (`vars.*`)         | Mapped to `infra/relay` env        | Required                                               |
-| ------------------------------------------ | ---------------------------------- | ------------------------------------------------------ |
-| `PAPILOT_RELAY_CLOUDFLARE_ACCOUNT_ID`      | `CLOUDFLARE_ACCOUNT_ID`            | Yes                                                    |
+| GitHub Actions Variable (`vars.*`)                 | Mapped to `infra/relay` env                | Required                                                                   |
+| -------------------------------------------------- | ------------------------------------------ | -------------------------------------------------------------------------- |
+| `PAPILOT_RELAY_CLOUDFLARE_ACCOUNT_ID`              | `CLOUDFLARE_ACCOUNT_ID`                    | Yes                                                                        |
 | `PAPILOT_RELAY_PLANETSCALE_ORGANIZATION`           | `PLANETSCALE_ORGANIZATION`                 | Yes                                                                        |
 | `PAPILOT_RELAY_PLANETSCALE_CLUSTER_SIZE`           | `RELAY_PLANETSCALE_CLUSTER_SIZE`           | Optional (`PS_320`; Papilot sets `PS_5`)                                   |
 | `PAPILOT_RELAY_PLANETSCALE_REPLICAS`               | `RELAY_PLANETSCALE_REPLICAS`               | Optional (`2`; Papilot sets `0`)                                           |
@@ -192,16 +192,16 @@ Deploy `prod` once before creating `staging`: Alchemy's `prod` stage owns the re
 | `PAPILOT_RELAY_DOMAIN`                             | `RELAY_DOMAIN`                             | Optional override                                                          |
 | `PAPILOT_RELAY_TUNNEL_CLEANUP_MODE`                | `RELAY_TUNNEL_CLEANUP_MODE`                | Optional (`off`)                                                           |
 | `PAPILOT_RELAY_TUNNEL_CLEANUP_CONCURRENCY`         | `RELAY_TUNNEL_CLEANUP_CONCURRENCY`         | Optional (`8`; Papilot sets `2`)                                           |
-| `PAPILOT_RELAY_LEGACY_TUNNEL_CLEANUP_MODE` | `RELAY_LEGACY_TUNNEL_CLEANUP_MODE` | Optional (`off`)                                       |
-| `PAPILOT_RELAY_ALERT_NOTIFIER_ID`          | `RELAY_ALERT_NOTIFIER_ID`          | Optional                                               |
-| `PAPILOT_RELAY_WARNING_NOTIFIER_ID`        | `RELAY_WARNING_NOTIFIER_ID`        | Optional                                               |
-| `PAPILOT_RELAY_CLERK_PUBLISHABLE_KEY`      | `CLERK_PUBLISHABLE_KEY`            | Yes                                                    |
-| `PAPILOT_RELAY_CLERK_JWT_AUDIENCE`         | `CLERK_JWT_AUDIENCE`               | Yes                                                    |
-| `PAPILOT_RELAY_APNS_ENABLED`               | `APNS_ENABLED`                     | Optional (`true`; set `false` until Apple creds exist) |
-| `PAPILOT_RELAY_APNS_ENVIRONMENT`           | `APNS_ENVIRONMENT`                 | When APNs enabled                                      |
-| `PAPILOT_RELAY_APNS_TEAM_ID`               | `APNS_TEAM_ID`                     | When APNs enabled                                      |
-| `PAPILOT_RELAY_APNS_KEY_ID`                | `APNS_KEY_ID`                      | When APNs enabled                                      |
-| `PAPILOT_RELAY_APNS_BUNDLE_ID`             | `APNS_BUNDLE_ID`                   | When APNs enabled (`ai.papilot.app`)                   |
+| `PAPILOT_RELAY_LEGACY_TUNNEL_CLEANUP_MODE`         | `RELAY_LEGACY_TUNNEL_CLEANUP_MODE`         | Optional (`off`)                                                           |
+| `PAPILOT_RELAY_ALERT_NOTIFIER_ID`                  | `RELAY_ALERT_NOTIFIER_ID`                  | Optional                                                                   |
+| `PAPILOT_RELAY_WARNING_NOTIFIER_ID`                | `RELAY_WARNING_NOTIFIER_ID`                | Optional                                                                   |
+| `PAPILOT_RELAY_CLERK_PUBLISHABLE_KEY`              | `CLERK_PUBLISHABLE_KEY`                    | Yes                                                                        |
+| `PAPILOT_RELAY_CLERK_JWT_AUDIENCE`                 | `CLERK_JWT_AUDIENCE`                       | Yes                                                                        |
+| `PAPILOT_RELAY_APNS_ENABLED`                       | `APNS_ENABLED`                             | Optional (`true`; set `false` until Apple creds exist)                     |
+| `PAPILOT_RELAY_APNS_ENVIRONMENT`                   | `APNS_ENVIRONMENT`                         | When APNs enabled                                                          |
+| `PAPILOT_RELAY_APNS_TEAM_ID`                       | `APNS_TEAM_ID`                             | When APNs enabled                                                          |
+| `PAPILOT_RELAY_APNS_KEY_ID`                        | `APNS_KEY_ID`                              | When APNs enabled                                                          |
+| `PAPILOT_RELAY_APNS_BUNDLE_ID`                     | `APNS_BUNDLE_ID`                           | When APNs enabled (`ai.papilot.app`)                                       |
 
 | GitHub Actions Secret (`secrets.*`)          | Mapped to `infra/relay` env    | Required           |
 | -------------------------------------------- | ------------------------------ | ------------------ |

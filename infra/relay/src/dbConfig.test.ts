@@ -2,7 +2,7 @@ import * as Config from "effect/Config";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it } from "vite-plus/test";
 
 import { managedEndpointCleanupConcurrencyConfig } from "./Config.ts";
 import {
@@ -16,24 +16,13 @@ import {
   relayWorkerPlacementRegionConfig,
 } from "./dbConfig.ts";
 
-const runWithEnv = <A, E>(
-  effect: Effect.Effect<A, E>,
-  env: Record<string, string>,
-): Promise<A> =>
+const runWithEnv = <A, E>(effect: Effect.Effect<A, E>, env: Record<string, string>): Promise<A> =>
   Effect.runPromise(
     effect.pipe(Effect.provide(ConfigProvider.layer(ConfigProvider.fromUnknown(env)))),
   );
 
-const runConfigWithEnv = <A>(
-  config: Config.Config<A>,
-  env: Record<string, string>,
-): Promise<A> =>
-  runWithEnv(
-    Effect.gen(function* () {
-      return yield* config;
-    }),
-    env,
-  );
+const runConfigWithEnv = <A>(config: Config.Config<A>, env: Record<string, string>): Promise<A> =>
+  runWithEnv(config.parse(ConfigProvider.fromUnknown(env)), env);
 
 describe("relayDatabaseConfig", () => {
   it("preserves upstream PlanetScale and Hyperdrive defaults for prod when env vars are unset", async () => {
