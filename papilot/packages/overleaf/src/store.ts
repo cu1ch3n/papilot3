@@ -17,6 +17,7 @@ import {
   type OverleafPersistence,
   type StoredAuthors,
   type StoredConflict,
+  type SyncStateSnapshot,
 } from "./types.ts";
 
 export type { Account, Base, BaseEntry, Link, StoredAuthors, StoredConflict };
@@ -46,7 +47,7 @@ export class OverleafStore implements OverleafPersistence {
     let created = false;
     try {
       created = true;
-      this.fs.writeFileSync(temporary, content, { mode: 0o600 });
+      this.fs.writeFileSync(temporary, content, { mode: 0o600, fsync: true });
       this.fs.renameSync(temporary, file);
       created = false;
     } finally {
@@ -147,65 +148,7 @@ export class OverleafStore implements OverleafPersistence {
     this.fs.rmSync(this.dir(id), { recursive: true, force: true });
   }
 
-  base(id: string): Base {
-    return this.readJson<Base>(NodePath.join(this.dir(id), "base.json")) || {};
-  }
-
-  baseText(id: string, hash: string) {
-    try {
-      return this.fs.readTextFileSync(NodePath.join(this.dir(id), "objects", hash));
-    } catch {
-      return undefined;
-    }
-  }
-
-  saveBase(
-    id: string,
-    base: Base,
-    texts: Map<string, string>,
-    authors?: { value: StoredAuthors; texts: Map<string, string> },
-  ) {
-    const objects = NodePath.join(this.dir(id), "objects");
-    this.fs.mkdirSync(objects, { recursive: true, mode: 0o700 });
-    const wanted = new Set<string>();
-    const keep = (hash: string, text: string | undefined) => {
-      wanted.add(hash);
-      const target = NodePath.join(objects, hash);
-      if (text !== undefined && !this.fs.existsSync(target)) {
-        this.writeAtomic(target, text);
-      }
-    };
-    for (const [key, entry] of Object.entries(base)) {
-      if (entry.kind === "doc") {
-        keep(entry.hash, texts.get(key) ?? (entry.path ? texts.get(entry.path) : undefined));
-      }
-    }
-    if (authors) {
-      for (const [hash, text] of authors.texts) keep(hash, text);
-      this.writeJson(NodePath.join(this.dir(id), "authors.json"), authors.value);
-    } else {
-      for (const entry of Object.values(this.authors(id)?.docs ?? {})) wanted.add(entry.hash);
-    }
-    this.writeJson(NodePath.join(this.dir(id), "base.json"), base);
-    for (const name of this.fs.readdirSync(objects)) {
-      if (!wanted.has(name)) this.fs.rmSync(NodePath.join(objects, name), { force: true });
-    }
-  }
-
-  authors(id: string) {
-    return this.readJson<StoredAuthors>(NodePath.join(this.dir(id), "authors.json"));
-  }
-
-  conflicts(id: string) {
-    return this.readJson<StoredConflict[]>(NodePath.join(this.dir(id), "conflicts.json")) || [];
-  }
-
-  saveConflicts(id: string, conflicts: StoredConflict[]) {
-    this.writeJson(NodePath.join(this.dir(id), "conflicts.json"), conflicts);
-  }
-
-  excluded(id: string): ExcludedEntities {
-    const raw = this.readJson<unknown>(NodePath.join(this.dir(id), "excluded.json"));
+  private parseExcluded(raw: unknown): ExcludedEntities {
     if (Array.isArray(raw)) {
       const migrated: ExcludedEntities = {};
       for (const item of raw) {
@@ -223,8 +166,124 @@ export class OverleafStore implements OverleafPersistence {
     return raw as ExcludedEntities;
   }
 
+  syncState(id: string): SyncStateSnapshot {
+    const dir = this.dir(id);
+    const journal = this.readJson<{ version?: number; base?: Base; excluded?: unknown }>(
+      NodePath.join(dir, "sync-state.json"),
+    );
+    const standaloneBase = this.readJson<Base>(NodePath.join(dir, "base.json"));
+    const standaloneExcluded = this.readJson<unknown>(NodePath.join(dir, "excluded.json"));
+    const base = standaloneBase ?? journal?.base ?? {};
+    const excluded =
+      standaloneExcluded !== undefined
+        ? this.parseExcluded(standaloneExcluded)
+        : this.parseExcluded(journal?.excluded);
+    return { base, excluded };
+  }
+
+  saveSyncState(
+    id: string,
+    state: SyncStateSnapshot,
+    texts: Map<string, string>,
+    authors?: { value: StoredAuthors; texts: Map<string, string> },
+  ) {
+    const dir = this.dir(id);
+    const objects = NodePath.join(dir, "objects");
+    this.fs.mkdirSync(objects, { recursive: true, mode: 0o700 });
+    const wanted = new Set<string>();
+    const keep = (hash: string, text: string | undefined) => {
+      wanted.add(hash);
+      const target = NodePath.join(objects, hash);
+      if (text !== undefined && !this.fs.existsSync(target)) {
+        this.writeAtomic(target, text);
+      }
+    };
+    for (const [key, entry] of Object.entries(state.base)) {
+      if (entry.kind === "doc") {
+        keep(entry.hash, texts.get(key) ?? (entry.path ? texts.get(entry.path) : undefined));
+      }
+    }
+    if (authors) {
+      for (const [hash, text] of authors.texts) keep(hash, text);
+      this.writeJson(NodePath.join(dir, "authors.json"), authors.value);
+    } else {
+      for (const entry of Object.values(this.authors(id)?.docs ?? {})) wanted.add(entry.hash);
+    }
+    // Single atomic commit point for base + excluded (temp + fsync + rename).
+    this.writeJson(NodePath.join(dir, "sync-state.json"), {
+      version: 1,
+      base: state.base,
+      excluded: state.excluded,
+    });
+    // Remove superseded standalone legacy files once sync-state.json is durable.
+    for (const legacyFile of ["base.json", "excluded.json"]) {
+      const full = NodePath.join(dir, legacyFile);
+      if (this.fs.existsSync(full)) {
+        try {
+          this.fs.rmSync(full, { force: true });
+        } catch {
+          // Non-fatal cleanup.
+        }
+      }
+    }
+    for (const name of this.fs.readdirSync(objects)) {
+      if (!wanted.has(name)) this.fs.rmSync(NodePath.join(objects, name), { force: true });
+    }
+  }
+
+  base(id: string): Base {
+    return this.syncState(id).base;
+  }
+
+  baseText(id: string, hash: string) {
+    try {
+      return this.fs.readTextFileSync(NodePath.join(this.dir(id), "objects", hash));
+    } catch {
+      return undefined;
+    }
+  }
+
+  saveBase(
+    id: string,
+    base: Base,
+    texts: Map<string, string>,
+    authors?: { value: StoredAuthors; texts: Map<string, string> },
+  ) {
+    const existingExcluded = this.excluded(id);
+    this.saveSyncState(id, { base, excluded: existingExcluded }, texts, authors);
+  }
+
+  authors(id: string) {
+    return this.readJson<StoredAuthors>(NodePath.join(this.dir(id), "authors.json"));
+  }
+
+  conflicts(id: string) {
+    return this.readJson<StoredConflict[]>(NodePath.join(this.dir(id), "conflicts.json")) || [];
+  }
+
+  saveConflicts(id: string, conflicts: StoredConflict[]) {
+    this.writeJson(NodePath.join(this.dir(id), "conflicts.json"), conflicts);
+  }
+
+  excluded(id: string): ExcludedEntities {
+    return this.syncState(id).excluded;
+  }
+
   saveExcluded(id: string, excluded: ExcludedEntities) {
-    this.writeJson(NodePath.join(this.dir(id), "excluded.json"), excluded);
+    const existingBase = this.base(id);
+    this.writeJson(NodePath.join(this.dir(id), "sync-state.json"), {
+      version: 1,
+      base: existingBase,
+      excluded,
+    });
+    const legacyExcluded = NodePath.join(this.dir(id), "excluded.json");
+    if (this.fs.existsSync(legacyExcluded)) {
+      try {
+        this.fs.rmSync(legacyExcluded, { force: true });
+      } catch {
+        // Non-fatal cleanup.
+      }
+    }
   }
 
   /** Stores a copy of a local file replaced by Overleaf's version. */

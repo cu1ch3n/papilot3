@@ -7,7 +7,7 @@ import * as NodePath from "node:path";
 import * as fc from "fast-check";
 import { test } from "vite-plus/test";
 import { canMutateRemote, classifyEntity } from "../src/engine.ts";
-import { ignored, unsafeName } from "../src/files.ts";
+import { ignored, isCaseInsensitive, unsafeName } from "../src/files.ts";
 import {
   nodeFileSystem,
   type EntitySyncMode,
@@ -629,9 +629,19 @@ async function runModelSequence(seed: number, options: { caseInsensitive?: boole
         "synced-with-skips",
         `[seed=${seed} step=${label}] status must not be plain synced when files are skipped`,
       );
+      NodeAssert.equal(
+        status.skippedSummary?.count,
+        status.skipped.length,
+        `[seed=${seed} step=${label}] status skippedSummary must report exact skipped count`,
+      );
       NodeAssert.ok(
-        Boolean(status.message && status.message.includes("skipped")),
-        `[seed=${seed} step=${label}] status message must explain skipped count/reasons`,
+        (status.skippedSummary?.reasons.length ?? 0) > 0,
+        `[seed=${seed} step=${label}] status skippedSummary must include structured reasons`,
+      );
+      NodeAssert.equal(
+        status.message,
+        undefined,
+        `[seed=${seed} step=${label}] status.message must not contain hard-coded English skip text`,
       );
     }
   };
@@ -1093,29 +1103,39 @@ test("legacy base.json and legacy array excluded.json model startup performs zer
     server.addDoc("main.tex", "Main\n");
     server.addDoc("a.tex", "Same body\n");
     server.addDoc("b.tex", "Same body\n");
+    server.addDoc("keep.tex", "Keep during mixed legacy migration\n");
     server.addFile("main.pdf", Buffer.from("%PDF-legacy"));
   });
   const idB = t.server.byPath("b.tex")!.entity.id;
+  const idKeep = t.server.byPath("keep.tex")!.entity.id;
   let sync = t.sync().start();
   try {
     await until(() => sync.state === "synced", "initial seed sync");
     await sync.stop();
 
     const linkDir = NodePath.join(NodePath.dirname(t.root), "data", "links", t.link.id);
-    const currentBase = JSON.parse(
-      NodeFS.readFileSync(NodePath.join(linkDir, "base.json"), "utf8"),
-    ) as Record<string, { kind: "doc" | "file"; hash: string; path?: string }>;
-    const legacyBase: Record<string, { kind: "doc" | "file"; hash: string }> = {};
+    const currentBase = t.store.base(t.link.id);
+    // Mixed base: legacy path-keyed entries PLUS an ID-keyed entry for keep.tex so omitting
+    // `!input.legacyMigration` from canMutateRemote would delete keep.tex on migration startup.
+    const mixedLegacyBase: Record<
+      string,
+      { kind: "doc" | "file"; hash: string; path?: string | undefined }
+    > = {};
     for (const [k, entry] of Object.entries(currentBase)) {
-      legacyBase[entry.path ?? k] = { kind: entry.kind, hash: entry.hash };
+      if (k === idKeep) {
+        mixedLegacyBase[k] = entry;
+      } else {
+        mixedLegacyBase[entry.path ?? k] = { kind: entry.kind, hash: entry.hash };
+      }
     }
-    NodeFS.writeFileSync(NodePath.join(linkDir, "base.json"), JSON.stringify(legacyBase));
+    NodeFS.writeFileSync(NodePath.join(linkDir, "base.json"), JSON.stringify(mixedLegacyBase));
     NodeFS.writeFileSync(
       NodePath.join(linkDir, "excluded.json"),
       JSON.stringify(["absent.tex", "main.pdf"]),
     );
 
     NodeFS.rmSync(NodePath.join(t.root, "a.tex"));
+    NodeFS.rmSync(NodePath.join(t.root, "keep.tex"));
     NodeFS.rmSync(NodePath.join(t.root, "main.pdf"));
     t.write("absent.tex", "UNMATCHED LEGACY DRAFT\n");
     t.server.remove("a.tex");
@@ -1138,12 +1158,191 @@ test("legacy base.json and legacy array excluded.json model startup performs zer
       "unmatched legacy excluded path must never upload",
     );
     NodeAssert.equal(t.server.byId(idB)?.path, "a.tex");
+    NodeAssert.equal(t.server.byId(idKeep)?.path, "keep.tex");
+    NodeAssert.equal(t.read("keep.tex"), "Keep during mixed legacy migration\n");
     NodeAssert.equal(t.read("a.tex"), "Same body\n");
     NodeAssert.equal(t.read("main.pdf"), undefined);
     NodeAssert.equal(t.read("absent.tex"), "UNMATCHED LEGACY DRAFT\n");
     NodeAssert.equal(sync.status("paper").state, "synced-with-skips");
     NodeAssert.ok(sync.status("paper").skipped.includes("absent.tex"));
     NodeAssert.ok(sync.status("paper").skipped.includes("main.pdf"));
+  } finally {
+    await t.close(sync);
+  }
+});
+
+test("model invariants: relocate destination ignore, batched state writes, crash consistency, concurrent folder delete, and case-sensitive volume", async () => {
+  // 1. Explicit case-sensitive OverleafFileSystem probe must return false (kills isCaseInsensitive() => true).
+  const createdCaseSensitive = new Set<string>();
+  const caseSensitiveFs: OverleafFileSystem = {
+    ...nodeFileSystem,
+    statSync: (path) => {
+      if (path === "/virtual/cs-root") {
+        return {
+          isFile: () => false,
+          isDirectory: () => true,
+          isSymbolicLink: () => false,
+          size: 0,
+          mtimeMs: 0,
+          mode: 0o755,
+          ino: 1,
+          dev: 888_001,
+        };
+      }
+      if (createdCaseSensitive.has(path)) {
+        return {
+          isFile: () => true,
+          isDirectory: () => false,
+          isSymbolicLink: () => false,
+          size: 0,
+          mtimeMs: 0,
+          mode: 0o644,
+          ino: 2,
+          dev: 888_001,
+        };
+      }
+      const err = Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+      throw err;
+    },
+    writeFileSync: (path) => {
+      createdCaseSensitive.add(path);
+    },
+    rmSync: (path) => {
+      createdCaseSensitive.delete(path);
+    },
+  };
+  NodeAssert.equal(
+    isCaseInsensitive("/virtual/cs-root", caseSensitiveFs),
+    false,
+    "case-sensitive volume must detect isCaseInsensitive === false",
+  );
+
+  // 2. Relocate destination ignore, batched state writes, crash consistency, and concurrent child DELETE.
+  const ignoredSet = new Set<string>(["dest-ignored.tex"]);
+  const t = await setup(
+    (server) => {
+      server.addDoc("main.tex", "Main\n");
+      server.addDoc("reloc-src.tex", "Remote reloc source\n");
+      server.addDoc("batch-1.tex", "Batch 1\n");
+      server.addDoc("batch-2.tex", "Batch 2\n");
+      server.addDoc("batch-3.tex", "Batch 3\n");
+      server.addDoc("sub/last.tex", "Last child\n");
+    },
+    { ignored: ignoredSet },
+  );
+  const lastId = t.server.byPath("sub/last.tex")!.entity.id;
+  const subFolderId = t.server.byPath("sub")!.entity.id;
+  let stateWrites = 0;
+  const origSaveExcluded = t.store.saveExcluded.bind(t.store);
+  const origSaveSyncState = t.store.saveSyncState.bind(t.store);
+  const origSaveBase = t.store.saveBase.bind(t.store);
+  t.store.saveExcluded = (id, excluded) => {
+    stateWrites++;
+    origSaveExcluded(id, excluded);
+  };
+  t.store.saveSyncState = (id, state, texts, authors) => {
+    stateWrites++;
+    origSaveSyncState(id, state, texts, authors);
+  };
+
+  let sync = t.sync().start();
+  try {
+    await until(() => sync.state === "synced", "initial model sync");
+    await sync.quiesce();
+
+    // 2a. Live remote rename onto a git-ignored destination must unbind immediately (before any poll),
+    // never move the file onto the ignored destination path, and never publish subsequent local edits.
+    t.server.rename("reloc-src.tex", "dest-ignored.tex");
+    await sync.quiesce(0);
+    NodeAssert.equal(
+      t.read("dest-ignored.tex"),
+      undefined,
+      "relocateFile must never move a synced file onto a git-ignored destination",
+    );
+    NodeAssert.ok(
+      sync.status("paper").skipped.includes("dest-ignored.tex"),
+      "relocating a synced doc onto a git-ignored path must skip it before the next poll",
+    );
+    t.write("dest-ignored.tex", "PRIVATE AT DEST\n");
+    await sync.quiesce(2);
+    NodeAssert.equal(
+      t.server.text("dest-ignored.tex"),
+      "Remote reloc source\n",
+      "edits at git-ignored rename destination must never publish to Overleaf",
+    );
+
+    // 2b. Ignoring 3 synced files in one poll must batch persistence into at most 1 write.
+    stateWrites = 0;
+    ignoredSet.add("batch-1.tex");
+    ignoredSet.add("batch-2.tex");
+    ignoredSet.add("batch-3.tex");
+    t.write("batch-1.tex", "PRIVATE BATCH 1\n");
+    await sync.quiesce();
+    NodeAssert.equal(
+      stateWrites,
+      1,
+      "ignoring multiple files in a single poll must batch state persistence into 1 write",
+    );
+
+    // 2c. Concurrent coauthor file creation during last local child DELETE must survive.
+    let injectedCoauthor = false;
+    t.server.before = (method, pathname) => {
+      if (method === "DELETE" && pathname.endsWith(`/doc/${lastId}`) && !injectedCoauthor) {
+        injectedCoauthor = true;
+        t.server.addDoc("sub/coauthor.tex", "Coauthor concurrent\n");
+      }
+    };
+    NodeFS.rmSync(NodePath.join(t.root, "sub"), { recursive: true, force: true });
+    await sync.quiesce(3);
+    NodeAssert.equal(injectedCoauthor, true);
+    NodeAssert.equal(t.server.text("sub/coauthor.tex"), "Coauthor concurrent\n");
+    NodeAssert.equal(t.read("sub/coauthor.tex"), "Coauthor concurrent\n");
+    NodeAssert.ok(
+      !t.server.operations.some((op) => op.op === "delete" && op.id === subFolderId),
+      "folder with concurrent coauthor doc must not be deleted",
+    );
+
+    // 2d. Crash injection without graceful stop save, then lift ignore rule offline -> conflict-first.
+    const batch1Id = t.server.byPath("batch-1.tex")!.entity.id;
+    const preIgnoreBase = t.store.base(t.link.id);
+    t.store.saveBase = () => {};
+    t.store.saveExcluded = () => {};
+    t.store.saveSyncState = () => {};
+    await sync.stop();
+    t.store.saveBase = origSaveBase;
+    t.store.saveExcluded = origSaveExcluded;
+    t.store.saveSyncState = origSaveSyncState;
+
+    // Also test defense-in-depth when a stale/torn base.json + objects/<hash> still holds the pre-ignore entry.
+    const linkDir = NodePath.join(NodePath.dirname(t.root), "data", "links", t.link.id);
+    const batch1Hash = NodeCrypto.createHash("sha1").update("blob 8\0Batch 1\n").digest("hex");
+    NodeFS.mkdirSync(NodePath.join(linkDir, "objects"), { recursive: true });
+    NodeFS.writeFileSync(NodePath.join(linkDir, "objects", batch1Hash), "Batch 1\n");
+    NodeFS.writeFileSync(
+      NodePath.join(linkDir, "base.json"),
+      JSON.stringify({
+        ...preIgnoreBase,
+        [batch1Id]: {
+          kind: "doc",
+          hash: batch1Hash,
+          path: "batch-1.tex",
+        },
+      }),
+    );
+
+    ignoredSet.delete("batch-1.tex");
+    sync = t.sync().start();
+    await until(() => sync.state === "synced", "restart after crash injection");
+    await sync.quiesce(2);
+    NodeAssert.equal(
+      t.server.text("batch-1.tex"),
+      "Batch 1\n",
+      "crash-recovered ignore lift must never auto-publish private text",
+    );
+    NodeAssert.ok(
+      sync.status("paper").conflicts.some((c) => c.path === "batch-1.tex"),
+      "crash-recovered ignore lift must back up private local copy as conflict",
+    );
   } finally {
     await t.close(sync);
   }

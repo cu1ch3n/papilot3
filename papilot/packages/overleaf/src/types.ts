@@ -65,6 +65,11 @@ export interface OverleafSkippedItem {
   reason: SkipReason;
 }
 
+export interface OverleafSkippedSummary {
+  count: number;
+  reasons: SkipReason[];
+}
+
 export interface OverleafSync {
   projectId: string;
   origin: string;
@@ -82,6 +87,7 @@ export interface OverleafSync {
   conflicts: OverleafConflict[];
   skipped: string[];
   skippedDetails: OverleafSkippedItem[];
+  skippedSummary?: OverleafSkippedSummary | undefined;
 }
 
 export interface OverleafAccount {
@@ -171,6 +177,13 @@ export type ExcludedEntities = Record<string, ExcludedEntity>;
 
 /** Sentinel key prefix used when migrating legacy path-array excluded.json files to entity IDs. */
 export const LEGACY_EXCLUDED_PREFIX = "legacy-path:";
+/** Sentinel key prefix used when an ID exclusion loses its remote entity and converts to a path exclusion. */
+export const PATH_EXCLUDED_PREFIX = "path:";
+
+export interface SyncStateSnapshot {
+  base: Base;
+  excluded: ExcludedEntities;
+}
 
 export interface StoredAuthors {
   people: Record<string, string>;
@@ -210,6 +223,15 @@ export interface OverleafPersistence {
   saveConflicts(id: string, conflicts: StoredConflict[]): void;
   excluded(id: string): ExcludedEntities;
   saveExcluded(id: string, excluded: ExcludedEntities): void;
+  /** Reads the combined atomic sync state (base + excluded), falling back to legacy files. */
+  syncState?(id: string): SyncStateSnapshot;
+  /** Atomically persists base + excluded together (temp + fsync + rename) so crashes stay consistent. */
+  saveSyncState?(
+    id: string,
+    state: SyncStateSnapshot,
+    texts: Map<string, string>,
+    authors?: { value: StoredAuthors; texts: Map<string, string> },
+  ): void;
   backup(id: string, data: Buffer): string;
   readBackup(id: string, name: string): Buffer | null;
   removeBackup(id: string, name: string): void;
@@ -248,8 +270,14 @@ export interface OverleafFileSystem {
   writeFileSync(
     filePath: string,
     data: Buffer | string,
-    options?: { mode?: number; flag?: number | string; onStat?: (stat: OverleafStat) => void },
+    options?: {
+      mode?: number;
+      flag?: number | string;
+      fsync?: boolean;
+      onStat?: (stat: OverleafStat) => void;
+    },
   ): void;
+  linkSync?(existingPath: string, newPath: string): void;
   mkdirSync(dirPath: string, options?: { recursive?: boolean; mode?: number }): void;
   renameSync(fromPath: string, toPath: string): void;
   rmSync(filePath: string, options?: { recursive?: boolean; force?: boolean }): void;
@@ -361,11 +389,16 @@ export const nodeFileSystem: OverleafFileSystem = {
   readFileSync: (filePath) => NodeFS.readFileSync(filePath),
   readTextFileSync: (filePath) => NodeFS.readFileSync(filePath, "utf8"),
   writeFileSync: (filePath, data, options) => {
-    if (typeof options?.flag === "number") {
-      const fd = NodeFS.openSync(filePath, options.flag, options.mode);
+    if (typeof options?.flag === "number" || options?.fsync) {
+      const flag =
+        typeof options?.flag === "number"
+          ? options.flag
+          : NodeFS.constants.O_WRONLY | NodeFS.constants.O_CREAT | NodeFS.constants.O_TRUNC;
+      const fd = NodeFS.openSync(filePath, flag, options?.mode ?? 0o644);
       try {
         NodeFS.writeFileSync(fd, data);
-        options.onStat?.(NodeFS.fstatSync(fd));
+        if (options?.fsync) NodeFS.fsyncSync(fd);
+        options?.onStat?.(NodeFS.fstatSync(fd));
       } finally {
         NodeFS.closeSync(fd);
       }
@@ -377,6 +410,7 @@ export const nodeFileSystem: OverleafFileSystem = {
     });
     if (options?.onStat) options.onStat(NodeFS.lstatSync(filePath));
   },
+  linkSync: (existingPath, newPath) => NodeFS.linkSync(existingPath, newPath),
   mkdirSync: (dirPath, options) => {
     NodeFS.mkdirSync(dirPath, options);
   },

@@ -5,7 +5,12 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { test } from "vite-plus/test";
 import { PaperSync } from "../src/engine.ts";
-import { TEMP_FILE_WRITE_FLAGS, move as moveSafe, write as writeSafe } from "../src/files.ts";
+import {
+  TEMP_FILE_WRITE_FLAGS,
+  isCaseInsensitive,
+  move as moveSafe,
+  write as writeSafe,
+} from "../src/files.ts";
 import { defaultPlatform, nodeFileSystem, type OverleafFileSystem } from "../src/types.ts";
 import { insert, pause, setup, startTimer, until } from "./fixtures/overleaf-sync-setup.ts";
 
@@ -1287,10 +1292,7 @@ test("legacy path-keyed base.json never authorizes remote deletion when a differ
       t.link.id,
       "base.json",
     );
-    const currentBase = JSON.parse(NodeFS.readFileSync(baseFile, "utf8")) as Record<
-      string,
-      { kind: "doc" | "file"; hash: string; path?: string }
-    >;
+    const currentBase = t.store.base(t.link.id);
     const legacyBase: Record<string, { kind: "doc" | "file"; hash: string }> = {};
     for (const [k, entry] of Object.entries(currentBase)) {
       legacyBase[entry.path ?? k] = { kind: entry.kind, hash: entry.hash };
@@ -1547,7 +1549,8 @@ test("root .bbl is blocked by default with non-plain skipped status and syncs wh
     NodeAssert.ok(
       st.skippedDetails.some((item) => item.path === "main.bbl" && item.reason === "local-output"),
     );
-    NodeAssert.match(st.message ?? "", /1 file skipped \(local-output\)/);
+    NodeAssert.deepEqual(st.skippedSummary, { count: 1, reasons: ["local-output"] });
+    NodeAssert.equal(st.message, undefined);
   } finally {
     await blocked.close(blockedSync);
   }
@@ -1587,11 +1590,16 @@ test("polling 2000 standalone PDFs scales linearly and ignoring 2000 files batch
   for (let i = 0; i < 2000; i++) {
     t.write(`assets/fig-${String(i).padStart(4, "0")}.pdf`, Buffer.from(`%PDF-${i}`));
   }
-  let excludedWrites = 0;
+  let stateWrites = 0;
   const origSaveExcluded = t.store.saveExcluded.bind(t.store);
   t.store.saveExcluded = (id, excluded) => {
-    excludedWrites++;
+    stateWrites++;
     origSaveExcluded(id, excluded);
+  };
+  const origSaveSyncState = t.store.saveSyncState.bind(t.store);
+  t.store.saveSyncState = (id, state, texts, authors) => {
+    stateWrites++;
+    origSaveSyncState(id, state, texts, authors);
   };
   const sync = t
     .sync(
@@ -1607,16 +1615,531 @@ test("polling 2000 standalone PDFs scales linearly and ignoring 2000 files batch
   try {
     await until(() => sync.state === "synced", "initial sync of 2000 PDFs", 15000);
     await sync.quiesce();
-    excludedWrites = 0;
+    stateWrites = 0;
     ignoreAll = true;
     await sync.quiesce();
     NodeAssert.equal(
-      excludedWrites,
+      stateWrites,
       1,
-      "ignoring 2000 files in one poll must write excluded.json exactly once",
+      "ignoring 2000 files in one poll must commit sync state exactly once",
     );
     NodeAssert.equal(sync.status("paper").skipped.length, 2000);
     NodeAssert.equal(sync.status("paper").state, "synced-with-skips");
+  } finally {
+    await t.close(sync);
+  }
+});
+
+test("structural guard: all remote project mutations route exclusively through src/mutations.ts", () => {
+  const srcDir = NodePath.resolve(import.meta.dirname, "../src");
+  const files = NodeFS.readdirSync(srcDir).filter(
+    (name) => name.endsWith(".ts") && name !== "mutations.ts",
+  );
+  const forbiddenPatterns = [
+    /method:\s*"DELETE"/,
+    /\/Project\/.*\/upload/,
+    /\/folder["'`/]/,
+    /\/(move|rename)["'`]/,
+    /socket\.call\(\s*["']applyOtUpdate["']/,
+  ];
+  const violations: string[] = [];
+  for (const file of files) {
+    const content = NodeFS.readFileSync(NodePath.join(srcDir, file), "utf8");
+    const lines = content.split("\n");
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i]!;
+      if (line.trimStart().startsWith("//") || line.trimStart().startsWith("*")) continue;
+      for (const pattern of forbiddenPatterns) {
+        if (pattern.test(line)) {
+          violations.push(`${file}:${i + 1}: ${line.trim()}`);
+        }
+      }
+    }
+  }
+  NodeAssert.deepEqual(
+    violations,
+    [],
+    `Found direct remote mutation calls outside src/mutations.ts:\n${violations.join("\n")}`,
+  );
+});
+
+test("deleting the last local child in a folder never deletes a concurrent coauthor doc", async () => {
+  const t = await setup((server) => {
+    server.addDoc("main.tex", "Main\n");
+    server.addDoc("sub/a.tex", "Child A\n");
+  });
+  const docAId = t.server.byPath("sub/a.tex")!.entity.id;
+  const subFolderId = t.server.byPath("sub")!.entity.id;
+  const sync = t.sync().start();
+  try {
+    await until(() => sync.state === "synced", "initial sync");
+    let coauthorInjected = false;
+    t.server.before = (method, pathname) => {
+      if (method === "DELETE" && pathname.endsWith(`/doc/${docAId}`) && !coauthorInjected) {
+        coauthorInjected = true;
+        t.server.addDoc("sub/new-coauthor.tex", "Coauthor work\n");
+      }
+    };
+    NodeFS.rmSync(NodePath.join(t.root, "sub"), { recursive: true, force: true });
+    await sync.quiesce(3);
+    NodeAssert.equal(
+      coauthorInjected,
+      true,
+      "coauthor created doc while child DELETE was in flight",
+    );
+    NodeAssert.equal(t.server.byPath("sub/a.tex"), null, "deleted local child removed remotely");
+    NodeAssert.equal(
+      t.server.text("sub/new-coauthor.tex"),
+      "Coauthor work\n",
+      "concurrent coauthor doc must survive folder cleanup",
+    );
+    NodeAssert.equal(
+      t.read("sub/new-coauthor.tex"),
+      "Coauthor work\n",
+      "concurrent coauthor doc must sync locally",
+    );
+    NodeAssert.ok(
+      !t.server.operations.some((op) => op.op === "delete" && op.id === subFolderId),
+      "parent folder must not be deleted while coauthor doc exists",
+    );
+  } finally {
+    await t.close(sync);
+  }
+});
+
+test("deleting the last local child never deletes an empty remote-only subfolder", async () => {
+  const t = await setup((server) => {
+    server.addDoc("main.tex", "Main\n");
+    server.addDoc("sub/a.tex", "Child A\n");
+    server.addFolder("sub/empty-sub");
+  });
+  const subId = t.server.byPath("sub")!.entity.id;
+  const emptySubId = t.server.byPath("sub/empty-sub")!.entity.id;
+  const sync = t.sync().start();
+  try {
+    await until(() => sync.state === "synced", "initial sync");
+    NodeFS.rmSync(NodePath.join(t.root, "sub"), { recursive: true, force: true });
+    await sync.quiesce(3);
+    NodeAssert.equal(t.server.byPath("sub/a.tex"), null, "local deleted child removed remotely");
+    NodeAssert.ok(t.server.byId(emptySubId), "empty remote-only subfolder must survive");
+    NodeAssert.ok(t.server.byId(subId), "parent containing remote-only subfolder must survive");
+  } finally {
+    await t.close(sync);
+  }
+});
+
+test("unmatched ID exclusion converts to path exclusion on offline remote delete and never uploads private draft", async () => {
+  const t = await setup((server) => {
+    server.addDoc("main.tex", "Main\n");
+    server.addDoc("draft.tex", "Remote draft\n");
+  });
+  t.write("draft.tex", "PRIVATE LOCAL DRAFT\n");
+  let sync = t.sync().start();
+  try {
+    await until(() => sync.state === "synced", "initial sync with local-collision exclusion");
+    NodeAssert.ok(sync.status("paper").skipped.includes("draft.tex"));
+    await sync.stop();
+    // Offline: coauthor deletes remote draft.tex.
+    t.server.remove("draft.tex");
+    sync = t.sync().start();
+    await until(() => sync.state === "synced", "restart after remote delete");
+    await sync.quiesce(2);
+    NodeAssert.equal(
+      t.server.byPath("draft.tex"),
+      null,
+      "private local draft must never be uploaded under a fresh remote ID",
+    );
+    NodeAssert.equal(t.read("draft.tex"), "PRIVATE LOCAL DRAFT\n");
+    NodeAssert.equal(sync.status("paper").state, "synced-with-skips");
+    NodeAssert.ok(sync.status("paper").skipped.includes("draft.tex"));
+  } finally {
+    await t.close(sync);
+  }
+});
+
+test("crash after ignore rule persists atomic state and lifting ignore rule offline never auto-publishes private text", async () => {
+  const ignoredSet = new Set<string>();
+  const t = await setup(
+    (server) => {
+      server.addDoc("main.tex", "Main\n");
+      server.addDoc("secret.tex", "Public v0\n");
+    },
+    { ignored: ignoredSet },
+  );
+  let sync = t.sync().start();
+  try {
+    await until(() => sync.state === "synced", "initial sync");
+    await sync.quiesce();
+    ignoredSet.add("secret.tex");
+    t.write("secret.tex", "PRIVATE WHILE IGNORED\n");
+    await sync.quiesce();
+    NodeAssert.ok(sync.status("paper").skipped.includes("secret.tex"));
+    // Simulate hard process crash right after the ignore poll without graceful shutdown save.
+    const origSaveBase = t.store.saveBase.bind(t.store);
+    const origSaveExcluded = t.store.saveExcluded.bind(t.store);
+    const storeAny = t.store as {
+      saveSyncState?: typeof t.store.saveSyncState;
+    };
+    const origSaveSyncState = storeAny.saveSyncState?.bind(t.store);
+    t.store.saveBase = () => {};
+    t.store.saveExcluded = () => {};
+    if (origSaveSyncState) storeAny.saveSyncState = () => {};
+    await sync.stop();
+    t.store.saveBase = origSaveBase;
+    t.store.saveExcluded = origSaveExcluded;
+    if (origSaveSyncState) storeAny.saveSyncState = origSaveSyncState;
+
+    // Lift the ignore rule offline and restart: must conflict-first, never auto-publish private text.
+    ignoredSet.delete("secret.tex");
+    sync = t.sync().start();
+    await until(() => sync.state === "synced", "restart after crash and ignore removal");
+    await sync.quiesce(2);
+    NodeAssert.equal(
+      t.server.text("secret.tex"),
+      "Public v0\n",
+      "private edits made while ignored must never auto-publish when ignore is lifted",
+    );
+    NodeAssert.equal(t.read("secret.tex"), "Public v0\n");
+    NodeAssert.ok(
+      sync.status("paper").conflicts.some((c) => c.path === "secret.tex"),
+      "conflict must be surfaced in sync status",
+    );
+    const conflict = t.store.conflicts(t.link.id).find((c) => c.path === "secret.tex");
+    NodeAssert.ok(conflict?.backup, "private local copy must be preserved in conflict backup");
+    NodeAssert.equal(
+      t.store.readBackup(t.link.id, conflict.backup)?.toString("utf8"),
+      "PRIVATE WHILE IGNORED\n",
+    );
+  } finally {
+    await t.close(sync);
+  }
+});
+
+test("concurrent destination creation during live remote rename never overwrites destination file", async () => {
+  const t = await setup((server) => {
+    server.addDoc("main.tex", "Main\n");
+    server.addDoc("a.tex", "Remote A\n");
+  });
+  let injectRace = false;
+  let raceInjected = false;
+  const targetAbs = NodePath.join(t.root, "b.tex");
+  // Inject a destination file immediately after relocateFile's existsSync(target) check (TOCTOU window).
+  const racingFs: OverleafFileSystem = {
+    ...nodeFileSystem,
+    existsSync: (path) => {
+      const existed = nodeFileSystem.existsSync(path);
+      if (injectRace && !raceInjected && path === targetAbs && !existed) {
+        raceInjected = true;
+        nodeFileSystem.writeFileSync(targetAbs, "NEW CONCURRENT LOCAL FILE\n");
+      }
+      return existed;
+    },
+  };
+  const sync = t
+    .sync(
+      new PaperSync(
+        t.link,
+        t.root,
+        t.store,
+        {
+          changed: () => {},
+          busy: () => false,
+          ignored: async () => new Set(),
+          status: () => {},
+        },
+        { fs: racingFs },
+      ),
+    )
+    .start();
+  try {
+    await until(() => sync.state === "synced", "initial sync");
+    await sync.quiesce();
+    injectRace = true;
+    t.server.rename("a.tex", "b.tex");
+    await sync.quiesce(2);
+    NodeAssert.equal(raceInjected, true, "TOCTOU destination race was triggered");
+    NodeAssert.equal(
+      t.read("b.tex"),
+      "NEW CONCURRENT LOCAL FILE\n",
+      "concurrently created destination file must never be overwritten",
+    );
+    NodeAssert.ok(
+      sync.status("paper").skipped.includes("b.tex"),
+      "colliding destination must be marked skip-local-owned",
+    );
+    NodeAssert.ok(
+      sync.status("paper").conflicts.some((c) => c.path === "a.tex"),
+      "collision conflict must be surfaced in sync status",
+    );
+    const conflict = t.store.conflicts(t.link.id).find((c) => c.path === "a.tex");
+    NodeAssert.ok(conflict?.backup, "original tracked source must be backed up as conflict");
+    NodeAssert.equal(
+      t.store.readBackup(t.link.id, conflict.backup)?.toString("utf8"),
+      "Remote A\n",
+    );
+  } finally {
+    await t.close(sync);
+  }
+});
+
+test("dual offline rename prefers remote name, keeps content, records conflict, and creates zero duplicates", async () => {
+  const t = await setup((server) => {
+    server.addDoc("main.tex", "Main\n");
+    server.addDoc("a.tex", "Line 1\nLine 2\n");
+  });
+  const idA = t.server.byPath("a.tex")!.entity.id;
+  let sync = t.sync().start();
+  try {
+    await until(() => sync.state === "synced", "initial sync");
+    await sync.stop();
+    // Offline: remote renames a.tex -> b.tex (and edits) while local renames a.tex -> c.tex.
+    t.server.rename("a.tex", "b.tex");
+    t.server.edit("b.tex", insert("Line 2\n", "Remote addition\n"));
+    NodeFS.renameSync(NodePath.join(t.root, "a.tex"), NodePath.join(t.root, "c.tex"));
+    sync = t.sync().start();
+    await until(() => sync.state === "synced", "restart after dual offline rename");
+    await sync.quiesce(2);
+    NodeAssert.deepEqual(
+      t.server.paths(),
+      ["b.tex", "main.tex"],
+      "dual offline rename must create zero duplicate remote files",
+    );
+    NodeAssert.equal(t.server.byId(idA)?.path, "b.tex");
+    NodeAssert.equal(
+      t.read("b.tex"),
+      "Line 1\nLine 2\nRemote addition\n",
+      "remote name must be preferred with converged content",
+    );
+    NodeAssert.equal(t.read("c.tex"), undefined, "local duplicate name must be removed");
+    NodeAssert.ok(
+      sync.status("paper").conflicts.some((c) => c.path === "b.tex"),
+      "dual offline rename must record a conflict for review",
+    );
+    const conflict = t.store.conflicts(t.link.id).find((c) => c.path === "b.tex");
+    NodeAssert.ok(conflict?.backup, "dual offline rename must keep a backup of the local file");
+    NodeAssert.equal(
+      t.store.readBackup(t.link.id, conflict.backup)?.toString("utf8"),
+      "Line 1\nLine 2\n",
+    );
+  } finally {
+    await t.close(sync);
+  }
+});
+
+test("dangling hidden symlink first in root does not fool case-sensitivity probe and EEXIST never unlinks pre-existing file", async () => {
+  // 1. EEXIST on probe write must NEVER delete a pre-existing file at the probe path.
+  const unlinkedPaths: string[] = [];
+  const eexistFs: OverleafFileSystem = {
+    ...nodeFileSystem,
+    statSync: () => ({
+      isFile: () => false,
+      isDirectory: () => true,
+      isSymbolicLink: () => false,
+      size: 0,
+      mtimeMs: 0,
+      mode: 0o755,
+      ino: 1,
+      dev: 999991,
+    }),
+    writeFileSync: () => {
+      const error = Object.assign(new Error("EEXIST"), { code: "EEXIST" });
+      throw error;
+    },
+    rmSync: (path) => {
+      unlinkedPaths.push(path);
+    },
+  };
+  NodeAssert.equal(
+    isCaseInsensitive("/virtual/eexist-probe-dir", eexistFs),
+    true,
+    "failed case-sensitivity probe must fail safe to case-insensitive",
+  );
+  NodeAssert.deepEqual(
+    unlinkedPaths,
+    [],
+    "EEXIST probe collision must never delete a pre-existing file",
+  );
+
+  // 2. Real filesystem check (macOS APFS): a dangling hidden symlink sorted first must not return false.
+  const t = await setup((server) => {
+    server.addDoc("main.tex", "Main\n");
+    server.addDoc("notes.tex", "Notes body\n");
+  });
+  const notesId = t.server.byPath("notes.tex")!.entity.id;
+  NodeFS.symlinkSync(
+    NodePath.join(t.root, "does-not-exist-target"),
+    NodePath.join(t.root, ".000-dangling"),
+  );
+  let sync = t.sync().start();
+  try {
+    const detectedCi = isCaseInsensitive(t.root, nodeFileSystem);
+    if (defaultPlatform() === "darwin") {
+      NodeAssert.equal(
+        detectedCi,
+        true,
+        "real macOS APFS volume with dangling hidden symlink must still detect case-insensitivity",
+      );
+    }
+    await until(() => sync.state === "synced", "initial sync with dangling symlink");
+    await sync.stop();
+    // Offline case-only remote rename notes.tex -> NOTES.tex on case-insensitive volume must not delete.
+    t.server.rename("notes.tex", "NOTES.tex");
+    sync = t.sync().start();
+    await until(() => sync.state === "synced", "restart after case-only rename");
+    await sync.quiesce(2);
+    NodeAssert.equal(t.server.byId(notesId)?.path, "NOTES.tex");
+    NodeAssert.equal(t.server.text("NOTES.tex"), "Notes body\n");
+    NodeAssert.ok(
+      !t.server.operations.some((op) => op.op === "delete" && op.id === notesId),
+      "case-only rename must never delete remote doc when dangling symlink is first in root",
+    );
+  } finally {
+    await t.close(sync);
+  }
+});
+
+test("live compile-root rename updates build-output filter dynamically and uncertain root fails closed", async () => {
+  const t = await setup((server) => {
+    server.addDoc("main.tex", "\\documentclass{article}\n");
+    server.addDoc("other.tex", "\\section{Other}\n");
+    server.rootDoc = "main.tex";
+  });
+  const sync = t.sync().start();
+  try {
+    await until(() => sync.state === "synced", "initial sync");
+    // Coauthor renames the compile root live from main.tex -> paper.tex.
+    t.server.rename("main.tex", "paper.tex");
+    await sync.quiesce();
+    // Local build now produces paper.pdf beside the renamed compile root.
+    t.write("paper.pdf", Buffer.from("%PDF-renamed-root"));
+    await sync.quiesce(2);
+    NodeAssert.equal(
+      t.server.byPath("paper.pdf"),
+      null,
+      "PDF beside renamed compile root must be blocked without reconnecting",
+    );
+    NodeAssert.equal(sync.status("paper").state, "synced-with-skips");
+    NodeAssert.ok(
+      sync
+        .status("paper")
+        .skippedDetails.some((item) => item.path === "paper.pdf" && item.reason === "local-output"),
+    );
+
+    // Deleting the compile root makes the root uncertain -> must fail closed for other.pdf beside other.tex.
+    t.server.remove("paper.tex");
+    await sync.quiesce();
+    t.write("other.pdf", Buffer.from("%PDF-uncertain-root"));
+    await sync.quiesce(2);
+    NodeAssert.equal(
+      t.server.byPath("other.pdf"),
+      null,
+      "when compile root is uncertain, PDF beside any .tex must fail closed and not upload",
+    );
+  } finally {
+    await t.close(sync);
+  }
+});
+
+test("pre-poll removeEntity never deletes a newly git-ignored local working file", async () => {
+  const ignoredSet = new Set<string>();
+  const t = await setup(
+    (server) => {
+      server.addDoc("main.tex", "Main\n");
+      server.addDoc("secret.tex", "Initial\n");
+    },
+    { ignored: ignoredSet },
+  );
+  const sync = t.sync().start();
+  try {
+    await until(() => sync.state === "synced", "initial sync");
+    await sync.quiesce();
+    // User adds ignore rule and writes private text; coauthor deletes remote doc BEFORE next poll.
+    ignoredSet.add("secret.tex");
+    t.write("secret.tex", "PRIVATE WORK MUST SURVIVE\n");
+    t.server.remove("secret.tex");
+    await sync.quiesce(2);
+    NodeAssert.equal(
+      t.read("secret.tex"),
+      "PRIVATE WORK MUST SURVIVE\n",
+      "pre-poll remote delete must never remove a newly ignored local working file",
+    );
+    NodeAssert.equal(
+      t.server.byPath("secret.tex"),
+      null,
+      "ignored local working file must not be re-uploaded",
+    );
+  } finally {
+    await t.close(sync);
+  }
+});
+
+test("cold restart with changed remote root PDF ID never overwrites locally rebuilt PDF", async () => {
+  const t = await setup((server) => {
+    server.addDoc("main.tex", "Main\n");
+    server.addFile("main.pdf", Buffer.from("%PDF-remote-v1"));
+  });
+  let sync = t.sync().start();
+  try {
+    await until(() => sync.state === "synced", "initial sync");
+    await sync.stop();
+    // Offline: local rebuilds main.pdf while remote replaces main.pdf with a new ID and bytes.
+    t.write("main.pdf", Buffer.from("%PDF-local-rebuilt"));
+    t.server.addFile("main.pdf", Buffer.from("%PDF-remote-v2"));
+    sync = t.sync().start();
+    await until(() => sync.state === "synced", "restart with changed remote root PDF");
+    await sync.quiesce(2);
+    NodeAssert.deepEqual(
+      NodeFS.readFileSync(NodePath.join(t.root, "main.pdf")),
+      Buffer.from("%PDF-local-rebuilt"),
+      "cold restart must never overwrite locally rebuilt root PDF with stale remote build",
+    );
+    NodeAssert.deepEqual(
+      t.server.bytes("main.pdf"),
+      Buffer.from("%PDF-remote-v2"),
+      "locally rebuilt root PDF must never overwrite remote asset",
+    );
+    NodeAssert.equal(sync.status("paper").state, "synced-with-skips");
+    NodeAssert.ok(
+      sync
+        .status("paper")
+        .skippedDetails.some((item) => item.path === "main.pdf" && item.reason === "local-output"),
+    );
+  } finally {
+    await t.close(sync);
+  }
+});
+
+test("newly created root build outputs surface in structured status without hard-coded English message", async () => {
+  const t = await setup((server) => {
+    server.addDoc("main.tex", "Main\n");
+  });
+  const sync = t.sync().start();
+  try {
+    await until(() => sync.state === "synced", "initial sync");
+    NodeAssert.equal(sync.status("paper").state, "synced");
+    NodeAssert.equal(sync.status("paper").skippedSummary, undefined);
+
+    t.write("main.pdf", Buffer.from("%PDF-fresh-local"));
+    await sync.quiesce(2);
+    const withPdf = sync.status("paper");
+    NodeAssert.equal(t.server.byPath("main.pdf"), null, "root build PDF must not upload");
+    NodeAssert.equal(withPdf.state, "synced-with-skips");
+    NodeAssert.ok(withPdf.skipped.includes("main.pdf"));
+    NodeAssert.ok(
+      withPdf.skippedDetails.some(
+        (item) => item.path === "main.pdf" && item.reason === "local-output",
+      ),
+    );
+    NodeAssert.deepEqual(withPdf.skippedSummary, { count: 1, reasons: ["local-output"] });
+    NodeAssert.equal(withPdf.message, undefined);
+
+    // Removing the local build output clears skipped status cleanly.
+    NodeFS.rmSync(NodePath.join(t.root, "main.pdf"));
+    await sync.quiesce();
+    const cleaned = sync.status("paper");
+    NodeAssert.equal(cleaned.state, "synced");
+    NodeAssert.deepEqual(cleaned.skipped, []);
+    NodeAssert.equal(cleaned.skippedSummary, undefined);
   } finally {
     await t.close(sync);
   }

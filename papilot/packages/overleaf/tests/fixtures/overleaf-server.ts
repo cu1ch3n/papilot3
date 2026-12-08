@@ -227,6 +227,18 @@ export class FakeOverleaf {
     return out.sort();
   }
 
+  addFolder(folderPath: string) {
+    return this.folder(folderPath);
+  }
+
+  setRootDoc(filePath: string) {
+    this.rootDoc = filePath;
+    const found = this.byPath(filePath);
+    if (found?.entity.kind === "doc") {
+      this.broadcast("rootDocUpdated", [found.entity.id]);
+    }
+  }
+
   addDoc(
     filePath: string,
     text: string,

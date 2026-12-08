@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off cryptoRandomUUID:off -- Pure filesystem helpers accept injected OverleafFileSystem with Node defaults.
+// @effect-diagnostics nodeBuiltinImport:off cryptoRandomUUID:off extendsNativeError:off -- Pure filesystem helpers accept injected OverleafFileSystem with Node defaults.
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
@@ -110,35 +110,50 @@ export function sameFile(a: string, b: string, fs: OverleafFileSystem = nodeFile
   }
 }
 
-/** Detects whether the filesystem holding `root` treats paths case-insensitively. */
-export function isCaseInsensitive(root: string, fs: OverleafFileSystem = nodeFileSystem): boolean {
+const deviceCaseSensitivityCache = new WeakMap<OverleafFileSystem, Map<number, boolean>>();
+
+/**
+ * Detects whether the filesystem holding `dir` treats paths case-insensitively.
+ * Always probes with a fresh `O_CREAT | O_EXCL | O_NOFOLLOW` temp file (never inspects existing
+ * directory entries such as dangling symlinks), caches per device ID, and fails safe to `true`
+ * (case-insensitive) when undetermined so case-only renames never trigger remote deletes.
+ */
+export function isCaseInsensitive(dir: string, fs: OverleafFileSystem = nodeFileSystem): boolean {
   if (fs.caseInsensitive !== undefined) return fs.caseInsensitive;
+  let dev: number;
   try {
-    for (const name of fs.readdirSync(root)) {
-      if (!/[a-zA-Z]/.test(name)) continue;
-      const flipped = name.replace(/[a-zA-Z]/, (ch) =>
-        ch === ch.toLowerCase() ? ch.toUpperCase() : ch.toLowerCase(),
-      );
-      if (flipped !== name) {
-        return sameFile(NodePath.join(root, name), NodePath.join(root, flipped), fs);
-      }
-    }
-    const probeName = `.papilot-case-${NodeCrypto.randomUUID().slice(0, 8)}-a`;
-    const probeLower = NodePath.join(root, probeName);
-    const probeUpper = NodePath.join(root, `${probeName.slice(0, -1)}A`);
-    try {
-      fs.writeFileSync(probeLower, "", { mode: 0o600, flag: TEMP_FILE_WRITE_FLAGS });
-      return sameFile(probeLower, probeUpper, fs);
-    } finally {
+    dev = fs.statSync(dir).dev;
+  } catch {
+    return true;
+  }
+  let perDev = deviceCaseSensitivityCache.get(fs);
+  if (!perDev) {
+    perDev = new Map<number, boolean>();
+    deviceCaseSensitivityCache.set(fs, perDev);
+  }
+  const cached = perDev.get(dev);
+  if (cached !== undefined) return cached;
+
+  const probeName = `.papilot-case-${NodeCrypto.randomUUID()}-a`;
+  const probeLower = NodePath.join(dir, probeName);
+  const probeUpper = NodePath.join(dir, `${probeName.slice(0, -1)}A`);
+  let created = false;
+  try {
+    fs.writeFileSync(probeLower, "", { mode: 0o600, flag: TEMP_FILE_WRITE_FLAGS });
+    created = true;
+    const result = sameFile(probeLower, probeUpper, fs);
+    perDev.set(dev, result);
+    return result;
+  } catch {
+    return true;
+  } finally {
+    if (created) {
       try {
         fs.rmSync(probeLower, { force: true });
       } catch {
-        // Ignore cleanup failures on read-only or removed roots.
+        // Best-effort cleanup of our own probe file.
       }
     }
-  } catch {
-    const platform = fs.platform ?? defaultPlatform();
-    return platform === "darwin" || platform === "win32";
   }
 }
 
@@ -167,24 +182,37 @@ export function scan(root: string, fs: OverleafFileSystem = nodeFileSystem) {
   return Object.assign(files, { links });
 }
 
+export interface LinkIndex {
+  readonly entries: ReadonlySet<string>;
+  readonly caseInsensitive: boolean;
+}
+
+/** Pre-builds an O(1) symlink lookup index once per scan/poll. */
+export function buildLinkIndex(links: Iterable<string>, caseInsensitive = false): LinkIndex {
+  const entries = new Set<string>();
+  for (const item of links) entries.add(caseInsensitive ? item.toLowerCase() : item);
+  return { entries, caseInsensitive };
+}
+
 /** Whether a path is, or lies under, one of the folder's symbolic links. */
-export function linked(links: Set<string>, file: string, caseInsensitive = false) {
-  if (!links.size) return false;
-  if (!caseInsensitive) {
-    return file
-      .split("/")
-      .some((_, index, parts) => links.has(parts.slice(0, index + 1).join("/")));
+export function linked(links: Set<string> | LinkIndex, file: string, caseInsensitive = false) {
+  const index =
+    links instanceof Set
+      ? links.size
+        ? buildLinkIndex(links, caseInsensitive)
+        : null
+      : links.entries.size
+        ? links
+        : null;
+  if (!index) return false;
+  const parts = file.split("/");
+  let prefix = "";
+  for (let i = 0; i < parts.length; i++) {
+    prefix = i === 0 ? parts[0]! : `${prefix}/${parts[i]!}`;
+    const probe = index.caseInsensitive ? prefix.toLowerCase() : prefix;
+    if (index.entries.has(probe)) return true;
   }
-  const lowerLinks = new Set<string>();
-  for (const item of links) lowerLinks.add(item.toLowerCase());
-  return file.split("/").some((_, index, parts) =>
-    lowerLinks.has(
-      parts
-        .slice(0, index + 1)
-        .join("/")
-        .toLowerCase(),
-    ),
-  );
+  return false;
 }
 
 // Rejects paths escaping `root` or traversing symlinks so remote names stay contained.
@@ -366,6 +394,80 @@ export function remove(root: string, file: string, fs: OverleafFileSystem = node
   fs.rmSync(target, { force: true });
   for (
     let folder = NodePath.posix.dirname(file);
+    folder !== ".";
+    folder = NodePath.posix.dirname(folder)
+  ) {
+    try {
+      fs.rmdirSync(NodePath.join(root, folder));
+    } catch {
+      break;
+    }
+  }
+}
+
+export class DestinationExistsError extends Error {
+  constructor(path: string) {
+    super(`Destination already exists: ${path}`);
+    this.name = "DestinationExistsError";
+  }
+}
+
+/**
+ * Moves a local regular file without overwriting an existing destination file.
+ * Uses atomic hardlink + unlink when available, throwing `DestinationExistsError` on collision.
+ */
+export function moveNoClobber(
+  root: string,
+  from: string,
+  to: string,
+  fs: OverleafFileSystem = nodeFileSystem,
+) {
+  if (from.toLowerCase() === to.toLowerCase()) {
+    move(root, from, to, fs);
+    return;
+  }
+  const source = inside(root, from, fs);
+  const sourceStat = fs.lstatSync(source);
+  if (sourceStat.isSymbolicLink() || !sourceStat.isFile()) {
+    throw new Error("Invalid file path.");
+  }
+  const target = inside(root, to, fs);
+  fs.mkdirSync(NodePath.dirname(target), { recursive: true });
+  verifyParentInside(root, to, fs);
+
+  if (fs.linkSync) {
+    try {
+      fs.linkSync(source, target);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "EEXIST") throw new DestinationExistsError(to);
+      if (code !== "EXDEV" && code !== "EPERM" && code !== "ENOTSUP" && code !== "EOPNOTSUPP") {
+        throw error;
+      }
+      // Fallback when hardlinks are unsupported on this mount: re-check immediately before rename.
+      try {
+        fs.lstatSync(target);
+        throw new DestinationExistsError(to);
+      } catch (statError) {
+        if (statError instanceof DestinationExistsError) throw statError;
+        if ((statError as NodeJS.ErrnoException).code !== "ENOENT") throw statError;
+      }
+      fs.renameSync(source, target);
+      return;
+    }
+    fs.rmSync(source, { force: true });
+  } else {
+    try {
+      fs.lstatSync(target);
+      throw new DestinationExistsError(to);
+    } catch (statError) {
+      if (statError instanceof DestinationExistsError) throw statError;
+      if ((statError as NodeJS.ErrnoException).code !== "ENOENT") throw statError;
+    }
+    fs.renameSync(source, target);
+  }
+  for (
+    let folder = NodePath.posix.dirname(from);
     folder !== ".";
     folder = NodePath.posix.dirname(folder)
   ) {

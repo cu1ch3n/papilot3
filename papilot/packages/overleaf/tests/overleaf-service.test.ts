@@ -171,7 +171,8 @@ test("linking compares first, keeps the chosen version, saves the other, and joi
       },
     );
     await t.service.link("paper", invitation, "overleaf");
-    await until(() => t.service.state().syncs[0]?.state === "synced", "the sync");
+    await until(() => t.service.state().syncs[0]?.state === "synced-with-skips", "the sync");
+    NodeAssert.ok(t.service.state().syncs[0]!.skipped.includes("main.pdf"));
     NodeAssert.equal(
       NodeFS.readFileSync(NodePath.join(t.root, "main.tex"), "utf8"),
       "Overleaf main\n",
@@ -211,7 +212,7 @@ test("linking compares first, keeps the chosen version, saves the other, and joi
       await until(
         () =>
           t.service.state().syncs[0]?.overleafId === other.projectId &&
-          t.service.state().syncs[0]?.state === "synced",
+          t.service.state().syncs[0]?.state === "synced-with-skips",
         "the sync with the other project",
       );
       NodeAssert.equal(t.service.state().syncs.length, 1);
