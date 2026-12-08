@@ -9,6 +9,10 @@ import * as DatabaseStorage from "./persistence/DatabaseStorage.ts";
 import * as StorageCleanup from "./storageCleanup.ts";
 import * as PullRequestSyncReactor from "./orchestration-v2/PullRequestSyncReactor.ts";
 import * as PullRequestWatchReactor from "./orchestration-v2/PullRequestWatchReactor.ts";
+import {
+  isServerFeatureFlagEnabled,
+  PULL_REQUESTS_AND_ISSUES_FLAG_ID,
+} from "./extensions/featureFlags.ts";
 import * as DelegatedTaskQuestionReactor from "./orchestration-v2/DelegatedTaskQuestionReactor.ts";
 import * as MilestoneHub from "./milestones/MilestoneHub.ts";
 import * as OrchestrationMilestones from "./milestones/OrchestrationMilestones.ts";
@@ -708,7 +712,11 @@ const layerIdleCompactionWorker = Layer.effectDiscard(
 ).pipe(Layer.provide(ProjectionStoreV2.layer));
 
 const layerThreadPullRequestWorker = Layer.effectDiscard(
-  ThreadPullRequestService.make.pipe(Effect.flatMap((service) => service.start())),
+  Effect.suspend(() =>
+    isServerFeatureFlagEnabled(PULL_REQUESTS_AND_ISSUES_FLAG_ID)
+      ? ThreadPullRequestService.make.pipe(Effect.flatMap((service) => service.start()))
+      : Effect.void,
+  ),
 ).pipe(Layer.provide(layerPullRequestService));
 
 const layerProviderInstallationRefresh = Layer.effectDiscard(
@@ -773,6 +781,7 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
   DelegatedTaskAnalytics.layer,
   Layer.effectDiscard(
     Effect.gen(function* () {
+      if (!isServerFeatureFlagEnabled(PULL_REQUESTS_AND_ISSUES_FLAG_ID)) return;
       const service = yield* PullRequestSyncReactor.PullRequestSyncReactor;
       yield* service.start();
     }),
@@ -783,6 +792,7 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
   ),
   Layer.effectDiscard(
     Effect.gen(function* () {
+      if (!isServerFeatureFlagEnabled(PULL_REQUESTS_AND_ISSUES_FLAG_ID)) return;
       const service = yield* PullRequestWatchReactor.PullRequestWatchReactor;
       yield* service.start();
     }),

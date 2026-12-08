@@ -14,6 +14,8 @@ import { mFallback, msg, useMessages, type Msg } from "gt-react";
 import { TYPOGRAPHY_ADVANCED_STORAGE_KEY } from "../../appearanceFonts";
 import { writeLocalStorageValue } from "../../hooks/useLocalStorage";
 import type { MessageResolver } from "../../i18n/messages";
+import type { FeatureFlagDefinition } from "../../extensions/featureFlags";
+import { extensionFeatureFlagSearchId } from "./ExtensionFeatureFlagsSection";
 import { commandLabel } from "./KeybindingsSettings.logic";
 import type { ResolvedSettingsScope } from "./settingsScope";
 
@@ -98,6 +100,8 @@ export interface SettingsSearchAvailability {
   readonly hasPrimaryEnvironment?: boolean;
   readonly hasSecretProvidersEnvironment?: boolean;
   readonly hasMcpGatewayEnvironment?: boolean;
+  readonly pullRequestsAndIssuesEnabled?: boolean;
+  readonly extensionFeatureFlags?: ReadonlyArray<FeatureFlagDefinition>;
 }
 
 export const SETTINGS_SECTION_LABELS: Readonly<Record<SettingsPath, string>> = {
@@ -1770,12 +1774,42 @@ export function useSearchableSetting() {
   };
 }
 
+const PULL_REQUEST_AND_ISSUE_SETTINGS_IDS: ReadonlySet<string> = new Set([
+  "keep-threads-with-pull-requests",
+  "proactive-panels",
+  "pull-request-links-open-in-app",
+  "pull-request-merge-method",
+  "issue-trackers",
+  "follow-change-request-templates",
+  "review-guides",
+  "review-guide-model",
+  "review-guide-instructions",
+  "pull-request-routing",
+]);
+
+function isPullRequestOrIssueSettingId(id: string): boolean {
+  return PULL_REQUEST_AND_ISSUE_SETTINGS_IDS.has(id) || id.startsWith("source-control-host-");
+}
+
+function extensionFeatureFlagSearchItems(
+  flags: ReadonlyArray<FeatureFlagDefinition>,
+): ReadonlyArray<SettingsSearchItem> {
+  return flags.map((flag) => ({
+    id: extensionFeatureFlagSearchId(flag.id),
+    title: flag.label,
+    to: flag.settingsPlacement === "labs" ? "/settings/labs" : "/settings/general",
+    ...(flag.searchTerms ? { searchTerms: flag.searchTerms } : {}),
+  }));
+}
+
 export function filterAvailableSettingsSearchItems(
   availability: SettingsSearchAvailability,
 ): ReadonlyArray<SettingsSearchItem> {
+  const pullRequestsAndIssuesEnabled = availability.pullRequestsAndIssuesEnabled !== false;
   const items: ReadonlyArray<SettingsSearchItem> = SETTINGS_SEARCH_ITEMS;
-  return items.filter(
+  const filtered = items.filter(
     (item) =>
+      (pullRequestsAndIssuesEnabled || !isPullRequestOrIssueSettingId(item.id)) &&
       (!item.cloudOnly || availability.hasCloudPublicConfig) &&
       (!item.environmentOnly || availability.hasEnvironment) &&
       (!item.providerSettingsOnly || availability.hasProviderSettingsEnvironment) &&
@@ -1793,6 +1827,8 @@ export function filterAvailableSettingsSearchItems(
       (!item.secretProvidersOnly || availability.hasSecretProvidersEnvironment === true) &&
       (!item.mcpGatewayOnly || availability.hasMcpGatewayEnvironment === true),
   );
+  const flagItems = extensionFeatureFlagSearchItems(availability.extensionFeatureFlags ?? []);
+  return flagItems.length > 0 ? [...filtered, ...flagItems] : filtered;
 }
 
 /** The settings that exist on this platform and app channel. */

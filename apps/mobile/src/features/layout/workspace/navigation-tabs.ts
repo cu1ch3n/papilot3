@@ -10,6 +10,7 @@ import {
 } from "./navigation-tab-order";
 import type { AppSymbolName } from "../../../components/ui/AppSymbol";
 import { mobilePreferencesAtom } from "../../../state/preferences";
+import { PULL_REQUESTS_AND_ISSUES_FLAG_ID, useFeatureFlag } from "../../../extensions/featureFlags";
 import { PullRequestGlyph } from "../../pull-requests/pullRequestGlyphs";
 import { useWorkspaceTabsSelector } from "./WorkspaceTabsContext";
 import { resolveWorkspaceTabOrder } from "./workspace-tabs-state";
@@ -41,10 +42,18 @@ export function useNavigationTabOrder() {
 }
 
 export function useHiddenNavigationTabs() {
+  const showPullRequestsAndIssues = useFeatureFlag(PULL_REQUESTS_AND_ISSUES_FLAG_ID);
   const preferences = useAtomValue(mobilePreferencesAtom);
   const selected = useWorkspaceTabsSelector((state) => state.selectedTab) ?? "threads";
   const saved = AsyncResult.isSuccess(preferences) ? preferences.value : undefined;
-  return effectiveHiddenNavigationTabs(saved?.hiddenNavigationTabs, selected, saved?.sharedSlotTab);
+  const hidden = effectiveHiddenNavigationTabs(
+    saved?.hiddenNavigationTabs,
+    selected,
+    saved?.sharedSlotTab,
+  );
+  return showPullRequestsAndIssues
+    ? hidden
+    : [...new Set([...hidden, "pullRequests" as const, "issues" as const])];
 }
 
 export function useEnabledNavigationTabs() {

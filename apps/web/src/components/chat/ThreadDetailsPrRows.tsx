@@ -28,6 +28,7 @@ import { useAtomCommand } from "~/state/use-atom-command";
 import { setThreadDetailsExpanded, useThreadDetailsExpanded } from "~/threadDetailsExpandedStore";
 
 import { useOpenPrLink } from "../../lib/openPullRequestLink";
+import { PULL_REQUESTS_AND_ISSUES_FLAG_ID, useFeatureFlag } from "../../extensions/featureFlags";
 import {
   useLinkedPullRequestStatus,
   prStatusIndicator,
@@ -165,6 +166,7 @@ export function ThreadDetailsThreadPrRows({
   onActed?: () => void;
   composerTarget?: ComposerThreadTarget | undefined;
 }) {
+  const showPullRequestsAndIssues = useFeatureFlag(PULL_REQUESTS_AND_ISSUES_FLAG_ID);
   const thread = useQuietThreadShell(threadRef);
   const displayed = useThreadDisplayedPullRequest(
     threadRef.environmentId,
@@ -187,7 +189,7 @@ export function ThreadDetailsThreadPrRows({
           projects.filter((candidate) => candidate.environmentId === threadRef.environmentId),
           parsed,
         ) ?? project);
-  if (number === undefined || url === undefined) return null;
+  if (!showPullRequestsAndIssues || number === undefined || url === undefined) return null;
   return (
     <ThreadDetailsPrRows
       threadRef={threadRef}

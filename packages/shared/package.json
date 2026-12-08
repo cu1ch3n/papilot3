@@ -440,6 +440,10 @@
       "types": "./src/FeatureFlags.ts",
       "import": "./src/FeatureFlags.ts"
     },
+    "./serverFeatureFlags": {
+      "types": "./src/serverFeatureFlags.ts",
+      "import": "./src/serverFeatureFlags.ts"
+    },
     "./HostProcess": {
       "types": "./src/HostProcess.ts",
       "import": "./src/HostProcess.ts"

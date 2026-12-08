@@ -44,6 +44,7 @@ import {
   SettingsSection,
 } from "./settingsLayout";
 import { AdvancedSettings } from "./AdvancedSettings";
+import { PULL_REQUESTS_AND_ISSUES_FLAG_ID, useFeatureFlag } from "../../extensions/featureFlags";
 import { useSearchableSetting } from "./settingsSearch";
 
 const MODE_OPTIONS: Record<SourceControlWritingStyleMode, { label: string; description: string }> =
@@ -69,6 +70,7 @@ const MODE_OPTIONS: Record<SourceControlWritingStyleMode, { label: string; descr
   };
 
 export function SourceControlWritingSettingsSection() {
+  const showPullRequestsAndIssues = useFeatureFlag(PULL_REQUESTS_AND_ISSUES_FLAG_ID);
   const messages = useMessages();
   const setting = useSearchableSetting();
   const gt = useGT();
@@ -320,23 +322,27 @@ export function SourceControlWritingSettingsSection() {
         ) : null}
       </SettingsRow>
 
-      <SettingsRow
-        serverScoped
-        settingKeys={["reviewGuidesEnabled"]}
-        mixed={mixedReviewGuidesEnabled}
-        {...setting("review-guides")}
-        description={gt`Add a Guide tab to pull requests. An agent explains the changes and points out decisions that need review.`}
-        control={
-          <Switch
-            mixed={mixedReviewGuidesEnabled}
-            checked={mixedReviewGuidesEnabled ? false : settings.reviewGuidesEnabled}
-            onCheckedChange={(checked) => updateSettings({ reviewGuidesEnabled: Boolean(checked) })}
-            aria-label={gt`Review guides`}
-          />
-        }
-      />
+      {showPullRequestsAndIssues ? (
+        <SettingsRow
+          serverScoped
+          settingKeys={["reviewGuidesEnabled"]}
+          mixed={mixedReviewGuidesEnabled}
+          {...setting("review-guides")}
+          description={gt`Add a Guide tab to pull requests. An agent explains the changes and points out decisions that need review.`}
+          control={
+            <Switch
+              mixed={mixedReviewGuidesEnabled}
+              checked={mixedReviewGuidesEnabled ? false : settings.reviewGuidesEnabled}
+              onCheckedChange={(checked) =>
+                updateSettings({ reviewGuidesEnabled: Boolean(checked) })
+              }
+              aria-label={gt`Review guides`}
+            />
+          }
+        />
+      ) : null}
 
-      {settings.reviewGuidesEnabled || mixedReviewGuidesEnabled ? (
+      {showPullRequestsAndIssues && (settings.reviewGuidesEnabled || mixedReviewGuidesEnabled) ? (
         <>
           <SettingsRow
             serverScoped
@@ -485,46 +491,48 @@ export function SourceControlWritingSettingsSection() {
       ) : null}
       <AdvancedSettings
         targetIds={[
-          setting("follow-change-request-templates").id,
+          ...(showPullRequestsAndIssues ? [setting("follow-change-request-templates").id] : []),
           setting("source-control-writer-model").id,
         ]}
       >
-        <SettingsRow
-          serverScoped
-          settingKeys={["sourceControlWritingStyle"]}
-          mixed={templatesMixed}
-          {...setting("follow-change-request-templates")}
-          description={gt`Use the repository's pull request template when it has one.`}
-          resetAction={
-            templatesMixed ||
-            style.followChangeRequestTemplates !== defaults.followChangeRequestTemplates ? (
-              <SettingResetButton
-                ariaLabel={gt`Reset pull request templates to default`}
-                onClick={() =>
+        {showPullRequestsAndIssues ? (
+          <SettingsRow
+            serverScoped
+            settingKeys={["sourceControlWritingStyle"]}
+            mixed={templatesMixed}
+            {...setting("follow-change-request-templates")}
+            description={gt`Use the repository's pull request template when it has one.`}
+            resetAction={
+              templatesMixed ||
+              style.followChangeRequestTemplates !== defaults.followChangeRequestTemplates ? (
+                <SettingResetButton
+                  ariaLabel={gt`Reset pull request templates to default`}
+                  onClick={() =>
+                    updateSettings({
+                      sourceControlWritingStyle: {
+                        followChangeRequestTemplates: defaults.followChangeRequestTemplates,
+                      },
+                    })
+                  }
+                />
+              ) : null
+            }
+            control={
+              <Switch
+                mixed={templatesMixed}
+                checked={templatesMixed ? false : style.followChangeRequestTemplates}
+                onCheckedChange={(checked) =>
                   updateSettings({
                     sourceControlWritingStyle: {
-                      followChangeRequestTemplates: defaults.followChangeRequestTemplates,
+                      followChangeRequestTemplates: Boolean(checked),
                     },
                   })
                 }
+                aria-label={gt`Follow pull request templates`}
               />
-            ) : null
-          }
-          control={
-            <Switch
-              mixed={templatesMixed}
-              checked={templatesMixed ? false : style.followChangeRequestTemplates}
-              onCheckedChange={(checked) =>
-                updateSettings({
-                  sourceControlWritingStyle: {
-                    followChangeRequestTemplates: Boolean(checked),
-                  },
-                })
-              }
-              aria-label={gt`Follow pull request templates`}
-            />
-          }
-        />
+            }
+          />
+        ) : null}
 
         <SettingsRow
           serverScoped

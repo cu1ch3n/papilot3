@@ -82,6 +82,7 @@ import {
 } from "react";
 
 import { isElectron } from "~/env";
+import { PULL_REQUESTS_AND_ISSUES_FLAG_ID, useFeatureFlag } from "~/extensions/featureFlags";
 import type { DesktopPreviewOverlay } from "~/previewStateStore";
 import { linkedThreadTitle } from "~/linkedThreadSurface";
 import { isPreviewFileSurface, type RightPanelSurface } from "~/rightPanelStore";
@@ -384,6 +385,7 @@ function RightPanelEmptyState(props: {
 }) {
   const gt = useGT();
   const messages = useMessages();
+  const showPullRequestsAndIssues = useFeatureFlag(PULL_REQUESTS_AND_ISSUES_FLAG_ID);
   const [highlight, setHighlight] = useState(-1);
 
   const actions = [
@@ -419,24 +421,28 @@ function RightPanelEmptyState(props: {
       disabledReason: messages(SURFACE_UNAVAILABLE_HINTS.diff),
       onClick: props.onAddDiff,
     },
-    {
-      label: msg("Pull request"),
-      icon: PullRequestGlyph.pullRequest,
-      shortcut: "P",
-      available: props.pullRequestAvailable,
-      disabledReason: messages(SURFACE_UNAVAILABLE_HINTS.pullRequest),
-      onPreload: preloadPullRequestDetailPanel,
-      onClick: props.onAddPullRequest,
-    },
-    {
-      label: msg("Linked items"),
-      icon: PullRequestGlyph.link,
-      shortcut: "L",
-      available: props.pullRequestsAvailable,
-      disabledReason: messages(SURFACE_UNAVAILABLE_HINTS.pullRequests),
-      onPreload: preloadThreadPullRequestsPanel,
-      onClick: props.onAddPullRequests,
-    },
+    ...(showPullRequestsAndIssues
+      ? [
+          {
+            label: msg("Pull request"),
+            icon: PullRequestGlyph.pullRequest,
+            shortcut: "P",
+            available: props.pullRequestAvailable,
+            disabledReason: messages(SURFACE_UNAVAILABLE_HINTS.pullRequest),
+            onPreload: preloadPullRequestDetailPanel,
+            onClick: props.onAddPullRequest,
+          },
+          {
+            label: msg("Linked items"),
+            icon: PullRequestGlyph.link,
+            shortcut: "L",
+            available: props.pullRequestsAvailable,
+            disabledReason: messages(SURFACE_UNAVAILABLE_HINTS.pullRequests),
+            onPreload: preloadThreadPullRequestsPanel,
+            onClick: props.onAddPullRequests,
+          },
+        ]
+      : []),
     {
       label: msg("Device"),
       description: msg("Watch an iOS Simulator or Android Emulator."),
@@ -1227,10 +1233,21 @@ function RightPanelTab(
   );
 }
 
+function isPullRequestOrIssueSurface(surface: RightPanelSurface): boolean {
+  return (
+    surface.kind === "pull-request" || surface.kind === "pull-requests" || surface.kind === "issue"
+  );
+}
+
 export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
   const gt = useGT();
   const messages = useMessages();
-  const focusedSurface = props.surfaces.find((surface) => surface.id === props.activeSurfaceId);
+  const showPullRequestsAndIssues = useFeatureFlag(PULL_REQUESTS_AND_ISSUES_FLAG_ID);
+  const visibleSurfaces = showPullRequestsAndIssues
+    ? props.surfaces
+    : props.surfaces.filter((surface) => !isPullRequestOrIssueSurface(surface));
+  const focusedSurface = visibleSurfaces.find((surface) => surface.id === props.activeSurfaceId);
+  const effectiveActiveSurfaceId = focusedSurface ? props.activeSurfaceId : null;
   const ownsDesktopTitleBar = isElectron && props.mode === "inline";
   const browserProfiles = useBrowserDefaults().profiles;
   const { resolvedTheme } = useTheme();
@@ -1249,21 +1266,21 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
     canScrollRight: false,
   });
   const anchorIndex = selection
-    ? props.surfaces.findIndex((surface) => surface.id === selection.anchorId)
+    ? visibleSurfaces.findIndex((surface) => surface.id === selection.anchorId)
     : -1;
   const endIndex = selection
-    ? props.surfaces.findIndex((surface) => surface.id === selection.endId)
+    ? visibleSurfaces.findIndex((surface) => surface.id === selection.endId)
     : -1;
   const hasSelection =
     selection !== null &&
     props.open !== false &&
     selection.scope === props.selectionScope &&
-    selection.anchorId === props.activeSurfaceId &&
+    selection.anchorId === effectiveActiveSurfaceId &&
     anchorIndex >= 0 &&
     endIndex >= 0;
   if (selection !== null && !hasSelection) setSelection(null);
   const selectedSurfaces = hasSelection
-    ? props.surfaces.slice(Math.min(anchorIndex, endIndex), Math.max(anchorIndex, endIndex) + 1)
+    ? visibleSurfaces.slice(Math.min(anchorIndex, endIndex), Math.max(anchorIndex, endIndex) + 1)
     : [];
   const selectedIds = selectedSurfaces.map((surface) => surface.id);
   const clearSelection = useStableCallback(() => setSelection(null));
@@ -1337,24 +1354,28 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
       disabledReason: messages(SURFACE_DISABLED_REASONS.diff),
       onClick: props.onAddDiff,
     },
-    {
-      label: msg("Pull request"),
-      icon: PullRequestGlyph.pullRequest,
-      shortcut: "P",
-      available: props.pullRequestAvailable,
-      disabledReason: messages(SURFACE_DISABLED_REASONS.pullRequest),
-      onPreload: preloadPullRequestDetailPanel,
-      onClick: props.onAddPullRequest,
-    },
-    {
-      label: msg("Linked items"),
-      icon: PullRequestGlyph.link,
-      shortcut: "L",
-      available: props.pullRequestsAvailable,
-      disabledReason: messages(SURFACE_DISABLED_REASONS.pullRequests),
-      onPreload: preloadThreadPullRequestsPanel,
-      onClick: props.onAddPullRequests,
-    },
+    ...(showPullRequestsAndIssues
+      ? [
+          {
+            label: msg("Pull request"),
+            icon: PullRequestGlyph.pullRequest,
+            shortcut: "P",
+            available: props.pullRequestAvailable,
+            disabledReason: messages(SURFACE_DISABLED_REASONS.pullRequest),
+            onPreload: preloadPullRequestDetailPanel,
+            onClick: props.onAddPullRequest,
+          },
+          {
+            label: msg("Linked items"),
+            icon: PullRequestGlyph.link,
+            shortcut: "L",
+            available: props.pullRequestsAvailable,
+            disabledReason: messages(SURFACE_DISABLED_REASONS.pullRequests),
+            onPreload: preloadThreadPullRequestsPanel,
+            onClick: props.onAddPullRequests,
+          },
+        ]
+      : []),
     {
       label: msg("Device"),
       icon: Smartphone,
@@ -1690,12 +1711,12 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
             <div className="flex h-full w-max min-w-full items-center gap-1 in-data-dragging-selection:overflow-x-clip">
               <SortableTabList
                 key={props.selectionScope}
-                surfaces={props.surfaces}
+                surfaces={visibleSurfaces}
                 selectedIds={selectedIds}
                 onClearSelection={clearSelection}
                 onMove={props.onMoveSurfaces}
               >
-                {props.surfaces.map((surface) => {
+                {visibleSurfaces.map((surface) => {
                   const previewTabId = previewTabIdOf(surface, props.previewSessions);
                   const favicon = previewFaviconOf(
                     surface,
@@ -1880,7 +1901,7 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
         ) : null}
       </div>
       <div className="flex min-h-0 flex-1 flex-col" data-right-panel-surface-content>
-        {props.activeSurfaceId === null ? (
+        {effectiveActiveSurfaceId === null ? (
           <RightPanelEmptyState
             open={props.open ?? true}
             onAddBrowser={props.onAddBrowser}

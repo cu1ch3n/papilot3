@@ -4,13 +4,16 @@ import { useGT, useMessages, select } from "gt-react";
 import { ArrowRightIcon } from "lucide-react";
 
 import { cn } from "~/lib/utils";
+import { PULL_REQUESTS_AND_ISSUES_FLAG_ID, useFeatureFlag } from "~/extensions/featureFlags";
 
 import { changeRequestTermKind } from "./pullRequest/changeRequestTerm";
 import { resolvePullRequestState } from "./pullRequest/pullRequestPresentation";
 
 export function PullRequestContextDetails({ metadata }: { metadata: PullRequestContextMetadata }) {
+  const showPullRequestsAndIssues = useFeatureFlag(PULL_REQUESTS_AND_ISSUES_FLAG_ID);
   const gt = useGT();
   const messages = useMessages();
+  if (!showPullRequestsAndIssues) return null;
   const state = resolvePullRequestState(metadata, messages);
   // A context chip carries the change request's URL alone, so the URL names its host.
   const term = changeRequestTermKind(

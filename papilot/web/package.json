@@ -1,0 +1,22 @@
+{
+  "name": "@papilot/web",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  },
+  "scripts": {
+    "typecheck": "effect-tsgo tsrs --noEmit",
+    "test": "vp test run --config ../../vite.config.ts --dir ."
+  },
+  "dependencies": {
+    "@t3tools/client-runtime": "workspace:*",
+    "gt-i18n": "2.0.0-samsara.15"
+  },
+  "devDependencies": {
+    "vite-plus": "catalog:"
+  }
+}

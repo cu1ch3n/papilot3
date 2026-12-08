@@ -31,6 +31,7 @@ import {
 } from "./useScopedSettings";
 import { useOptionalSettingsScope, useSettingsScope } from "./SettingsScopeContext";
 import { firstManagedDenial, usePrimaryManagedPolicy } from "~/state/managedPolicy";
+import { ExtensionFeatureFlagsSection } from "./ExtensionFeatureFlagsSection";
 
 /** Features still settling in. */
 export function LabsSettingsPanel() {
@@ -50,6 +51,7 @@ export function LabsSettingsPanel() {
         <FastWorktreeCheckoutRow />
         <AgentFeedbackRow />
       </SettingsSection>
+      <ExtensionFeatureFlagsSection placement="labs" />
     </SettingsPageContainer>
   );
 }

@@ -1,4 +1,5 @@
 import { useSharedThreadPullRequestBadge } from "~/state/pullRequests";
+import { PULL_REQUESTS_AND_ISSUES_FLAG_ID, useFeatureFlag } from "~/extensions/featureFlags";
 import { useAtomMount, useAtomValue } from "@effect/atom-react";
 import { asLaunchingThread } from "@t3tools/client-runtime/state/thread-inbox";
 import { ThreadHoverCard, ThreadHoverCardTrigger } from "../ThreadHoverCard";
@@ -342,7 +343,9 @@ function SidebarThreadTooltip({
   const previousProviderNames = thread.providerInstanceHistory
     .filter((instanceId) => instanceId !== modelInstanceId)
     .map((instanceId) => providerEntryByInstanceId.get(instanceId)?.displayName ?? instanceId);
-  const supportsMultiplePullRequests = useSupportsMultiplePullRequests(thread.environmentId);
+  const showPullRequestsAndIssues = useFeatureFlag(PULL_REQUESTS_AND_ISSUES_FLAG_ID);
+  const multiplePullRequestsSupported = useSupportsMultiplePullRequests(thread.environmentId);
+  const supportsMultiplePullRequests = showPullRequestsAndIssues && multiplePullRequestsSupported;
   const gt = useGT();
   const m = useMessages();
   return (
@@ -860,15 +863,16 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     discardComposerDraft(threadRef);
   };
 
+  const showPullRequestsAndIssues = useFeatureFlag(PULL_REQUESTS_AND_ISSUES_FLAG_ID);
   const gitCwd = thread.worktreePath ?? props.project?.workspaceRoot ?? null;
   const linkedPullRequestStatus = useLinkedThreadPullRequestWithSupport(
     thread.environmentId,
-    thread.linkedPullRequest,
-    leaseLiveStatus,
-    thread.pullRequests,
-    thread.branchPullRequest,
+    showPullRequestsAndIssues ? thread.linkedPullRequest : undefined,
+    showPullRequestsAndIssues && leaseLiveStatus,
+    showPullRequestsAndIssues ? thread.pullRequests : undefined,
+    showPullRequestsAndIssues ? thread.branchPullRequest : undefined,
     thread.projectId,
-    props.multiplePullRequestsSupported,
+    showPullRequestsAndIssues && props.multiplePullRequestsSupported,
   );
   const branchTarget =
     leaseLiveStatus && (thread.branch != null || thread.worktreePath !== null) && gitCwd !== null
@@ -1276,14 +1280,14 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
   const prBadgeShape = useSharedThreadPullRequestBadge(
     thread.environmentId,
     thread.projectId,
-    supportsMultiplePullRequests ? thread.pullRequests : undefined,
+    showPullRequestsAndIssues && supportsMultiplePullRequests ? thread.pullRequests : undefined,
   );
   const openLinkedItems = () => {
     useRightPanelStore.getState().open(threadRef, "pull-requests");
     if (!props.isRouteThread) onThreadActivate(threadRef);
   };
   const prBadge =
-    prBadgeShape?.kind === "stack" || pr || currentLinkedPr ? (
+    showPullRequestsAndIssues && (prBadgeShape?.kind === "stack" || pr || currentLinkedPr) ? (
       <ThreadPullRequestBadgeControl
         render={<InlineButton />}
         badge={prBadgeShape}
@@ -1298,11 +1302,11 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
         side="right"
       />
     ) : null;
-  const firstIssue = thread.issues?.[0];
-  const issueCount = thread.issues?.length ?? 0;
+  const firstIssue = showPullRequestsAndIssues ? thread.issues?.[0] : undefined;
+  const issueCount = showPullRequestsAndIssues ? (thread.issues?.length ?? 0) : 0;
   const issueState = useSidebarLinkedIssueState(
     thread.environmentId,
-    leaseLiveStatus ? thread.issues : undefined,
+    showPullRequestsAndIssues && leaseLiveStatus ? thread.issues : undefined,
   );
   const issueStatus = issueState === null ? null : issueStatePresentation(issueState);
   const issueLabel =

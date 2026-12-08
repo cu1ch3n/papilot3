@@ -281,6 +281,7 @@ import { EnvironmentMachineIcon } from "./EnvironmentMachineIcon";
 import { Checkbox } from "./ui/checkbox";
 import { ProjectFilePicker } from "./files/ProjectFilePicker";
 import { openLinkPullRequestDialog } from "./pullRequest/LinkPullRequestDialog";
+import { PULL_REQUESTS_AND_ISSUES_FLAG_ID, useFeatureFlag } from "../extensions/featureFlags";
 import { canShareWithGuestAtom } from "./chat/guestShareAvailability";
 import { openGuestShareDialog } from "./chat/guestShareDialogState";
 import { openUseInAnotherApp } from "./mcp/useInAnotherAppDialogStore";
@@ -553,15 +554,18 @@ function OpenCommandPaletteDialog(props: {
     useHandleNewThread();
   const paletteRouteTarget = useThreadRouteTarget();
   const projects = useProjects();
+  const showPullRequestsAndIssues = useFeatureFlag(PULL_REQUESTS_AND_ISSUES_FLAG_ID);
   const referenceThreadRef =
-    pathname === "/pull-requests"
+    showPullRequestsAndIssues && pathname === "/pull-requests"
       ? environments.some((environment) => environment.serverConfig !== null)
         ? PULL_REQUESTS_PANEL_REF
         : null
       : activeThread
         ? scopeThreadRef(activeThread.environmentId, activeThread.id)
         : null;
-  const openPanelPullRequestUrl = useOpenPanelPullRequestUrl(referenceThreadRef);
+  const openPanelPullRequestUrl = useOpenPanelPullRequestUrl(
+    showPullRequestsAndIssues ? referenceThreadRef : null,
+  );
   const workflowsReachable = useWorkflowEnvironmentIds().length > 0;
   const activeThreadServerConfig = useServerConfigs().get(
     activeThread?.environmentId ?? ("" as EnvironmentId),
@@ -576,10 +580,13 @@ function OpenCommandPaletteDialog(props: {
           {
             threadRef: referenceThreadRef,
             title: activeThread?.title ?? "",
-            openPanelPullRequestUrl,
-            pullRequests: activeThread?.pullRequests,
-            linkedPullRequestUrl:
-              activeThread?.linkedPullRequest?.url ?? activeThread?.branchPullRequest?.url ?? null,
+            openPanelPullRequestUrl: showPullRequestsAndIssues ? openPanelPullRequestUrl : null,
+            pullRequests: showPullRequestsAndIssues ? activeThread?.pullRequests : undefined,
+            linkedPullRequestUrl: showPullRequestsAndIssues
+              ? (activeThread?.linkedPullRequest?.url ??
+                activeThread?.branchPullRequest?.url ??
+                null)
+              : null,
             hostedAppUrl: configuredHostedAppUrl(),
           },
           messages,
@@ -1676,6 +1683,7 @@ function OpenCommandPaletteDialog(props: {
   }
 
   if (
+    showPullRequestsAndIssues &&
     activeThread !== null &&
     threadPullRequestLinkMode(activeThreadServerConfig?.environment.capabilities) !== "unsupported"
   ) {
@@ -1849,7 +1857,10 @@ function OpenCommandPaletteDialog(props: {
 
   actionItems.push(themeEditorItem);
 
-  if (environments.some((environment) => environment.serverConfig !== null)) {
+  if (
+    showPullRequestsAndIssues &&
+    environments.some((environment) => environment.serverConfig !== null)
+  ) {
     actionItems.push({
       kind: "action",
       value: "action:pull-requests",
@@ -1878,6 +1889,7 @@ function OpenCommandPaletteDialog(props: {
   }
 
   if (
+    showPullRequestsAndIssues &&
     environments.some(
       (environment) => environment.serverConfig?.environment.capabilities.issues === true,
     )

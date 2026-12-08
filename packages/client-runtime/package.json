@@ -8,6 +8,10 @@
       "types": "./src/navigationEntries.ts",
       "default": "./src/navigationEntries.ts"
     },
+    "./feature-flags": {
+      "types": "./src/featureFlags.ts",
+      "default": "./src/featureFlags.ts"
+    },
     "./search-query-history": {
       "types": "./src/searchQueryHistory.ts",
       "default": "./src/searchQueryHistory.ts"

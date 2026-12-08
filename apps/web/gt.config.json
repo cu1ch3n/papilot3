@@ -5,6 +5,7 @@
     "src/**/*.{ts,tsx}",
     "../../packages/client-runtime/src/**/*.{ts,tsx}",
     "../../packages/shared/src/**/*.{ts,tsx}",
+    "../../papilot/web/src/**/*.{ts,tsx}",
     "!**/*.test.{ts,tsx}"
   ],
   "files": {
