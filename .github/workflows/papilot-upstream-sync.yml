@@ -167,7 +167,7 @@ jobs:
               echo ""
               echo '```sh'
               while IFS= read -r wf; do
-                [[ -n "$wf" ]] && echo "gh workflow disable \"$(basename "$wf")\" -R PapilotAI/papilot-next"
+                [[ -n "$wf" ]] && echo "gh workflow disable \"$(basename "$wf")\" -R cu1ch3n/papilot3"
               done < "$RUNNER_TEMP/new-workflows.txt"
               echo '```'
               echo ""

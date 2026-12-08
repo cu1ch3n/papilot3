@@ -9,10 +9,9 @@ Tasks only the maintainer can do. Agents append to this list; the integrator kee
       `pnpm store prune` (store is 8 GB), `~/Library/Caches` (8 GB), `~/.cache` (2.3 GB), unavailable
       iOS simulators (`xcrun simctl delete unavailable`), and finished T3 worktrees under
       `~/.t3/worktrees` (some still have uncommitted changes; check before removing).
-- [ ] Commit or branch the uncommitted workspace redesign in `/Users/chen/papilot` (command palette,
+- [ ] Commit or branch the uncommitted workspace redesign in `~/papilot` (command palette,
       sidebar tree, context menu, task unread, composer queue, locale updates). It is input to the
       parity inventory and is easy to lose.
-- [ ] Confirm the repository name `PapilotAI/papilot-next` (GitHub renames keep redirects).
 - [ ] Review `docs/papilot/parity.md` and `docs/papilot/architecture.md` once they land, and answer
       their open questions.
 
@@ -45,11 +44,11 @@ Tasks only the maintainer can do. Agents append to this list; the integrator kee
 
 ## CI
 
-- [ ] Enable GitHub Actions on `PapilotAI/papilot-next` after the trimmed workflows land (the CI agent
-      lists the exact commands).
-- [ ] Decide on the Actions budget: the Free plan's private-repo minutes are limited and macOS
-      minutes count 10x. Options: upgrade the organization plan, or build desktop/mobile releases
-      locally.
+- [x] Make the repository public as `cu1ch3n/papilot3`, enable GitHub Actions and disable the 29
+      upstream workflows that target T3's runners and infrastructure (done 2026-12-08).
+- [ ] Add the `PAPILOT_SYNC_TOKEN` repository secret (fine-grained token with contents, pull
+      requests and workflows write) so the weekly upstream sync can push workflow changes and
+      trigger CI on its PR.
 
 ## Decisions with proposed defaults
 

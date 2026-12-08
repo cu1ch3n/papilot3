@@ -1,8 +1,8 @@
 # Papilot on T3 Code: migration guide
 
-This repository is a private, unofficial fork of the MIT-licensed T3 Code source
+This repository is a public, unofficial fork of the MIT-licensed T3 Code source
 (`upstream` = https://github.com/pingdotgg/t3code). We are rebuilding Papilot
-(`/Users/chen/papilot`, https://github.com/PapilotAI/papilot) on top of it.
+(`~/papilot`, https://github.com/PapilotAI/papilot) on top of it.
 
 ## Goals
 
@@ -79,7 +79,7 @@ The T3 core is a dependency we update often, not code we own. Every rule below e
 - **Never touch the maintainer's live T3 Code data.** When you start a server or dev instance, set
   `T3CODE_HOME` to a fresh directory under your worktree or the system temp dir, set
   `T3CODE_DEV_SEED=0`, and use a `T3CODE_PORT_OFFSET` other than 0. Stop every server you start.
-- `/Users/chen/papilot` is read-only source material. Never edit, commit to or run its dev server.
+- `~/papilot` is read-only source material. Never edit, commit to or run its dev server.
 - Follow `AGENTS.md`, `CLAUDE.md` and `docs/internals/*` in this repo for code conventions.
 - Commit on your own branch with short imperative subjects, push the branch to `origin`, and do not
   open pull requests or merge to `main`; the integrator merges.

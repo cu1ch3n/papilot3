@@ -1,6 +1,6 @@
 # Papilot on T3 Code: Target Architecture
 
-This document defines the target architecture for rewriting Papilot 0.15 (`/Users/chen/papilot`) on top of this fork of T3 Code (`papilot-next`). Implementation agents should treat this as the structural blueprint for packages, extension seams, persistence, server services, contracts, agent integration, UI surfaces, testing, and parallel workstream ownership.
+This document defines the target architecture for rewriting Papilot 0.15 (`~/papilot`) on top of this fork of T3 Code (`papilot3`). Implementation agents should treat this as the structural blueprint for packages, extension seams, persistence, server services, contracts, agent integration, UI surfaces, testing, and parallel workstream ownership.
 
 It implements the working rules in [`docs/papilot/README.md`](./README.md) under two non-negotiable constraints:
 
@@ -196,7 +196,7 @@ Every upstream edit must be a **generic, empty-default extension seam** containi
 
 ### 3.1 Core Concept Mapping
 
-| Papilot 0.15 Concept                                                                     | Target Representation in `papilot-next`                                                                                                                                                                                                                                                                                                                         | Owner / Storage                                                                                                                     |
+| Papilot 0.15 Concept                                                                     | Target Representation in `papilot3`                                                                                                                                                                                                                                                                                                                             | Owner / Storage                                                                                                                     |
 | ---------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
 | **Paper Workspace** (`Project` in old `store.ts`)                                        | **T3 `Project`** (`ProjectId`, `workspaceRoot`, `title`) + 1:1 extension record in `papilot.sqlite` (`paper_projects`) storing root `.tex` document, compiler choice (`latexmk` / `phitex`), build overrides, and Overleaf link ref.                                                                                                                            | Core in `statev2.sqlite` (`orchestration-v2`); paper metadata in `papilot.sqlite`.                                                  |
 | **Task** (`Task` in old `store.ts`)                                                      | **T3 `Thread`** (`ThreadId`, `projectId`, `worktreePath`, `branch`, `archivedAt`, `pinned`) + optional 1:1 extension record in `papilot.sqlite` (`paper_threads`) storing `mode` (`edit` \| `review` \| `citations`), compiled `document`, `deferred`, `aiReviewMeta`, `memoryDigest`, `mergeAgent`, `citationCheckShow`.                                       | Lifecycle, streaming, queueing, approvals, rollback, settlement in `statev2.sqlite`; paper-specific task state in `papilot.sqlite`. |
@@ -222,7 +222,7 @@ To keep `git merge upstream/main` conflict-free, Papilot **never** adds entries 
 - **Cross-DB consistency:** Foreign references to `project_id` and `thread_id` are logical keys. `ProjectService`'s `onProjectDeleted` seam cleans up `papilot.sqlite` rows for deleted projects, and a lightweight startup reconciler prunes orphaned `paper_threads` whose `thread_id` no longer exists in T3's projection store.
 - **No cross-DB transactions needed:** Orchestration-v2 turns emit commands/events in `statev2.sqlite`; Papilot domain mutations (annotations, builds, review decisions, library lookups) commit atomically in `papilot.sqlite` and broadcast deltas over `PapilotRpcGroup` subscriptions.
 
-### 3.3 Legacy Data Migration (Papilot 0.15 → `papilot-next`)
+### 3.3 Legacy Data Migration (Papilot 0.15 → `papilot3`)
 
 `PapilotMigrationService` (`papilot/server/src/migration/LegacyImporter.ts`) provides an explicit, idempotent, **non-destructive** migration (never mutates or deletes the old Papilot database or old `.git/papilot/` folders):
 
@@ -244,7 +244,7 @@ Every server capability is an Effect service in `papilot/server/src/services/` f
 
 ### 4.1 Effect Service Catalog and Legacy Replacement Map
 
-| Effect Service (`papilot/server/src/services/`) | Responsibility                                                                                                                                                                                                                                                                                                              | Replaces in `/Users/chen/papilot`                                                                                                                                                                                             |
+| Effect Service (`papilot/server/src/services/`) | Responsibility                                                                                                                                                                                                                                                                                                              | Replaces in `~/papilot`                                                                                                                                                                                                       |
 | ----------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `PapilotSqlite` + `PapilotMigrations`           | Owns `papilot.sqlite` connection pool (reader/writer workers) and migrations.                                                                                                                                                                                                                                               | `src/server/store.ts`, `engine/src/core/store.ts`                                                                                                                                                                             |
 | `PapilotSettingsService`                        | Paper-level settings, compiler choice, quick notes, collaboration config, feature flag overrides.                                                                                                                                                                                                                           | Settings slices of `store.ts`, `engine/src/core/config.ts`, `src/server/app.ts`                                                                                                                                               |
@@ -349,7 +349,7 @@ Because `/api/*` is already in `DEV_PROXIED_PATH_PREFIXES` (`apps/web/vite.confi
 
 Papilot 0.15 maintained 19 custom agent adapters. T3 Code already ships hardened, capability-honest adapters with auth, usage tracking, and ACP support:
 
-| Papilot 0.15 `AgentId`                                                                   | Target in `papilot-next`                                                      | Decision                                                                                                                     |
+| Papilot 0.15 `AgentId`                                                                   | Target in `papilot3`                                                          | Decision                                                                                                                     |
 | ---------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
 | `codex`                                                                                  | T3 `CodexProvider`                                                            | **Drop old adapter** — use upstream T3 provider.                                                                             |
 | `claude`                                                                                 | T3 `ClaudeProvider`                                                           | **Drop old adapter** — use upstream T3 provider.                                                                             |
@@ -365,7 +365,7 @@ Papilot 0.15 maintained 19 custom agent adapters. T3 Code already ships hardened
 
 ### 6.2 Paper Tools via T3's Injected MCP Server (`PapilotToolkit`)
 
-In Papilot 0.15, `AgentToolBridge` spun up an ephemeral loopback HTTP server + per-turn secret token file and patched each agent's CLI args. In `papilot-next`, T3 Code **already injects an authenticated per-thread MCP server** (`apps/server/src/mcp/McpHttpServer.ts` + `AcpMcpStdioBridge.ts`) into every provider session.
+In Papilot 0.15, `AgentToolBridge` spun up an ephemeral loopback HTTP server + per-turn secret token file and patched each agent's CLI args. In `papilot3`, T3 Code **already injects an authenticated per-thread MCP server** (`apps/server/src/mcp/McpHttpServer.ts` + `AcpMcpStdioBridge.ts`) into every provider session.
 
 Papilot registers `PapilotToolkit` via seam **S4**:
 
@@ -391,7 +391,7 @@ Papilot Writer is Papilot's flagship built-in paper-writing agent (using `@mario
 
 ### 6.4 Multi-Agent Collaboration Mode (`CollaborationService`)
 
-In Papilot 0.15, Collaboration Mode masqueraded as an `AgentId` (`'collaboration'`) that manually instantiated raw `Codex`, `ClaudeAgent`, `AcpAgent`, etc. In `papilot-next`, that anti-pattern is eliminated:
+In Papilot 0.15, Collaboration Mode masqueraded as an `AgentId` (`'collaboration'`) that manually instantiated raw `Codex`, `ClaudeAgent`, `AcpAgent`, etc. In `papilot3`, that anti-pattern is eliminated:
 
 - **Architecture:** `CollaborationService` (`papilot/server/src/collaboration/`) is a **first-class multi-agent workflow** invoked from a paper thread (triggered via a thread mode / composer toggle or `papilot.collaboration.run`, and optionally backed by T3's durable `Workflows` engine for crash recovery and step visualization).
 - **Execution pipeline:**
@@ -455,7 +455,7 @@ Registered via seam **D1** into `apps/desktop/src/main.ts` without touching core
 
 ### 7.4 i18n Migration (`gt-react` / `gt-react-native`)
 
-Papilot 0.15 used a custom `t()`/`tn()` catalog keyed by raw English strings in `/Users/chen/papilot/src/web/locales/` and `/Users/chen/papilot/engine/src/web/locales/`. `papilot-next` uses `gt-react` (web), `gt-react-native` (mobile), and `gt-i18n` (`msg()`) in shared packages (`docs/internals/14_i18n.md`).
+Papilot 0.15 used a custom `t()`/`tn()` catalog keyed by raw English strings in `~/papilot/src/web/locales/` and `~/papilot/engine/src/web/locales/`. `papilot3` uses `gt-react` (web), `gt-react-native` (mobile), and `gt-i18n` (`msg()`) in shared packages (`docs/internals/14_i18n.md`).
 
 **Locale alignment between Papilot 0.15 (11 locales) and T3 Code (11 locales):**
 
@@ -709,7 +709,7 @@ _(Candidates to confirm and record in [`docs/papilot/user-todo.md`](./user-todo.
 
 1. **ChatGPT Pro (web) manual relay (`chatgpt` agent):** Should we port Papilot 0.15's manual copy/paste relay workflow (`manual-agent.ts` + `manual-github.ts`), or retire it now that T3 natively supports Codex, Claude, Antigravity, Pi, OpenCode, Cursor, Grok, and ACP agents?
 2. **`apps/mobile-nitro` scope:** `docs/papilot/README.md` specifies shipping `apps/mobile` (React Native). Should `apps/mobile-nitro` be ignored/untouched for now, or does it also need feature-flag hiding and Papilot screens?
-3. **Playground mode (`build:playground`):** Papilot 0.15 ships a static browser-only demo playground (`src/web/playground/`). Is Playground mode needed in `papilot-next` (or kept separately on the marketing site)?
+3. **Playground mode (`build:playground`):** Papilot 0.15 ships a static browser-only demo playground (`src/web/playground/`). Is Playground mode needed in `papilot3` (or kept separately on the marketing site)?
 4. **Remote access without T3 Connect:** With T3 Connect disabled in this fork, is LAN + Tailscale sufficient for remote Web/Mobile access, or should we plan a Papilot-hosted relay later?
 5. **Default locale list (`zh-Hant`, `it` vs `pl`, `ru`):** Confirm adding `zh-Hant` and `it` to `gt.config.json` (preserving all 11 Papilot 0.15 locales) while keeping upstream `pl` and `ru` (13 total locales).
 6. **Old task chat history migration:** When importing from Papilot 0.15, should `PapilotMigrationService` import old task conversations as archived T3 threads, or migrate only papers, annotations, active review passes, library PDFs, memory, skills, and Overleaf links?
