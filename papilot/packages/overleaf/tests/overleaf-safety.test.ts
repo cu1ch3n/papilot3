@@ -1583,6 +1583,10 @@ test("root .bbl is blocked by default with non-plain skipped status and syncs wh
       () => allowed.server.text("main.bbl") === "user-maintained-bbl\n",
       "main.bbl uploads when uploadBbl is true",
     );
+    await until(
+      () => allowedSync.status("paper").state === "synced",
+      "status settles to synced after uploadBbl flush",
+    );
     NodeAssert.equal(allowedSync.status("paper").state, "synced");
     NodeAssert.deepEqual(allowedSync.status("paper").skipped, []);
   } finally {
@@ -2462,9 +2466,9 @@ test("moveNoClobber refuses EXDEV and missing linkSync without falling back to r
     NodeAssert.equal(NodeFS.readFileSync(NodePath.join(dir, "src.tex"), "utf8"), "SOURCE\n");
 
     // Missing linkSync must also refuse without falling back to renameSync.
+    const { linkSync: _omittedLinkSync, ...baseWithoutLink } = nodeFileSystem;
     const noLinkFs: OverleafFileSystem = {
-      ...nodeFileSystem,
-      linkSync: undefined,
+      ...baseWithoutLink,
       renameSync: () => {
         renameCalled = true;
       },

@@ -1364,11 +1364,7 @@ export class PaperSync extends NodeEvents.EventEmitter {
 
     // Detect hardlink pairs sharing (dev, ino) left by an interrupted hardlink move.
     // Resolve each pair as one entity so neither side is lost and both are never uploaded.
-    const remoteEntryByKey = new Map(
-      tree.entries
-        .filter((entry) => entry.kind !== "folder")
-        .map((entry) => [key(entry.path), entry]),
-    );
+    const remoteEntryByKey = new Map(tree.entries.map((entry) => [key(entry.path), entry]));
     const followedRenameBaseById = new Map<string, { kind: "doc" | "file"; hash: string }>();
     const byInode = new Map<string, string[]>();
     for (const [file, value] of local) {
@@ -2520,6 +2516,7 @@ export class PaperSync extends NodeEvents.EventEmitter {
       const isLinked = linked(this.linkIndex, file);
       const reversibleLifted = Boolean(
         persistedMatches &&
+        !persisted?.sticky &&
         ((persisted?.reason === "git-ignored" && !gitIgnored) ||
           (persisted?.reason === "linked" && !isLinked)),
       );
