@@ -210,5 +210,8 @@ Deploy `prod` once before creating `staging`: Alchemy's `prod` stage owns the re
 ## New Papilot packages
 
 Every package under `papilot/` declares `"license": "MIT"` in its `package.json` and ships a `LICENSE`
-file (MIT, "Papilot contributors"). The web build's third-party license manifest treats only
+file (MIT). New code uses "Copyright (c) 2026 Papilot contributors". A package that contains code
+ported from Papilot 0.15 must keep the original notice, "Copyright (c) 2026 Cui Chen", above that
+line, as the MIT license requires. Ship the notices of any bundled third-party assets (for example
+`synctex.wasm`) with the package as well. The web build's third-party license manifest treats only
 `@t3tools/*` as first-party and fails on any bundled package without a distributable license.
