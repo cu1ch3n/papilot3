@@ -22,55 +22,142 @@ The relay is upstream's `infra/relay`: a Cloudflare Worker deployed with Alchemy
   relay verifies.
 - Traces and monitors go to Axiom.
 
-## Approach: deploy upstream's relay unchanged
+## Approach: minimal env seam on upstream's relay
 
-To keep upstream merges routine, we deploy `infra/relay` as it is and configure it only through
-environment variables and secrets. The apps point at it through build-time public config:
+To keep upstream merges routine, we deploy `infra/relay` with only a minimal, upstream-compatible
+environment-variable seam for sizing and cost control (recorded in `papilot/UPSTREAM_PATCHES.md`).
+All defaults match upstream's behavior (`PS_320`, `replicas: 2`, `us-west`, `aws:us-west-2`,
+`originConnectionLimit: 200`, reaper concurrency `8`, stage branch enabled).
+
+The apps point at the relay through build-time public config:
 
 ```dotenv
 T3CODE_CLERK_PUBLISHABLE_KEY=<our Clerk publishable key>
 T3CODE_CLERK_JWT_TEMPLATE=papilot-relay
-T3CODE_CLERK_CLI_OAUTH_CLIENT_ID=<our Clerk CLI OAuth client ID>
-T3CODE_RELAY_URL=https://relay.<our domain>
+T3CODE_CLERK_CLI_OAUTH_CLIENT_ID=aJXB0SVP1IIK8VfH
+T3CODE_RELAY_URL=https://relay-staging.papilot.ai # or https://relay.papilot.ai for prod
 ```
 
-Relay-side configuration (Alchemy stage `prod`, plus a `staging` stage):
+Relay-side configuration (Alchemy stages `prod` and `staging`, mapped from `PAPILOT_RELAY_*` in
+`.github/workflows/papilot-relay-deploy.yml`):
 
-| Setting                                                                                           | Purpose                                                                             |
-| ------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
-| `RELAY_API_ZONE_NAME`                                                                             | Cloudflare zone for the relay API hostname and the email sending subdomain          |
-| `RELAY_TUNNEL_ZONE_NAME`                                                                          | Cloudflare zone for managed environment tunnel hostnames (can be a separate domain) |
-| `CLERK_SECRET_KEY`, `CLERK_PUBLISHABLE_KEY`, `CLERK_JWT_AUDIENCE`, `CLERK_WEBHOOK_SIGNING_SECRET` | Identity                                                                            |
-| `APNS_ENVIRONMENT`, `APNS_TEAM_ID`, `APNS_KEY_ID`, `APNS_BUNDLE_ID`, `APNS_PRIVATE_KEY`           | iOS push and Live Activities for `ai.papilot.app`                                   |
-| `FCM_SERVICE_ACCOUNT`                                                                             | Android push                                                                        |
-| PlanetScale and Axiom credentials                                                                 | Database and observability, as Alchemy providers expect                             |
+| Setting                                                                                                       | Purpose                                                                                             |
+| ------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| `RELAY_API_ZONE_NAME`                                                                                         | Cloudflare zone for the relay API hostname (`papilot.ai`) and email sending subdomain               |
+| `RELAY_TUNNEL_ZONE_NAME`                                                                                      | Cloudflare zone for managed environment tunnel hostnames (`papilot.app`)                            |
+| `RELAY_PLANETSCALE_CLUSTER_SIZE`, `RELAY_PLANETSCALE_REPLICAS`, `RELAY_PLANETSCALE_REGION`                    | PlanetScale Postgres sizing (`PS_5`, `0`, `ap-northeast`; defaults match upstream)                  |
+| `RELAY_PLANETSCALE_DEDICATED_PGBOUNCER`                                                                       | Optional dedicated PgBouncer suffix (unset = free built-in local PgBouncer on port 6432)            |
+| `RELAY_PLANETSCALE_STAGE_BRANCH`, `RELAY_PLANETSCALE_LOGICAL_DATABASE`                                        | Set `false` + `relay_staging` on staging to avoid a second billed PlanetScale branch                |
+| `RELAY_HYPERDRIVE_ORIGIN_CONNECTION_LIMIT`                                                                    | Hyperdrive origin connection cap (`10` for `PS_5`; defaults to `10` on small tiers, `200` on large) |
+| `RELAY_WORKER_PLACEMENT_REGION`                                                                               | Cloudflare Worker targeted placement (`aws:ap-northeast-1`, co-located with `ap-northeast`)         |
+| `RELAY_TUNNEL_CLEANUP_CONCURRENCY`                                                                            | Tunnel reaper delete concurrency (`2` for `PS_5`; defaults to `8`)                                  |
+| `CLERK_SECRET_KEY`, `CLERK_PUBLISHABLE_KEY`, `CLERK_JWT_AUDIENCE`, `CLERK_WEBHOOK_SIGNING_SECRET`             | Identity (`CLERK_JWT_AUDIENCE=papilot-relay`)                                                       |
+| `APNS_ENABLED`, `APNS_ENVIRONMENT`, `APNS_TEAM_ID`, `APNS_KEY_ID`, `APNS_BUNDLE_ID`, `APNS_PRIVATE_KEY`       | iOS push (`APNS_ENABLED=false` until Apple Developer push key is ready)                             |
+| `FCM_SERVICE_ACCOUNT`                                                                                         | Optional Android push (omitted for now)                                                             |
+| `PLANETSCALE_ORGANIZATION`, `PLANETSCALE_API_TOKEN_ID`, `PLANETSCALE_API_TOKEN`, `AXIOM_ORG_ID`, `AXIOM_TOKEN` | Database and observability, as Alchemy providers expect                                             |
 
-Upstream code changes needed for the relay: none expected. The user-visible product name for the
-feature ("T3 Connect" in the apps) changes through `papilot/branding`, proposed name "Papilot
-Connect". Clerk redirect schemes use `papilot://` and `papilot-dev://` instead of `t3code://`.
-Internal monitor and trace names in `infra/relay` mention T3 but are only visible to us in Axiom,
-so they stay unchanged.
+The user-visible product name for the feature ("T3 Connect" in the apps) changes through
+`papilot/branding` ("Papilot Connect"). Clerk redirect schemes use `papilot://` and `papilot-dev://`
+instead of `t3code://`. Internal monitor and trace names in `infra/relay` mention T3 but are only
+visible to us in Axiom, so they stay unchanged.
+
+## Sizing, region, and cost decisions (decided 2026-12-08)
+
+- **PlanetScale Postgres:** **`PS_5` single node (`replicas: 0`)** — **$5/month** (1/16 vCPU,
+  512 MiB RAM, 10 GB storage, 10 GB egress included; vs upstream's `PS_320` 3-node HA at
+  ~$570/month). First upgrade path if HA is needed later: `PS_5` 3-node HA ($15/month).
+- **PgBouncer & Hyperdrive:** Use the built-in local PgBouncer on port 6432 (`runtimeRole.pooledOrigin`
+  with `RELAY_PLANETSCALE_DEDICATED_PGBOUNCER` unset, **$0 extra**, avoiding a paid dedicated
+  PgBouncer add-on). Set `RELAY_HYPERDRIVE_ORIGIN_CONNECTION_LIMIT=10` with caching disabled —
+  safely below local PgBouncer's defaults (100 clients / 20 backends per user/db) and small-tier
+  Postgres `max_connections` (typically 25; verify with `SHOW max_connections` right after
+  provisioning and record the observed value here).
+- **Tunnel reaper concurrency:** `RELAY_TUNNEL_CLEANUP_CONCURRENCY=2` (down from upstream's `8`)
+  so cron sweeps never starve request handlers on a 10-connection Hyperdrive pool.
+- **Region:** **`ap-northeast` (AWS Tokyo, `ap-northeast-1`)** with Worker targeted placement
+  `RELAY_WORKER_PLACEMENT_REGION=aws:ap-northeast-1`.
+  - `PS_5` single-node base compute is **$5/month** in `us-west`, `ap-northeast`, and `ap-southeast`
+    (storage overage past 10 GB is ~$0.15/GB in Tokyo/Singapore vs ~$0.125/GB in Oregon, negligible
+    for control-plane rows).
+  - The Worker is pinned next to PlanetScale via Cloudflare targeted placement so sequential
+    Hyperdrive queries stay local (~1–3 ms) while clients pay one hop to the relay region (normal
+    traffic goes directly over Cloudflare Tunnels on `papilot.app`).
+  - Tokyo gives ~45–70 ms latency for mainland China / East Asia (2–3× faster than `us-west`'s
+    ~150–200 ms) while keeping ~100 ms trans-Pacific latency to North America (faster than
+    Singapore's ~170+ ms to the US).
+- **Staging database (no second billed cluster):** Each PlanetScale Postgres branch runs as its own
+  billed cluster (a `PS-DEV` branch adds $5/month). Papilot sets
+  `RELAY_PLANETSCALE_STAGE_BRANCH=false` and `RELAY_PLANETSCALE_LOGICAL_DATABASE=relay_staging` on
+  `relay-staging` so staging shares the single `PS_5` `main` branch via a separate logical Postgres
+  database (**$0 extra/month**; total PlanetScale cost stays **$5/month**). Before the first staging
+  deploy uses it, create `CREATE DATABASE relay_staging;` on `main` and apply the Drizzle
+  migrations against `relay_staging` (or skip deploying a staging stage until needed).
+- **Cloudflare Workers Paid & R2:**
+  - **R2 must be enabled** in the Cloudflare Dashboard (currently returns `APIError [10042]`) for
+    `MobileSourceMapsBucket`; first 10 GB/month is free once a payment method is on file.
+  - **Workers Paid ($5/month) is needed** for production (and recommended for staging): Workers Free
+    caps CPU time at 10 ms/invocation (tight for Effect + Clerk JWKS + WebCrypto + Drizzle + cron),
+    caps Hyperdrive `originConnectionLimit` at 20, and restricts Cloudflare Email Sending to
+    verified account addresses (`E_RECIPIENT_PLAN_RESTRICTED` on user deletion notices).
+- **Estimated monthly baseline:** **$5/mo PlanetScale (`PS_5`, single node) + $5/mo Cloudflare
+  Workers Paid = ~$10/month** (Axiom free tier + Clerk dev/free tier; R2 within 10 GB free tier).
+
+## Provisioned IDs (non-secret)
+
+| Service     | Resource                              | Value / ID                                              |
+| ----------- | ------------------------------------- | ------------------------------------------------------- |
+| Clerk (dev) | Instance                              | `ins_3NBwmY0aRXZYvASWj65j51OMp9E` (`usable-toucan-1252.clerk.accounts.dev`) |
+| Clerk (dev) | JWT template `papilot-relay`          | `jtmp_3NByNGd3L9YXTCN18RiQ5xDdb4I` (`{"aud":"papilot-relay"}`) |
+| Clerk (dev) | CLI OAuth app `Papilot CLI`           | `oa_3NByNSdR673NsJAIR1fwDUmnCES`, client ID `aJXB0SVP1IIK8VfH` (public, PKCE + device authorization grant enabled, redirect `http://127.0.0.1:34338/callback`, scopes `openid profile email offline_access`) |
+| Clerk (dev) | SSO redirect allowlist                | `papilot://app/` (`ru_3NByOKYuaANmntubsrXb1bo81DI`), `papilot-dev://app/` (`ru_3NByOSirOHB2Lr7Vb70WuqCKNEt`) |
+| Clerk (dev) | Instance `allowed_origins`            | `["papilot://app", "papilot-dev://app"]`                |
+| Cloudflare  | Account                               | `4c6ec5924f0493e8bcd335d8e08b3828`                      |
+| Cloudflare  | Zones                                 | `papilot.ai` (`f634d16270b55464dd71d7151053de7e`), `papilot.app` (`b723526c616965d5941cf2a95465f1ac`) |
+| PlanetScale | Organization                          | `papilot` (0 databases created yet)                     |
+| Axiom       | Organization                          | `papilot-zskz`                                          |
+| GitHub      | Environment `relay-staging`           | `cu1ch3n/papilot3` (16 vars + 4 secrets set; missing `PAPILOT_RELAY_CLOUDFLARE_API_TOKEN` and optional `PAPILOT_RELAY_CLERK_WEBHOOK_SIGNING_SECRET`) |
+
+Observed `SHOW max_connections` on `PS_5`: _pending first provisioning_.
 
 ## Deployment
 
-- Deploy from this repository with Alchemy into our Cloudflare account, from a new
+- Deploy from this repository with Alchemy into our Cloudflare account, from
   `.github/workflows/papilot-relay-deploy.yml` (manual dispatch per stage) or from a maintainer's
-  machine. Upstream's `deploy-relay.yml`, `relay-preview.yml` and `relay-preview-cleanup.yml`
-  stay disabled.
+  machine. Upstream's `deploy-relay.yml`, `relay-preview.yml` and `relay-preview-cleanup.yml` stay
+  disabled.
+- **Why `prod` must deploy once before `staging`:** Alchemy's `staging` stage calls
+  `Planetscale.PostgresDatabase.ref("RelayPostgresDatabase", { stage: "prod" })` and
+  `Cloudflare.Zone.Zone.ref(..., { stage: "prod" })` (`infra/relay/src/db.ts`,
+  `infra/relay/src/zone.ts`), and only `stage === "prod"` creates the Cloudflare Email Sending
+  subdomain `mail.papilot.ai` (`infra/relay/src/worker.ts`). Those state refs fail until `prod`
+  has been deployed once into `Cloudflare.state()`.
 - Stages: `staging` for development builds, `prod` for release builds. Each app variant embeds
   the matching relay URL and Clerk keys.
 - Upstream relay changes arrive with each upstream sync. Relay migrations run as part of the
   Alchemy deploy, so deploy `staging` first after every sync that touches `infra/relay`.
+
+## Cloudflare API token scope for Alchemy
+
+`cf --profile papilot` uses an OAuth session that cannot mint API tokens (`403 [9109]`), so create
+one scoped token in the Cloudflare Dashboard (and save it to 1Password + GitHub Actions secret
+`PAPILOT_RELAY_CLOUDFLARE_API_TOKEN`):
+
+- **Account (`4c6ec5924f0493e8bcd335d8e08b3828`):** Workers Scripts (Edit), Workers Tail (Read),
+  Workers R2 Storage (Edit), Queues (Edit), Hyperdrive (Edit), Cloudflare Tunnel (Edit), Secrets
+  Store (Edit, required by `Cloudflare.state()`), Account API Tokens (Edit, required for Alchemy's
+  runtime-scoped R2/Tunnel/DNS tokens), Account Settings (Read), Email Sending (Edit).
+- **Zones (`papilot.ai` and `papilot.app` only):** Zone (Read), DNS (Edit), Workers Routes (Edit),
+  SSL and Certificates (Edit), Email Routing Rules (Edit).
 
 ## Open decision: identity provider
 
 Papilot Cloud (`PapilotAI/cloud`) already has its own accounts (passkeys, email OTP, Google and
 GitHub OAuth). The relay expects Clerk.
 
-- **Recommended now: use Clerk.** No relay code changes, so upstream merges stay clean. Users get a
-  separate Papilot Connect sign-in.
-- **Later, if needed: unify with Papilot Cloud accounts.** Either federate Clerk with Papilot Cloud as
-  an OAuth/OIDC provider, or add a generic identity seam to `infra/relay` and register a Papilot
+- **Decided now: use Clerk.** No relay auth code changes, so upstream merges stay clean. Users get
+  a separate Papilot Connect sign-in.
+- **Later, if needed: unify with Papilot Cloud accounts.** Either federate Clerk with Papilot Cloud
+  as an OAuth/OIDC provider, or add a generic identity seam to `infra/relay` and register a Papilot
   Cloud verifier. The second option touches upstream relay code and goes in the ledger.
 
 ## Region note

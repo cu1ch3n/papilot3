@@ -10,7 +10,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
-import { relayDatabaseMode } from "./dbConfig.ts";
+import { relayDatabaseConfig } from "./dbConfig.ts";
 
 export class RelayDb extends Context.Service<
   RelayDb,
@@ -44,21 +44,21 @@ export const PlanetscaleDatabase = Effect.gen(function* () {
     dialect: "postgres",
   });
 
-  const mode = relayDatabaseMode(stage);
+  const dbConfig = yield* relayDatabaseConfig(stage).pipe(Effect.orDie);
   const database =
-    mode === "shared-database"
+    dbConfig.mode === "shared-database"
       ? yield* Planetscale.PostgresDatabase("RelayPostgresDatabase", {
           name: "t3coderelay",
-          region: { slug: "us-west" },
-          clusterSize: "PS_320",
+          region: { slug: dbConfig.region },
+          clusterSize: dbConfig.clusterSize,
           migrations: { dir: schema.out, table: "relay_migrations" },
-          replicas: 2,
+          replicas: dbConfig.replicas,
         }).pipe(RemovalPolicy.retain())
       : yield* Planetscale.PostgresDatabase.ref("RelayPostgresDatabase", {
           stage: "prod",
         });
   const branch =
-    mode === "stage-branch"
+    dbConfig.mode === "stage-branch" && dbConfig.createStageBranch
       ? yield* Planetscale.PostgresBranch("RelayPostgresBranch", {
           database,
           migrations: { dir: schema.out, table: "relay_migrations" },
@@ -74,26 +74,30 @@ export const PlanetscaleDatabase = Effect.gen(function* () {
   return { branch, database, runtimeRole };
 });
 
-// Created in the PlanetScale dashboard on prod's main branch; Alchemy has no resource for it.
-// A dedicated bouncer runs off the primary node, so pooling no longer competes with Postgres for CPU.
-const RELAY_DEDICATED_PGBOUNCER = "relay";
-
 export const RelayHyperdrive = Effect.gen(function* () {
   const { stage } = yield* Alchemy.Stack;
+  const dbConfig = yield* relayDatabaseConfig(stage).pipe(Effect.orDie);
   const { runtimeRole } = yield* PlanetscaleDatabase;
+  const useDedicatedPgbouncer =
+    dbConfig.mode === "shared-database" && dbConfig.dedicatedPgbouncer !== undefined;
   return yield* Cloudflare.Hyperdrive.Connection("RelayHyperdrive", {
-    // Through PgBouncer: direct connections cap Hyperdrive at Postgres's max_connections (100).
-    // PlanetScale routes `user|bouncer` on port 6432 to that dedicated bouncer.
+    // Through PgBouncer on port 6432: when RELAY_PLANETSCALE_DEDICATED_PGBOUNCER is set,
+    // PlanetScale routes `user|bouncer` to that dedicated bouncer; unset uses the default bouncer.
     origin:
-      relayDatabaseMode(stage) === "shared-database"
+      useDedicatedPgbouncer || dbConfig.logicalDatabase !== undefined
         ? Output.map(runtimeRole.pooledOrigin, (origin) => ({
             ...origin,
-            user: `${origin.user}|${RELAY_DEDICATED_PGBOUNCER}`,
+            ...(useDedicatedPgbouncer
+              ? { user: `${origin.user}|${dbConfig.dedicatedPgbouncer}` }
+              : {}),
+            ...(dbConfig.logicalDatabase !== undefined
+              ? { database: dbConfig.logicalDatabase }
+              : {}),
           }))
         : runtimeRole.pooledOrigin,
     caching: {
       disabled: true,
     },
-    originConnectionLimit: 200,
+    originConnectionLimit: dbConfig.originConnectionLimit,
   });
 });

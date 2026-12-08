@@ -177,12 +177,21 @@ Deploy `prod` once before creating `staging`: Alchemy's `prod` stage owns the re
 | GitHub Actions Variable (`vars.*`)         | Mapped to `infra/relay` env        | Required                                               |
 | ------------------------------------------ | ---------------------------------- | ------------------------------------------------------ |
 | `PAPILOT_RELAY_CLOUDFLARE_ACCOUNT_ID`      | `CLOUDFLARE_ACCOUNT_ID`            | Yes                                                    |
-| `PAPILOT_RELAY_PLANETSCALE_ORGANIZATION`   | `PLANETSCALE_ORGANIZATION`         | Yes                                                    |
-| `PAPILOT_RELAY_AXIOM_ORG_ID`               | `AXIOM_ORG_ID`                     | Yes                                                    |
-| `PAPILOT_RELAY_API_ZONE_NAME`              | `RELAY_API_ZONE_NAME`              | Yes                                                    |
-| `PAPILOT_RELAY_TUNNEL_ZONE_NAME`           | `RELAY_TUNNEL_ZONE_NAME`           | Yes                                                    |
-| `PAPILOT_RELAY_DOMAIN`                     | `RELAY_DOMAIN`                     | Optional override                                      |
-| `PAPILOT_RELAY_TUNNEL_CLEANUP_MODE`        | `RELAY_TUNNEL_CLEANUP_MODE`        | Optional (`off`)                                       |
+| `PAPILOT_RELAY_PLANETSCALE_ORGANIZATION`           | `PLANETSCALE_ORGANIZATION`                 | Yes                                                                        |
+| `PAPILOT_RELAY_PLANETSCALE_CLUSTER_SIZE`           | `RELAY_PLANETSCALE_CLUSTER_SIZE`           | Optional (`PS_320`; Papilot sets `PS_5`)                                   |
+| `PAPILOT_RELAY_PLANETSCALE_REPLICAS`               | `RELAY_PLANETSCALE_REPLICAS`               | Optional (`2`; Papilot sets `0`)                                           |
+| `PAPILOT_RELAY_PLANETSCALE_REGION`                 | `RELAY_PLANETSCALE_REGION`                 | Optional (`us-west`; Papilot sets `ap-northeast`)                          |
+| `PAPILOT_RELAY_PLANETSCALE_DEDICATED_PGBOUNCER`    | `RELAY_PLANETSCALE_DEDICATED_PGBOUNCER`    | Optional (unset = default local PgBouncer on port 6432)                    |
+| `PAPILOT_RELAY_PLANETSCALE_STAGE_BRANCH`           | `RELAY_PLANETSCALE_STAGE_BRANCH`           | Optional (`true`; set `false` on staging to avoid a second billed cluster) |
+| `PAPILOT_RELAY_PLANETSCALE_LOGICAL_DATABASE`       | `RELAY_PLANETSCALE_LOGICAL_DATABASE`       | Required when `STAGE_BRANCH=false` (`relay_staging`)                       |
+| `PAPILOT_RELAY_HYPERDRIVE_ORIGIN_CONNECTION_LIMIT` | `RELAY_HYPERDRIVE_ORIGIN_CONNECTION_LIMIT` | Optional (`200` / `10` on small tiers; Papilot sets `10`)                  |
+| `PAPILOT_RELAY_WORKER_PLACEMENT_REGION`            | `RELAY_WORKER_PLACEMENT_REGION`            | Optional (`aws:us-west-2`; Papilot sets `aws:ap-northeast-1`)              |
+| `PAPILOT_RELAY_AXIOM_ORG_ID`                       | `AXIOM_ORG_ID`                             | Yes                                                                        |
+| `PAPILOT_RELAY_API_ZONE_NAME`                      | `RELAY_API_ZONE_NAME`                      | Yes                                                                        |
+| `PAPILOT_RELAY_TUNNEL_ZONE_NAME`                   | `RELAY_TUNNEL_ZONE_NAME`                   | Yes                                                                        |
+| `PAPILOT_RELAY_DOMAIN`                             | `RELAY_DOMAIN`                             | Optional override                                                          |
+| `PAPILOT_RELAY_TUNNEL_CLEANUP_MODE`                | `RELAY_TUNNEL_CLEANUP_MODE`                | Optional (`off`)                                                           |
+| `PAPILOT_RELAY_TUNNEL_CLEANUP_CONCURRENCY`         | `RELAY_TUNNEL_CLEANUP_CONCURRENCY`         | Optional (`8`; Papilot sets `2`)                                           |
 | `PAPILOT_RELAY_LEGACY_TUNNEL_CLEANUP_MODE` | `RELAY_LEGACY_TUNNEL_CLEANUP_MODE` | Optional (`off`)                                       |
 | `PAPILOT_RELAY_ALERT_NOTIFIER_ID`          | `RELAY_ALERT_NOTIFIER_ID`          | Optional                                               |
 | `PAPILOT_RELAY_WARNING_NOTIFIER_ID`        | `RELAY_WARNING_NOTIFIER_ID`        | Optional                                               |

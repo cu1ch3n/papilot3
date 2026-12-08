@@ -1,5 +1,138 @@
+import * as Config from "effect/Config";
+import * as ConfigProvider from "effect/ConfigProvider";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+
 export type RelayDatabaseMode = "shared-database" | "stage-branch";
+
+export const DEFAULT_PLANETSCALE_CLUSTER_SIZE = "PS_320";
+export const DEFAULT_PLANETSCALE_REPLICAS = 2;
+export const DEFAULT_PLANETSCALE_REGION = "us-west";
+export const DEFAULT_WORKER_PLACEMENT_REGION = "aws:us-west-2";
+export const DEFAULT_HYPERDRIVE_ORIGIN_CONNECTION_LIMIT = 200;
+// Small PlanetScale Postgres tiers (PS_5 / PS_DEV, 512 MiB RAM) default to max_connections = 25,
+// and Cloudflare Workers Free caps Hyperdrive originConnectionLimit at 20 (min 5).
+export const SMALL_TIER_HYPERDRIVE_ORIGIN_CONNECTION_LIMIT = 10;
 
 export function relayDatabaseMode(stage: string): RelayDatabaseMode {
   return stage === "prod" ? "shared-database" : "stage-branch";
 }
+
+export function isSmallPlanetscaleClusterSize(clusterSize: string): boolean {
+  const normalized = clusterSize.trim().toUpperCase().replaceAll("-", "_");
+  return (
+    normalized === "PS_5" ||
+    normalized.startsWith("PS_5_") ||
+    normalized === "PS_DEV" ||
+    normalized.startsWith("PS_DEV_")
+  );
+}
+
+export function defaultHyperdriveOriginConnectionLimit(
+  mode: RelayDatabaseMode,
+  clusterSize: string,
+): number {
+  return mode === "stage-branch" || isSmallPlanetscaleClusterSize(clusterSize)
+    ? SMALL_TIER_HYPERDRIVE_ORIGIN_CONNECTION_LIMIT
+    : DEFAULT_HYPERDRIVE_ORIGIN_CONNECTION_LIMIT;
+}
+
+const optionalTrimmedStringConfig = (name: string) =>
+  Config.String(name).pipe(
+    Config.option,
+    Config.map(
+      Option.flatMap((value) => {
+        const trimmed = value.trim();
+        return trimmed.length > 0 ? Option.some(trimmed) : Option.none();
+      }),
+    ),
+  );
+
+const decodeNonNegativeInt = Schema.decodeUnknownEffect(
+  Schema.NumberFromString.pipe(Schema.check(Schema.isInt(), Schema.isGreaterThanOrEqualTo(0))),
+);
+
+const decodeHyperdriveConnectionLimit = Schema.decodeUnknownEffect(
+  Schema.NumberFromString.pipe(Schema.check(Schema.isInt(), Schema.isGreaterThanOrEqualTo(5))),
+);
+
+const decodeBooleanLiteral = Schema.decodeUnknownEffect(Schema.Literals(["true", "false"]));
+
+export const relayWorkerPlacementRegionConfig = optionalTrimmedStringConfig(
+  "RELAY_WORKER_PLACEMENT_REGION",
+).pipe(Config.map(Option.getOrElse(() => DEFAULT_WORKER_PLACEMENT_REGION)));
+
+export interface RelayDatabaseConfig {
+  readonly mode: RelayDatabaseMode;
+  readonly clusterSize: string;
+  readonly replicas: number;
+  readonly region: string;
+  readonly dedicatedPgbouncer: string | undefined;
+  readonly originConnectionLimit: number;
+  readonly createStageBranch: boolean;
+  readonly logicalDatabase: string | undefined;
+}
+
+export const relayDatabaseConfig = (
+  stage: string,
+): Effect.Effect<RelayDatabaseConfig, Config.ConfigError> =>
+  Effect.gen(function* () {
+    const mode = relayDatabaseMode(stage);
+    const clusterSize = Option.getOrElse(
+      yield* optionalTrimmedStringConfig("RELAY_PLANETSCALE_CLUSTER_SIZE"),
+      () => DEFAULT_PLANETSCALE_CLUSTER_SIZE,
+    );
+    const replicasRaw = yield* optionalTrimmedStringConfig("RELAY_PLANETSCALE_REPLICAS");
+    const replicas = Option.isSome(replicasRaw)
+      ? yield* decodeNonNegativeInt(replicasRaw.value).pipe(
+          Effect.mapError((error) => new Config.ConfigError(error)),
+        )
+      : DEFAULT_PLANETSCALE_REPLICAS;
+    const region = Option.getOrElse(
+      yield* optionalTrimmedStringConfig("RELAY_PLANETSCALE_REGION"),
+      () => DEFAULT_PLANETSCALE_REGION,
+    );
+    const dedicatedPgbouncer = Option.getOrUndefined(
+      yield* optionalTrimmedStringConfig("RELAY_PLANETSCALE_DEDICATED_PGBOUNCER"),
+    );
+    const originConnectionLimitRaw = yield* optionalTrimmedStringConfig(
+      "RELAY_HYPERDRIVE_ORIGIN_CONNECTION_LIMIT",
+    );
+    const originConnectionLimit = Option.isSome(originConnectionLimitRaw)
+      ? yield* decodeHyperdriveConnectionLimit(originConnectionLimitRaw.value).pipe(
+          Effect.mapError((error) => new Config.ConfigError(error)),
+        )
+      : defaultHyperdriveOriginConnectionLimit(mode, clusterSize);
+    const stageBranchRaw = yield* optionalTrimmedStringConfig("RELAY_PLANETSCALE_STAGE_BRANCH");
+    const createStageBranch = Option.isSome(stageBranchRaw)
+      ? yield* decodeBooleanLiteral(stageBranchRaw.value.toLowerCase()).pipe(
+          Effect.map((value) => value === "true"),
+          Effect.mapError((error) => new Config.ConfigError(error)),
+        )
+      : true;
+    const logicalDatabase = Option.getOrUndefined(
+      yield* optionalTrimmedStringConfig("RELAY_PLANETSCALE_LOGICAL_DATABASE"),
+    );
+    if (mode === "stage-branch" && !createStageBranch && logicalDatabase === undefined) {
+      return yield* Effect.fail(
+        new Config.ConfigError(
+          new ConfigProvider.SourceError({
+            message:
+              "RELAY_PLANETSCALE_LOGICAL_DATABASE is required when RELAY_PLANETSCALE_STAGE_BRANCH=false so non-prod stages stay isolated from prod's default database.",
+          }),
+        ),
+      );
+    }
+
+    return {
+      mode,
+      clusterSize,
+      replicas,
+      region,
+      dedicatedPgbouncer,
+      originConnectionLimit,
+      createStageBranch,
+      logicalDatabase,
+    };
+  });

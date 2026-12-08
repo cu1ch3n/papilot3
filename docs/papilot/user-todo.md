@@ -31,19 +31,47 @@ Tasks only the maintainer can do. Agents append to this list; the integrator kee
 - [x] Identity provider: Clerk (decided 2026-12-08).
 - [x] Domains (decided 2026-12-08): relay API on `papilot.ai` (`relay.papilot.ai`, staging
       `relay-staging.papilot.ai`), environment tunnels on `papilot.app`. Both zones are on the
-      Papilot Cloudflare account (`cf --profile papilot`).
-- [ ] Cloudflare: the Papilot account has no paid subscription yet. Enable Workers Paid if the
-      staging deploy reports plan limits (Queues, Email Sending).
-- [ ] PlanetScale (unchanged upstream setup, decided 2026-12-08): create an organization and an API
-      token (ID + secret). Alchemy creates the database itself.
-- [ ] Clerk: create the instance, CLI OAuth application with device authorization grant, JWT
-      template `papilot-relay`, redirect schemes `papilot://` and `papilot-dev://`, and the
-      `user.deleted` webhook.
+      Papilot Cloudflare account (`4c6ec5924f0493e8bcd335d8e08b3828`, `cf --profile papilot`).
+- [x] PlanetScale sizing & region (decided 2026-12-08): single **`PS_5` single-node** (`replicas: 0`,
+      $5/mo) in **`ap-northeast`** (Tokyo, matched with Worker placement `aws:ap-northeast-1`),
+      built-in local PgBouncer (no dedicated PgBouncer), Hyperdrive `originConnectionLimit=10`,
+      reaper concurrency `2`, and no separate billed staging branch (`RELAY_PLANETSCALE_STAGE_BRANCH=false`
+      with logical database `relay_staging`, $0 extra).
+- [x] PlanetScale & Axiom orgs/tokens created and stored in 1Password vault `Agent` (`papilot`,
+      `papilot-zskz`).
+- [x] Clerk Backend API setup (done 2026-12-08 on dev instance `ins_3NBwmY0aRXZYvASWj65j51OMp9E`):
+      JWT template `papilot-relay`, CLI OAuth app `Papilot CLI` (`aJXB0SVP1IIK8VfH`) with device
+      authorization grant enabled (verified live), redirect URLs `papilot://app/` and
+      `papilot-dev://app/`, and `allowed_origins` `["papilot://app", "papilot-dev://app"]`.
+- [x] GitHub `relay-staging` environment on `cu1ch3n/papilot3`: 16 vars and 4 secrets configured
+      (all except Cloudflare API token and Clerk webhook signing secret).
+- [x] PlanetScale payment method added on org `papilot` (done 2026-12-08; billing blocker cleared).
+- [ ] PlanetScale Dashboard (org `papilot` → Billing): enable **spend alerts** with a cap/threshold
+      of **$20/month** (cannot be verified via the database service token).
+- [ ] Cloudflare Dashboard (account `4c6ec5924f0493e8bcd335d8e08b3828`):
+      1. Enable **R2** (currently fails with `APIError [10042]`; required for `MobileSourceMapsBucket`,
+         10 GB/mo free).
+      2. Enable **Workers Paid** ($5/mo; needed for >10 ms CPU time, Hyperdrive >20 connections, and
+         Cloudflare Email Sending to user addresses).
+      3. Create one scoped **Cloudflare API Token** with the exact permissions listed in
+         `docs/papilot/relay.md#cloudflare-api-token-scope-for-alchemy`, save it in 1Password vault
+         `Agent` (`Cloudflare - Papilot relay` → `api_token`), and set GitHub secret
+         `PAPILOT_RELAY_CLOUDFLARE_API_TOKEN` on `relay-staging` (and `relay-prod`).
+- [ ] Post-provisioning PlanetScale check (after the first `prod` Alchemy deploy creates the single
+      `PS_5` `ap-northeast` `replicas: 0` database): run `SHOW max_connections;` and record the
+      observed value in `docs/papilot/relay.md`. If deploying `staging` on the same cluster, run
+      `CREATE DATABASE relay_staging;` once and apply the Drizzle migrations against `relay_staging`.
+- [ ] Clerk Dashboard (dev instance `ins_3NBwmY0aRXZYvASWj65j51OMp9E`; no Backend API exists for
+      these two steps):
+      1. **Configure → Native applications:** enable **Native API** (for Electron/mobile auth).
+      2. **Configure → Webhooks → Add Endpoint:** URL `https://relay-staging.papilot.ai/v1/webhooks/clerk`,
+         subscribe to `user.deleted`, save the `whsec_...` Signing Secret to 1Password (`Clerk - Papilot relay`
+         → `webhook_signing_secret_staging`), and set GitHub secret
+         `PAPILOT_RELAY_CLERK_WEBHOOK_SIGNING_SECRET` on `relay-staging`.
+- [ ] Configure the `relay-prod` GitHub environment (mirroring `relay-staging` with production
+      Clerk keys when ready) and run the first `prod` deploy once before deploying `staging`.
 - [ ] APNs key from the Apple Developer account for `ai.papilot.app`, and a Firebase project with an
-      FCM service account for Android.
-- [ ] Axiom: create an org and an API token for relay traces and monitors.
-- [ ] Store all relay secrets in GitHub Actions secrets (or Alchemy's secret store) for `staging` and
-      `prod`.
+      FCM service account for Android (currently `APNS_ENABLED=false`, no FCM).
 
 ## CI
 
