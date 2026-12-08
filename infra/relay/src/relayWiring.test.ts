@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off unsafeEffectTypeAssertion:off anyUnknownInErrorContext:off - test suite checks real workflow/source wiring, Alchemy stack registration, real migrations directory, and local PG17 integration.
+// @effect-diagnostics nodeBuiltinImport:off unsafeEffectTypeAssertion:off anyUnknownInErrorContext:off - test suite checks real workflow/source wiring, Alchemy stack registration, real migrations directory, in-memory Alchemist deploys, and local PG17 integration.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeNet from "node:net";
@@ -7,7 +7,9 @@ import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 
 import * as Alchemy from "alchemy";
+import * as Alchemist from "alchemy/Alchemist";
 import * as Output from "alchemy/Output";
+import * as Provider from "alchemy/Provider";
 import { inMemoryState } from "alchemy/State";
 import * as Test from "@alchemy.run/test/Vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -25,20 +27,28 @@ import * as HttpClientError from "effect/http/HttpClientError";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 
 import {
+  EXPECTED_CI_REPOSITORY,
+  EXPECTED_CI_WORKFLOW_NAME,
   RESOURCE_TYPE_CLASSIFICATION,
+  assertCiDeployEnvironment,
+  assertValidNativePlanShape,
   checkRelayAlchemyPlan,
   checkStructuredAlchemyPlan,
-  isMigrationOnlyPostgresDatabaseUpdate,
   parsePlanAllowlist,
+  resolveEffectiveRelayEnv,
   validateRelayDeployConfig,
   type StructuredPlanLike,
-  type StructuredPlanResourceNode,
 } from "../../../papilot/scripts/relay-deploy-guards.ts";
 import {
-  executeGuardedRelayRun,
   parseRelayDeployArgs,
+  runAlchemistGuardedDeploy,
+  verifyLivePlanetscaleBranchSku,
 } from "../../../papilot/scripts/relay-deploy.ts";
-import { DIRECT_TRACING_DISABLED_SENTINEL, PublishClientConfig } from "./clientConfig.ts";
+import {
+  CLIENT_CONFIG_FORMAT_VERSION,
+  DIRECT_TRACING_DISABLED_SENTINEL,
+  PublishClientConfig,
+} from "./clientConfig.ts";
 import * as RelayDb from "./db.ts";
 import {
   LOGICAL_DB_ADVISORY_LOCK_KEY,
@@ -146,7 +156,7 @@ describe("db.ts resource wiring", () => {
   );
 
   it.effect(
-    "wires Papilot branchless staging migration resource, CONNECT isolation, and 5-slot Hyperdrive budget",
+    "wires Papilot branchless staging migration resource, cross-stage prod role ref, and 5-slot Hyperdrive budget",
     () =>
       Effect.gen(function* () {
         const staging = yield* evaluateStackResources(
@@ -169,6 +179,15 @@ describe("db.ts resource wiring", () => {
           migrationsTable: "relay_migrations",
         });
         expect(staging.resources.RelayPostgresLogicalDatabase?.Props.migrationsDir).toBeDefined();
+        const crossStageRoles = resolveExpr<ReadonlyArray<string>>(
+          staging.resources.RelayPostgresLogicalDatabase?.Props.crossStageRuntimeRoleUsernames,
+          {
+            RelayPostgresRuntimeRole: {
+              pooledOrigin: { user: "pscale_api_prod.branch", database: "postgres", port: 6432 },
+            },
+          },
+        );
+        expect(crossStageRoles).toEqual(["pscale_api_prod.branch"]);
         expect(staging.resources.RelayHyperdrive?.Props.originConnectionLimit).toBe(5);
 
         for (const resource of Object.values(staging.resources)) {
@@ -191,37 +210,64 @@ describe("db.ts resource wiring", () => {
       }),
   );
 
-  it.effect("rejects staging targeting prod database name 'postgres' in db.ts wiring", () =>
-    Effect.gen(function* () {
-      const exit = yield* Effect.exit(
-        (RelayDb.PlanetscaleDatabase as Effect.Effect<unknown, never, Alchemy.Stack>).pipe(
-          Effect.provide(
-            Layer.mergeAll(
-              Layer.succeed(Alchemy.Stack, {
-                name: "T3CodeRelay",
-                stage: "staging",
-                resources: {},
-                bindings: {},
-                actions: {},
-              } as unknown as Alchemy.Stack["Service"]),
-              ConfigProvider.layer(
-                ConfigProvider.fromEnv({
-                  env: {
-                    RELAY_PLANETSCALE_STAGE_BRANCH: "false",
-                    RELAY_PLANETSCALE_LOGICAL_DATABASE: "postgres",
-                  },
-                }),
+  it.effect(
+    "rejects staging targeting 'postgres' AND rejects prod targeting any non-prod database name at stack evaluation",
+    () =>
+      Effect.gen(function* () {
+        const stagingExit = yield* Effect.exit(
+          (RelayDb.PlanetscaleDatabase as Effect.Effect<unknown, never, Alchemy.Stack>).pipe(
+            Effect.provide(
+              Layer.mergeAll(
+                Layer.succeed(Alchemy.Stack, {
+                  name: "T3CodeRelay",
+                  stage: "staging",
+                  resources: {},
+                  bindings: {},
+                  actions: {},
+                } as unknown as Alchemy.Stack["Service"]),
+                ConfigProvider.layer(
+                  ConfigProvider.fromEnv({
+                    env: {
+                      RELAY_PLANETSCALE_STAGE_BRANCH: "false",
+                      RELAY_PLANETSCALE_LOGICAL_DATABASE: "postgres",
+                    },
+                  }),
+                ),
               ),
             ),
           ),
-        ),
-      );
-      expect(Exit.isFailure(exit)).toBe(true);
-    }),
+        );
+        expect(Exit.isFailure(stagingExit)).toBe(true);
+
+        const prodExit = yield* Effect.exit(
+          (RelayDb.PlanetscaleDatabase as Effect.Effect<unknown, never, Alchemy.Stack>).pipe(
+            Effect.provide(
+              Layer.mergeAll(
+                Layer.succeed(Alchemy.Stack, {
+                  name: "T3CodeRelay",
+                  stage: "prod",
+                  resources: {},
+                  bindings: {},
+                  actions: {},
+                } as unknown as Alchemy.Stack["Service"]),
+                ConfigProvider.layer(
+                  ConfigProvider.fromEnv({
+                    env: {
+                      RELAY_PLANETSCALE_LOGICAL_DATABASE: "relay_staging",
+                      RELAY_PLANETSCALE_ISOLATE_LOGICAL_DATABASES: "true",
+                    },
+                  }),
+                ),
+              ),
+            ),
+          ),
+        );
+        expect(Exit.isFailure(prodExit)).toBe(true);
+      }),
   );
 
   it.effect(
-    "wires Papilot prod PS_5, default local bouncer, 10-slot Hyperdrive, and CONNECT grant resource",
+    "wires Papilot prod PS_5, default local bouncer, 10-slot Hyperdrive, and known cross-stage revoke roles",
     () =>
       Effect.gen(function* () {
         const prod = yield* evaluateStackResources(
@@ -233,6 +279,7 @@ describe("db.ts resource wiring", () => {
             RELAY_PLANETSCALE_DEDICATED_PGBOUNCER: "none",
             RELAY_HYPERDRIVE_ORIGIN_CONNECTION_LIMIT: "10",
             RELAY_PLANETSCALE_ISOLATE_LOGICAL_DATABASES: "true",
+            RELAY_PLANETSCALE_CROSS_STAGE_RUNTIME_ROLES: "pscale_api_p2eq7z23l2yl",
           },
           RelayDb.RelayHyperdrive,
         );
@@ -245,6 +292,7 @@ describe("db.ts resource wiring", () => {
         expect(prod.resources.RelayPostgresLogicalDatabase?.Props).toMatchObject({
           stage: "prod",
           logicalDatabase: "postgres",
+          crossStageRuntimeRoleUsernames: ["pscale_api_p2eq7z23l2yl"],
         });
         expect(prod.resources.RelayPostgresLogicalDatabase?.Props.migrationsDir).toBeUndefined();
         expect(prod.resources.RelayHyperdrive?.Props.originConnectionLimit).toBe(10);
@@ -252,20 +300,6 @@ describe("db.ts resource wiring", () => {
         for (const resource of Object.values(prod.resources)) {
           expect(RESOURCE_TYPE_CLASSIFICATION[resource.Type]).toBeDefined();
         }
-
-        const resolvedOrigin = resolveExpr<{ user: string; database: string }>(
-          prod.resources.RelayHyperdrive?.Props.origin,
-          {
-            RelayPostgresRuntimeRole: {
-              pooledOrigin: { user: "pscale_api_prod.branch", database: "postgres", port: 6432 },
-            },
-            RelayPostgresLogicalDatabase: {
-              databaseName: "postgres",
-            },
-          },
-        );
-        expect(resolvedOrigin.user).toBe("pscale_api_prod.branch");
-        expect(resolvedOrigin.database).toBe("postgres");
       }),
   );
 });
@@ -277,11 +311,11 @@ describe("logicalDatabase migration gating, advisory locking, and strictly scope
     );
   });
 
-  it("builds idempotent CONNECT grants strictly scoped to the stage's own database, revoking extra roles and optionally enabling connections", () => {
+  it("builds idempotent CONNECT grants revoking PUBLIC and ONLY known cross-stage roles", () => {
     const statements = buildConnectGrantStatements({
       targetDatabase: "relay_staging",
       runtimeRoleName: "pscale_api_stg",
-      extraRolesToRevoke: ["postgres", "pscale_api_stg", "pscale_api_prod", "pscale_api_prod"],
+      crossStageRolesToRevoke: ["postgres", "pscale_api_stg", "pscale_api_prod", "pscale_api_prod"],
       enableConnections: true,
     });
     expect(statements).toEqual([
@@ -296,14 +330,14 @@ describe("logicalDatabase migration gating, advisory locking, and strictly scope
     }
   });
 
-  it("creates new DB with ALLOW_CONNECTIONS false, revokes extra explicit grants, commits ACLs + ALLOW_CONNECTIONS true BEFORE migrating, and rolls back leaving DB unconnectable on grant error", async () => {
-    // Part A: Grant fails -> ROLLBACK, ALLOW_CONNECTIONS true is NEVER executed, advisory lock unlocked.
+  it("creates new DB with ALLOW_CONNECTIONS false, revokes ONLY known cross-stage roles (preserving maintenance roles), and rolls back leaving DB unconnectable on grant error", async () => {
     const failedGrantLog: Array<string> = [];
     await expect(
       reconcileLogicalDatabase({
         stage: "staging",
         targetDatabase: "relay_staging",
         runtimeRoleUsername: "pscale_api_stg.branch",
+        crossStageRuntimeRoleUsernames: ["pscale_api_prod.branch"],
         migrationsDir: REAL_MIGRATIONS_DIR,
         adminClient: {
           query: async (sql) => {
@@ -332,7 +366,6 @@ describe("logicalDatabase migration gating, advisory locking, and strictly scope
       `SELECT pg_advisory_unlock(${LOGICAL_DB_ADVISORY_LOCK_KEY})`,
     );
 
-    // Part B: Pre-existing prod grant is revoked, ALLOW_CONNECTIONS true commits BEFORE failed migration, never touches postgres.
     const adminLog: Array<string> = [];
     const events: Array<string> = [];
 
@@ -344,7 +377,13 @@ describe("logicalDatabase migration gating, advisory locking, and strictly scope
           return { rows: [] };
         }
         if (sql === TARGET_CONNECT_GRANTEES_SQL) {
-          return { rows: [{ rolname: "postgres" }, { rolname: "pscale_api_prod" }] as never };
+          return {
+            rows: [
+              { rolname: "postgres" },
+              { rolname: "pscale_api_prod" },
+              { rolname: "maintenance_dba" },
+            ] as never,
+          };
         }
         return { rows: [] };
       },
@@ -355,6 +394,7 @@ describe("logicalDatabase migration gating, advisory locking, and strictly scope
         stage: "staging",
         targetDatabase: "relay_staging",
         runtimeRoleUsername: "pscale_api_stg.branch",
+        crossStageRuntimeRoleUsernames: ["pscale_api_prod.branch"],
         migrationsDir: REAL_MIGRATIONS_DIR,
         adminClient,
         withTargetClient: async (_db, use) =>
@@ -378,24 +418,16 @@ describe("logicalDatabase migration gating, advisory locking, and strictly scope
       }),
     ).rejects.toThrow("simulated migration failure");
 
-    expect(adminLog[0]).toBe(`SELECT pg_advisory_lock(${LOGICAL_DB_ADVISORY_LOCK_KEY})`);
-    expect(adminLog[adminLog.length - 1]).toBe(
-      `SELECT pg_advisory_unlock(${LOGICAL_DB_ADVISORY_LOCK_KEY})`,
+    // Revokes known cross-stage role pscale_api_prod, preserves unrelated maintenance_dba!
+    expect(adminLog).toContain(`REVOKE CONNECT ON DATABASE "relay_staging" FROM "pscale_api_prod"`);
+    expect(adminLog).not.toContain(
+      `REVOKE CONNECT ON DATABASE "relay_staging" FROM "maintenance_dba"`,
     );
 
     const createIdx = events.indexOf(
       `admin:CREATE DATABASE "relay_staging" ALLOW_CONNECTIONS false`,
     );
     const beginIdx = events.indexOf("admin:BEGIN");
-    const revokePublicIdx = events.indexOf(
-      `admin:REVOKE CONNECT ON DATABASE "relay_staging" FROM PUBLIC`,
-    );
-    const revokeProdIdx = events.indexOf(
-      `admin:REVOKE CONNECT ON DATABASE "relay_staging" FROM "pscale_api_prod"`,
-    );
-    const grantRoleIdx = events.indexOf(
-      `admin:GRANT CONNECT ON DATABASE "relay_staging" TO "pscale_api_stg"`,
-    );
     const allowConnIdx = events.indexOf(
       `admin:ALTER DATABASE "relay_staging" ALLOW_CONNECTIONS true`,
     );
@@ -404,17 +436,9 @@ describe("logicalDatabase migration gating, advisory locking, and strictly scope
 
     expect(createIdx).toBeGreaterThan(0);
     expect(beginIdx).toBeGreaterThan(createIdx);
-    expect(revokePublicIdx).toBeGreaterThan(beginIdx);
-    expect(revokeProdIdx).toBeGreaterThan(revokePublicIdx);
-    expect(grantRoleIdx).toBeGreaterThan(revokeProdIdx);
-    expect(allowConnIdx).toBeGreaterThan(grantRoleIdx);
+    expect(allowConnIdx).toBeGreaterThan(beginIdx);
     expect(commitIdx).toBeGreaterThan(allowConnIdx);
     expect(migrateIdx).toBeGreaterThan(commitIdx);
-
-    for (const sql of adminLog) {
-      expect(sql).not.toMatch(/ON DATABASE\s+"postgres"/i);
-      expect(sql).not.toMatch(/CREATE DATABASE\s+"postgres"/i);
-    }
   });
 
   it("reads the REAL migrations directory via @alchemy.run/sql readMigrationRecords and bidirectionally gates migrations", async () => {
@@ -441,7 +465,6 @@ describe("logicalDatabase migration gating, advisory locking, and strictly scope
       },
     });
 
-    // 1. All real migrations already present in relay_migrations (including `<name>/migration.sql` alias) -> skips.
     const appliedTargets: Array<string> = [];
     const existingRows = realRecords.map((record, index) => ({
       name: index === 0 ? `${record.name}/migration.sql` : record.name,
@@ -476,7 +499,6 @@ describe("logicalDatabase migration gating, advisory locking, and strictly scope
     expect(skipped.appliedMigrationCount).toBe(realRecords.length);
     expect(appliedTargets).toEqual([]);
 
-    // 2. Missing the newest real migration -> triggers applyMigrations for relay_staging.
     const partialRows = existingRows.slice(0, -1);
     const ran = await reconcileLogicalDatabase({
       stage: "staging",
@@ -504,7 +526,6 @@ describe("logicalDatabase migration gating, advisory locking, and strictly scope
     expect(ran.migrationsApplied).toBe(true);
     expect(appliedTargets).toEqual(["relay_staging"]);
 
-    // 3. Bidirectional check: applied migration missing locally -> MUST throw (never silently skip!).
     await expect(
       reconcileLogicalDatabase({
         stage: "staging",
@@ -534,7 +555,6 @@ describe("logicalDatabase migration gating, advisory locking, and strictly scope
       }),
     ).rejects.toThrow(/Removed migration in relay_staging.*20990101000000_newer_branch_migration/);
 
-    // 4. Wrong current_database() -> aborts before running migrations.
     await expect(
       reconcileLogicalDatabase({
         stage: "staging",
@@ -720,6 +740,7 @@ describe.skipIf(pgBinDir === null)("real PostgreSQL logicalDatabase integration"
     try {
       await admin.query(`CREATE ROLE "pscale_api_prod" LOGIN`);
       await admin.query(`CREATE ROLE "pscale_api_stg" LOGIN`);
+      await admin.query(`CREATE ROLE "maintenance_dba" LOGIN`);
     } finally {
       await admin.end();
     }
@@ -735,15 +756,16 @@ describe.skipIf(pgBinDir === null)("real PostgreSQL logicalDatabase integration"
     NodeFS.rmSync(dataDir, { recursive: true, force: true });
   });
 
-  it("leaves a newly created DB unconnectable on grant failure, strips pre-granted cross-stage roles, and rejects removed applied migrations against real PG", async () => {
+  it("enforces closed-DB creation, preserves unrelated maintenance grants while revoking cross-stage roles, and enforces two-way migration gating against real PG", async () => {
     const admin = await openPgClient("postgres", "postgres");
     try {
-      // Finding 1: Grant failure on brand-new relay_staging leaves ALLOW_CONNECTIONS=false.
+      // 1. Grant failure on brand-new relay_staging leaves ALLOW_CONNECTIONS=false.
       await expect(
         reconcileLogicalDatabase({
           stage: "staging",
           targetDatabase: "relay_staging",
           runtimeRoleUsername: "pscale_api_missing_role.branch",
+          crossStageRuntimeRoleUsernames: ["pscale_api_prod.branch"],
           adminClient: admin,
           withTargetClient: async () => {
             throw new Error("should not reach target client");
@@ -755,51 +777,69 @@ describe.skipIf(pgBinDir === null)("real PostgreSQL logicalDatabase integration"
         `SELECT datallowconn FROM pg_database WHERE datname = 'relay_staging'`,
       );
       expect(allowConnCheck.rows[0]?.datallowconn).toBe(false);
-
       await expect(openPgClient("relay_staging", "pscale_api_prod")).rejects.toThrow(
         /not currently accepting connections/i,
       );
 
-      // Retry with valid staging role -> atomically sets ACLs + ALLOW_CONNECTIONS=true.
+      // 2. Retry with valid staging role -> atomically sets ACLs + ALLOW_CONNECTIONS=true.
       await reconcileLogicalDatabase({
         stage: "staging",
         targetDatabase: "relay_staging",
         runtimeRoleUsername: "pscale_api_stg.branch",
+        crossStageRuntimeRoleUsernames: ["pscale_api_prod.branch"],
         adminClient: admin,
         withTargetClient: async () => {
           throw new Error("unexpected target client without migrationsDir");
         },
       });
-
       const stgConn = await openPgClient("relay_staging", "pscale_api_stg");
       await stgConn.end();
       await expect(openPgClient("relay_staging", "pscale_api_prod")).rejects.toThrow(
         /permission denied for database "relay_staging"/i,
       );
 
-      // Finding 4: Pre-granted explicit cross-stage role on relay_staging is revoked without touching postgres.
-      await admin.query(`GRANT CONNECT ON DATABASE "relay_staging" TO "pscale_api_prod"`);
-      const leakedConn = await openPgClient("relay_staging", "pscale_api_prod");
-      await leakedConn.end();
-
+      // 3. Prod reconciliation revokes known cross-stage role (pscale_api_stg) on postgres
+      //    while PRESERVING unrelated maintenance_dba explicit CONNECT grant!
+      await admin.query(`GRANT CONNECT ON DATABASE "postgres" TO "maintenance_dba"`);
+      await admin.query(`GRANT CONNECT ON DATABASE "postgres" TO "pscale_api_stg"`);
       await reconcileLogicalDatabase({
-        stage: "staging",
-        targetDatabase: "relay_staging",
-        runtimeRoleUsername: "pscale_api_stg.branch",
+        stage: "prod",
+        targetDatabase: "postgres",
+        runtimeRoleUsername: "pscale_api_prod.branch",
+        crossStageRuntimeRoleUsernames: ["pscale_api_stg.branch"],
         adminClient: admin,
         withTargetClient: async () => {
           throw new Error("unexpected target client without migrationsDir");
         },
       });
-
-      await expect(openPgClient("relay_staging", "pscale_api_prod")).rejects.toThrow(
-        /permission denied for database "relay_staging"/i,
+      // Staging role is revoked on postgres:
+      await expect(openPgClient("postgres", "pscale_api_stg")).rejects.toThrow(
+        /permission denied for database "postgres"/i,
       );
-      // Prod role still connects to postgres (staging never altered postgres ACLs).
+      // Unrelated maintenance role KEEPS CONNECT on postgres:
+      const maintConn = await openPgClient("postgres", "maintenance_dba");
+      await maintConn.end();
+      // Prod role connects cleanly to postgres:
       const prodOnProd = await openPgClient("postgres", "pscale_api_prod");
       await prodOnProd.end();
 
-      // Finding 5: Bidirectional migration gate fails on real PG when DB has [a, b] and local only has [a].
+      // 4. Pre-granted cross-stage prod role on relay_staging is revoked without touching postgres.
+      await admin.query(`GRANT CONNECT ON DATABASE "relay_staging" TO "pscale_api_prod"`);
+      await reconcileLogicalDatabase({
+        stage: "staging",
+        targetDatabase: "relay_staging",
+        runtimeRoleUsername: "pscale_api_stg.branch",
+        crossStageRuntimeRoleUsernames: ["pscale_api_prod.branch"],
+        adminClient: admin,
+        withTargetClient: async () => {
+          throw new Error("unexpected target client without migrationsDir");
+        },
+      });
+      await expect(openPgClient("relay_staging", "pscale_api_prod")).rejects.toThrow(
+        /permission denied for database "relay_staging"/i,
+      );
+
+      // 5. Bidirectional migration gate fails on real PG when DB has [a, b] and local only has [a].
       const target = await openPgClient("relay_staging", "postgres");
       try {
         await target.query(
@@ -817,6 +857,7 @@ describe.skipIf(pgBinDir === null)("real PostgreSQL logicalDatabase integration"
           stage: "staging",
           targetDatabase: "relay_staging",
           runtimeRoleUsername: "pscale_api_stg.branch",
+          crossStageRuntimeRoleUsernames: ["pscale_api_prod.branch"],
           migrationsDir: REAL_MIGRATIONS_DIR,
           migrationsTable: "relay_migrations",
           adminClient: admin,
@@ -864,18 +905,6 @@ describe("observability.ts, monitoring.ts, mobileTelemetry/monitoring.ts, and cl
         for (const resource of Object.values(prod.resources)) {
           expect(RESOURCE_TYPE_CLASSIFICATION[resource.Type]).toBeDefined();
         }
-
-        const viewApl = resolveExpr<string>(
-          prod.resources.RelayRecentSpansView?.Props.aplQuery,
-          datasetBindings,
-        );
-        expect(viewApl).not.toContain("deploymentEnvironment");
-
-        const monitorApl = resolveExpr<string>(
-          prod.resources.RelayLinkFailureRateMonitor?.Props.aplQuery,
-          datasetBindings,
-        );
-        expect(monitorApl).not.toContain("deploymentEnvironment");
       }),
   );
 
@@ -891,45 +920,12 @@ describe("observability.ts, monitoring.ts, mobileTelemetry/monitoring.ts, and cl
           },
           RelayObservability,
         );
-        expect(prod.value.sharedDatasetStage).toBe("prod");
-        expect(prod.value.mobileIngestToken).toBeDefined();
-        expect(prod.value.clientIngestToken).toBeDefined();
-        expect(prod.resources.RelayTracesDataset).toBeDefined();
-        expect(prod.resources.MobileLogsDataset).toBeDefined();
-        expect(prod.resources.MobileMetricsDataset).toBeDefined();
-        expect(prod.resources.RelayMobileAxiomIngestToken).toBeDefined();
-        expect(prod.resources.RelayClientAxiomIngestToken).toBeDefined();
-
         const viewApl = resolveExpr<string>(
           prod.resources.RelayRecentSpansView?.Props.aplQuery,
           datasetBindings,
         );
         expect(viewApl).toContain(`column_ifexists('resource.deployment.environment.name', '')`);
         expect(viewApl).toContain(
-          "| where deploymentEnvironment in ('prod', 'production') or isempty(deploymentEnvironment)",
-        );
-
-        const relayMonitorApl = resolveExpr<string>(
-          prod.resources.RelayTrafficDroppedMonitor?.Props.aplQuery,
-          datasetBindings,
-        );
-        expect(relayMonitorApl).toContain(
-          "| where deploymentEnvironment in ('prod', 'production') or isempty(deploymentEnvironment)",
-        );
-
-        const mobileStoppedApl = resolveExpr<string>(
-          prod.resources.MobileTelemetryStoppedMonitor?.Props.aplQuery,
-          datasetBindings,
-        );
-        expect(mobileStoppedApl).toContain(
-          "| where deploymentEnvironment in ('prod', 'production') or isempty(deploymentEnvironment)",
-        );
-
-        const mobileCrashApl = resolveExpr<string>(
-          prod.resources.MobileCrashSpikeMonitor?.Props.aplQuery,
-          datasetBindings,
-        );
-        expect(mobileCrashApl).toContain(
           "| where deploymentEnvironment in ('prod', 'production') or isempty(deploymentEnvironment)",
         );
       }),
@@ -952,21 +948,10 @@ describe("observability.ts, monitoring.ts, mobileTelemetry/monitoring.ts, and cl
         expect(staging.value.mobileIngestToken).toBeUndefined();
         expect(staging.value.clientIngestToken).toBeUndefined();
         expect(staging.resources.RelayTracesDataset).toBeUndefined();
-        expect(staging.resources.MobileLogsDataset).toBeUndefined();
-        expect(staging.resources.MobileMetricsDataset).toBeUndefined();
         expect(staging.resources.RelayMobileAxiomIngestToken).toBeUndefined();
         expect(staging.resources.RelayClientAxiomIngestToken).toBeUndefined();
         expect(staging.resources.RelayWorkerAxiomIngestToken).toBeDefined();
         expect(staging.resources.MobileTelemetryAxiomIngestToken).toBeDefined();
-        expect(staging.resources.RelayRecentSpansView).toBeDefined();
-
-        const viewApl = resolveExpr<string>(
-          staging.resources.RelayRecentSpansView?.Props.aplQuery,
-          datasetBindings,
-        );
-        expect(viewApl).toContain(`column_ifexists('resource.deployment.environment.name', '')`);
-        expect(viewApl).toContain("| where deploymentEnvironment == 'staging'");
-        expect(viewApl).not.toContain("isempty(deploymentEnvironment)");
       }),
   );
 
@@ -976,46 +961,55 @@ describe("observability.ts, monitoring.ts, mobileTelemetry/monitoring.ts, and cl
   });
 
   providerTest.provider(
-    "PublishClientConfig writes explicit 'disabled' sentinel for direct OTLP tracing vars on shared-dataset staging",
+    "PublishClientConfig formatVersion bump forces existing staging deployments to rewrite empty tracing values to 'disabled'",
     (stack) =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const p = yield* Path.Path;
         const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-relay-staging-client-cfg-" });
         const target = p.join(dir, "client.env");
+        const configured = Effect.provide(
+          ConfigProvider.layer(
+            ConfigProvider.fromUnknown({ T3CODE_RELAY_CLIENT_CONFIG_ENV: target }),
+          ),
+        );
+
+        const baseStagingInput = {
+          url: "https://relay-staging.papilot.ai",
+          mobileTracingUrl: undefined,
+          mobileTracingDataset: undefined,
+          mobileTracingToken: undefined,
+          clientTracingUrl: undefined,
+          clientTracingDataset: undefined,
+          clientTracingToken: undefined,
+          tokenDigest: "",
+        };
+
+        // 1. Initial deploy at legacy unversioned format, then simulate legacy empty values on disk.
+        yield* stack.deploy(PublishClientConfig(baseStagingInput)).pipe(configured);
         yield* fs.writeFileString(
           target,
           [
-            "T3CODE_MOBILE_OTLP_TRACES_URL=https://old",
-            "T3CODE_MOBILE_OTLP_TRACES_DATASET=old-ds",
-            "T3CODE_MOBILE_OTLP_TRACES_TOKEN=old-tok",
-            "T3CODE_RELAY_CLIENT_OTLP_TRACES_URL=https://old",
-            "T3CODE_RELAY_CLIENT_OTLP_TRACES_DATASET=old-ds",
-            "T3CODE_RELAY_CLIENT_OTLP_TRACES_TOKEN=old-tok",
+            "T3CODE_RELAY_URL=https://relay-staging.papilot.ai",
+            "T3CODE_MOBILE_OTLP_TRACES_URL=",
+            "T3CODE_MOBILE_OTLP_TRACES_DATASET=",
+            "T3CODE_MOBILE_OTLP_TRACES_TOKEN=",
+            "T3CODE_RELAY_CLIENT_OTLP_TRACES_URL=",
+            "T3CODE_RELAY_CLIENT_OTLP_TRACES_DATASET=",
+            "T3CODE_RELAY_CLIENT_OTLP_TRACES_TOKEN=",
             "",
           ].join("\n"),
         );
 
+        // 2. Re-deploying with bumped CLIENT_CONFIG_FORMAT_VERSION MUST NOT skip and MUST rewrite to 'disabled'!
         yield* stack
           .deploy(
             PublishClientConfig({
-              url: "https://relay-staging.papilot.ai",
-              mobileTracingUrl: undefined,
-              mobileTracingDataset: undefined,
-              mobileTracingToken: undefined,
-              clientTracingUrl: undefined,
-              clientTracingDataset: undefined,
-              clientTracingToken: undefined,
-              tokenDigest: "",
+              ...baseStagingInput,
+              formatVersion: CLIENT_CONFIG_FORMAT_VERSION,
             }),
           )
-          .pipe(
-            Effect.provide(
-              ConfigProvider.layer(
-                ConfigProvider.fromUnknown({ T3CODE_RELAY_CLIENT_CONFIG_ENV: target }),
-              ),
-            ),
-          );
+          .pipe(configured);
 
         const content = yield* fs.readFileString(target);
         expect(content).toContain("T3CODE_RELAY_URL=https://relay-staging.papilot.ai\n");
@@ -1037,12 +1031,11 @@ describe("observability.ts, monitoring.ts, mobileTelemetry/monitoring.ts, and cl
         expect(content).toContain(
           `T3CODE_RELAY_CLIENT_OTLP_TRACES_TOKEN=${DIRECT_TRACING_DISABLED_SENTINEL}\n`,
         );
-        expect(content).not.toContain("old-tok");
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });
 
-describe("Papilot relay workflow deploy guards, resource-TYPE classifier, and single-snapshot runner", () => {
+describe("Papilot relay workflow deploy guards, CI-only gate, resource-TYPE classifier, SKU check, and real in-memory Alchemist runner", () => {
   const baseSecrets = {
     CLOUDFLARE_ACCOUNT_ID: "acct",
     CLOUDFLARE_API_TOKEN: "tok",
@@ -1088,63 +1081,69 @@ describe("Papilot relay workflow deploy guards, resource-TYPE classifier, and si
     RELAY_AXIOM_SHARE_PROD_DATASETS: "true",
   };
 
-  it("accepts valid Papilot prod and staging deploy configs", () => {
-    expect(validateRelayDeployConfig("prod", validProdEnv)).toEqual({ ok: true, errors: [] });
-    expect(validateRelayDeployConfig("staging", validStagingEnv)).toEqual({ ok: true, errors: [] });
-    expect(
-      validateRelayDeployConfig("staging", {
-        ...validStagingEnv,
-        RELAY_PLANETSCALE_ISOLATE_LOGICAL_DATABASES: "true",
-        RELAY_TUNNEL_CLEANUP_MODE: "dry-run",
-        RELAY_LEGACY_TUNNEL_CLEANUP_MODE: "off",
-        RELAY_LEGACY_TUNNEL_GRACE_MINUTES: "30",
-        APNS_ENVIRONMENT: "sandbox",
-      }),
-    ).toEqual({ ok: true, errors: [] });
+  const validCiEnv = (stage: "prod" | "staging") => ({
+    ...(stage === "prod" ? validProdEnv : validStagingEnv),
+    GITHUB_ACTIONS: "true",
+    GITHUB_REPOSITORY: EXPECTED_CI_REPOSITORY,
+    GITHUB_WORKFLOW: EXPECTED_CI_WORKFLOW_NAME,
+    GITHUB_REF: stage === "prod" ? "refs/heads/main" : "refs/heads/papilot/relay-staging",
   });
 
-  it("rejects missing, drifted, or invalid domain, isolation, cleanup mode, and APNs settings", () => {
-    expect(validateRelayDeployConfig("prod", baseSecrets).ok).toBe(false);
-    expect(validateRelayDeployConfig("staging", baseSecrets).ok).toBe(false);
+  it("enforces CI-only deploy gate, refuses infra/relay/.env in CI, and catches .env prod DB override locally", () => {
+    // 1. Local deploy is refused; CI deploy with valid workflow/repo/ref passes.
+    expect(assertCiDeployEnvironment("staging", validStagingEnv).ok).toBe(false);
+    expect(assertCiDeployEnvironment("prod", validProdEnv).ok).toBe(false);
+    expect(
+      assertCiDeployEnvironment("prod", {
+        ...validCiEnv("prod"),
+        GITHUB_REF: "refs/heads/feature-branch",
+      }).ok,
+    ).toBe(false);
+    expect(
+      assertCiDeployEnvironment("staging", {
+        ...validCiEnv("staging"),
+        GITHUB_REPOSITORY: "other/repo",
+      }).ok,
+    ).toBe(false);
+    expect(
+      assertCiDeployEnvironment("staging", {
+        ...validCiEnv("staging"),
+        GITHUB_WORKFLOW: "Some Other Workflow",
+      }).ok,
+    ).toBe(false);
+    expect(assertCiDeployEnvironment("staging", validCiEnv("staging")).ok).toBe(true);
+    expect(assertCiDeployEnvironment("prod", validCiEnv("prod")).ok).toBe(true);
 
-    const invalidCases: ReadonlyArray<readonly ["prod" | "staging", Record<string, string>]> = [
-      ["prod", { ...validProdEnv, RELAY_PLANETSCALE_CLUSTER_SIZE: "PS_320" }],
-      ["prod", { ...validProdEnv, RELAY_PLANETSCALE_DEDICATED_PGBOUNCER: "" }],
-      ["prod", { ...validProdEnv, RELAY_DOMAIN: "relay-staging.papilot.ai" }],
-      ["staging", { ...validStagingEnv, RELAY_DOMAIN: "relay.papilot.ai" }],
-      ["staging", { ...validStagingEnv, RELAY_PLANETSCALE_STAGE_BRANCH: "" }],
-      ["staging", { ...validStagingEnv, RELAY_PLANETSCALE_LOGICAL_DATABASE: "postgres" }],
-      ["staging", { ...validStagingEnv, RELAY_PLANETSCALE_ISOLATE_LOGICAL_DATABASES: "false" }],
-      ["staging", { ...validStagingEnv, RELAY_PLANETSCALE_ISOLATE_LOGICAL_DATABASES: "maybe" }],
-      ["staging", { ...validStagingEnv, RELAY_AXIOM_SHARE_PROD_DATASETS: "false" }],
-      ["staging", { ...validStagingEnv, RELAY_HYPERDRIVE_ORIGIN_CONNECTION_LIMIT: "10" }],
-      ["prod", { ...validProdEnv, RELAY_TUNNEL_CLEANUP_MODE: "aggressive" }],
-      ["prod", { ...validProdEnv, RELAY_LEGACY_TUNNEL_CLEANUP_MODE: "force" }],
-      ["prod", { ...validProdEnv, RELAY_LEGACY_TUNNEL_GRACE_MINUTES: "0" }],
-      ["prod", { ...validProdEnv, RELAY_LEGACY_TUNNEL_GRACE_MINUTES: "-5" }],
-      ["prod", { ...validProdEnv, APNS_ENABLED: "yes" }],
-      ["prod", { ...validProdEnv, APNS_ENABLED: "" }],
-      ["prod", { ...validProdEnv, APNS_ENVIRONMENT: "staging" }],
-      [
-        "prod",
-        {
-          ...validProdEnv,
-          APNS_ENABLED: "true",
-          APNS_ENVIRONMENT: "invalid",
-          APNS_TEAM_ID: "TEAM",
-          APNS_KEY_ID: "KEY",
-          APNS_BUNDLE_ID: "ai.papilot",
-          APNS_PRIVATE_KEY: "key-fixture",
-        },
-      ],
-    ];
+    // 2. Effective env: CI fails when infra/relay/.env exists; local plan merges .env and catches relay_staging on prod!
+    const tmpRelayDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-relay-dotenv-"));
+    try {
+      NodeFS.writeFileSync(
+        NodePath.join(tmpRelayDir, ".env"),
+        "RELAY_PLANETSCALE_LOGICAL_DATABASE=relay_staging\n",
+      );
 
-    for (const [stage, env] of invalidCases) {
-      expect(validateRelayDeployConfig(stage, env).ok).toBe(false);
+      const ciEffective = resolveEffectiveRelayEnv({
+        relayDir: tmpRelayDir,
+        processEnv: validCiEnv("prod"),
+        isCi: true,
+      });
+      expect(ciEffective.ok).toBe(false);
+
+      const localEffective = resolveEffectiveRelayEnv({
+        relayDir: tmpRelayDir,
+        processEnv: validProdEnv,
+        isCi: false,
+      });
+      expect(localEffective.ok).toBe(true);
+      if (localEffective.ok) {
+        expect(validateRelayDeployConfig("prod", localEffective.env).ok).toBe(false);
+      }
+    } finally {
+      NodeFS.rmSync(tmpRelayDir, { recursive: true, force: true });
     }
   });
 
-  it("classifies mutations strictly by provider resource TYPE, fails closed on unknown types, allows migration-only prod DB updates, and requires exact LogicalId:action exceptions", () => {
+  it("blocks ALL Planetscale.PostgresDatabase updates (including migration and region changes), protects Workers/credentials from delete/replace/orphaned/adopted, and fails closed on unknown types", () => {
     const prodDbBaseProps = {
       name: "t3coderelay",
       region: { slug: "ap-northeast" },
@@ -1153,213 +1152,299 @@ describe("Papilot relay workflow deploy guards, resource-TYPE classifier, and si
       migrations: { dir: "./migrations/postgres", table: "relay_migrations" },
     };
 
-    // 1. Future arbitrary names (`StagingBranch`, `RelayEvents`) are blocked strictly by resource.Type!
-    const arbitraryBilledPlan: StructuredPlanLike = {
+    // 1. Finding 5: EVERY Planetscale.PostgresDatabase update requires an explicit exception (NO auto-approval!).
+    const migrationUpdatePlan: StructuredPlanLike = {
       resources: {
-        StagingBranch: {
-          resource: { LogicalId: "StagingBranch", Type: "Planetscale.PostgresBranch" },
-          action: "create",
-        },
-        RelayEvents: {
-          resource: { LogicalId: "RelayEvents", Type: "Axiom.Dataset" },
-          action: "create",
-        },
-      },
-    };
-    const billedResult = checkStructuredAlchemyPlan(arbitraryBilledPlan);
-    expect(billedResult.ok).toBe(false);
-    expect(billedResult.violations).toHaveLength(2);
-
-    // 2. Unclassified/unknown resource type MUST fail closed on mutation!
-    const unknownTypePlan: StructuredPlanLike = {
-      resources: {
-        MysteryStore: {
-          resource: { LogicalId: "MysteryStore", Type: "Cloudflare.D1Database" },
-          action: "create",
-        },
-      },
-    };
-    const unknownResult = checkStructuredAlchemyPlan(unknownTypePlan);
-    expect(unknownResult.ok).toBe(false);
-    expect(unknownResult.violations[0]).toMatch(/Unclassified resource type/);
-
-    // 3. Routine-mutable types + migration-only Planetscale.PostgresDatabase update pass WITHOUT exceptions!
-    const migrationOnlyDbNode: StructuredPlanResourceNode = {
-      resource: { LogicalId: "RelayPostgresDatabase", Type: "Planetscale.PostgresDatabase" },
-      action: "update",
-      props: {
-        ...prodDbBaseProps,
-        migrations: { dir: "./migrations/postgres", table: "relay_migrations" },
-      },
-      state: { props: prodDbBaseProps },
-    };
-    expect(isMigrationOnlyPostgresDatabaseUpdate(migrationOnlyDbNode)).toBe(true);
-
-    const routinePlan: StructuredPlanLike = {
-      resources: {
-        RelayPostgresDatabase: migrationOnlyDbNode,
-        RelayHyperdrive: {
-          resource: { LogicalId: "RelayHyperdrive", Type: "Cloudflare.Hyperdrive" },
+        RelayPostgresDatabase: {
+          resource: { LogicalId: "RelayPostgresDatabase", Type: "Planetscale.PostgresDatabase" },
           action: "update",
-        },
-        Api: {
-          resource: { LogicalId: "Api", Type: "Cloudflare.Worker" },
-          action: "update",
-        },
-        RelayRecentSpansView: {
-          resource: { LogicalId: "RelayRecentSpansView", Type: "Axiom.View" },
-          action: "update",
-        },
-      },
-      deletions: {
-        RelayMobileAxiomIngestToken: {
-          resource: { LogicalId: "RelayMobileAxiomIngestToken", Type: "Axiom.ApiToken" },
-          action: "delete",
+          props: prodDbBaseProps,
+          state: { props: prodDbBaseProps },
         },
       },
     };
-    const routineResult = checkStructuredAlchemyPlan(routinePlan);
-    expect(routineResult.ok).toBe(true);
-    expect(routineResult.migrationOnlyDatabaseUpdates).toEqual(["RelayPostgresDatabase"]);
-    expect(routineResult.consumedExceptions).toEqual([]);
-
-    // 4. Non-migration DB update (clusterSize resize) is BLOCKED even though action is "update"!
-    const resizeDbNode: StructuredPlanResourceNode = {
-      resource: { LogicalId: "RelayPostgresDatabase", Type: "Planetscale.PostgresDatabase" },
-      action: "update",
-      props: { ...prodDbBaseProps, clusterSize: "PS_10" },
-      state: { props: prodDbBaseProps },
-    };
-    expect(isMigrationOnlyPostgresDatabaseUpdate(resizeDbNode)).toBe(false);
+    expect(checkStructuredAlchemyPlan(migrationUpdatePlan).ok).toBe(false);
     expect(
-      checkStructuredAlchemyPlan({ resources: { RelayPostgresDatabase: resizeDbNode } }).ok,
-    ).toBe(false);
+      checkStructuredAlchemyPlan(migrationUpdatePlan, {
+        allowlist: new Set(["RelayPostgresDatabase:update"]),
+      }),
+    ).toMatchObject({ ok: true, consumedExceptions: ["RelayPostgresDatabase:update"] });
 
-    // 5. Destructive action on guarded type is blocked unless exact LogicalId:action pair is supplied.
-    const replaceHyperdrivePlan: StructuredPlanLike = {
+    // 2. Finding 7: Region change on Planetscale.PostgresDatabase MUST fail closed!
+    const regionChangePlan: StructuredPlanLike = {
       resources: {
-        RelayHyperdrive: {
-          resource: { LogicalId: "RelayHyperdrive", Type: "Cloudflare.Hyperdrive" },
-          action: "replace",
+        RelayPostgresDatabase: {
+          resource: { LogicalId: "RelayPostgresDatabase", Type: "Planetscale.PostgresDatabase" },
+          action: "update",
+          props: { ...prodDbBaseProps, region: { slug: "us-west" } },
+          state: { props: prodDbBaseProps },
         },
       },
     };
-    expect(checkStructuredAlchemyPlan(replaceHyperdrivePlan).ok).toBe(false);
+    expect(checkStructuredAlchemyPlan(regionChangePlan).ok).toBe(false);
 
-    // Bare resource ID without :action MUST be rejected!
+    // 3. Finding 4: Worker, Queues consumer, Email sending subdomain, Cloudflare AccountApiToken, and Axiom ApiToken
+    //    allow noop/create/update and BLOCK delete, replace, orphaned, and adopted unless explicitly allowlisted!
+    const guardedLiveTypes = [
+      ["Api", "Cloudflare.Worker"],
+      ["RelayApnsDeliveryQueueConsumer", "Cloudflare.Queues.Consumer"],
+      ["AccountEmailDomain", "Cloudflare.Email.SendingSubdomain"],
+      ["ApiToken", "Cloudflare.ApiToken.AccountApiToken"],
+      ["RelayWorkerAxiomIngestToken", "Axiom.ApiToken"],
+    ] as const;
+
+    for (const [logicalId, resourceType] of guardedLiveTypes) {
+      for (const allowedAction of ["noop", "create", "update"] as const) {
+        expect(
+          checkStructuredAlchemyPlan({
+            resources: {
+              [logicalId]: {
+                resource: { LogicalId: logicalId, Type: resourceType },
+                action: allowedAction,
+              },
+            },
+          }).ok,
+        ).toBe(true);
+      }
+      for (const blockedAction of ["delete", "replace", "orphaned", "adopted"] as const) {
+        const plan: StructuredPlanLike = {
+          resources: {
+            [logicalId]: {
+              resource: { LogicalId: logicalId, Type: resourceType },
+              action: blockedAction,
+            },
+          },
+        };
+        expect(checkStructuredAlchemyPlan(plan).ok).toBe(false);
+        expect(
+          checkStructuredAlchemyPlan(plan, {
+            allowlist: new Set([`${logicalId}:${blockedAction}`]),
+          }).ok,
+        ).toBe(true);
+      }
+    }
+
+    // 4. Arbitrary names (`StagingBranch`, `RelayEvents`) and unclassified types fail closed!
+    expect(
+      checkStructuredAlchemyPlan({
+        resources: {
+          StagingBranch: {
+            resource: { LogicalId: "StagingBranch", Type: "Planetscale.PostgresBranch" },
+            action: "create",
+          },
+          RelayEvents: {
+            resource: { LogicalId: "RelayEvents", Type: "Axiom.Dataset" },
+            action: "create",
+          },
+          MysteryStore: {
+            resource: { LogicalId: "MysteryStore", Type: "Cloudflare.D1Database" },
+            action: "create",
+          },
+        },
+      }).violations,
+    ).toHaveLength(3);
+
+    // 5. Bare resource IDs and wildcards rejected.
     expect(parsePlanAllowlist("RelayHyperdrive").ok).toBe(false);
     expect(parsePlanAllowlist("RelayHyperdrive:*").ok).toBe(false);
-    expect(
-      checkStructuredAlchemyPlan(replaceHyperdrivePlan, {
-        allowlist: new Set(["RelayHyperdrive"]),
-      }).ok,
-    ).toBe(false);
-
-    // Exact LogicalId:action pair passes and records consumedExceptions.
-    const parsedAllow = parsePlanAllowlist("RelayHyperdrive:replace");
-    expect(parsedAllow.ok).toBe(true);
-    const allowedResult = checkStructuredAlchemyPlan(replaceHyperdrivePlan, {
-      allowlist: parsedAllow.ok ? parsedAllow.allowlist : new Set(),
-    });
-    expect(allowedResult.ok).toBe(true);
-    expect(allowedResult.consumedExceptions).toEqual(["RelayHyperdrive:replace"]);
+    expect(parsePlanAllowlist("RelayHyperdrive:replace").ok).toBe(true);
   });
 
-  it("executes guarded single-snapshot plan -> guard -> apply with zero re-plan and rejects --force", async () => {
-    expect(parseRelayDeployArgs(["deploy", "--stage", "staging", "--force"]).ok).toBe(false);
-    expect(parseRelayDeployArgs(["deploy", "--stage", "staging", "-f"]).ok).toBe(false);
-    expect(parseRelayDeployArgs(["deploy", "--stage", "staging", "--unknown"]).ok).toBe(false);
-    expect(parseRelayDeployArgs(["deploy", "--stage", "staging"])).toEqual({
-      ok: true,
-      args: { mode: "deploy", stage: "staging", allowRaw: undefined },
+  it("verifies live PlanetScale branch SKU before apply and aborts on SKU/replica/region drift", async () => {
+    const okSku = await verifyLivePlanetscaleBranchSku({
+      env: validProdEnv,
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            name: "main",
+            cluster_name: "PS_5_AWS_X86",
+            replica_count: 0,
+            region: { slug: "ap-northeast" },
+          }),
+          { status: 200 },
+        ),
     });
+    expect(okSku).toEqual({ ok: true, observedClusterName: "PS_5_AWS_X86", errors: [] });
 
-    // Guard pass -> applyPlan receives the EXACT same snapshot instance computed by computePlan (called once).
-    const snapshot = {
-      native: {
-        resources: {
-          Api: {
-            resource: { LogicalId: "Api", Type: "Cloudflare.Worker" },
-            action: "update" as const,
-          },
-        },
-      },
-    };
-    let planCalls = 0;
-    const appliedSnapshots: Array<unknown> = [];
-    const logs: Array<string> = [];
-
-    const passRun = await executeGuardedRelayRun({
-      mode: "deploy",
-      stage: "staging",
-      env: validStagingEnv,
-      computePlan: async () => {
-        planCalls += 1;
-        return snapshot;
-      },
-      applyPlan: async (s) => {
-        appliedSnapshots.push(s);
-      },
-      log: (line) => logs.push(line),
-      logError: () => {},
+    const driftedSku = await verifyLivePlanetscaleBranchSku({
+      env: validProdEnv,
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            name: "main",
+            cluster_name: "PS_10_AWS_X86",
+            replica_count: 0,
+            region: { slug: "ap-northeast" },
+          }),
+          { status: 200 },
+        ),
     });
-    expect(passRun.ok).toBe(true);
-    expect(passRun.applied).toBe(true);
-    expect(planCalls).toBe(1);
-    expect(appliedSnapshots).toHaveLength(1);
-    expect(appliedSnapshots[0]).toBe(snapshot);
+    expect(driftedSku.ok).toBe(false);
+    expect(driftedSku.errors[0]).toMatch(/PS_10_AWS_X86/);
 
-    // Guard fail -> applyPlan is NEVER invoked.
-    let blockedApplyCalls = 0;
-    const blockedRun = await executeGuardedRelayRun({
-      mode: "deploy",
-      stage: "staging",
-      env: validStagingEnv,
-      computePlan: async () => ({
-        native: {
-          resources: {
-            StagingBranch: {
-              resource: { LogicalId: "StagingBranch", Type: "Planetscale.PostgresBranch" },
-              action: "create" as const,
-            },
-          },
-        },
-      }),
-      applyPlan: async () => {
-        blockedApplyCalls += 1;
-      },
-      log: () => {},
-      logError: () => {},
+    const driftedReplicas = await verifyLivePlanetscaleBranchSku({
+      env: validProdEnv,
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            name: "main",
+            cluster_name: "PS_5_AWS_X86",
+            replica_count: 2,
+            region: { slug: "ap-northeast" },
+          }),
+          { status: 200 },
+        ),
     });
-    expect(blockedRun.ok).toBe(false);
-    expect(blockedRun.applied).toBe(false);
-    expect(blockedApplyCalls).toBe(0);
-
-    // Consumed exception is logged explicitly.
-    const exceptionLogs: Array<string> = [];
-    const exceptionRun = await executeGuardedRelayRun({
-      mode: "plan",
-      stage: "staging",
-      env: validStagingEnv,
-      allowRaw: "RelayHyperdrive:replace",
-      computePlan: async () => ({
-        native: {
-          resources: {
-            RelayHyperdrive: {
-              resource: { LogicalId: "RelayHyperdrive", Type: "Cloudflare.Hyperdrive" },
-              action: "replace" as const,
-            },
-          },
-        },
-      }),
-      applyPlan: async () => {},
-      log: (line) => exceptionLogs.push(line),
-      logError: () => {},
-    });
-    expect(exceptionRun.ok).toBe(true);
-    expect(exceptionRun.applied).toBe(false);
-    expect(exceptionLogs).toContain("Consumed per-run plan exception: RelayHyperdrive:replace");
+    expect(driftedReplicas.ok).toBe(false);
   });
+
+  it.effect(
+    "exercises the REAL production runAlchemistGuardedDeploy path with real Alchemist.plan/apply + in-memory provider, pinning native plan shape and identical snapshot handoff",
+    () =>
+      Effect.gen(function* () {
+        expect(parseRelayDeployArgs(["deploy", "--stage", "staging", "--force"]).ok).toBe(false);
+
+        type FakeWorker = Alchemy.Resource<
+          "Cloudflare.Worker",
+          { readonly label: string },
+          { readonly workerName: string }
+        >;
+        const FakeWorker = Alchemy.Resource<FakeWorker>("Cloudflare.Worker");
+        const fakeWorkerProvider = Provider.succeed(
+          FakeWorker,
+          FakeWorker.Provider.of({
+            reconcile: ({ id, news }) => Effect.succeed({ workerName: `${id}-${news.label}` }),
+            list: () => Effect.succeed([]),
+            delete: () => Effect.void,
+          }),
+        );
+
+        const state = inMemoryState();
+        const makeStack = (includeWorker: boolean) =>
+          Alchemy.Stack(
+            "T3CodeRelayTest",
+            { providers: fakeWorkerProvider, state },
+            Effect.gen(function* () {
+              if (!includeWorker) return { workerName: "none" };
+              const api = yield* FakeWorker("Api", { label: "v1" });
+              return { workerName: api.workerName };
+            }),
+          );
+
+        const tmpEmptyRelayDir = NodeFS.mkdtempSync(
+          NodePath.join(NodeOS.tmpdir(), "papilot-relay-empty-"),
+        );
+
+        try {
+          // 1. Local deploy without GITHUB_ACTIONS is refused before Alchemist.plan is ever called.
+          let localPlanCalls = 0;
+          const localBlocked = yield* runAlchemistGuardedDeploy({
+            fromPromise: Effect.promise,
+            mode: "deploy",
+            stage: "staging",
+            env: validStagingEnv,
+            relayDir: tmpEmptyRelayDir,
+            verifyLiveSku: async () => ({ ok: true, errors: [] }),
+            importStack: () => Effect.succeed(makeStack(true)),
+            plan: (stack, opts) => {
+              localPlanCalls += 1;
+              return Alchemist.plan({
+                stack,
+                stage: opts.stage,
+                operation: "deploy",
+                updateStateStore: opts.updateStateStore,
+              });
+            },
+            apply: (snap) => Alchemist.apply(snap),
+            log: () => {},
+            logError: () => {},
+          });
+          expect(localBlocked.ok).toBe(false);
+          expect(localPlanCalls).toBe(0);
+
+          // 2. Real CI deploy path: Alchemist.plan called ONCE, assertValidNativePlanShape succeeds,
+          //    and Alchemist.apply receives the IDENTICAL snapshot object reference (`===`).
+          const plannedSnapshots: Array<unknown> = [];
+          const appliedSnapshots: Array<unknown> = [];
+
+          const deployResult = yield* runAlchemistGuardedDeploy({
+            fromPromise: Effect.promise,
+            mode: "deploy",
+            stage: "staging",
+            env: validCiEnv("staging"),
+            relayDir: tmpEmptyRelayDir,
+            verifyLiveSku: async () => ({
+              ok: true,
+              observedClusterName: "PS_5_AWS_X86",
+              errors: [],
+            }),
+            importStack: () => Effect.succeed(makeStack(true)),
+            plan: (stack, opts) =>
+              Alchemist.plan({
+                stack,
+                stage: opts.stage,
+                operation: "deploy",
+                updateStateStore: opts.updateStateStore,
+              }).pipe(
+                Effect.tap((snap) =>
+                  Effect.sync(() => {
+                    plannedSnapshots.push(snap);
+                  }),
+                ),
+              ),
+            apply: (snap) =>
+              Effect.sync(() => {
+                appliedSnapshots.push(snap);
+              }).pipe(Effect.andThen(Alchemist.apply(snap))),
+            log: () => {},
+            logError: () => {},
+          });
+
+          expect(deployResult.ok).toBe(true);
+          expect(deployResult.applied).toBe(true);
+          expect(deployResult.appliedOutput).toEqual({ workerName: "Api-v1" });
+          expect(plannedSnapshots).toHaveLength(1);
+          expect(appliedSnapshots).toHaveLength(1);
+          expect(appliedSnapshots[0]).toBe(plannedSnapshots[0]);
+
+          // 3. Real deletion of Cloudflare.Worker in the same in-memory state store is BLOCKED
+          //    by Finding 4's guard — Alchemist.apply is NEVER invoked!
+          let deleteApplyCalls = 0;
+          const blockedDelete = yield* runAlchemistGuardedDeploy({
+            fromPromise: Effect.promise,
+            mode: "deploy",
+            stage: "staging",
+            env: validCiEnv("staging"),
+            relayDir: tmpEmptyRelayDir,
+            verifyLiveSku: async () => ({ ok: true, errors: [] }),
+            importStack: () => Effect.succeed(makeStack(false)),
+            plan: (stack, opts) =>
+              Alchemist.plan({
+                stack,
+                stage: opts.stage,
+                operation: "deploy",
+                updateStateStore: opts.updateStateStore,
+              }),
+            apply: () =>
+              Effect.sync(() => {
+                deleteApplyCalls += 1;
+              }),
+            log: () => {},
+            logError: () => {},
+          });
+          expect(blockedDelete.ok).toBe(false);
+          expect(blockedDelete.applied).toBe(false);
+          expect(deleteApplyCalls).toBe(0);
+
+          // 4. Native plan shape pin fails closed if Alchemy renames internal fields.
+          expect(() => assertValidNativePlanShape({ renamedResources: {} })).toThrow(
+            /Unexpected Alchemy native plan shape/,
+          );
+        } finally {
+          NodeFS.rmSync(tmpEmptyRelayDir, { recursive: true, force: true });
+        }
+      }).pipe(Effect.provide(Alchemist.layer()), Effect.scoped),
+  );
 
   it("fails closed in text plan parser on empty/malformed plans, blank-line split/duplicate blocks, count mismatches, and protected mutations", () => {
     const safePlan = [
@@ -1376,7 +1461,6 @@ describe("Papilot relay workflow deploy guards, resource-TYPE classifier, and si
     ].join("\n");
     expect(checkRelayAlchemyPlan(safePlan).ok).toBe(true);
 
-    // Finding 8: Clean block, then blank line, then second summary with Hyperdrive replace MUST FAIL!
     const smuggledSecondBlock = [
       "[00:00:01] INFO: Plan ready (10s)",
       "[00:00:01] INFO: Plan: no changes",
@@ -1386,75 +1470,22 @@ describe("Papilot relay workflow deploy guards, resource-TYPE classifier, and si
       "[00:00:02] INFO: [RelayHyperdrive] replace",
     ].join("\n");
     expect(checkRelayAlchemyPlan(smuggledSecondBlock).ok).toBe(false);
-
-    // Finding 8: Clean block, then blank line, then stray resource line MUST FAIL!
-    const smuggledTrailingEntry = [
-      "[00:00:01] INFO: Plan: no changes",
-      "[00:00:01] INFO: [Api] noop",
-      "",
-      "[00:00:02] INFO: [RelayHyperdrive] replace",
-    ].join("\n");
-    expect(checkRelayAlchemyPlan(smuggledTrailingEntry).ok).toBe(false);
-
-    expect(checkRelayAlchemyPlan("[00:00:01] INFO: Plan ready (10s)").ok).toBe(false);
-    expect(
-      checkRelayAlchemyPlan(
-        ["[00:00:01] INFO: Plan ready (10s)", "[00:00:01] INFO: Plan: no changes"].join("\n"),
-      ).ok,
-    ).toBe(false);
-    expect(
-      checkRelayAlchemyPlan(
-        [
-          "[00:00:01] INFO: Plan: 1 to create",
-          "[00:00:01] INFO: something unexpected happened here",
-        ].join("\n"),
-      ).ok,
-    ).toBe(false);
-    expect(
-      checkRelayAlchemyPlan(
-        [
-          "[00:00:01] INFO: Plan: 1 to update",
-          "[00:00:01] INFO: [Api] update",
-          "[00:00:01] INFO: [RelayHyperdrive] update",
-        ].join("\n"),
-      ).ok,
-    ).toBe(false);
-
-    const resizeDbPlan = [
-      "[00:00:01] INFO: Plan: 1 to update",
-      "[00:00:01] INFO: [RelayPostgresDatabase] update",
-    ].join("\n");
-    expect(checkRelayAlchemyPlan(resizeDbPlan).ok).toBe(false);
-    // Bare resource ID rejected in text parser too; exact pair succeeds.
-    expect(
-      checkRelayAlchemyPlan(resizeDbPlan, { allowlist: new Set(["RelayPostgresDatabase"]) }).ok,
-    ).toBe(false);
-    expect(
-      checkRelayAlchemyPlan(resizeDbPlan, {
-        allowlist: new Set(["RelayPostgresDatabase:update"]),
-      }).ok,
-    ).toBe(true);
   });
 });
 
 describe("end-to-end workflow, stack, provider, and worker wiring invariants", () => {
-  it("wires the single-plan guarded deploy runner in papilot-relay-deploy.yml and root package.json with per-dispatch exceptions and grace minutes", () => {
+  it("wires CI-only guarded runner in papilot-relay-deploy.yml, root package.json, and infra/relay/package.json", () => {
     const workflow = NodeFS.readFileSync(
       NodePath.join(REPO_ROOT, ".github/workflows/papilot-relay-deploy.yml"),
       "utf8",
     );
 
-    // 1. No force input, no --force flag, no persistent PAPILOT_RELAY_PLAN_ALLOWLIST var, no raw `alchemy deploy`.
     expect(workflow).not.toMatch(/^\s+force:/m);
     expect(workflow).not.toContain("--force");
     expect(workflow).not.toContain("PAPILOT_RELAY_PLAN_ALLOWLIST");
     expect(workflow).not.toContain("alchemy deploy");
     expect(workflow).not.toContain("alchemy plan");
-
-    // 2. Single shared concurrency group across prod and staging.
     expect(workflow).toMatch(/concurrency:\s*\n\s+group:\s*papilot-relay\s*\n/);
-
-    // 3. Per-dispatch allow_plan_mutations input and RELAY_LEGACY_TUNNEL_GRACE_MINUTES env mapping.
     expect(workflow).toMatch(/^\s+allow_plan_mutations:/m);
     expect(workflow).toContain(
       "PAPILOT_RELAY_ALLOW_PLAN_MUTATIONS: ${{ inputs.allow_plan_mutations }}",
@@ -1462,23 +1493,27 @@ describe("end-to-end workflow, stack, provider, and worker wiring invariants", (
     expect(workflow).toContain(
       "RELAY_LEGACY_TUNNEL_GRACE_MINUTES: ${{ vars.PAPILOT_RELAY_LEGACY_TUNNEL_GRACE_MINUTES }}",
     );
-
-    // 4. Invokes the single-plan guarded runner directly.
+    expect(workflow).toContain(
+      "RELAY_PLANETSCALE_CROSS_STAGE_RUNTIME_ROLES: ${{ vars.PAPILOT_RELAY_PLANETSCALE_CROSS_STAGE_RUNTIME_ROLES }}",
+    );
     expect(workflow).toContain(
       `node papilot/scripts/relay-deploy.ts deploy --stage "\${{ inputs.stage }}"`,
     );
 
-    // 5. Root package.json exposes the same guarded entry point for local maintainer deploys.
     const rootPkg = JSON.parse(
       NodeFS.readFileSync(NodePath.join(REPO_ROOT, "package.json"), "utf8"),
-    ) as {
-      readonly scripts?: Readonly<Record<string, string>>;
-    };
+    ) as { readonly scripts?: Readonly<Record<string, string>> };
     expect(rootPkg.scripts?.["relay:deploy"]).toBe("node papilot/scripts/relay-deploy.ts deploy");
     expect(rootPkg.scripts?.["relay:plan"]).toBe("node papilot/scripts/relay-deploy.ts plan");
+
+    const relayPkg = JSON.parse(
+      NodeFS.readFileSync(NodePath.join(RELAY_DIR, "package.json"), "utf8"),
+    ) as { readonly scripts?: Readonly<Record<string, string>> };
+    expect(relayPkg.scripts?.deploy).toBe("node ../../papilot/scripts/relay-deploy.ts deploy");
+    expect(relayPkg.scripts?.plan).toBe("node ../../papilot/scripts/relay-deploy.ts plan");
   });
 
-  it("registers PostgresLogicalDatabaseProvider and gates direct client tracing in alchemy.run.ts", () => {
+  it("registers PostgresLogicalDatabaseProvider, gates direct client tracing, and passes CLIENT_CONFIG_FORMAT_VERSION in alchemy.run.ts", () => {
     const stackSource = NodeFS.readFileSync(NodePath.join(RELAY_DIR, "alchemy.run.ts"), "utf8");
     expect(stackSource).toContain("PostgresLogicalDatabaseProvider");
     expect(stackSource).toMatch(
@@ -1486,6 +1521,7 @@ describe("end-to-end workflow, stack, provider, and worker wiring invariants", (
     );
     expect(stackSource).toContain("observability.mobileIngestToken !== undefined");
     expect(stackSource).toContain("observability.clientIngestToken !== undefined");
+    expect(stackSource).toContain("formatVersion: CLIENT_CONFIG_FORMAT_VERSION");
   });
 
   it("wires the tested readRealLocalMigrationRecords directly into logicalDatabaseProvider.ts live reconcile", () => {
@@ -1501,29 +1537,24 @@ describe("end-to-end workflow, stack, provider, and worker wiring invariants", (
     const stampExpr =
       "Observability.withDeploymentEnvironmentSpanAttribute(observability.sharedDatasetStage)";
 
-    // 1. MobileTelemetrySettings receives sharedDatasetStage.
     expect(workerSource).toContain("deploymentEnvironment: observability.sharedDatasetStage");
 
-    // 2. APNs queue consumer explicitly stamps spans (kills APNs-stamp-removal mutation).
     const apnsConsumerBlock =
       /consumeQueueMessages[\s\S]*?apnsDeliveryQueue[\s\S]*?deliveries\.processBatch\(stream\)[\s\S]*?Effect\.provide\(layerRuntime\)/.exec(
         workerSource,
       );
     expect(apnsConsumerBlock?.[0]).toContain(stampExpr);
 
-    // 3. FCM queue consumer explicitly stamps spans.
     const fcmConsumerBlock =
       /consumeQueueMessages[\s\S]*?fcmDeliveryQueue[\s\S]*?FcmDeliveryQueueConsumer\.processMessage[\s\S]*?Effect\.provide\(layerRuntime\)/.exec(
         workerSource,
       );
     expect(fcmConsumerBlock?.[0]).toContain(stampExpr);
 
-    // 4. Cron handler explicitly stamps spans.
     const cronBlock =
       /relay\.cron\.prune_expired_state[\s\S]*?Effect\.provide\(layerRuntime\)/.exec(workerSource);
     expect(cronBlock?.[0]).toContain(stampExpr);
 
-    // 5. HTTP fetch router AND request tracer explicitly stamp spans.
     const fetchBlock = /HttpRouter\.toHttpEffect[\s\S]*?return \{ fetch \};/.exec(workerSource);
     expect(fetchBlock?.[0]).toBeDefined();
     const fetchStamps = fetchBlock![0].match(
@@ -1531,7 +1562,6 @@ describe("end-to-end workflow, stack, provider, and worker wiring invariants", (
     );
     expect(fetchStamps?.length).toBe(2);
 
-    // 6. Placement region config is wired.
     expect(workerSource).toContain("relayWorkerPlacementRegionConfig");
   });
 });

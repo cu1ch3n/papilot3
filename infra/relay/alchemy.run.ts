@@ -8,7 +8,11 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Planetscale from "@alchemy.run/planetscale";
 
-import { PublishClientConfig, tokenDigest } from "./src/clientConfig.ts";
+import {
+  CLIENT_CONFIG_FORMAT_VERSION,
+  PublishClientConfig,
+  tokenDigest,
+} from "./src/clientConfig.ts";
 import * as RelayDb from "./src/db.ts";
 import { PostgresLogicalDatabaseProvider } from "./src/logicalDatabaseProvider.ts";
 import { MobileSourceMapsUploadCredentials, RelayObservability } from "./src/observability.ts";
@@ -71,6 +75,7 @@ export default Alchemy.Stack(
             tokenDigest,
           )
         : "",
+      formatVersion: CLIENT_CONFIG_FORMAT_VERSION,
     });
 
     return {

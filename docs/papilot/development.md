@@ -185,6 +185,7 @@ Deploy `prod` once before creating `staging`: Alchemy's `prod` stage owns the re
 | `PAPILOT_RELAY_PLANETSCALE_STAGE_BRANCH`              | `RELAY_PLANETSCALE_STAGE_BRANCH`              | Yes on `staging` (`false`; unset on `prod`)                                                        |
 | `PAPILOT_RELAY_PLANETSCALE_LOGICAL_DATABASE`          | `RELAY_PLANETSCALE_LOGICAL_DATABASE`          | Yes on `staging` (`relay_staging`; unset on `prod`)                                                |
 | `PAPILOT_RELAY_PLANETSCALE_ISOLATE_LOGICAL_DATABASES` | `RELAY_PLANETSCALE_ISOLATE_LOGICAL_DATABASES` | Yes on `prod` (`true`; optional `true` or unset on `staging`)                                      |
+| `PAPILOT_RELAY_PLANETSCALE_CROSS_STAGE_RUNTIME_ROLES` | `RELAY_PLANETSCALE_CROSS_STAGE_RUNTIME_ROLES` | Optional comma-separated cross-stage runtime roles to revoke from `postgres` on `prod`             |
 | `PAPILOT_RELAY_HYPERDRIVE_ORIGIN_CONNECTION_LIMIT`    | `RELAY_HYPERDRIVE_ORIGIN_CONNECTION_LIMIT`    | Yes (`10` on `prod`, `5` on `staging`; enforced by deploy guard)                                   |
 | `PAPILOT_RELAY_WORKER_PLACEMENT_REGION`               | `RELAY_WORKER_PLACEMENT_REGION`               | Yes (`aws:ap-northeast-1`; enforced by deploy guard)                                               |
 | `PAPILOT_RELAY_AXIOM_ORG_ID`                          | `AXIOM_ORG_ID`                                | Yes                                                                                                |

@@ -226,6 +226,7 @@ const runLiveReconcile = Effect.fn("PostgresLogicalDatabase.reconcile")(function
               stage: news.stage,
               targetDatabase: news.logicalDatabase,
               runtimeRoleUsername: news.runtimeRoleUsername,
+              crossStageRuntimeRoleUsernames: news.crossStageRuntimeRoleUsernames,
               migrationsDir: news.migrationsDir,
               migrationsTable: news.migrationsTable,
               adminClient,

@@ -1,6 +1,8 @@
-// @effect-diagnostics nodeBuiltinImport:off globalConsole:off - standalone Node CLI executed directly in GitHub Actions and local deploys.
+// @effect-diagnostics nodeBuiltinImport:off globalConsole:off - standalone Node CLI executed directly in GitHub Actions and local plans.
 import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
+import * as NodeUtil from "node:util";
 
 export type PapilotRelayStage = "prod" | "staging";
 
@@ -36,6 +38,10 @@ export const EXPECTED_STAGE_DOMAIN: Readonly<Record<PapilotRelayStage, string>> 
   staging: "relay-staging.papilot.ai",
 };
 
+export const EXPECTED_CI_REPOSITORY = "cu1ch3n/papilot3";
+export const EXPECTED_CI_WORKFLOW_NAME = "Papilot Relay Deploy";
+export const EXPECTED_CI_WORKFLOW_PATH = ".github/workflows/papilot-relay-deploy.yml";
+
 const VALID_CLEANUP_MODES = new Set(["off", "dry-run", "enabled"]);
 const VALID_APNS_ENVIRONMENTS = new Set(["sandbox", "production"]);
 const VALID_BOOLEAN_LITERALS = new Set(["true", "false"]);
@@ -68,6 +74,76 @@ export interface ValidationResult {
 
 const trimmed = (env: Readonly<Record<string, string | undefined>>, key: string): string =>
   (env[key] ?? "").trim();
+
+export function assertCiDeployEnvironment(
+  stage: PapilotRelayStage,
+  env: Readonly<Record<string, string | undefined>>,
+): ValidationResult {
+  const errors: Array<string> = [];
+  if (trimmed(env, "GITHUB_ACTIONS") !== "true") {
+    errors.push(
+      `Deploys are CI-only (Cloudflare HTTP state store has no cross-process lease). Run 'pnpm relay:plan --stage ${stage}' locally and deploy via GitHub Actions workflow "${EXPECTED_CI_WORKFLOW_NAME}".`,
+    );
+    return { ok: false, errors };
+  }
+  const repo = trimmed(env, "GITHUB_REPOSITORY");
+  if (repo !== EXPECTED_CI_REPOSITORY) {
+    errors.push(
+      `Invalid GITHUB_REPOSITORY for relay deploy: expected ${JSON.stringify(EXPECTED_CI_REPOSITORY)}, got ${JSON.stringify(repo)}.`,
+    );
+  }
+  const workflow = trimmed(env, "GITHUB_WORKFLOW");
+  const workflowRef = trimmed(env, "GITHUB_WORKFLOW_REF");
+  if (workflow !== EXPECTED_CI_WORKFLOW_NAME && !workflowRef.includes(EXPECTED_CI_WORKFLOW_PATH)) {
+    errors.push(
+      `Invalid CI workflow for relay deploy: expected "${EXPECTED_CI_WORKFLOW_NAME}" (${EXPECTED_CI_WORKFLOW_PATH}), got workflow=${JSON.stringify(workflow)} ref=${JSON.stringify(workflowRef)}.`,
+    );
+  }
+  const gitRef = trimmed(env, "GITHUB_REF");
+  if (gitRef.length === 0) {
+    errors.push("Missing GITHUB_REF in CI deploy environment.");
+  } else if (stage === "prod" && gitRef !== "refs/heads/main") {
+    errors.push(
+      `Prod relay deploys are allowed only from refs/heads/main (got ${JSON.stringify(gitRef)}).`,
+    );
+  }
+  return { ok: errors.length === 0, errors };
+}
+
+export type EffectiveRelayEnvResult =
+  | { readonly ok: true; readonly env: Readonly<Record<string, string | undefined>> }
+  | { readonly ok: false; readonly errors: ReadonlyArray<string> };
+
+/**
+ * Resolves the exact environment Alchemy's ConfigProvider will see in `relayDir`.
+ * In CI, refuses to run if `infra/relay/.env` exists so untracked files cannot override CI vars.
+ */
+export function resolveEffectiveRelayEnv(options: {
+  readonly relayDir: string;
+  readonly processEnv: Readonly<Record<string, string | undefined>>;
+  readonly isCi: boolean;
+}): EffectiveRelayEnvResult {
+  const dotEnvPath = NodePath.join(options.relayDir, ".env");
+  const hasDotEnv = NodeFS.existsSync(dotEnvPath);
+  if (options.isCi && hasDotEnv) {
+    return {
+      ok: false,
+      errors: [
+        `Refusing to run in CI while ${JSON.stringify(dotEnvPath)} exists; remove it so Alchemy consumes only GitHub Actions environment variables.`,
+      ],
+    };
+  }
+
+  const merged: Record<string, string | undefined> = hasDotEnv
+    ? { ...NodeUtil.parseEnv(NodeFS.readFileSync(dotEnvPath, "utf8")) }
+    : {};
+  for (const [key, value] of Object.entries(options.processEnv)) {
+    if (value !== undefined) {
+      merged[key] = value;
+    }
+  }
+  return { ok: true, env: merged };
+}
 
 export function validateRelayDeployConfig(
   stage: string,
@@ -212,15 +288,21 @@ export function parsePlanAllowlist(raw: string | undefined): ParsedAllowlistResu
 export type ResourceTypeClass = "billed-protected" | "destructive-guarded" | "routine-mutable";
 
 export const RESOURCE_TYPE_CLASSIFICATION: Readonly<Record<string, ResourceTypeClass>> = {
-  // Billed PlanetScale clusters/branches and Axiom datasets: every mutation is blocked
-  // (except verified migration-only Planetscale.PostgresDatabase updates).
+  // Billed PlanetScale clusters/branches and Axiom datasets: EVERY mutation (including update)
+  // requires an exact per-run LogicalId:action exception (plus live branch SKU verification).
   "Planetscale.PostgresDatabase": "billed-protected",
   "Planetscale.PostgresBranch": "billed-protected",
   "Planetscale.MySQLDatabase": "billed-protected",
   "Planetscale.MySQLBranch": "billed-protected",
   "Axiom.Dataset": "billed-protected",
 
-  // Stateful/data-path resources: create/update allowed, delete/replace/orphaned blocked.
+  // Live service, credentials, and stateful resources: allow noop/create/update; require exact
+  // per-run LogicalId:action exception for delete, replace, orphaned, or adopted.
+  "Cloudflare.Worker": "destructive-guarded",
+  "Cloudflare.Queues.Consumer": "destructive-guarded",
+  "Cloudflare.Email.SendingSubdomain": "destructive-guarded",
+  "Cloudflare.ApiToken.AccountApiToken": "destructive-guarded",
+  "Axiom.ApiToken": "destructive-guarded",
   "Cloudflare.Hyperdrive": "destructive-guarded",
   "T3CodeRelay.PostgresLogicalDatabase": "destructive-guarded",
   "Planetscale.PostgresRole": "destructive-guarded",
@@ -228,19 +310,14 @@ export const RESOURCE_TYPE_CLASSIFICATION: Readonly<Record<string, ResourceTypeC
   "Cloudflare.R2.Bucket": "destructive-guarded",
   "Cloudflare.Zone.Zone": "destructive-guarded",
   "Cloudflare.Queues.Queue": "destructive-guarded",
+  "Alchemy.KeyPair": "destructive-guarded",
+  "Alchemy.Random": "destructive-guarded",
 
-  // Explicitly allowlisted routine-mutable app/observability/config resource types.
-  "Cloudflare.Worker": "routine-mutable",
-  "Cloudflare.Queues.Consumer": "routine-mutable",
-  "Cloudflare.ApiToken.AccountApiToken": "routine-mutable",
-  "Cloudflare.Email.SendingSubdomain": "routine-mutable",
-  "Axiom.ApiToken": "routine-mutable",
+  // Non-credential observability views/monitors/dashboards and ephemeral helper resources.
   "Axiom.View": "routine-mutable",
   "Axiom.Monitor": "routine-mutable",
   "Axiom.Dashboard": "routine-mutable",
   "Drizzle.Schema": "routine-mutable",
-  "Alchemy.KeyPair": "routine-mutable",
-  "Alchemy.Random": "routine-mutable",
   "T3CodeRelay.PreviewTunnelSweep": "routine-mutable",
 };
 
@@ -252,7 +329,16 @@ const ALL_MUTATION_ACTIONS = new Set([
   "delete",
   "orphaned",
 ]);
-const DESTRUCTIVE_ACTIONS = new Set(["delete", "replace", "orphaned"]);
+const GUARDED_BLOCKED_ACTIONS = new Set(["delete", "replace", "orphaned", "adopted"]);
+const VALID_NATIVE_ACTIONS = new Set([
+  "create",
+  "update",
+  "adopted",
+  "replace",
+  "delete",
+  "orphaned",
+  "noop",
+]);
 
 export interface StructuredPlanResourceNode {
   readonly resource: {
@@ -274,71 +360,66 @@ export interface StructuredPlanLike {
 export interface StructuredPlanGuardResult {
   readonly ok: boolean;
   readonly evaluatedCount: number;
-  readonly migrationOnlyDatabaseUpdates: ReadonlyArray<string>;
   readonly consumedExceptions: ReadonlyArray<string>;
   readonly violations: ReadonlyArray<string>;
 }
 
-const stableStringify = (value: unknown): string => {
-  if (value === null || typeof value !== "object") {
-    return JSON.stringify(value);
-  }
-  if (Array.isArray(value)) {
-    return `[${value.map(stableStringify).join(",")}]`;
-  }
-  const entries = Object.entries(value as Record<string, unknown>)
-    .filter(([, entryValue]) => entryValue !== undefined)
-    .sort(([a], [b]) => a.localeCompare(b));
-  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${stableStringify(v)}`).join(",")}}`;
-};
+const isPlainObject = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
 
-const stripMigrationProps = (props: Record<string, unknown>): Record<string, unknown> => {
-  const out: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(props)) {
-    if (key === "migrations") continue;
-    if (value !== undefined) {
-      out[key] = value;
-    }
+const assertValidNativeNode = (label: string, node: unknown): void => {
+  if (!isPlainObject(node)) {
+    throw new Error(`Unexpected Alchemy native plan node at ${label}: expected object.`);
   }
-  return out;
+  const resource = node.resource;
+  if (
+    !isPlainObject(resource) ||
+    typeof resource.LogicalId !== "string" ||
+    resource.LogicalId.length === 0 ||
+    typeof resource.Type !== "string" ||
+    resource.Type.length === 0
+  ) {
+    throw new Error(
+      `Unexpected Alchemy native plan resource shape at ${label}: missing string LogicalId/Type.`,
+    );
+  }
+  if (typeof node.action !== "string" || !VALID_NATIVE_ACTIONS.has(node.action)) {
+    throw new Error(
+      `Unexpected Alchemy native plan action at ${label}: ${JSON.stringify(node.action)}.`,
+    );
+  }
 };
 
 /**
- * Returns true ONLY when a `Planetscale.PostgresDatabase` update leaves every non-migration prop
- * (clusterSize, replicas, region, arch, majorVersion, name, settings, importFiles, etc.) strictly
- * identical to prior state AND matches Papilot's approved PS_5 / 0-replica / ap-northeast bounds.
+ * Pins the `@internal` `snapshot.native` shape from `alchemy@2.0.0-beta.85` so an Alchemy upgrade
+ * that renames fields fails closed before `Alchemist.apply` runs.
  */
-export function isMigrationOnlyPostgresDatabaseUpdate(node: StructuredPlanResourceNode): boolean {
-  if (node.resource.Type !== "Planetscale.PostgresDatabase" || node.action !== "update") {
-    return false;
+export function assertValidNativePlanShape(native: unknown): StructuredPlanLike {
+  if (!isPlainObject(native) || !isPlainObject(native.resources)) {
+    throw new Error(
+      "Unexpected Alchemy native plan shape: missing `resources` map (check pinned alchemy version).",
+    );
   }
-  const oldProps = node.state?.props;
-  const newProps = node.props;
-  if (!oldProps || !newProps) {
-    return false;
+  for (const [key, node] of Object.entries(native.resources)) {
+    assertValidNativeNode(`resources.${key}`, node);
   }
-  if (newProps.migrations === undefined) {
-    return false;
+  if (native.deletions !== undefined) {
+    if (!isPlainObject(native.deletions)) {
+      throw new Error("Unexpected Alchemy native plan shape: `deletions` is not an object.");
+    }
+    for (const [key, node] of Object.entries(native.deletions)) {
+      if (node !== undefined) {
+        assertValidNativeNode(`deletions.${key}`, node);
+      }
+    }
   }
-  const region = newProps.region as { readonly slug?: unknown } | undefined;
-  if (
-    newProps.clusterSize !== EXPECTED_COMMON_VARS.RELAY_PLANETSCALE_CLUSTER_SIZE ||
-    (newProps.replicas ?? 0) !== Number(EXPECTED_COMMON_VARS.RELAY_PLANETSCALE_REPLICAS) ||
-    region?.slug !== EXPECTED_COMMON_VARS.RELAY_PLANETSCALE_REGION
-  ) {
-    return false;
-  }
-  return (
-    stableStringify(stripMigrationProps(oldProps)) ===
-    stableStringify(stripMigrationProps(newProps))
-  );
+  return native as unknown as StructuredPlanLike;
 }
 
 /**
- * Evaluates Alchemy's actual in-memory `Plan` object (`snapshot.native`) right before
- * `Alchemist.apply(snapshot)`. Classifies every resource strictly by provider `resource.Type`,
- * fails closed on unknown/unclassified types, allows provably migration-only prod DB updates,
- * and requires exact `LogicalId:action` pairs for any explicit per-run override.
+ * Evaluates Alchemy's in-memory `Plan` object (`snapshot.native`) right before `Alchemist.apply`.
+ * Classifies every resource strictly by provider `resource.Type`, fails closed on unclassified
+ * types and all billed-resource mutations, and requires exact `LogicalId:action` overrides.
  */
 export function checkStructuredAlchemyPlan(
   plan: StructuredPlanLike,
@@ -346,7 +427,6 @@ export function checkStructuredAlchemyPlan(
 ): StructuredPlanGuardResult {
   const allowlist = options.allowlist ?? new Set<string>();
   const violations: Array<string> = [];
-  const migrationOnlyDatabaseUpdates: Array<string> = [];
   const consumedExceptions = new Set<string>();
 
   for (const entry of allowlist) {
@@ -392,28 +472,24 @@ export function checkStructuredAlchemyPlan(
     }
 
     if (classification === "billed-protected") {
-      if (isMigrationOnlyPostgresDatabaseUpdate(node)) {
-        migrationOnlyDatabaseUpdates.push(logicalId);
-        continue;
-      }
       if (ALL_MUTATION_ACTIONS.has(action)) {
         if (allowlist.has(key)) {
           consumedExceptions.add(key);
         } else {
           violations.push(
-            `Disallowed ${action} on billed/protected ${resourceType} [${logicalId}] (pass exact per-run exception ${JSON.stringify(key)} only after maintainer approval).`,
+            `Disallowed ${action} on billed/protected ${resourceType} [${logicalId}] (pass exact per-run exception ${JSON.stringify(key)} only after maintainer approval and live SKU check).`,
           );
         }
       }
       continue;
     }
 
-    if (classification === "destructive-guarded" && DESTRUCTIVE_ACTIONS.has(action)) {
+    if (classification === "destructive-guarded" && GUARDED_BLOCKED_ACTIONS.has(action)) {
       if (allowlist.has(key)) {
         consumedExceptions.add(key);
       } else {
         violations.push(
-          `Disallowed destructive ${action} on guarded ${resourceType} [${logicalId}] (pass exact per-run exception ${JSON.stringify(key)} only after maintainer approval).`,
+          `Disallowed ${action} on guarded ${resourceType} [${logicalId}] (pass exact per-run exception ${JSON.stringify(key)} only after maintainer approval).`,
         );
       }
     }
@@ -422,7 +498,6 @@ export function checkStructuredAlchemyPlan(
   return {
     ok: violations.length === 0,
     evaluatedCount: nodes.length,
-    migrationOnlyDatabaseUpdates,
     consumedExceptions: [...consumedExceptions].sort(),
     violations,
   };
@@ -590,7 +665,6 @@ export function checkRelayAlchemyPlan(
   let currentResourceId: string | undefined;
   let sawBlankAfterPlan = false;
 
-  // Scan the ENTIRE remaining output; trailing blank lines are allowed, any content after a blank line fails closed.
   for (let i = summaryIndex + 1; i < lines.length; i += 1) {
     const line = lines[i]!;
     if (line.trim().length === 0) {
@@ -702,7 +776,7 @@ export function checkRelayAlchemyPlan(
 
     const disallowed =
       ((isBilledPlanetscale || isAxiomDataset) && ALL_MUTATION_ACTIONS.has(action)) ||
-      (isDestructiveGuarded && DESTRUCTIVE_ACTIONS.has(action));
+      (isDestructiveGuarded && GUARDED_BLOCKED_ACTIONS.has(action));
 
     if (disallowed) {
       const key = `${resourceId}:${action}`;

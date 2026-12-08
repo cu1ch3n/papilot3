@@ -46,6 +46,17 @@ export const PlanetscaleDatabase = Effect.gen(function* () {
   });
 
   const dbConfig = yield* relayDatabaseConfig(stage).pipe(Effect.orDie);
+  if (
+    dbConfig.mode === "shared-database" &&
+    dbConfig.logicalDatabase !== undefined &&
+    dbConfig.logicalDatabase.toLowerCase() !== "postgres"
+  ) {
+    return yield* Effect.die(
+      new Error(
+        `Refusing to evaluate prod stack against non-prod database "${dbConfig.logicalDatabase}".`,
+      ),
+    );
+  }
   const database =
     dbConfig.mode === "shared-database"
       ? yield* Planetscale.PostgresDatabase("RelayPostgresDatabase", {
@@ -72,6 +83,11 @@ export const PlanetscaleDatabase = Effect.gen(function* () {
     inheritedRoles: ["pg_read_all_data", "pg_write_all_data"],
   });
 
+  const prodRuntimeRoleRef =
+    dbConfig.mode === "stage-branch" && !dbConfig.createStageBranch
+      ? yield* Planetscale.PostgresRole.ref("RelayPostgresRuntimeRole", { stage: "prod" })
+      : undefined;
+
   const logicalDatabase =
     dbConfig.mode === "stage-branch" && !dbConfig.createStageBranch
       ? yield* PostgresLogicalDatabase("RelayPostgresLogicalDatabase", {
@@ -80,6 +96,10 @@ export const PlanetscaleDatabase = Effect.gen(function* () {
           branch: "main",
           logicalDatabase: dbConfig.logicalDatabase!,
           runtimeRoleUsername: Output.map(runtimeRole.pooledOrigin, (origin) => origin.user),
+          crossStageRuntimeRoleUsernames: Output.map(
+            prodRuntimeRoleRef!.pooledOrigin,
+            (prodOrigin) => [prodOrigin.user, ...dbConfig.crossStageRuntimeRoles],
+          ),
           migrationsDir: schema.out,
           migrationsTable: "relay_migrations",
         })
@@ -88,8 +108,9 @@ export const PlanetscaleDatabase = Effect.gen(function* () {
             stage,
             database: database.name,
             branch: "main",
-            logicalDatabase: dbConfig.logicalDatabase ?? "postgres",
+            logicalDatabase: "postgres",
             runtimeRoleUsername: Output.map(runtimeRole.pooledOrigin, (origin) => origin.user),
+            crossStageRuntimeRoleUsernames: dbConfig.crossStageRuntimeRoles,
           })
         : undefined;
 

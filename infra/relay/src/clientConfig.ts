@@ -11,6 +11,8 @@ import * as Path from "effect/Path";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 
+export const CLIENT_CONFIG_FORMAT_VERSION = 2;
+
 export interface RelayClientConfig {
   readonly url: string | undefined;
   readonly mobileTracingUrl: string | undefined;
@@ -21,6 +23,8 @@ export interface RelayClientConfig {
   readonly clientTracingToken: Redacted.Redacted<string> | undefined;
   /** Alchemy hashes JSON inputs; Redacted hides token rotation, so hash the tokens without persisting secrets. */
   readonly tokenDigest: string;
+  /** Bumped when the rendered `.env` format changes so Alchemy re-runs PublishClientConfig on upgrade. */
+  readonly formatVersion?: number | undefined;
 }
 
 export class RelayUrlUnavailableError extends Schema.TaggedError<RelayUrlUnavailableError>()(

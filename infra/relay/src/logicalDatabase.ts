@@ -30,20 +30,19 @@ export const extractPostgresRoleName = (username: string): string => {
 export interface ConnectGrantPlan {
   readonly targetDatabase: string;
   readonly runtimeRoleName: string;
-  readonly extraRolesToRevoke?: ReadonlyArray<string> | undefined;
+  readonly crossStageRolesToRevoke?: ReadonlyArray<string> | undefined;
   readonly enableConnections?: boolean | undefined;
 }
 
 /**
  * Builds idempotent CONNECT privilege statements scoped strictly to the stage's own managed
- * database so neither stage ever issues DDL against the other stage's database or any unrelated DB.
- * Any explicit non-owner, non-stage-role CONNECT grantees observed on the target database are
- * revoked inside the same transaction.
+ * database: revokes PUBLIC and ONLY known cross-stage runtime roles (preserving unrelated
+ * maintenance/DBA grants), grants CONNECT to `postgres` and the stage's runtime role.
  */
 export const buildConnectGrantStatements = ({
   targetDatabase,
   runtimeRoleName,
-  extraRolesToRevoke = [],
+  crossStageRolesToRevoke = [],
   enableConnections = false,
 }: ConnectGrantPlan): ReadonlyArray<string> => {
   const roleIdent = quotePgIdent(runtimeRoleName);
@@ -52,11 +51,13 @@ export const buildConnectGrantStatements = ({
   const allowedRoles = new Set([POSTGRES_ADMIN_ROLE, runtimeRoleName]);
 
   const statements: Array<string> = [`REVOKE CONNECT ON DATABASE ${targetIdent} FROM PUBLIC`];
-  const revokedExtra = new Set<string>();
-  for (const extraRole of extraRolesToRevoke) {
-    if (allowedRoles.has(extraRole) || revokedExtra.has(extraRole)) continue;
-    revokedExtra.add(extraRole);
-    statements.push(`REVOKE CONNECT ON DATABASE ${targetIdent} FROM ${quotePgIdent(extraRole)}`);
+  const revokedCrossStage = new Set<string>();
+  for (const crossStageRole of crossStageRolesToRevoke) {
+    if (allowedRoles.has(crossStageRole) || revokedCrossStage.has(crossStageRole)) continue;
+    revokedCrossStage.add(crossStageRole);
+    statements.push(
+      `REVOKE CONNECT ON DATABASE ${targetIdent} FROM ${quotePgIdent(crossStageRole)}`,
+    );
   }
   statements.push(
     `GRANT CONNECT ON DATABASE ${targetIdent} TO ${adminIdent}`,
@@ -95,6 +96,7 @@ export interface ReconcileLogicalDatabaseInput {
   readonly stage: string;
   readonly targetDatabase: string;
   readonly runtimeRoleUsername: string;
+  readonly crossStageRuntimeRoleUsernames?: ReadonlyArray<string> | undefined;
   readonly migrationsDir?: string | undefined;
   readonly migrationsTable?: string | undefined;
   readonly adminClient: SqlQueryExecutor;
@@ -144,6 +146,9 @@ export const reconcileLogicalDatabase = async (
 ): Promise<ReconcileLogicalDatabaseResult> => {
   await Effect.runPromise(assertValidLogicalDatabaseName(input.stage, input.targetDatabase));
   const runtimeRoleName = extractPostgresRoleName(input.runtimeRoleUsername);
+  const knownCrossStageRoles = new Set(
+    (input.crossStageRuntimeRoleUsernames ?? []).map(extractPostgresRoleName),
+  );
 
   await input.adminClient.query(`SELECT pg_advisory_lock(${LOGICAL_DB_ADVISORY_LOCK_KEY})`);
   try {
@@ -168,22 +173,25 @@ export const reconcileLogicalDatabase = async (
       needsAllowConnections = true;
     }
 
-    // Apply PUBLIC revoke, explicit unauthorized role revokes, scoped GRANTs, and ALLOW_CONNECTIONS
-    // enablement atomically in ONE transaction BEFORE any migration runs.
+    // Atomically revoke PUBLIC and ONLY known cross-stage runtime roles (preserving unrelated
+    // maintenance/DBA grants), grant scoped CONNECT, and enable connections BEFORE migrating.
     await input.adminClient.query("BEGIN");
     try {
       const granteesResult = await input.adminClient.query<{ readonly rolname: string }>(
         TARGET_CONNECT_GRANTEES_SQL,
         [input.targetDatabase],
       );
-      const extraRolesToRevoke = granteesResult.rows
+      const crossStageRolesToRevoke = granteesResult.rows
         .map((row) => row.rolname)
-        .filter((role): role is string => typeof role === "string" && role.length > 0);
+        .filter(
+          (role): role is string =>
+            typeof role === "string" && role.length > 0 && knownCrossStageRoles.has(role),
+        );
 
       const grantStatements = buildConnectGrantStatements({
         targetDatabase: input.targetDatabase,
         runtimeRoleName,
-        extraRolesToRevoke,
+        crossStageRolesToRevoke,
         enableConnections: needsAllowConnections,
       });
       for (const sql of grantStatements) {
@@ -303,6 +311,7 @@ export interface PostgresLogicalDatabaseProps {
   readonly branch: string;
   readonly logicalDatabase: string;
   readonly runtimeRoleUsername: string;
+  readonly crossStageRuntimeRoleUsernames?: ReadonlyArray<string> | undefined;
   readonly migrationsDir?: string | undefined;
   readonly migrationsTable?: string | undefined;
 }

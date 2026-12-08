@@ -34,6 +34,15 @@ export function assertValidLogicalDatabaseName(
       ),
     );
   }
+  if (stage === "prod" && databaseName.toLowerCase() !== "postgres") {
+    return Effect.fail(
+      new Config.ConfigError(
+        new ConfigProvider.SourceError({
+          message: `RELAY_PLANETSCALE_LOGICAL_DATABASE cannot target ${JSON.stringify(databaseName)} on prod stage; must be "postgres" or unset.`,
+        }),
+      ),
+    );
+  }
   if (stage !== "prod" && RESERVED_NON_PROD_DATABASES.has(databaseName.toLowerCase())) {
     return Effect.fail(
       new Config.ConfigError(
@@ -98,80 +107,92 @@ export interface RelayDatabaseConfig {
   readonly createStageBranch: boolean;
   readonly logicalDatabase: string | undefined;
   readonly isolateLogicalDatabases: boolean;
+  readonly crossStageRuntimeRoles: ReadonlyArray<string>;
 }
 
-export const relayDatabaseConfig = (
+export const relayDatabaseConfig = Effect.fn("relayDatabaseConfig")(function* (
   stage: string,
-): Effect.Effect<RelayDatabaseConfig, Config.ConfigError> =>
-  Effect.gen(function* () {
-    const mode = relayDatabaseMode(stage);
-    const clusterSize = Option.getOrElse(
-      yield* optionalTrimmedStringConfig("RELAY_PLANETSCALE_CLUSTER_SIZE"),
-      () => DEFAULT_PLANETSCALE_CLUSTER_SIZE,
-    );
-    const replicasRaw = yield* optionalTrimmedStringConfig("RELAY_PLANETSCALE_REPLICAS");
-    const replicas = Option.isSome(replicasRaw)
-      ? yield* decodeNonNegativeInt(replicasRaw.value).pipe(
-          Effect.mapError((error) => new Config.ConfigError(error)),
-        )
-      : DEFAULT_PLANETSCALE_REPLICAS;
-    const region = Option.getOrElse(
-      yield* optionalTrimmedStringConfig("RELAY_PLANETSCALE_REGION"),
-      () => DEFAULT_PLANETSCALE_REGION,
-    );
-    const dedicatedPgbouncerRaw = yield* optionalTrimmedStringConfig(
-      "RELAY_PLANETSCALE_DEDICATED_PGBOUNCER",
-    );
-    // Unset preserves upstream's `|relay` dedicated bouncer on prod; `"none"` opts into the default local bouncer.
-    const dedicatedPgbouncer = Option.isNone(dedicatedPgbouncerRaw)
-      ? mode === "shared-database"
-        ? DEFAULT_PLANETSCALE_DEDICATED_PGBOUNCER
-        : undefined
-      : dedicatedPgbouncerRaw.value.toLowerCase() === "none"
-        ? undefined
-        : dedicatedPgbouncerRaw.value;
-    const originConnectionLimitRaw = yield* optionalTrimmedStringConfig(
-      "RELAY_HYPERDRIVE_ORIGIN_CONNECTION_LIMIT",
-    );
-    const originConnectionLimit = Option.isSome(originConnectionLimitRaw)
-      ? yield* decodeHyperdriveConnectionLimit(originConnectionLimitRaw.value).pipe(
-          Effect.mapError((error) => new Config.ConfigError(error)),
-        )
-      : DEFAULT_HYPERDRIVE_ORIGIN_CONNECTION_LIMIT;
-    const createStageBranch = yield* optionalBooleanConfig("RELAY_PLANETSCALE_STAGE_BRANCH", true);
-    const isolateLogicalDatabasesFlag = yield* optionalBooleanConfig(
-      "RELAY_PLANETSCALE_ISOLATE_LOGICAL_DATABASES",
-      false,
-    );
-    const logicalDatabaseRaw = Option.getOrUndefined(
-      yield* optionalTrimmedStringConfig("RELAY_PLANETSCALE_LOGICAL_DATABASE"),
-    );
-    const logicalDatabase =
-      logicalDatabaseRaw === undefined
-        ? undefined
-        : yield* assertValidLogicalDatabaseName(stage, logicalDatabaseRaw);
+): Effect.fn.Return<RelayDatabaseConfig, Config.ConfigError> {
+  const mode = relayDatabaseMode(stage);
+  const clusterSize = Option.getOrElse(
+    yield* optionalTrimmedStringConfig("RELAY_PLANETSCALE_CLUSTER_SIZE"),
+    () => DEFAULT_PLANETSCALE_CLUSTER_SIZE,
+  );
+  const replicasRaw = yield* optionalTrimmedStringConfig("RELAY_PLANETSCALE_REPLICAS");
+  const replicas = Option.isSome(replicasRaw)
+    ? yield* decodeNonNegativeInt(replicasRaw.value).pipe(
+        Effect.mapError((error) => new Config.ConfigError(error)),
+      )
+    : DEFAULT_PLANETSCALE_REPLICAS;
+  const region = Option.getOrElse(
+    yield* optionalTrimmedStringConfig("RELAY_PLANETSCALE_REGION"),
+    () => DEFAULT_PLANETSCALE_REGION,
+  );
+  const dedicatedPgbouncerRaw = yield* optionalTrimmedStringConfig(
+    "RELAY_PLANETSCALE_DEDICATED_PGBOUNCER",
+  );
+  // Unset preserves upstream's `|relay` dedicated bouncer on prod; `"none"` opts into the default local bouncer.
+  const dedicatedPgbouncer = Option.isNone(dedicatedPgbouncerRaw)
+    ? mode === "shared-database"
+      ? DEFAULT_PLANETSCALE_DEDICATED_PGBOUNCER
+      : undefined
+    : dedicatedPgbouncerRaw.value.toLowerCase() === "none"
+      ? undefined
+      : dedicatedPgbouncerRaw.value;
+  const originConnectionLimitRaw = yield* optionalTrimmedStringConfig(
+    "RELAY_HYPERDRIVE_ORIGIN_CONNECTION_LIMIT",
+  );
+  const originConnectionLimit = Option.isSome(originConnectionLimitRaw)
+    ? yield* decodeHyperdriveConnectionLimit(originConnectionLimitRaw.value).pipe(
+        Effect.mapError((error) => new Config.ConfigError(error)),
+      )
+    : DEFAULT_HYPERDRIVE_ORIGIN_CONNECTION_LIMIT;
+  const createStageBranch = yield* optionalBooleanConfig("RELAY_PLANETSCALE_STAGE_BRANCH", true);
+  const isolateLogicalDatabasesFlag = yield* optionalBooleanConfig(
+    "RELAY_PLANETSCALE_ISOLATE_LOGICAL_DATABASES",
+    false,
+  );
+  const logicalDatabaseRaw = Option.getOrUndefined(
+    yield* optionalTrimmedStringConfig("RELAY_PLANETSCALE_LOGICAL_DATABASE"),
+  );
+  const logicalDatabase =
+    logicalDatabaseRaw === undefined
+      ? undefined
+      : yield* assertValidLogicalDatabaseName(stage, logicalDatabaseRaw);
 
-    if (mode === "stage-branch" && !createStageBranch && logicalDatabase === undefined) {
-      return yield* Effect.fail(
-        new Config.ConfigError(
-          new ConfigProvider.SourceError({
-            message:
-              "RELAY_PLANETSCALE_LOGICAL_DATABASE is required when RELAY_PLANETSCALE_STAGE_BRANCH=false so non-prod stages stay isolated from prod's default database.",
-          }),
-        ),
-      );
-    }
+  if (mode === "stage-branch" && !createStageBranch && logicalDatabase === undefined) {
+    return yield* Effect.fail(
+      new Config.ConfigError(
+        new ConfigProvider.SourceError({
+          message:
+            "RELAY_PLANETSCALE_LOGICAL_DATABASE is required when RELAY_PLANETSCALE_STAGE_BRANCH=false so non-prod stages stay isolated from prod's default database.",
+        }),
+      ),
+    );
+  }
 
-    return {
-      mode,
-      clusterSize,
-      replicas,
-      region,
-      dedicatedPgbouncer,
-      originConnectionLimit,
-      createStageBranch,
-      logicalDatabase,
-      isolateLogicalDatabases:
-        isolateLogicalDatabasesFlag || (mode === "stage-branch" && !createStageBranch),
-    };
-  });
+  const crossStageRolesRaw = Option.getOrUndefined(
+    yield* optionalTrimmedStringConfig("RELAY_PLANETSCALE_CROSS_STAGE_RUNTIME_ROLES"),
+  );
+  const crossStageRuntimeRoles =
+    crossStageRolesRaw === undefined
+      ? []
+      : crossStageRolesRaw
+          .split(",")
+          .map((entry) => entry.trim())
+          .filter((entry) => entry.length > 0);
+
+  return {
+    mode,
+    clusterSize,
+    replicas,
+    region,
+    dedicatedPgbouncer,
+    originConnectionLimit,
+    createStageBranch,
+    logicalDatabase,
+    isolateLogicalDatabases:
+      isolateLogicalDatabasesFlag || (mode === "stage-branch" && !createStageBranch),
+    crossStageRuntimeRoles,
+  };
+});
