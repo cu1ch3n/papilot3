@@ -26,21 +26,24 @@ export type ManuscriptEventPayload =
 
 interface SubscriberChannel {
   readonly buffer: ManuscriptStreamEvent[];
+  overflowPending: boolean;
+  overflowSequence: number;
   waiter: Deferred.Deferred<void> | null;
   closed: boolean;
 }
 
-function isTerminalBuildEvent(event: ManuscriptStreamEvent): boolean {
-  return event.type === "build_updated" && event.build.status !== "building";
-}
-
 function enqueueBounded(
-  buffer: ManuscriptStreamEvent[],
+  channel: SubscriberChannel,
   event: ManuscriptStreamEvent,
   maxSize: number,
 ): void {
+  if (channel.overflowPending) {
+    channel.overflowSequence = event.sequence;
+    return;
+  }
+  const { buffer } = channel;
   if (buffer.length >= maxSize) {
-    // 1. Always drop the oldest build_progress first.
+    // 1. Always drop the oldest build_progress first (progress coalescing is lossless).
     const oldestProgressIdx = buffer.findIndex((item) => item.type === "build_progress");
     if (oldestProgressIdx !== -1) {
       buffer.splice(oldestProgressIdx, 1);
@@ -48,14 +51,12 @@ function enqueueBounded(
       // Never displace state or terminal events with progress updates.
       return;
     } else {
-      // 2. For state/terminal events when buffer is full of state events, evict the oldest
-      // non-terminal event first so terminal build_updated events are never dropped.
-      const oldestNonTerminalIdx = buffer.findIndex((item) => !isTerminalBuildEvent(item));
-      if (oldestNonTerminalIdx !== -1) {
-        buffer.splice(oldestNonTerminalIdx, 1);
-      } else {
-        buffer.shift();
-      }
+      // 2. Non-progress backlog overflow: drop stale backlog and emit an explicit resync marker
+      // so the subscriber receives a fresh snapshot instead of silently skipping history.
+      buffer.length = 0;
+      channel.overflowPending = true;
+      channel.overflowSequence = event.sequence;
+      return;
     }
   }
   buffer.push(event);
@@ -110,7 +111,7 @@ const makeManuscriptEventsWith = Effect.fn("ManuscriptEvents.make")(function* (
     if (projectChannels) {
       for (const channel of projectChannels) {
         if (channel.closed) continue;
-        enqueueBounded(channel.buffer, event, maxBufferSize);
+        enqueueBounded(channel, event, maxBufferSize);
         if (channel.waiter !== null) {
           const waiter = channel.waiter;
           channel.waiter = null;
@@ -126,6 +127,8 @@ const makeManuscriptEventsWith = Effect.fn("ManuscriptEvents.make")(function* (
   ) {
     const channel: SubscriberChannel = {
       buffer: [],
+      overflowPending: false,
+      overflowSequence: 0,
       waiter: null,
       closed: false,
     };
@@ -156,6 +159,18 @@ const makeManuscriptEventsWith = Effect.fn("ManuscriptEvents.make")(function* (
       readonly [ManuscriptStreamEvent, undefined] | undefined
     > {
       while (true) {
+        if (channel.overflowPending) {
+          const sequence = channel.overflowSequence;
+          channel.overflowPending = false;
+          return [
+            {
+              type: "resync",
+              sequence,
+              reason: "overflow",
+            } satisfies ManuscriptStreamEvent,
+            undefined,
+          ] as const;
+        }
         const next = channel.buffer.shift();
         if (next !== undefined) {
           return [next, undefined] as const;
@@ -165,7 +180,7 @@ const makeManuscriptEventsWith = Effect.fn("ManuscriptEvents.make")(function* (
         }
         const waiter = yield* Deferred.make<void>();
         channel.waiter = waiter;
-        if (channel.buffer.length > 0 || channel.closed) {
+        if (channel.overflowPending || channel.buffer.length > 0 || channel.closed) {
           channel.waiter = null;
           continue;
         }

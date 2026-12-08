@@ -31,6 +31,11 @@ export const ManuscriptStreamEvent = Schema.Union([
     snapshot: ManuscriptSnapshot,
   }),
   Schema.Struct({
+    type: Schema.Literal("resync"),
+    sequence: Schema.Number,
+    reason: Schema.Literal("overflow"),
+  }),
+  Schema.Struct({
     type: Schema.Literal("paper_updated"),
     sequence: Schema.Number,
     paper: Schema.NullOr(PaperProject),

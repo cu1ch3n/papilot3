@@ -230,3 +230,8 @@ the GCC runtime library `libatomic` bundled with the Linux CLI (GPL-3.0-or-later
 GCC-exception-3.1, which exempts programs linked against it) and Electron's dynamically linked,
 replaceable `libffmpeg` (LGPL). The copyleft guard allowlists only these four entries; adding to
 that list requires an explicit maintainer decision.
+
+## Platform caveats
+
+- **Windows:** Native Windows LaTeX process-tree termination (`taskkill /T /F` exit wait and PID-gone verification) and NTFS directory junctions in build dependency tracking are exercised via unit mocks locally and remain unverified on native Windows until Windows CI covers them.
+- **POSIX process-group kill:** On build cancellation, `startProcessTreeTermination` records the spawned leader's start time and re-verifies it before escalating to `kill(-pgid, SIGKILL)`, preventing kills against a reused leader PID. When the leader has exited while descendants remain in `pgid`, POSIX guarantees the orphan PGID cannot be reassigned until the last descendant exits; a narrow TOCTOU window remains between the start-time probe and `kill(-pgid, SIGKILL)`.

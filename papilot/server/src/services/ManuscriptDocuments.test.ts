@@ -7,7 +7,9 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import type { ProjectId } from "@t3tools/contracts";
 import * as ServerExtensions from "@t3tools/shared/serverExtensions";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Result from "effect/Result";
 
@@ -22,7 +24,7 @@ import {
 import { layer as annotationServiceLayer } from "./AnnotationService.ts";
 import { layer as manuscriptEventsLayer } from "./ManuscriptEvents.ts";
 import { ManuscriptService, layer as manuscriptServiceLayer } from "./ManuscriptService.ts";
-import { layer as papilotSettingsLayer } from "./PapilotSettingsService.ts";
+import { PapilotSettingsService, layer as papilotSettingsLayer } from "./PapilotSettingsService.ts";
 
 describe("ManuscriptService documents & project lifecycle hook", () => {
   it.effect(
@@ -309,5 +311,111 @@ describe("ManuscriptService documents & project lifecycle hook", () => {
         }
       }).pipe(Effect.provide(diskLayer), Effect.ensuring(Effect.sync(() => workspace.cleanup())));
     },
+  );
+
+  it.effect(
+    "routes first-time auto-detection through the actor so a paused ensurePaperForProject cannot overwrite a concurrent configurePaper",
+    () => {
+      const workspace = createTestWorkspace("papilot-ensure-race-");
+      const paperDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "paper"), {
+        "main.tex": "\\documentclass{article}\n\\begin{document}\nMain.\n\\end{document}\n",
+        "two.tex": "\\documentclass{article}\n\\begin{document}\nTwo.\n\\end{document}\n",
+      });
+      const project = workspace.addProject("proj-ensure-race", paperDir, "Ensure Race Paper");
+
+      return Effect.gen(function* () {
+        const compilerPaused = yield* Deferred.make<void>();
+        const releaseCompiler = yield* Deferred.make<void>();
+        let pausedOnce = false;
+
+        const baseDeps = Layer.mergeAll(
+          makeTestHostLayer(workspace),
+          ServerExtensions.layerProjectLifecycleHooks,
+          PapilotSqliteModule.layerMemory,
+          manuscriptEventsLayer,
+        );
+        const pausingSettingsLayer = Layer.effect(
+          PapilotSettingsService,
+          Effect.gen(function* () {
+            const real = yield* PapilotSettingsService;
+            return PapilotSettingsService.of({
+              ...real,
+              getCompiler: () =>
+                Effect.gen(function* () {
+                  if (!pausedOnce) {
+                    pausedOnce = true;
+                    yield* Deferred.succeed(compilerPaused, undefined);
+                    yield* Deferred.await(releaseCompiler);
+                  }
+                  return yield* real.getCompiler();
+                }),
+            });
+          }),
+        ).pipe(Layer.provide(papilotSettingsLayer.pipe(Layer.provide(baseDeps))));
+
+        const raceLayer = manuscriptServiceLayer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              baseDeps,
+              pausingSettingsLayer,
+              annotationServiceLayer.pipe(Layer.provide(baseDeps)),
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const manuscripts = yield* ManuscriptService;
+
+          // Start first-time auto-detection; it pauses inside getCompiler after seeing no paper row.
+          const ensureFiber = yield* manuscripts
+            .ensurePaperForProject(project)
+            .pipe(Effect.forkChild);
+          yield* Deferred.await(compilerPaused);
+
+          // Queue explicit configurePaper({ main: "two.tex" }) while auto-detect is paused.
+          const configFiber = yield* manuscripts
+            .configurePaper({ projectId: project.projectId, main: "two.tex" })
+            .pipe(Effect.forkChild);
+          // Give an unserialized configurePaper plenty of scheduler turns to commit before auto-detect resumes.
+          for (let i = 0; i < 20; i++) {
+            yield* Effect.yieldNow;
+          }
+
+          // Release the paused auto-detect and join both fibers.
+          yield* Deferred.succeed(releaseCompiler, undefined);
+          yield* Fiber.join(ensureFiber);
+          const configured = yield* Fiber.join(configFiber);
+          expect(configured.main).toBe("two.tex");
+
+          // Explicit configurePaper("two.tex") must never be clobbered back to "main.tex".
+          const persisted = yield* manuscripts.getPaper(project.projectId);
+          expect(persisted?.main).toBe("two.tex");
+        }).pipe(Effect.provide(raceLayer));
+      }).pipe(Effect.ensuring(Effect.sync(() => workspace.cleanup())));
+    },
+  );
+
+  it.effect(
+    "keeps all paper_projects and manuscript_builds SQL write statements actor-private inside startProjectActor",
+    () =>
+      Effect.sync(() => {
+        const sourcePath = NodePath.resolve(import.meta.dirname, "ManuscriptService.ts");
+        const source = NodeFS.readFileSync(sourcePath, "utf8");
+        const actorStart = source.indexOf("const startProjectActor =");
+        const actorEnd = source.indexOf("const getOrStartActor =", actorStart);
+        expect(actorStart).toBeGreaterThan(0);
+        expect(actorEnd).toBeGreaterThan(actorStart);
+
+        const outsideActor = source.slice(0, actorStart) + "\n" + source.slice(actorEnd);
+        const forbiddenWrites = [
+          /INSERT\s+INTO\s+paper_projects\b/i,
+          /UPDATE\s+paper_projects\b/i,
+          /INSERT\s+INTO\s+manuscript_builds\b/i,
+          /UPDATE\s+manuscript_builds\b/i,
+        ];
+        for (const pattern of forbiddenWrites) {
+          expect(pattern.test(outsideActor)).toBe(false);
+        }
+      }),
   );
 });

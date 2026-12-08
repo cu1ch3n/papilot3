@@ -4,7 +4,7 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
 import { describe, expect, it } from "@effect/vitest";
-import type { ManuscriptBuild, PapilotRpcError } from "@papilot/contracts";
+import type { ManuscriptBuild } from "@papilot/contracts";
 import {
   BuildCancelledError,
   BuildError,
@@ -28,7 +28,7 @@ import * as ServerExtensions from "@t3tools/shared/serverExtensions";
 import { AnnotationService, layer as annotationServiceLayer } from "./AnnotationService.ts";
 import * as ManuscriptEvents from "./ManuscriptEvents.ts";
 import { ManuscriptService, makeLayer as makeManuscriptLayer } from "./ManuscriptService.ts";
-import { layer as papilotSettingsLayer } from "./PapilotSettingsService.ts";
+import { PapilotSettingsService, layer as papilotSettingsLayer } from "./PapilotSettingsService.ts";
 import * as PapilotSqlite from "../persistence/PapilotSqlite.ts";
 import {
   createTestWorkspace,
@@ -1510,220 +1510,613 @@ describe("ManuscriptService build pipeline", () => {
   );
 
   it.effect(
-    "maintains instant DB-before-publish and subscriber/snapshot consistency across deterministic interleavings of compile, cancel, root-switch, defect, postprocess, and interrupt",
+    "settles every acknowledged caller on scope shutdown even when paused mid-commit, mid-publish, or pre-reply",
     () => {
-      const workspace = createTestWorkspace("papilot-build-actor-prop-");
+      const workspace = createTestWorkspace("papilot-build-shutdown-pauses-");
       const paperDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "paper"), {
-        "main.tex": "\\documentclass{article}\n\\begin{document}\nActor Main.\n\\end{document}\n",
-        "two.tex": "\\documentclass{article}\n\\begin{document}\nActor Two.\n\\end{document}\n",
+        "main.tex": "\\documentclass{article}\n\\begin{document}\nShutdown.\n\\end{document}\n",
+        "two.tex": "\\documentclass{article}\n\\begin{document}\nTwo.\n\\end{document}\n",
       });
-      const project = workspace.addProject("proj-actor", paperDir, "Actor Paper");
+      const project = workspace.addProject("proj-shutdown-pauses", paperDir, "Shutdown Pauses");
 
-      // Deterministic PRNG (mulberry32) with zero wall-clock timers.
-      let seed = 0x5eed1234;
-      const nextRand = () => {
-        seed = (seed + 0x6d2b79f5) | 0;
-        let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
-        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      const makeMockCompiled = (opts: CompileOptions): CompileResult => {
+        NodeFS.mkdirSync(opts.outDir, { recursive: true });
+        const pdfPath = NodePath.join(opts.outDir, "main.pdf");
+        const logPath = NodePath.join(opts.outDir, "main.log");
+        NodeFS.writeFileSync(pdfPath, "%PDF-1.4\n%%EOF\n");
+        NodeFS.writeFileSync(logPath, "(./main.tex)\n");
+        return {
+          pdfPath,
+          synctexPath: null,
+          logPath,
+          outDir: opts.outDir,
+          jobName: "main",
+          warnings: [],
+          errors: [],
+          transcript: "",
+          dependencies: ["main.tex"],
+          seconds: 0.01,
+        };
       };
 
-      let autoFinish = false;
-      let nextCallThrowsSync = false;
-      let startNotify: (() => void) | null = null;
-      let abortNotify: (() => void) | null = null;
-      const activeRunners = new Set<{
-        readonly opts: CompileOptions;
-        readonly finish: (mode: "succeed" | "fail" | "cancel") => void;
-      }>();
-      const activePostReads = new Set<() => void>();
-      let pausePostReads = false;
-
-      const finishActiveRunners = (mode: "succeed" | "fail" | "cancel" = "succeed") => {
-        for (const r of Array.from(activeRunners)) r.finish(mode);
-      };
-      const releasePostReads = () => {
-        for (const release of Array.from(activePostReads)) {
-          activePostReads.delete(release);
-          release();
-        }
-      };
-
-      // Intercept ManuscriptEvents.publish synchronously on the actor fiber to verify
-      // DB-before-publish and active-root consistency at the exact instant of publication.
-      const instantViolations: string[] = [];
-      const sqlLayer = PapilotSqlite.layerMemory;
-      const baseDeps = Layer.mergeAll(
-        makeTestHostLayer(workspace),
-        ServerExtensions.layerProjectLifecycleHooks,
-        sqlLayer,
-      );
-      const checkedEventsLayer = Layer.effect(
-        ManuscriptEvents.ManuscriptEvents,
+      const runShutdownAtPausePoint = (
+        point:
+          | "compile-publish-ready"
+          | "compile-postpublish-prune"
+          | "configure-precommit"
+          | "configure-publish",
+      ) =>
         Effect.gen(function* () {
-          const realEvents = yield* ManuscriptEvents.ManuscriptEvents;
-          const sql = yield* PapilotSqlite.PapilotSqlite;
-          return ManuscriptEvents.ManuscriptEvents.of({
-            currentSequence: realEvents.currentSequence,
-            openSubscription: realEvents.openSubscription,
-            subscribe: realEvents.subscribe,
-            publish: (pid, payload) =>
-              Effect.gen(function* () {
-                if (pid === project.projectId && payload.type === "build_updated") {
-                  const paperRows = yield* sql<{ readonly main: string }>`
-                    SELECT main FROM paper_projects WHERE project_id = ${pid}
-                  `.pipe(
-                    Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly main: string }>),
-                  );
-                  const currentMain = paperRows[0]?.main;
-                  const buildRows = currentMain
-                    ? yield* sql<{ readonly build_key: string; readonly status: string }>`
-                        SELECT build_key, status FROM manuscript_builds
-                        WHERE project_id = ${pid} AND document = ${currentMain}
-                      `.pipe(
-                        Effect.orElseSucceed(
-                          () =>
-                            [] as ReadonlyArray<{
-                              readonly build_key: string;
-                              readonly status: string;
-                            }>,
-                        ),
-                      )
-                    : [];
-                  const dbRow = buildRows[0];
-                  if (payload.build.status === "ready" || payload.build.status === "failed") {
-                    if (
-                      !dbRow ||
-                      dbRow.build_key !== payload.build.key ||
-                      dbRow.status !== payload.build.status
-                    ) {
-                      instantViolations.push(
-                        `DB mismatch at publish: event=${payload.build.status}:${payload.build.key ?? "none"}, db=${dbRow?.status ?? "none"}:${dbRow?.build_key ?? "none"} (main=${currentMain ?? "none"})`,
-                      );
+          const paused = yield* Deferred.make<void>();
+          const neverResume = yield* Deferred.make<void>();
+          let pauseTriggered = false;
+
+          const baseDeps = Layer.mergeAll(
+            makeTestHostLayer(workspace),
+            ServerExtensions.layerProjectLifecycleHooks,
+            PapilotSqlite.layerMemory,
+          );
+          const pausedEventsLayer = Layer.effect(
+            ManuscriptEvents.ManuscriptEvents,
+            Effect.gen(function* () {
+              const real = yield* ManuscriptEvents.ManuscriptEvents;
+              return ManuscriptEvents.ManuscriptEvents.of({
+                ...real,
+                publish: (pid, payload) =>
+                  Effect.gen(function* () {
+                    const shouldPause =
+                      !pauseTriggered &&
+                      ((point === "compile-publish-ready" &&
+                        payload.type === "build_updated" &&
+                        payload.build.status === "ready") ||
+                        (point === "configure-publish" && payload.type === "paper_updated"));
+                    if (shouldPause) {
+                      pauseTriggered = true;
+                      yield* Deferred.succeed(paused, undefined);
+                      yield* Deferred.await(neverResume);
                     }
-                  } else if (payload.build.status === "idle" && dbRow) {
-                    instantViolations.push(
-                      `idle published while DB row exists: db=${dbRow.status}:${dbRow.build_key} (main=${currentMain ?? "none"})`,
-                    );
-                  }
-                }
-                return yield* realEvents.publish(pid, payload);
-              }),
-          });
-        }),
-      ).pipe(Layer.provide(Layer.mergeAll(ManuscriptEvents.layer, sqlLayer)));
+                    return yield* real.publish(pid, payload);
+                  }),
+              });
+            }),
+          ).pipe(Layer.provide(ManuscriptEvents.layer));
 
-      const serviceDeps = Layer.mergeAll(
-        baseDeps,
-        checkedEventsLayer,
-        papilotSettingsLayer.pipe(Layer.provide(baseDeps)),
-        annotationServiceLayer.pipe(Layer.provide(Layer.mergeAll(baseDeps, checkedEventsLayer))),
-      );
+          const pausedSettingsLayer = Layer.effect(
+            PapilotSettingsService,
+            Effect.gen(function* () {
+              const real = yield* PapilotSettingsService;
+              return PapilotSettingsService.of({
+                ...real,
+                getCompiler: () =>
+                  Effect.gen(function* () {
+                    if (point === "configure-precommit" && !pauseTriggered) {
+                      pauseTriggered = true;
+                      yield* Deferred.succeed(paused, undefined);
+                      yield* Deferred.await(neverResume);
+                    }
+                    return yield* real.getCompiler();
+                  }),
+              });
+            }),
+          ).pipe(Layer.provide(papilotSettingsLayer.pipe(Layer.provide(baseDeps))));
 
-      const testLayer = makeManuscriptLayer({
-        compileRunner: (opts) => {
-          if (nextCallThrowsSync) {
-            nextCallThrowsSync = false;
-            throw new Error("deterministic sync defect");
+          const layer = makeManuscriptLayer({
+            compileRunner: async (opts) => makeMockCompiled(opts),
+            maxRetainedBuildDirs: 1,
+            removeDir: (dir) => {
+              if (point === "compile-postpublish-prune" && !pauseTriggered) {
+                pauseTriggered = true;
+                Deferred.doneUnsafe(paused, Exit.void);
+                return new Promise<void>(() => {
+                  // Deliberately paused until service scope closes.
+                });
+              }
+              NodeFS.rmSync(dir, { recursive: true, force: true });
+              return Promise.resolve();
+            },
+            progressCoalesceMs: 0,
+          }).pipe(
+            Layer.provideMerge(
+              Layer.mergeAll(
+                baseDeps,
+                pausedEventsLayer,
+                pausedSettingsLayer,
+                annotationServiceLayer.pipe(
+                  Layer.provide(Layer.mergeAll(baseDeps, pausedEventsLayer)),
+                ),
+              ),
+            ),
+          );
+
+          const serviceScope = yield* Scope.make();
+          const ctx = yield* Layer.buildWithScope(layer, serviceScope);
+          const manuscripts = yield* ManuscriptService.pipe(Effect.provide(ctx));
+
+          if (point === "compile-postpublish-prune") {
+            const buildSeg = NodeCrypto.createHash("sha256")
+              .update(project.projectId)
+              .digest("hex")
+              .slice(0, 24);
+            NodeFS.mkdirSync(
+              NodePath.join(workspace.stateDir, "papilot", "builds", buildSeg, "stale-old-dir"),
+              { recursive: true },
+            );
           }
-          return (async () => {
-            let settled = false;
-            let resolveGate: ((mode: "succeed" | "fail" | "cancel") => void) | null = null;
-            const gate = new Promise<"succeed" | "fail" | "cancel">((resolve) => {
-              resolveGate = resolve;
-            });
-            const entry = {
-              opts,
-              finish: (mode: "succeed" | "fail" | "cancel") => {
-                if (settled) return;
-                settled = true;
-                activeRunners.delete(entry);
-                resolveGate?.(mode);
-              },
-            };
-            activeRunners.add(entry);
-            startNotify?.();
-            startNotify = null;
 
-            const onAbort = () => {
-              abortNotify?.();
-              abortNotify = null;
-              entry.finish("cancel");
-            };
-            if (opts.signal?.aborted) {
-              onAbort();
-            } else {
-              opts.signal?.addEventListener("abort", onAbort, { once: true });
-            }
-            if (autoFinish && !opts.signal?.aborted) {
-              entry.finish("succeed");
-            }
+          if (point === "compile-publish-ready" || point === "compile-postpublish-prune") {
+            yield* manuscripts.configurePaper({ projectId: project.projectId, main: "main.tex" });
+          }
 
-            const outcome = await gate;
-            if (outcome === "cancel" || opts.signal?.aborted) {
-              throw new BuildCancelledError();
-            }
-            if (outcome === "fail") {
-              throw new BuildError("simulated TeX error", ["main.tex:1: Error"], "! Error\n");
-            }
-            NodeFS.mkdirSync(opts.outDir, { recursive: true });
-            const jobName = NodePath.posix.basename(opts.mainFile, ".tex");
-            const pdfPath = NodePath.join(opts.outDir, `${jobName}.pdf`);
-            const logPath = NodePath.join(opts.outDir, `${jobName}.log`);
-            NodeFS.writeFileSync(pdfPath, "%PDF-1.4\n%%EOF\n");
-            NodeFS.writeFileSync(logPath, `(./${opts.mainFile})\n`);
-            return {
-              pdfPath,
-              synctexPath: null,
-              logPath,
+          const callerFiber =
+            point === "configure-precommit" || point === "configure-publish"
+              ? yield* manuscripts
+                  .configurePaper({ projectId: project.projectId, main: "two.tex" })
+                  .pipe(Effect.asVoid, Effect.result, Effect.forkChild)
+              : yield* manuscripts
+                  .compile({ projectId: project.projectId, force: true })
+                  .pipe(Effect.asVoid, Effect.result, Effect.forkChild);
+
+          yield* Deferred.await(paused);
+          expect(pauseTriggered).toBe(true);
+
+          yield* Scope.close(serviceScope, Exit.void);
+
+          const outcome = yield* Fiber.join(callerFiber);
+          expect(Result.isFailure(outcome)).toBe(true);
+        });
+
+      return Effect.gen(function* () {
+        yield* runShutdownAtPausePoint("compile-publish-ready");
+        yield* runShutdownAtPausePoint("compile-postpublish-prune");
+        yield* runShutdownAtPausePoint("configure-precommit");
+        yield* runShutdownAtPausePoint("configure-publish");
+      }).pipe(Effect.ensuring(Effect.sync(() => workspace.cleanup())));
+    },
+  );
+
+  it.effect(
+    "invalidates build cache when an ancestor directory symlink is retargeted to another directory with different bytes",
+    () => {
+      const workspace = createTestWorkspace("papilot-build-dir-symlink-");
+      const paperDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "paper"), {
+        "main.tex": "\\documentclass{article}\n\\begin{document}\nDir Symlink.\n\\end{document}\n",
+        "figs-v1/fig.png": "FIGURE-VERSION-1",
+        "figs-v2/fig.png": "FIGURE-VERSION-2",
+      });
+      const figsLink = NodePath.join(paperDir, "figs");
+      NodeFS.symlinkSync(NodePath.join(paperDir, "figs-v1"), figsLink);
+      const project = workspace.addProject("proj-dir-symlink", paperDir, "Dir Symlink Paper");
+
+      let runnerCalls = 0;
+      const testLayer = makePapilotTestLayer(workspace, {
+        compileRunner: async (opts) => {
+          runnerCalls += 1;
+          NodeFS.mkdirSync(opts.outDir, { recursive: true });
+          const pdfPath = NodePath.join(opts.outDir, "main.pdf");
+          const logPath = NodePath.join(opts.outDir, "main.log");
+          const flsPath = NodePath.join(opts.outDir, "main.fls");
+          NodeFS.writeFileSync(pdfPath, `%PDF-1.4\n% build ${runnerCalls}\n%%EOF\n`);
+          NodeFS.writeFileSync(logPath, "(./main.tex)\n");
+          NodeFS.writeFileSync(
+            flsPath,
+            [`PWD ${opts.workspaceRoot}`, "INPUT ./main.tex", "INPUT ./figs/fig.png", ""].join(
+              "\n",
+            ),
+          );
+          return {
+            pdfPath,
+            synctexPath: null,
+            logPath,
+            outDir: opts.outDir,
+            jobName: "main",
+            warnings: [],
+            errors: [],
+            transcript: "",
+            dependencies: collectBuildDependencies({
+              flsPath,
+              fdbPath: NodePath.join(opts.outDir, "main.fdb_latexmk"),
+              cwd: opts.cwd,
+              workspaceRoot: opts.workspaceRoot ?? opts.cwd,
               outDir: opts.outDir,
-              jobName,
-              warnings: [],
-              errors: [],
-              transcript: "",
-              dependencies: [opts.mainFile],
-              seconds: 0.01,
-            };
-          })();
-        },
-        readFile: async (filePath, maxBytes) => {
-          if (pausePostReads && filePath.endsWith(".log")) {
-            await new Promise<void>((resolve) => {
-              activePostReads.add(resolve);
-            });
-          }
-          return readBoundedFile(filePath, maxBytes);
+            }),
+            seconds: 0.01,
+          };
         },
         progressCoalesceMs: 0,
-      }).pipe(Layer.provideMerge(serviceDeps));
+      });
+
+      return Effect.gen(function* () {
+        const manuscripts = yield* ManuscriptService;
+        const first = yield* manuscripts.compile({ projectId: project.projectId });
+        expect(first.status).toBe("ready");
+        expect(first.current).toBe(true);
+        expect(runnerCalls).toBe(1);
+
+        // Retarget ancestor directory symlink `figs` to `figs-v2` while `figs-v1/fig.png` stays untouched.
+        NodeFS.unlinkSync(figsLink);
+        NodeFS.symlinkSync(NodePath.join(paperDir, "figs-v2"), figsLink);
+
+        const second = yield* manuscripts.compile({ projectId: project.projectId });
+        expect(second.status).toBe("ready");
+        expect(second.current).toBe(true);
+        expect(second.key).not.toBe(first.key);
+        expect(runnerCalls).toBe(2);
+      }).pipe(Effect.provide(testLayer), Effect.ensuring(Effect.sync(() => workspace.cleanup())));
+    },
+  );
+
+  it.effect(
+    "emits an explicit resync marker followed by a fresh snapshot matching DB state on terminal event overflow instead of silently losing history",
+    () => {
+      const workspace = createTestWorkspace("papilot-events-overflow-");
+      const paperDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "paper"), {
+        "main.tex": "\\documentclass{article}\n\\begin{document}\nOverflow.\n\\end{document}\n",
+      });
+      const project = workspace.addProject("proj-overflow", paperDir, "Overflow Paper");
+
+      const testLayer = makePapilotTestLayer(workspace, {
+        compileRunner: async (opts) => {
+          NodeFS.mkdirSync(opts.outDir, { recursive: true });
+          const pdfPath = NodePath.join(opts.outDir, "main.pdf");
+          const logPath = NodePath.join(opts.outDir, "main.log");
+          NodeFS.writeFileSync(pdfPath, "%PDF-1.4\n%%EOF\n");
+          NodeFS.writeFileSync(logPath, "(./main.tex)\n");
+          return {
+            pdfPath,
+            synctexPath: null,
+            logPath,
+            outDir: opts.outDir,
+            jobName: "main",
+            warnings: [],
+            errors: [],
+            transcript: "",
+            dependencies: ["main.tex"],
+            seconds: 0.01,
+          };
+        },
+        progressCoalesceMs: 0,
+      });
 
       return Effect.gen(function* () {
         const manuscripts = yield* ManuscriptService;
         const events = yield* ManuscriptEvents.ManuscriptEvents;
 
-        let fenceCounter = 0;
-        interface SubHandle {
-          readonly state: { current: unknown };
-          readonly fences: Map<string, Deferred.Deferred<void>>;
-          readonly fiber: Fiber.Fiber<void, PapilotRpcError>;
+        const initialReceived = yield* Deferred.make<void>();
+        const resumePull = yield* Deferred.make<void>();
+        const resyncSnapshotReceived = yield* Deferred.make<void>();
+        let seenCount = 0;
+
+        const subFiber = yield* manuscripts.subscribe({ projectId: project.projectId }).pipe(
+          Stream.tap((event) =>
+            Effect.gen(function* () {
+              seenCount += 1;
+              if (seenCount === 1) {
+                yield* Deferred.succeed(initialReceived, undefined);
+                yield* Deferred.await(resumePull);
+              } else if (seenCount === 3 && event.type === "snapshot") {
+                yield* Deferred.succeed(resyncSnapshotReceived, undefined);
+              }
+            }),
+          ),
+          Stream.take(4),
+          Stream.runCollect,
+          Effect.forkChild,
+        );
+        yield* Deferred.await(initialReceived);
+
+        // Commit a real ready build so DB state has a non-idle build row, then overflow the 256 buffer.
+        const built = yield* manuscripts.compile({ projectId: project.projectId, force: true });
+        expect(built.status).toBe("ready");
+        for (let i = 0; i < 260; i++) {
+          yield* events.publish(project.projectId, {
+            type: "build_updated",
+            build: { status: "ready", key: `overflow-${i}`, current: true, document: "main.tex" },
+          });
         }
-        const startSubscriber = () =>
-          Effect.gen(function* () {
-            const ready = yield* Deferred.make<void>();
+        const expectedSnap = yield* manuscripts.getSnapshot({ projectId: project.projectId });
+
+        // Resume pulling; once resync + fresh snapshot arrive, publish one contiguous post-resync event.
+        yield* Deferred.succeed(resumePull, undefined);
+        yield* Deferred.await(resyncSnapshotReceived);
+        yield* events.publish(project.projectId, {
+          type: "outline_updated",
+          outline: { document: "main.tex", nodes: [], warnings: [], signature: "after-resync" },
+        });
+        const collected = [...(yield* Fiber.join(subFiber))];
+
+        expect(collected[0]?.type).toBe("snapshot");
+        expect(collected[1]?.type).toBe("resync");
+        if (collected[1]?.type === "resync") {
+          expect(collected[1].reason).toBe("overflow");
+        }
+        expect(collected[2]?.type).toBe("snapshot");
+        if (collected[2]?.type === "snapshot") {
+          expect(collected[2].snapshot.build).toEqual(expectedSnap.build);
+          expect(collected[2].snapshot.paper).toEqual(expectedSnap.paper);
+        }
+        expect(collected[3]?.type).toBe("outline_updated");
+        if (collected[3]?.type === "outline_updated" && collected[2]?.type === "snapshot") {
+          expect(collected[3].sequence).toBe(collected[2].sequence + 1);
+        }
+      }).pipe(Effect.provide(testLayer), Effect.ensuring(Effect.sync(() => workspace.cleanup())));
+    },
+  );
+
+  it.effect(
+    "produces identical traces for the same seed and enforces full publish-time payload, fiber-ownership, post-cancel, and bounded-queue invariants",
+    () => {
+      const runDeterministicModel = (initialSeed: number) =>
+        Effect.gen(function* () {
+          const workspace = createTestWorkspace("papilot-build-model-det-");
+          const paperDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "paper"), {
+            "main.tex":
+              "\\documentclass{article}\n\\begin{document}\nActor Main.\n\\end{document}\n",
+            "two.tex": "\\documentclass{article}\n\\begin{document}\nActor Two.\n\\end{document}\n",
+          });
+          const project = workspace.addProject("proj-det-model", paperDir, "Deterministic Paper");
+
+          let seed = initialSeed;
+          const nextRand = () => {
+            seed = (seed + 0x6d2b79f5) | 0;
+            let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+            t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+            return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+          };
+
+          const trace: string[] = [];
+          const violations: string[] = [];
+          let actorPublishFiber: Fiber.Fiber<unknown, unknown> | null = null;
+          let nextCallThrowsSync = false;
+          let pauseNextPostRead = false;
+
+          interface ActiveRunner {
+            readonly opts: CompileOptions;
+            readonly finish: (mode: "succeed" | "fail" | "cancel") => void;
+          }
+          let activeRunner: ActiveRunner | null = null;
+          let runnerStartedWaiter: Deferred.Deferred<void> | null = null;
+          let runnerAbortedWaiter: Deferred.Deferred<void> | null = null;
+          let postReadStartedWaiter: Deferred.Deferred<void> | null = null;
+          let releasePostRead: (() => void) | null = null;
+
+          const sqlLayer = PapilotSqlite.layerMemory;
+          const baseDeps = Layer.mergeAll(
+            makeTestHostLayer(workspace),
+            ServerExtensions.layerProjectLifecycleHooks,
+            sqlLayer,
+          );
+          const checkedEventsLayer = Layer.effect(
+            ManuscriptEvents.ManuscriptEvents,
+            Effect.gen(function* () {
+              const realEvents = yield* ManuscriptEvents.ManuscriptEvents;
+              const sql = yield* PapilotSqlite.PapilotSqlite;
+              return ManuscriptEvents.ManuscriptEvents.of({
+                currentSequence: realEvents.currentSequence,
+                openSubscription: realEvents.openSubscription,
+                subscribe: realEvents.subscribe,
+                publish: (pid, payload) =>
+                  Effect.gen(function* () {
+                    const currentFiber = Fiber.getCurrent() ?? null;
+                    if (pid === project.projectId) {
+                      if (payload.type === "build_updated") {
+                        if (actorPublishFiber === null) {
+                          actorPublishFiber = currentFiber;
+                        }
+                        const paperRows = yield* sql<{ readonly main: string }>`
+                          SELECT main FROM paper_projects WHERE project_id = ${pid}
+                        `.pipe(
+                          Effect.orElseSucceed(
+                            () => [] as ReadonlyArray<{ readonly main: string }>,
+                          ),
+                        );
+                        const currentMain = paperRows[0]?.main;
+                        const buildRows = currentMain
+                          ? yield* sql<{
+                              readonly document: string;
+                              readonly build_key: string;
+                              readonly status: string;
+                            }>`
+                              SELECT document, build_key, status FROM manuscript_builds
+                              WHERE project_id = ${pid} AND document = ${currentMain}
+                            `.pipe(
+                              Effect.orElseSucceed(
+                                () =>
+                                  [] as ReadonlyArray<{
+                                    readonly document: string;
+                                    readonly build_key: string;
+                                    readonly status: string;
+                                  }>,
+                              ),
+                            )
+                          : [];
+                        const dbRow = buildRows[0];
+
+                        // Full payload check across building, ready, failed, and idle.
+                        if (payload.build.status === "building") {
+                          if (!payload.build.progress) {
+                            violations.push("building event missing progress payload");
+                          }
+                          if (payload.build.document !== currentMain) {
+                            violations.push(
+                              `building wrong document: event=${payload.build.document ?? "none"}, main=${currentMain ?? "none"}`,
+                            );
+                          }
+                        } else if (
+                          payload.build.status === "ready" ||
+                          payload.build.status === "failed"
+                        ) {
+                          if (
+                            !dbRow ||
+                            dbRow.document !== currentMain ||
+                            dbRow.build_key !== payload.build.key ||
+                            dbRow.status !== payload.build.status ||
+                            payload.build.document !== currentMain
+                          ) {
+                            violations.push(
+                              `DB mismatch at publish: event=${payload.build.status}:${payload.build.document ?? "none"}:${payload.build.key ?? "none"}, db=${dbRow?.status ?? "none"}:${dbRow?.document ?? "none"}:${dbRow?.build_key ?? "none"} (main=${currentMain ?? "none"})`,
+                            );
+                          }
+                        } else if (payload.build.status === "idle" && dbRow) {
+                          violations.push(
+                            `idle published while DB row exists: db=${dbRow.status}:${dbRow.build_key} (main=${currentMain ?? "none"})`,
+                          );
+                        }
+                        trace.push(
+                          `build_updated:${payload.build.status}:${payload.build.document ?? "-"}:${payload.build.key ? "key" : "nokey"}`,
+                        );
+                      } else if (payload.type === "build_progress") {
+                        if (actorPublishFiber !== null && currentFiber !== actorPublishFiber) {
+                          violations.push("build_progress published from non-actor fiber");
+                        }
+                        trace.push(
+                          `build_progress:${payload.progress.step}:${payload.progress.pages}`,
+                        );
+                      } else if (payload.type === "paper_updated") {
+                        trace.push(`paper_updated:${payload.paper?.main ?? "none"}`);
+                      } else if (payload.type === "problems_updated") {
+                        trace.push(`problems_updated:${payload.problems.errors}`);
+                      } else if (
+                        payload.type === "outline_updated" &&
+                        !payload.outline?.signature.startsWith("fence-")
+                      ) {
+                        trace.push(`outline_updated:${payload.outline?.document ?? "none"}`);
+                      }
+                    }
+                    return yield* realEvents.publish(pid, payload);
+                  }),
+              });
+            }),
+          ).pipe(
+            Layer.provide(
+              Layer.mergeAll(ManuscriptEvents.makeLayer({ maxBufferSize: 8 }), sqlLayer),
+            ),
+          );
+
+          const serviceDeps = Layer.mergeAll(
+            baseDeps,
+            checkedEventsLayer,
+            papilotSettingsLayer.pipe(Layer.provide(baseDeps)),
+            annotationServiceLayer.pipe(
+              Layer.provide(Layer.mergeAll(baseDeps, checkedEventsLayer)),
+            ),
+          );
+
+          const testLayer = makeManuscriptLayer({
+            compileRunner: (opts) => {
+              if (nextCallThrowsSync) {
+                nextCallThrowsSync = false;
+                throw new Error("deterministic sync defect");
+              }
+              let settled = false;
+              let resolveGate: ((mode: "succeed" | "fail" | "cancel") => void) | null = null;
+              const gate = new Promise<"succeed" | "fail" | "cancel">((resolve) => {
+                resolveGate = resolve;
+              });
+              const entry: ActiveRunner = {
+                opts,
+                finish: (mode) => {
+                  if (settled) return;
+                  settled = true;
+                  if (activeRunner === entry) {
+                    activeRunner = null;
+                  }
+                  resolveGate?.(mode);
+                },
+              };
+              activeRunner = entry;
+              if (runnerStartedWaiter !== null) {
+                const w = runnerStartedWaiter;
+                runnerStartedWaiter = null;
+                Deferred.doneUnsafe(w, Exit.void);
+              }
+              const onAbort = () => {
+                if (runnerAbortedWaiter !== null) {
+                  const w = runnerAbortedWaiter;
+                  runnerAbortedWaiter = null;
+                  Deferred.doneUnsafe(w, Exit.void);
+                }
+                entry.finish("cancel");
+              };
+              if (opts.signal?.aborted) {
+                onAbort();
+              } else {
+                opts.signal?.addEventListener("abort", onAbort, { once: true });
+              }
+
+              return gate.then((outcome) => {
+                if (outcome === "cancel" || opts.signal?.aborted) {
+                  throw new BuildCancelledError();
+                }
+                if (outcome === "fail") {
+                  throw new BuildError("simulated TeX error", ["main.tex:1: Error"], "! Error\n");
+                }
+                NodeFS.mkdirSync(opts.outDir, { recursive: true });
+                const jobName = NodePath.posix.basename(opts.mainFile, ".tex");
+                const pdfPath = NodePath.join(opts.outDir, `${jobName}.pdf`);
+                const logPath = NodePath.join(opts.outDir, `${jobName}.log`);
+                NodeFS.writeFileSync(pdfPath, "%PDF-1.4\n%%EOF\n");
+                NodeFS.writeFileSync(logPath, `(./${opts.mainFile})\n`);
+                return {
+                  pdfPath,
+                  synctexPath: null,
+                  logPath,
+                  outDir: opts.outDir,
+                  jobName,
+                  warnings: [],
+                  errors: [],
+                  transcript: "",
+                  dependencies: [opts.mainFile],
+                  seconds: 0.01,
+                };
+              });
+            },
+            // Synchronous file read & directory removal eliminate libuv threadpool jitter.
+            readFile: (filePath) => {
+              if (pauseNextPostRead && filePath.endsWith(".log")) {
+                pauseNextPostRead = false;
+                return new Promise((resolve) => {
+                  releasePostRead = () => {
+                    releasePostRead = null;
+                    const buffer = NodeFS.existsSync(filePath)
+                      ? NodeFS.readFileSync(filePath)
+                      : Buffer.alloc(0);
+                    resolve({ buffer, truncated: false });
+                  };
+                  if (postReadStartedWaiter !== null) {
+                    const w = postReadStartedWaiter;
+                    postReadStartedWaiter = null;
+                    Deferred.doneUnsafe(w, Exit.void);
+                  }
+                });
+              }
+              const buffer = NodeFS.existsSync(filePath)
+                ? NodeFS.readFileSync(filePath)
+                : Buffer.alloc(0);
+              return Promise.resolve({ buffer, truncated: false });
+            },
+            removeDir: (dir) => {
+              NodeFS.rmSync(dir, { recursive: true, force: true });
+              return Promise.resolve();
+            },
+            progressCoalesceMs: 0,
+          }).pipe(Layer.provideMerge(serviceDeps));
+
+          return yield* Effect.gen(function* () {
+            const manuscripts = yield* ManuscriptService;
+            const events = yield* ManuscriptEvents.ManuscriptEvents;
+
+            let fenceId = 0;
+            const subState: { current: ManuscriptBuild | null } = { current: null };
             const fences = new Map<string, Deferred.Deferred<void>>();
-            const handle: SubHandle = {
-              state: { current: null },
-              fences,
-              fiber: undefined as unknown as Fiber.Fiber<void, PapilotRpcError>,
-            };
-            const fiber = yield* manuscripts.subscribe({ projectId: project.projectId }).pipe(
+            const subReady = yield* Deferred.make<void>();
+            const subFiber = yield* manuscripts.subscribe({ projectId: project.projectId }).pipe(
               Stream.runForEach((event) =>
                 Effect.gen(function* () {
                   if (event.type === "snapshot") {
-                    handle.state.current = event.snapshot.build;
-                    yield* Deferred.succeed(ready, undefined);
+                    subState.current = event.snapshot.build;
+                    yield* Deferred.succeed(subReady, undefined);
                   } else if (event.type === "build_updated") {
-                    handle.state.current = event.build;
+                    subState.current = event.build;
                   } else if (event.type === "outline_updated" && event.outline) {
                     const waiter = fences.get(event.outline.signature);
                     if (waiter) {
@@ -1735,187 +2128,166 @@ describe("ManuscriptService build pipeline", () => {
               ),
               Effect.forkChild,
             );
-            (handle as { fiber: Fiber.Fiber<void, PapilotRpcError> }).fiber = fiber;
-            yield* Deferred.await(ready);
-            return handle;
-          });
+            yield* Deferred.await(subReady);
 
-        // Strict FIFO fence: publishing an outline marker after quiescence proves every
-        // preceding build_updated event has been delivered without timers or polling.
-        const assertSubscribersMatch = (subs: ReadonlyArray<SubHandle>, expected: unknown) =>
-          Effect.gen(function* () {
-            const sig = `fence-${++fenceCounter}`;
-            const waiters = yield* Effect.forEach(subs, (sub) =>
-              Deferred.make<void>().pipe(
-                Effect.tap((deferred) => Effect.sync(() => sub.fences.set(sig, deferred))),
-              ),
-            );
-            yield* events.publish(project.projectId, {
-              type: "outline_updated",
-              outline: { document: "main.tex", nodes: [], warnings: [], signature: sig },
-            });
-            for (const waiter of waiters) {
+            const waitFenceAndCheck = Effect.fn("Model.waitFenceAndCheck")(function* () {
+              const sig = `fence-${++fenceId}`;
+              const waiter = yield* Deferred.make<void>();
+              fences.set(sig, waiter);
+              yield* events.publish(project.projectId, {
+                type: "outline_updated",
+                outline: { document: "main.tex", nodes: [], warnings: [], signature: sig },
+              });
               yield* Deferred.await(waiter);
-            }
-            for (const sub of subs) {
-              expect(sub.state.current).toEqual(expected);
-            }
-          });
+              const snap = yield* manuscripts.getSnapshot({ projectId: project.projectId });
+              expect(snap.build.status).not.toBe("building");
+              expect(subState.current).toEqual(snap.build);
+            });
 
-        const subGlobal = yield* startSubscriber();
-
-        // Phase 0: Idle -> A superseded by B -> B interrupted while A shutting down.
-        for (let round = 0; round < 3; round++) {
-          autoFinish = false;
-          const startedA = new Promise<void>((resolve) => {
-            startNotify = resolve;
-          });
-          const abortedA = new Promise<void>((resolve) => {
-            abortNotify = resolve;
-          });
-          const fiberA = yield* manuscripts
-            .compile({ projectId: project.projectId, force: true })
-            .pipe(Effect.forkChild);
-          yield* Effect.promise(() => startedA);
-          const fiberB = yield* manuscripts
-            .compile({ projectId: project.projectId, force: true })
-            .pipe(Effect.forkChild);
-          yield* Effect.promise(() => abortedA);
-          yield* Fiber.interrupt(fiberB);
-          yield* Fiber.join(fiberA).pipe(Effect.result);
-          const snapIdle = yield* manuscripts.getSnapshot({ projectId: project.projectId });
-          expect(snapIdle.build).toEqual({ status: "idle", current: false });
-          yield* assertSubscribersMatch([subGlobal], snapIdle.build);
-        }
-
-        // Phase 1: Cached build -> A superseded by B -> B interrupted -> C cache hit.
-        autoFinish = false;
-        const startedSeed = new Promise<void>((resolve) => {
-          startNotify = resolve;
-        });
-        const seedBuildFiber = yield* manuscripts
-          .compile({ projectId: project.projectId, force: true })
-          .pipe(Effect.forkChild);
-        yield* Effect.promise(() => startedSeed);
-        finishActiveRunners("succeed");
-        const cachedSeed = yield* Fiber.join(seedBuildFiber);
-        expect(cachedSeed.status).toBe("ready");
-        yield* assertSubscribersMatch([subGlobal], cachedSeed);
-
-        for (let round = 0; round < 3; round++) {
-          autoFinish = false;
-          const startedA = new Promise<void>((resolve) => {
-            startNotify = resolve;
-          });
-          const abortedA = new Promise<void>((resolve) => {
-            abortNotify = resolve;
-          });
-          const fiberA = yield* manuscripts
-            .compile({ projectId: project.projectId, force: true })
-            .pipe(Effect.forkChild);
-          yield* Effect.promise(() => startedA);
-          const fiberB = yield* manuscripts
-            .compile({ projectId: project.projectId, force: true })
-            .pipe(Effect.forkChild);
-          yield* Effect.promise(() => abortedA);
-          yield* Fiber.interrupt(fiberB);
-          const fiberC = yield* manuscripts
-            .compile({ projectId: project.projectId, force: false })
-            .pipe(Effect.forkChild);
-
-          const resA = yield* Fiber.join(fiberA).pipe(Effect.result);
-          const resC = yield* Fiber.join(fiberC);
-          expect(Result.isFailure(resA)).toBe(true);
-          expect(resC.status).toBe("ready");
-          expect(resC.key).toBe(cachedSeed.key);
-
-          const snap = yield* manuscripts.getSnapshot({ projectId: project.projectId });
-          expect(snap.build).toEqual(cachedSeed);
-          yield* assertSubscribersMatch([subGlobal], snap.build);
-        }
-
-        // Phase 2: 25 deterministic interleavings across compile, cancel, root-switch, defect,
-        // paused postprocessing, progress, and fiber interruption.
-        for (let trial = 0; trial < 25; trial++) {
-          autoFinish = false;
-          pausePostReads = trial % 2 === 1;
-          const subTrial = yield* startSubscriber();
-          const inFlightFibers: Array<Fiber.Fiber<ManuscriptBuild, PapilotRpcError>> = [];
-
-          for (let step = 0; step < 12; step++) {
-            const roll = nextRand();
-            if (roll < 0.24) {
-              inFlightFibers.push(
-                yield* manuscripts
+            // 1. Deterministic barrier-stepped PRNG walk across all build transitions
+            // (first 6 rounds guarantee coverage of all 6 modes; remaining 12 follow the PRNG).
+            for (let round = 0; round < 18; round++) {
+              const mode = round < 6 ? round : Math.floor(nextRand() * 6);
+              if (mode === 0) {
+                // Compile -> emit progress on actor fiber -> succeed.
+                runnerStartedWaiter = yield* Deferred.make<void>();
+                const f = yield* manuscripts
                   .compile({ projectId: project.projectId, force: true })
-                  .pipe(Effect.forkChild),
-              );
-            } else if (roll < 0.38) {
-              inFlightFibers.push(
-                yield* manuscripts
-                  .compile({ projectId: project.projectId, force: false })
-                  .pipe(Effect.forkChild),
-              );
-            } else if (roll < 0.52) {
-              yield* manuscripts.cancelCompile(project.projectId);
-            } else if (roll < 0.62) {
-              const targetDoc = nextRand() < 0.5 ? "main.tex" : "two.tex";
-              yield* manuscripts.configurePaper({ projectId: project.projectId, main: targetDoc });
-            } else if (roll < 0.72 && inFlightFibers.length > 0) {
-              const idx = Math.floor(nextRand() * inFlightFibers.length);
-              const picked = inFlightFibers.splice(idx, 1)[0]!;
-              yield* Fiber.interrupt(picked);
-            } else if (roll < 0.8) {
-              for (const r of activeRunners) {
-                r.opts.onProgress?.({
+                  .pipe(Effect.forkChild);
+                yield* Deferred.await(runnerStartedWaiter);
+                activeRunner!.opts.onProgress?.({
                   step: "tex",
                   pass: 1,
-                  pages: step + 1,
+                  pages: round + 1,
                   total: null,
                   startedAt: 1,
                 });
-              }
-            } else if (roll < 0.86) {
-              nextCallThrowsSync = true;
-              inFlightFibers.push(
-                yield* manuscripts
+                activeRunner!.finish("succeed");
+                const built = yield* Fiber.join(f);
+                expect(built.status).toBe("ready");
+              } else if (mode === 1) {
+                // Compile -> pause in post-compile log read -> cancelCompile -> release log read.
+                // Must NEVER commit `ready`.
+                runnerStartedWaiter = yield* Deferred.make<void>();
+                postReadStartedWaiter = yield* Deferred.make<void>();
+                pauseNextPostRead = true;
+                const beforeSnap = yield* manuscripts.getSnapshot({ projectId: project.projectId });
+                const f = yield* manuscripts
                   .compile({ projectId: project.projectId, force: true })
-                  .pipe(Effect.forkChild),
-              );
-            } else if (roll < 0.94) {
-              finishActiveRunners(nextRand() < 0.75 ? "succeed" : "fail");
-            } else {
-              releasePostReads();
+                  .pipe(Effect.result, Effect.forkChild);
+                yield* Deferred.await(runnerStartedWaiter);
+                activeRunner!.finish("succeed");
+                yield* Deferred.await(postReadStartedWaiter);
+                expect(yield* manuscripts.cancelCompile(project.projectId)).toEqual({
+                  cancelled: true,
+                });
+                releasePostRead!();
+                const res = yield* Fiber.join(f);
+                expect(Result.isFailure(res)).toBe(true);
+                const afterSnap = yield* manuscripts.getSnapshot({ projectId: project.projectId });
+                expect(afterSnap.build.key).toBe(beforeSnap.build.key);
+              } else if (mode === 2) {
+                // Compile A -> supersede by B -> interrupt B while A exits.
+                runnerStartedWaiter = yield* Deferred.make<void>();
+                runnerAbortedWaiter = yield* Deferred.make<void>();
+                const fA = yield* manuscripts
+                  .compile({ projectId: project.projectId, force: true })
+                  .pipe(Effect.result, Effect.forkChild);
+                yield* Deferred.await(runnerStartedWaiter);
+                const fB = yield* manuscripts
+                  .compile({ projectId: project.projectId, force: true })
+                  .pipe(Effect.result, Effect.forkChild);
+                yield* Deferred.await(runnerAbortedWaiter);
+                yield* Fiber.interrupt(fB);
+                yield* Fiber.join(fA);
+              } else if (mode === 3) {
+                // Compile -> switch root document mid-build -> runner fails.
+                const nextDoc = round % 2 === 0 ? "two.tex" : "main.tex";
+                runnerStartedWaiter = yield* Deferred.make<void>();
+                const f = yield* manuscripts
+                  .compile({ projectId: project.projectId, force: true })
+                  .pipe(Effect.result, Effect.forkChild);
+                yield* Deferred.await(runnerStartedWaiter);
+                yield* manuscripts.configurePaper({ projectId: project.projectId, main: nextDoc });
+                activeRunner?.finish("fail");
+                yield* Fiber.join(f);
+              } else if (mode === 4) {
+                // Synchronous runner defect -> actor recovers and serves next compile.
+                nextCallThrowsSync = true;
+                const defectRes = yield* manuscripts
+                  .compile({ projectId: project.projectId, force: true })
+                  .pipe(Effect.result);
+                expect(Result.isFailure(defectRes)).toBe(true);
+              } else {
+                // Compile -> TeX failure (BuildError).
+                runnerStartedWaiter = yield* Deferred.make<void>();
+                const f = yield* manuscripts
+                  .compile({ projectId: project.projectId, force: true })
+                  .pipe(Effect.forkChild);
+                yield* Deferred.await(runnerStartedWaiter);
+                activeRunner!.finish("fail");
+                const failed = yield* Fiber.join(f);
+                expect(failed.status).toBe("failed");
+              }
+
+              yield* waitFenceAndCheck();
             }
-            yield* Effect.yieldNow;
-          }
 
-          // Deterministically drain every active runner, postprocessor, and caller fiber.
-          autoFinish = true;
-          pausePostReads = false;
-          nextCallThrowsSync = false;
-          finishActiveRunners("succeed");
-          releasePostReads();
-          for (const f of inFlightFibers) {
-            yield* Fiber.join(f).pipe(Effect.result);
-          }
+            // 2. Bounded subscriber queue check inside the model (maxBufferSize: 8) driven
+            // through real actor progress + terminal build_updated publication.
+            const boundedReceived = yield* Effect.scoped(
+              Effect.gen(function* () {
+                const rawStream = yield* events.openSubscription(project.projectId);
+                runnerStartedWaiter = yield* Deferred.make<void>();
+                const buildFiber = yield* manuscripts
+                  .compile({ projectId: project.projectId, force: true })
+                  .pipe(Effect.forkChild);
+                yield* Deferred.await(runnerStartedWaiter);
+                for (let p = 1; p <= 20; p++) {
+                  activeRunner!.opts.onProgress?.({
+                    step: "tex",
+                    pass: 1,
+                    pages: p,
+                    total: 20,
+                    startedAt: 1,
+                  });
+                }
+                activeRunner!.finish("succeed");
+                const built = yield* Fiber.join(buildFiber);
+                expect(built.status).toBe("ready");
+                return [...(yield* rawStream.pipe(Stream.take(8), Stream.runCollect))];
+              }),
+            );
+            expect(boundedReceived).toHaveLength(8);
+            expect(
+              boundedReceived.some(
+                (event) => event.type === "build_updated" && event.build.status === "ready",
+              ),
+            ).toBe(true);
+            expect(
+              boundedReceived.filter((event) => event.type === "build_progress").length,
+            ).toBeLessThanOrEqual(6);
 
-          const finalSnap = yield* manuscripts.getSnapshot({ projectId: project.projectId });
-          expect(finalSnap.build.status).not.toBe("building");
-          expect(yield* manuscripts.cancelCompile(project.projectId)).toEqual({ cancelled: false });
-          expect(instantViolations).toEqual([]);
+            yield* Fiber.interrupt(subFiber);
+            return { trace, violations };
+          }).pipe(
+            Effect.provide(testLayer),
+            Effect.ensuring(Effect.sync(() => workspace.cleanup())),
+          );
+        });
 
-          yield* assertSubscribersMatch([subGlobal, subTrial], finalSnap.build);
-          yield* Fiber.interrupt(subTrial.fiber);
+      return Effect.gen(function* () {
+        const baseline = yield* runDeterministicModel(0x5eed1234);
+        expect(baseline.violations).toEqual([]);
+        expect(baseline.trace.length).toBeGreaterThan(20);
+
+        // 6 runs with the same seed MUST produce the exact same event trace and publication count.
+        for (let i = 1; i < 6; i++) {
+          const replay = yield* runDeterministicModel(0x5eed1234);
+          expect(replay.violations).toEqual([]);
+          expect(replay.trace).toEqual(baseline.trace);
         }
-
-        // Final liveness check: actor must still complete a fresh build cleanly.
-        const healthy = yield* manuscripts.compile({ projectId: project.projectId, force: true });
-        expect(healthy.status).toBe("ready");
-        expect(instantViolations).toEqual([]);
-        yield* assertSubscribersMatch([subGlobal], healthy);
-        yield* Fiber.interrupt(subGlobal.fiber);
-      }).pipe(Effect.provide(testLayer), Effect.ensuring(Effect.sync(() => workspace.cleanup())));
+      });
     },
   );
 });

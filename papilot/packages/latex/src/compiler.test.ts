@@ -20,6 +20,7 @@ import {
   readBoundedFile,
   safeJobName,
   safeMainArg,
+  startProcessTreeTermination,
   validateCompileMainFile,
   validateLatexmkrcPath,
   warnings,
@@ -545,4 +546,118 @@ describe("@papilot/latex compiler", () => {
       }
     },
   );
+
+  it("tracks ancestor directory symlinks in collectBuildDependencies and deduplicates repeated recorder paths", () => {
+    const temp = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-dir-symlink-"));
+    try {
+      const outDir = NodePath.join(temp, "out");
+      const figsV1 = NodePath.join(temp, "figs-v1");
+      NodeFS.mkdirSync(outDir, { recursive: true });
+      NodeFS.mkdirSync(figsV1, { recursive: true });
+      NodeFS.writeFileSync(NodePath.join(temp, "main.tex"), "\\documentclass{article}\n");
+      NodeFS.writeFileSync(NodePath.join(figsV1, "fig.png"), "IMG-V1");
+      NodeFS.symlinkSync(figsV1, NodePath.join(temp, "figs"));
+
+      const repeatedLines = Array.from({ length: 1_000 }, () => "INPUT ./figs/fig.png");
+      NodeFS.writeFileSync(
+        NodePath.join(outDir, "main.fls"),
+        [`PWD ${temp}`, "INPUT ./main.tex", ...repeatedLines, ""].join("\n"),
+      );
+
+      const deps = collectBuildDependencies({
+        flsPath: NodePath.join(outDir, "main.fls"),
+        fdbPath: NodePath.join(outDir, "main.fdb_latexmk"),
+        cwd: temp,
+        workspaceRoot: temp,
+        outDir,
+      });
+      expect(deps).toContain("figs/fig.png");
+      expect(deps).toContain("figs-v1/fig.png");
+    } finally {
+      NodeFS.rmSync(temp, { recursive: true, force: true });
+    }
+  });
+
+  it("waits for Windows taskkill exit and PID death before settling termination", async () => {
+    const listeners = new Map<string, Array<(...args: unknown[]) => void>>();
+    let pidAlive = true;
+    let settled = false;
+    let probeCount = 0;
+    let onProbe: (() => void) | null = null;
+
+    const term = startProcessTreeTermination(9999, 250, {
+      platform: "win32",
+      spawn: () => ({
+        unref() {},
+        once(event, listener) {
+          const list = listeners.get(event) ?? [];
+          list.push(listener);
+          listeners.set(event, list);
+        },
+        on(event, listener) {
+          const list = listeners.get(event) ?? [];
+          list.push(listener);
+          listeners.set(event, list);
+        },
+      }),
+      kill: (_pid, sig) => {
+        if (sig === 0) {
+          probeCount += 1;
+          onProbe?.();
+          onProbe = null;
+          if (!pidAlive) {
+            const err = new Error("ESRCH") as NodeJS.ErrnoException;
+            err.code = "ESRCH";
+            throw err;
+          }
+          return true;
+        }
+        return true;
+      },
+    });
+    void term.settled.then(() => {
+      settled = true;
+    });
+
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(settled).toBe(false);
+    expect(probeCount).toBe(0);
+
+    // Emit taskkill exit while target PID is still alive: settled must wait until PID is gone.
+    const firstProbe = new Promise<void>((resolve) => {
+      onProbe = resolve;
+    });
+    for (const fn of listeners.get("close") ?? []) fn(0);
+    await firstProbe;
+    await Promise.resolve();
+    expect(settled).toBe(false);
+    expect(probeCount).toBeGreaterThanOrEqual(1);
+
+    pidAlive = false;
+    await term.settled;
+    expect(settled).toBe(true);
+  });
+
+  it("skips POSIX SIGKILL escalation when leader start time changes (PGID reuse guard)", async () => {
+    const signals: Array<{ readonly pid: number; readonly sig: unknown }> = [];
+    let currentStartTime = "Mon Dec 9 01:00:00 2026";
+
+    const term = startProcessTreeTermination(4242, 40, {
+      platform: "linux",
+      leaderStartTime: currentStartTime,
+      readProcessStartTime: () => currentStartTime,
+      kill: (pid, sig) => {
+        signals.push({ pid, sig });
+        return true;
+      },
+    });
+
+    // Simulate PID/PGID reuse by a replacement group leader before graceMs elapses.
+    currentStartTime = "Mon Dec 9 01:00:05 2026";
+    await term.settled;
+
+    expect(signals.some((entry) => entry.sig === "SIGKILL")).toBe(false);
+    expect(signals.some((entry) => entry.pid === -4242 && entry.sig === "SIGTERM")).toBe(true);
+  });
 });

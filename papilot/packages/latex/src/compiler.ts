@@ -357,6 +357,12 @@ export interface CompileResult {
   seconds: number;
 }
 
+interface KillSpawnHandle {
+  readonly unref?: () => void;
+  readonly on?: (event: string, listener: (...args: unknown[]) => void) => void;
+  readonly once?: (event: string, listener: (...args: unknown[]) => void) => void;
+}
+
 export interface KillProcessTreeDeps {
   readonly platform?: NodeJS.Platform;
   readonly kill?: (pid: number, signal?: NodeJS.Signals | number) => boolean | void;
@@ -364,14 +370,66 @@ export interface KillProcessTreeDeps {
     command: string,
     args: ReadonlyArray<string>,
     options: NodeChildProcess.SpawnOptions,
-  ) => { unref?: () => void; on?: (event: string, listener: (...args: unknown[]) => void) => void };
+  ) => KillSpawnHandle;
+  readonly readProcessStartTime?: (pid: number) => string | null;
+  readonly leaderStartTime?: string | null;
+}
+
+export function readProcessStartTime(
+  pid: number,
+  deps?: Pick<KillProcessTreeDeps, "platform" | "readProcessStartTime">,
+): string | null {
+  if (deps?.readProcessStartTime) {
+    return deps.readProcessStartTime(pid);
+  }
+  // oxlint-disable-next-line t3code/no-global-process-runtime -- Pure non-Effect POSIX start-time probe.
+  const platform = deps?.platform ?? process.platform;
+  if (platform === "win32" || !Number.isInteger(pid) || pid <= 0) {
+    return null;
+  }
+  if (platform === "linux") {
+    try {
+      const stat = NodeFS.readFileSync(`/proc/${pid}/stat`, "utf8");
+      const rparen = stat.lastIndexOf(")");
+      if (rparen === -1) return null;
+      const fields = stat
+        .slice(rparen + 2)
+        .trim()
+        .split(/\s+/);
+      // Field 22 in /proc/<pid>/stat is starttime (index 19 after comm + state).
+      return fields[19] ?? null;
+    } catch {
+      return null;
+    }
+  }
+  try {
+    const res = NodeChildProcess.spawnSync("ps", ["-o", "lstart=", "-p", String(pid)], {
+      encoding: "utf8",
+      timeout: 500,
+    });
+    if (res.status !== 0) return null;
+    const value = (res.stdout ?? "").trim();
+    return value.length > 0 ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+export function isProcessAlive(pid: number, deps?: Pick<KillProcessTreeDeps, "kill">): boolean {
+  const killFn = deps?.kill ?? ((targetPid, sig) => process.kill(targetPid, sig));
+  try {
+    killFn(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code === "EPERM";
+  }
 }
 
 export function killProcessTree(
   pid: number,
   signal: NodeJS.Signals,
   deps?: KillProcessTreeDeps,
-): void {
+): KillSpawnHandle | null {
   // oxlint-disable-next-line t3code/no-global-process-runtime -- Pure non-Effect subprocess killer.
   const platform = deps?.platform ?? process.platform;
   const killFn = deps?.kill ?? ((targetPid, sig) => process.kill(targetPid, sig));
@@ -391,14 +449,14 @@ export function killProcessTree(
         }
       });
       killer.unref?.();
-      return;
+      return killer;
     } catch {
       try {
         killFn(pid, signal);
       } catch {
         // Process already exited.
       }
-      return;
+      return null;
     }
   }
 
@@ -411,6 +469,7 @@ export function killProcessTree(
       // Process already exited.
     }
   }
+  return null;
 }
 
 export function isProcessGroupAlive(
@@ -429,17 +488,107 @@ export function isProcessGroupAlive(
   }
 }
 
+function isPosixGroupStillOurs(
+  pid: number,
+  leaderStartTime: string | null,
+  deps?: KillProcessTreeDeps,
+): boolean {
+  if (!isProcessGroupAlive(pid, deps)) return false;
+  if (leaderStartTime === null) return true;
+  if (isProcessAlive(pid, deps)) {
+    const currentStart = readProcessStartTime(pid, deps);
+    if (currentStart !== null && currentStart !== leaderStartTime) {
+      // PID/PGID was reused by a new leader process; do not signal a replacement group.
+      return false;
+    }
+  }
+  return true;
+}
+
 export function startProcessTreeTermination(
   pid: number,
   graceMs = 2_000,
   deps?: KillProcessTreeDeps,
 ): { readonly cancelIfGone: () => void; readonly settled: Promise<void> } {
-  killProcessTree(pid, "SIGTERM", deps);
   // oxlint-disable-next-line t3code/no-global-process-runtime -- Pure non-Effect subprocess escalation.
   const platform = deps?.platform ?? process.platform;
   if (platform === "win32") {
-    return { cancelIfGone: () => undefined, settled: Promise.resolve() };
+    let done = false;
+    let resolveSettled: (() => void) | null = null;
+    const settled = new Promise<void>((resolve) => {
+      resolveSettled = resolve;
+    });
+    let pollTimer: ReturnType<typeof setInterval> | undefined;
+    let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      if (pollTimer !== undefined) clearInterval(pollTimer);
+      if (deadlineTimer !== undefined) clearTimeout(deadlineTimer);
+      resolveSettled?.();
+    };
+    const waitUntilPidGone = () => {
+      if (!isProcessAlive(pid, deps)) {
+        finish();
+        return;
+      }
+      pollTimer = setInterval(
+        () => {
+          if (!isProcessAlive(pid, deps)) {
+            finish();
+          }
+        },
+        Math.min(50, Math.max(10, Math.floor(graceMs / 4))),
+      );
+      pollTimer.unref();
+      deadlineTimer = setTimeout(
+        () => {
+          if (isProcessAlive(pid, deps)) {
+            const killFn = deps?.kill ?? ((targetPid, sig) => process.kill(targetPid, sig));
+            try {
+              killFn(pid, "SIGKILL");
+            } catch {
+              // Process already exited.
+            }
+          }
+          finish();
+        },
+        Math.max(0, graceMs),
+      );
+      deadlineTimer.unref();
+    };
+
+    const killer = killProcessTree(pid, "SIGTERM", deps);
+    if (killer && (killer.once || killer.on)) {
+      let killerDone = false;
+      const onKillerExit = () => {
+        if (killerDone) return;
+        killerDone = true;
+        waitUntilPidGone();
+      };
+      const listen = killer.once
+        ? (event: string, fn: (...args: unknown[]) => void) => killer.once!(event, fn)
+        : (event: string, fn: (...args: unknown[]) => void) => killer.on!(event, fn);
+      listen("close", onKillerExit);
+      listen("exit", onKillerExit);
+      listen("error", onKillerExit);
+    } else {
+      waitUntilPidGone();
+    }
+    return {
+      cancelIfGone: () => {
+        if (!isProcessAlive(pid, deps)) {
+          finish();
+        }
+      },
+      settled,
+    };
   }
+
+  const leaderStartTime =
+    deps?.leaderStartTime !== undefined ? deps.leaderStartTime : readProcessStartTime(pid, deps);
+  killProcessTree(pid, "SIGTERM", deps);
+
   let done = false;
   let resolveSettled: (() => void) | null = null;
   const settled = new Promise<void>((resolve) => {
@@ -455,7 +604,7 @@ export function startProcessTreeTermination(
     resolveSettled?.();
   };
   const checkGone = () => {
-    if (!isProcessGroupAlive(pid, deps)) {
+    if (!isPosixGroupStillOurs(pid, leaderStartTime, deps)) {
       finish();
     }
   };
@@ -463,7 +612,7 @@ export function startProcessTreeTermination(
   pollTimer.unref();
   killTimer = setTimeout(
     () => {
-      if (isProcessGroupAlive(pid, deps)) {
+      if (isPosixGroupStillOurs(pid, leaderStartTime, deps)) {
         killProcessTree(pid, "SIGKILL", deps);
       }
       const reapTimer = setTimeout(finish, 25);
@@ -571,19 +720,38 @@ function isRelativePathInside(rel: string): boolean {
   return rel !== ".." && !rel.startsWith(`..${NodePath.sep}`);
 }
 
-function relativeToRootWithDevIno(realRoot: string, resolved: string): string | null {
-  const rel = NodePath.relative(realRoot, resolved);
-  if (isRelativePathInside(rel)) {
-    return rel.split(NodePath.sep).join("/");
+/**
+ * Resolves the workspace-relative path of `absolutePath` WITHOUT dereferencing ANY ancestor
+ * or leaf symlink/junction inside `rootDir`, handling missing leaves and case-insensitive
+ * roots via native realpath + `(dev, ino)` matching.
+ */
+function resolveWorkspaceRelativeLexical(rootDir: string, absolutePath: string): string | null {
+  const resolvedRoot = NodePath.resolve(rootDir);
+  const realRoot = tryNativeRealpath(resolvedRoot);
+  const normalizedAbs = NodePath.resolve(absolutePath);
+
+  // Direct lexical containment preserves all ancestor and leaf symlink names inside workspace.
+  const directRel = NodePath.relative(resolvedRoot, normalizedAbs);
+  if (isRelativePathInside(directRel)) {
+    return directRel.split(NodePath.sep).join("/");
   }
+  if (realRoot !== null) {
+    const realRel = NodePath.relative(realRoot, normalizedAbs);
+    if (isRelativePathInside(realRel)) {
+      return realRel.split(NodePath.sep).join("/");
+    }
+  }
+
+  // Case-insensitive or mount-alias root fallback via root (dev, ino) without dereferencing
+  // intermediate symlink/junction components below the workspace root.
   let rootStat: NodeFS.Stats;
   try {
-    rootStat = NodeFS.statSync(realRoot);
+    rootStat = NodeFS.statSync(realRoot ?? resolvedRoot);
   } catch {
     return null;
   }
   const trailing: string[] = [];
-  let cursor = resolved;
+  let cursor = normalizedAbs;
   while (true) {
     try {
       const stat = NodeFS.statSync(cursor);
@@ -591,49 +759,13 @@ function relativeToRootWithDevIno(realRoot: string, resolved: string): string | 
         return trailing.length > 0 ? trailing.reverse().join("/") : null;
       }
     } catch {
-      // Missing leaf segment; walk up until an existing ancestor matches root (dev, ino).
+      // Missing segment: keep walking up until an existing ancestor matches root (dev, ino).
     }
     const parent = NodePath.dirname(cursor);
     if (parent === cursor) return null;
     const base = NodePath.basename(cursor);
     if (base === "..") return null;
     trailing.push(base);
-    cursor = parent;
-  }
-}
-
-/**
- * Resolves the workspace-relative path of `absolutePath` WITHOUT dereferencing a symlink leaf,
- * handling missing leaves and case-insensitive roots via native realpath + `(dev, ino)` matching.
- */
-function resolveWorkspaceRelativeLexical(rootDir: string, absolutePath: string): string | null {
-  const realRoot = tryNativeRealpath(rootDir);
-  if (realRoot === null) return null;
-  const normalizedAbs = NodePath.resolve(absolutePath);
-  // Start from parent directory when the leaf is a symlink so the link name itself is preserved.
-  const trailing: string[] = [];
-  let cursor = normalizedAbs;
-  try {
-    if (NodeFS.lstatSync(normalizedAbs).isSymbolicLink()) {
-      const parent = NodePath.dirname(normalizedAbs);
-      if (parent !== normalizedAbs) {
-        trailing.push(NodePath.basename(normalizedAbs));
-        cursor = parent;
-      }
-    }
-  } catch {
-    // Missing leaf: loop below walks up to the deepest existing ancestor.
-  }
-  while (true) {
-    const realAncestor = tryNativeRealpath(cursor);
-    if (realAncestor !== null) {
-      const resolved =
-        trailing.length > 0 ? NodePath.resolve(realAncestor, ...trailing.reverse()) : realAncestor;
-      return relativeToRootWithDevIno(realRoot, resolved);
-    }
-    const parent = NodePath.dirname(cursor);
-    if (parent === cursor) return null;
-    trailing.push(NodePath.basename(cursor));
     cursor = parent;
   }
 }
@@ -666,10 +798,17 @@ export function collectBuildDependencies(options: {
   readonly outDir: string;
 }): string[] {
   const candidates = new Set<string>();
+  const seenRawPaths = new Set<string>();
+  const seenAbsolutePaths = new Set<string>();
+
   const recordPath = (rawPath: string) => {
     const trimmed = rawPath.trim();
-    if (!trimmed) return;
+    if (!trimmed || seenRawPaths.has(trimmed)) return;
+    seenRawPaths.add(trimmed);
     const absolute = NodePath.resolve(options.cwd, trimmed);
+    if (seenAbsolutePaths.has(absolute)) return;
+    seenAbsolutePaths.add(absolute);
+
     if (
       canonicalInside(options.outDir, absolute) ||
       resolveWorkspaceRelativeLexical(options.outDir, absolute) !== null
@@ -684,15 +823,11 @@ export function collectBuildDependencies(options: {
         return;
       }
       candidates.add(canonical.relative);
-      // When TeX consumed an in-workspace symlink, track the link path itself too so
-      // removing, retargeting, or breaking the link invalidates cache lookups.
-      try {
-        if (NodeFS.lstatSync(absolute).isSymbolicLink()) {
-          const linkRel = resolveWorkspaceRelativeLexical(options.workspaceRoot, absolute);
-          if (linkRel) candidates.add(linkRel);
-        }
-      } catch {
-        // Ignore if link vanished between realpath and lstat.
+      // Always record the workspace-relative requested path as well so retargeting ANY
+      // ancestor directory symlink/junction or leaf symlink invalidates cache lookups.
+      const lexicalRel = resolveWorkspaceRelativeLexical(options.workspaceRoot, absolute);
+      if (lexicalRel) {
+        candidates.add(lexicalRel);
       }
       return;
     }
@@ -844,10 +979,11 @@ export async function compileLatex(options: CompileOptions): Promise<CompileResu
       windowsHide: true,
     });
 
+    const leaderStartTime = child.pid ? readProcessStartTime(child.pid) : null;
     let termination: ReturnType<typeof startProcessTreeTermination> | null = null;
     const onAbort = () => {
       if (termination === null && child.pid) {
-        termination = startProcessTreeTermination(child.pid, killGraceMs);
+        termination = startProcessTreeTermination(child.pid, killGraceMs, { leaderStartTime });
       }
     };
 
