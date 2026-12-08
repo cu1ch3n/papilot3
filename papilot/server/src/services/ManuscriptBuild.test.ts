@@ -1,10 +1,17 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Disposable LaTeX fixtures for build service tests.
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
+import * as NodeModule from "node:module";
 import * as NodePath from "node:path";
+import * as NodeUtil from "node:util";
 
-import { describe, expect, it } from "@effect/vitest";
-import type { ManuscriptBuild } from "@papilot/contracts";
+import { describe, expect, it, vi } from "@effect/vitest";
+import {
+  countProblems,
+  type BuildProblem,
+  type ManuscriptBuild,
+  type PageDimensions,
+} from "@papilot/contracts";
 import {
   BuildCancelledError,
   BuildError,
@@ -14,6 +21,7 @@ import {
   type CompileResult,
 } from "@papilot/latex/compiler";
 import { whichExecutable } from "@papilot/latex/installation";
+import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -27,7 +35,12 @@ import * as Stream from "effect/Stream";
 import * as ServerExtensions from "@t3tools/shared/serverExtensions";
 import { AnnotationService, layer as annotationServiceLayer } from "./AnnotationService.ts";
 import * as ManuscriptEvents from "./ManuscriptEvents.ts";
-import { ManuscriptService, makeLayer as makeManuscriptLayer } from "./ManuscriptService.ts";
+import {
+  buildPdfRouteUrl,
+  buildSynctexRouteUrl,
+  ManuscriptService,
+  makeLayer as makeManuscriptLayer,
+} from "./ManuscriptService.ts";
 import { PapilotSettingsService, layer as papilotSettingsLayer } from "./PapilotSettingsService.ts";
 import * as PapilotSqlite from "../persistence/PapilotSqlite.ts";
 import {
@@ -853,7 +866,7 @@ describe("ManuscriptService build pipeline", () => {
             // Forced build where TeX consumed fig.png and fig.png was deleted before TeX exited.
             NodeFS.rmSync(NodePath.join(paperDir, "fig.png"), { force: true });
           }
-          const dependencies = collectBuildDependencies({
+          const collected = await collectBuildDependencies({
             flsPath,
             fdbPath,
             cwd: opts.cwd,
@@ -869,7 +882,10 @@ describe("ManuscriptService build pipeline", () => {
             warnings: [],
             errors: [],
             transcript: "",
-            dependencies,
+            dependencies: collected.dependencies,
+            recordedInputs: collected.recordedInputs,
+            unresolvableDependencies: collected.unresolvable,
+            dependencyCwd: collected.cwd,
             seconds: 0.01,
           };
         },
@@ -1006,7 +1022,7 @@ describe("ManuscriptService build pipeline", () => {
           } else if (deleteAction === "dotdot-file") {
             NodeFS.rmSync(NodePath.join(paperDir, "..fig.png"), { force: true });
           }
-          const dependencies = collectBuildDependencies({
+          const collected = await collectBuildDependencies({
             flsPath,
             fdbPath,
             cwd: opts.cwd,
@@ -1022,7 +1038,10 @@ describe("ManuscriptService build pipeline", () => {
             warnings: [],
             errors: [],
             transcript: "",
-            dependencies,
+            dependencies: collected.dependencies,
+            recordedInputs: collected.recordedInputs,
+            unresolvableDependencies: collected.unresolvable,
+            dependencyCwd: collected.cwd,
             seconds: 0.01,
           };
         },
@@ -1235,6 +1254,14 @@ describe("ManuscriptService build pipeline", () => {
               "\n",
             ),
           );
+          const collected = await collectBuildDependencies({
+            flsPath,
+            fdbPath: NodePath.join(opts.outDir, "main.fdb_latexmk"),
+            cwd: opts.cwd,
+            workspaceRoot: opts.workspaceRoot ?? opts.cwd,
+            outDir: opts.outDir,
+          });
+          const depList = Array.isArray(collected) ? collected : collected.dependencies;
           return {
             pdfPath,
             synctexPath: null,
@@ -1244,13 +1271,14 @@ describe("ManuscriptService build pipeline", () => {
             warnings: [],
             errors: [],
             transcript: "",
-            dependencies: collectBuildDependencies({
-              flsPath,
-              fdbPath: NodePath.join(opts.outDir, "main.fdb_latexmk"),
-              cwd: opts.cwd,
-              workspaceRoot: opts.workspaceRoot ?? opts.cwd,
-              outDir: opts.outDir,
-            }),
+            dependencies: depList,
+            ...(Array.isArray(collected)
+              ? {}
+              : {
+                  recordedInputs: collected.recordedInputs,
+                  unresolvableDependencies: collected.unresolvable,
+                  dependencyCwd: collected.cwd,
+                }),
             seconds: 0.01,
           };
         },
@@ -1703,6 +1731,14 @@ describe("ManuscriptService build pipeline", () => {
               "\n",
             ),
           );
+          const collected = await collectBuildDependencies({
+            flsPath,
+            fdbPath: NodePath.join(opts.outDir, "main.fdb_latexmk"),
+            cwd: opts.cwd,
+            workspaceRoot: opts.workspaceRoot ?? opts.cwd,
+            outDir: opts.outDir,
+          });
+          const depList = Array.isArray(collected) ? collected : collected.dependencies;
           return {
             pdfPath,
             synctexPath: null,
@@ -1712,13 +1748,14 @@ describe("ManuscriptService build pipeline", () => {
             warnings: [],
             errors: [],
             transcript: "",
-            dependencies: collectBuildDependencies({
-              flsPath,
-              fdbPath: NodePath.join(opts.outDir, "main.fdb_latexmk"),
-              cwd: opts.cwd,
-              workspaceRoot: opts.workspaceRoot ?? opts.cwd,
-              outDir: opts.outDir,
-            }),
+            dependencies: depList,
+            ...(Array.isArray(collected)
+              ? {}
+              : {
+                  recordedInputs: collected.recordedInputs,
+                  unresolvableDependencies: collected.unresolvable,
+                  dependencyCwd: collected.cwd,
+                }),
             seconds: 0.01,
           };
         },
@@ -1912,53 +1949,124 @@ describe("ManuscriptService build pipeline", () => {
                         const currentMain = paperRows[0]?.main;
                         const buildRows = currentMain
                           ? yield* sql<{
+                              readonly project_id: string;
                               readonly document: string;
                               readonly build_key: string;
                               readonly status: string;
+                              readonly tree_hash: string | null;
+                              readonly deps_json: string | null;
+                              readonly pdf_path: string | null;
+                              readonly synctex_path: string | null;
+                              readonly pages_json: string | null;
+                              readonly problems_json: string | null;
+                              readonly error: string | null;
+                              readonly failure_id: string | null;
+                              readonly built_at: number | null;
                             }>`
-                              SELECT document, build_key, status FROM manuscript_builds
+                              SELECT project_id, document, build_key, status, tree_hash, deps_json,
+                                     pdf_path, synctex_path, pages_json, problems_json, error,
+                                     failure_id, built_at
+                              FROM manuscript_builds
                               WHERE project_id = ${pid} AND document = ${currentMain}
                             `.pipe(
                               Effect.orElseSucceed(
                                 () =>
                                   [] as ReadonlyArray<{
+                                    readonly project_id: string;
                                     readonly document: string;
                                     readonly build_key: string;
                                     readonly status: string;
+                                    readonly tree_hash: string | null;
+                                    readonly deps_json: string | null;
+                                    readonly pdf_path: string | null;
+                                    readonly synctex_path: string | null;
+                                    readonly pages_json: string | null;
+                                    readonly problems_json: string | null;
+                                    readonly error: string | null;
+                                    readonly failure_id: string | null;
+                                    readonly built_at: number | null;
                                   }>,
                               ),
                             )
                           : [];
                         const dbRow = buildRows[0];
+                        const nowMs = yield* Clock.currentTimeMillis;
 
-                        // Full payload check across building, ready, failed, and idle.
-                        if (payload.build.status === "building") {
-                          if (!payload.build.progress) {
-                            violations.push("building event missing progress payload");
-                          }
-                          if (payload.build.document !== currentMain) {
-                            violations.push(
-                              `building wrong document: event=${payload.build.document ?? "none"}, main=${currentMain ?? "none"}`,
-                            );
-                          }
-                        } else if (
-                          payload.build.status === "ready" ||
-                          payload.build.status === "failed"
-                        ) {
-                          if (
-                            !dbRow ||
-                            dbRow.document !== currentMain ||
-                            dbRow.build_key !== payload.build.key ||
-                            dbRow.status !== payload.build.status ||
-                            payload.build.document !== currentMain
-                          ) {
-                            violations.push(
-                              `DB mismatch at publish: event=${payload.build.status}:${payload.build.document ?? "none"}:${payload.build.key ?? "none"}, db=${dbRow?.status ?? "none"}:${dbRow?.document ?? "none"}:${dbRow?.build_key ?? "none"} (main=${currentMain ?? "none"})`,
-                            );
-                          }
-                        } else if (payload.build.status === "idle" && dbRow) {
+                        // Derive the ENTIRE expected build_updated event independently from SQLite + model state
+                        // and compare by full deep equality (catching any fabricated/missing/wrong field).
+                        const isBuildingEvent = payload.build.status === "building";
+                        const expectedProgress = isBuildingEvent
+                          ? {
+                              step: "tex" as const,
+                              pass: 1,
+                              pages: 0,
+                              total: null,
+                              startedAt: nowMs,
+                            }
+                          : undefined;
+                        let expectedBuild: ManuscriptBuild;
+                        if (!dbRow) {
+                          expectedBuild = {
+                            status: isBuildingEvent ? "building" : "idle",
+                            current: false,
+                            ...(expectedProgress ? { progress: expectedProgress } : {}),
+                            ...(isBuildingEvent && currentMain ? { document: currentMain } : {}),
+                          };
+                        } else {
+                          const parsedPages: PageDimensions[] = dbRow.pages_json
+                            ? (JSON.parse(dbRow.pages_json) as PageDimensions[])
+                            : [];
+                          const parsedProblems: BuildProblem[] = dbRow.problems_json
+                            ? (JSON.parse(dbRow.problems_json) as BuildProblem[])
+                            : [];
+                          const hasPdf = Boolean(
+                            dbRow.pdf_path && NodeFS.existsSync(dbRow.pdf_path),
+                          );
+                          const hasSynctex = Boolean(
+                            dbRow.synctex_path && NodeFS.existsSync(dbRow.synctex_path),
+                          );
+                          const staleBuild = dbRow.deps_json === "[]";
+                          const dbStatus: ManuscriptBuild["status"] =
+                            dbRow.status === "building" ||
+                            dbRow.status === "ready" ||
+                            dbRow.status === "failed"
+                              ? dbRow.status
+                              : "idle";
+                          const expectedStatus: ManuscriptBuild["status"] = isBuildingEvent
+                            ? "building"
+                            : dbStatus;
+                          expectedBuild = {
+                            status: expectedStatus,
+                            key: dbRow.build_key,
+                            ...(parsedPages.length > 0 ? { pages: parsedPages } : {}),
+                            ...(dbRow.built_at !== null ? { builtAt: dbRow.built_at } : {}),
+                            ...(dbRow.error !== null ? { error: dbRow.error } : {}),
+                            ...(dbRow.failure_id !== null ? { failureId: dbRow.failure_id } : {}),
+                            current: expectedStatus === "ready" && hasPdf && !staleBuild,
+                            ...(dbRow.tree_hash !== null ? { tree: dbRow.tree_hash } : {}),
+                            problems: countProblems(parsedProblems),
+                            ...(expectedProgress ? { progress: expectedProgress } : {}),
+                            document: dbRow.document,
+                            ...(hasPdf
+                              ? { pdfUrl: buildPdfRouteUrl(dbRow.project_id, dbRow.build_key) }
+                              : {}),
+                            ...(hasSynctex
+                              ? {
+                                  synctexUrl: buildSynctexRouteUrl(
+                                    dbRow.project_id,
+                                    dbRow.build_key,
+                                  ),
+                                }
+                              : {}),
+                          };
+                        }
+                        const expectedEvent = {
+                          type: "build_updated" as const,
+                          build: expectedBuild,
+                        };
+                        if (!NodeUtil.isDeepStrictEqual(payload, expectedEvent)) {
                           violations.push(
-                            `idle published while DB row exists: db=${dbRow.status}:${dbRow.build_key} (main=${currentMain ?? "none"})`,
+                            `build_updated deep mismatch: actual=${JSON.stringify(payload)}, expected=${JSON.stringify(expectedEvent)}`,
                           );
                         }
                         trace.push(
@@ -2288,6 +2396,360 @@ describe("ManuscriptService build pipeline", () => {
           expect(replay.trace).toEqual(baseline.trace);
         }
       });
+    },
+  );
+
+  it.live(
+    "fails closed on in-workspace external symlinks and invalidates cache on symlink/.. target edits or retargets",
+    () => {
+      const workspace = createTestWorkspace("papilot-build-ext-alias-");
+      const paperDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "paper"), {
+        "main.tex": "\\documentclass{article}\n\\begin{document}\nHi.\n\\end{document}\n",
+        "x.tex": "Root X\n",
+        "b/deep/keep": "ok\n",
+        "b/x.tex": "From B\n",
+        "c/deep/keep": "ok\n",
+        "c/x.tex": "From B\n",
+      });
+      const outsideFile = NodePath.join(workspace.stateDir, "outside.png");
+      NodeFS.writeFileSync(outsideFile, "EXTERNAL-PNG");
+      NodeFS.symlinkSync(outsideFile, NodePath.join(paperDir, "ext.png"));
+      const aliasPath = NodePath.join(paperDir, "alias");
+      NodeFS.symlinkSync(NodePath.join(paperDir, "b", "deep"), aliasPath);
+      const project = workspace.addProject("proj-ext-alias", paperDir, "Ext & Alias Paper");
+
+      let runnerCalls = 0;
+      let mode: "external" | "alias" = "external";
+
+      const testLayer = makePapilotTestLayer(workspace, {
+        compileRunner: async (opts) => {
+          runnerCalls += 1;
+          NodeFS.mkdirSync(opts.outDir, { recursive: true });
+          const pdfPath = NodePath.join(opts.outDir, "main.pdf");
+          const logPath = NodePath.join(opts.outDir, "main.log");
+          const flsPath = NodePath.join(opts.outDir, "main.fls");
+          NodeFS.writeFileSync(pdfPath, "%PDF-1.4\n%%EOF\n");
+          NodeFS.writeFileSync(logPath, "(./main.tex)\n");
+          NodeFS.writeFileSync(
+            flsPath,
+            mode === "external"
+              ? [`PWD ${opts.cwd}`, "INPUT ./main.tex", "INPUT ./ext.png", ""].join("\n")
+              : [`PWD ${opts.cwd}`, "INPUT ./main.tex", "INPUT ./alias/../x.tex", ""].join("\n"),
+          );
+          const collected = await collectBuildDependencies({
+            flsPath,
+            fdbPath: NodePath.join(opts.outDir, "main.fdb_latexmk"),
+            cwd: opts.cwd,
+            workspaceRoot: opts.workspaceRoot ?? opts.cwd,
+            outDir: opts.outDir,
+          });
+          const depList = Array.isArray(collected) ? collected : collected.dependencies;
+          return {
+            pdfPath,
+            synctexPath: null,
+            logPath,
+            outDir: opts.outDir,
+            jobName: "main",
+            warnings: [],
+            errors: [],
+            transcript: "",
+            dependencies: depList,
+            ...(Array.isArray(collected)
+              ? {}
+              : {
+                  recordedInputs: collected.recordedInputs,
+                  unresolvableDependencies: collected.unresolvable,
+                  dependencyCwd: collected.cwd,
+                }),
+            seconds: 0.01,
+          };
+        },
+        progressCoalesceMs: 0,
+      });
+
+      return Effect.gen(function* () {
+        const manuscripts = yield* ManuscriptService;
+
+        // 1. In-workspace symlink pointing to an existing external file MUST fail closed (not cached).
+        const extFirst = yield* manuscripts.compile({ projectId: project.projectId });
+        expect(extFirst.status).toBe("ready");
+        expect(extFirst.current).toBe(false);
+        expect(runnerCalls).toBe(1);
+
+        const extSecond = yield* manuscripts.compile({ projectId: project.projectId });
+        expect(extSecond.status).toBe("ready");
+        expect(extSecond.current).toBe(false);
+        expect(runnerCalls).toBe(2);
+
+        // 2. symlink/.. (`./alias/../x.tex`) resolves via OS realpath to `b/x.tex`.
+        mode = "alias";
+        const aliasFirst = yield* manuscripts.compile({ projectId: project.projectId });
+        expect(aliasFirst.status).toBe("ready");
+        expect(aliasFirst.current).toBe(true);
+        expect(runnerCalls).toBe(3);
+
+        // Cache hit when nothing changed.
+        const aliasCached = yield* manuscripts.compile({ projectId: project.projectId });
+        expect(aliasCached.key).toBe(aliasFirst.key);
+        expect(runnerCalls).toBe(3);
+
+        // Editing root `x.tex` does NOT matter; retargeting `alias -> c/deep` (even with identical content) MUST miss cache.
+        NodeFS.unlinkSync(aliasPath);
+        NodeFS.symlinkSync(NodePath.join(paperDir, "c", "deep"), aliasPath);
+        const aliasRetargeted = yield* manuscripts.compile({ projectId: project.projectId });
+        expect(aliasRetargeted.status).toBe("ready");
+        expect(aliasRetargeted.current).toBe(true);
+        expect(aliasRetargeted.key).not.toBe(aliasFirst.key);
+        expect(runnerCalls).toBe(4);
+      }).pipe(Effect.provide(testLayer), Effect.ensuring(Effect.sync(() => workspace.cleanup())));
+    },
+  );
+
+  it.live(
+    "invalidates legacy unversioned dependency manifests after upgrade so retargeted links trigger a rebuild",
+    () => {
+      const workspace = createTestWorkspace("papilot-legacy-manifest-");
+      const paperDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "paper"), {
+        "main.tex": "\\documentclass{article}\n\\begin{document}\nHi.\n\\end{document}\n",
+        "figs-v1/fig.png": "IMG-V1-BYTES",
+        "figs-v2/fig.png": "IMG-V2-BYTES",
+      });
+      const figsLink = NodePath.join(paperDir, "figs");
+      NodeFS.symlinkSync(NodePath.join(paperDir, "figs-v1"), figsLink);
+      const project = workspace.addProject("proj-legacy-deps", paperDir, "Legacy Manifest Paper");
+
+      let runnerCalls = 0;
+      const testLayer = makePapilotTestLayer(workspace, {
+        compileRunner: async (opts) => {
+          runnerCalls += 1;
+          NodeFS.mkdirSync(opts.outDir, { recursive: true });
+          const pdfPath = NodePath.join(opts.outDir, "main.pdf");
+          const logPath = NodePath.join(opts.outDir, "main.log");
+          const flsPath = NodePath.join(opts.outDir, "main.fls");
+          NodeFS.writeFileSync(pdfPath, "%PDF-1.4\n%%EOF\n");
+          NodeFS.writeFileSync(logPath, "(./main.tex)\n");
+          NodeFS.writeFileSync(
+            flsPath,
+            [`PWD ${opts.cwd}`, "INPUT ./main.tex", "INPUT ./figs/fig.png", ""].join("\n"),
+          );
+          const collected = await collectBuildDependencies({
+            flsPath,
+            fdbPath: NodePath.join(opts.outDir, "main.fdb_latexmk"),
+            cwd: opts.cwd,
+            workspaceRoot: opts.workspaceRoot ?? opts.cwd,
+            outDir: opts.outDir,
+          });
+          const depList = Array.isArray(collected) ? collected : collected.dependencies;
+          return {
+            pdfPath,
+            synctexPath: null,
+            logPath,
+            outDir: opts.outDir,
+            jobName: "main",
+            warnings: [],
+            errors: [],
+            transcript: "",
+            dependencies: depList,
+            ...(Array.isArray(collected)
+              ? {}
+              : {
+                  recordedInputs: collected.recordedInputs,
+                  unresolvableDependencies: collected.unresolvable,
+                  dependencyCwd: collected.cwd,
+                }),
+            seconds: 0.01,
+          };
+        },
+        progressCoalesceMs: 0,
+      });
+
+      return Effect.gen(function* () {
+        const manuscripts = yield* ManuscriptService;
+        const sql = yield* PapilotSqlite.PapilotSqlite;
+
+        const first = yield* manuscripts.compile({ projectId: project.projectId });
+        expect(first.status).toBe("ready");
+        expect(runnerCalls).toBe(1);
+
+        // Overwrite stored deps_json with a pre-upgrade v1 bare-array manifest (recorded only canonical targets, no version).
+        const mainSha = NodeCrypto.createHash("sha256")
+          .update(NodeFS.readFileSync(NodePath.join(paperDir, "main.tex")))
+          .digest("hex");
+        const figSha = NodeCrypto.createHash("sha256")
+          .update(NodeFS.readFileSync(NodePath.join(paperDir, "figs-v1", "fig.png")))
+          .digest("hex");
+        const legacyDepsJson = JSON.stringify([
+          { path: "main.tex", sha256: mainSha },
+          { path: "figs-v1/fig.png", sha256: figSha },
+        ]);
+        yield* sql`
+          UPDATE manuscript_builds
+          SET deps_json = ${legacyDepsJson}
+          WHERE project_id = ${project.projectId}
+        `;
+
+        // Retarget figs -> figs-v2 while figs-v1 stays untouched; legacy v1 manifest MUST be rejected and rebuilt.
+        NodeFS.unlinkSync(figsLink);
+        NodeFS.symlinkSync(NodePath.join(paperDir, "figs-v2"), figsLink);
+
+        const rebuilt = yield* manuscripts.compile({ projectId: project.projectId });
+        expect(rebuilt.status).toBe("ready");
+        expect(rebuilt.current).toBe(true);
+        expect(rebuilt.key).not.toBe(first.key);
+        expect(runnerCalls).toBe(2);
+
+        const rows = yield* sql<{ readonly deps_json: string | null }>`
+          SELECT deps_json FROM manuscript_builds WHERE project_id = ${project.projectId}
+        `;
+        const parsed = JSON.parse(rows[0]!.deps_json!) as { version: number };
+        expect(parsed.version).toBe(2);
+      }).pipe(Effect.provide(testLayer), Effect.ensuring(Effect.sync(() => workspace.cleanup())));
+    },
+  );
+
+  it.live(
+    "performs zero synchronous filesystem calls while pruning superseded build directories",
+    () => {
+      const workspace = createTestWorkspace("papilot-async-prune-");
+      const paperDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "paper"), {
+        "main.tex": "\\documentclass{article}\n\\begin{document}\nHi.\n\\end{document}\n",
+      });
+      const project = workspace.addProject("proj-async-prune", paperDir, "Async Prune Paper");
+
+      const removedDirs: string[] = [];
+      const syncCalls: string[] = [];
+      let syncSpies: Array<{ mockRestore: () => void }> = [];
+      let armStubOnNextReady = false;
+
+      const baseDeps = Layer.mergeAll(
+        makeTestHostLayer(workspace),
+        ServerExtensions.layerProjectLifecycleHooks,
+        PapilotSqlite.layerMemory,
+      );
+      const interceptingEventsLayer = Layer.effect(
+        ManuscriptEvents.ManuscriptEvents,
+        Effect.gen(function* () {
+          const realEvents = yield* ManuscriptEvents.ManuscriptEvents;
+          return ManuscriptEvents.ManuscriptEvents.of({
+            currentSequence: realEvents.currentSequence,
+            openSubscription: realEvents.openSubscription,
+            subscribe: realEvents.subscribe,
+            publish: (pid, payload) =>
+              Effect.gen(function* () {
+                const res = yield* realEvents.publish(pid, payload);
+                if (
+                  armStubOnNextReady &&
+                  payload.type === "build_updated" &&
+                  payload.build.status === "ready"
+                ) {
+                  armStubOnNextReady = false;
+                  const cjsFs = NodeModule.createRequire(import.meta.url)(
+                    "node:fs",
+                  ) as typeof NodeFS;
+                  syncSpies = [
+                    vi.spyOn(cjsFs, "readdirSync").mockImplementation(() => {
+                      syncCalls.push("readdirSync");
+                      throw new Error("readdirSync forbidden during pruneSupersededBuildDirs");
+                    }),
+                    vi.spyOn(cjsFs, "statSync").mockImplementation(() => {
+                      syncCalls.push("statSync");
+                      throw new Error("statSync forbidden during pruneSupersededBuildDirs");
+                    }),
+                    vi.spyOn(cjsFs, "lstatSync").mockImplementation(() => {
+                      syncCalls.push("lstatSync");
+                      throw new Error("lstatSync forbidden during pruneSupersededBuildDirs");
+                    }),
+                    vi.spyOn(cjsFs, "realpathSync").mockImplementation(() => {
+                      syncCalls.push("realpathSync");
+                      throw new Error("realpathSync forbidden during pruneSupersededBuildDirs");
+                    }),
+                    vi.spyOn(cjsFs, "readFileSync").mockImplementation(() => {
+                      syncCalls.push("readFileSync");
+                      throw new Error("readFileSync forbidden during pruneSupersededBuildDirs");
+                    }),
+                    vi.spyOn(cjsFs, "existsSync").mockImplementation(() => {
+                      syncCalls.push("existsSync");
+                      throw new Error("existsSync forbidden during pruneSupersededBuildDirs");
+                    }),
+                  ];
+                  NodeModule.syncBuiltinESMExports();
+                }
+                return res;
+              }),
+          });
+        }),
+      ).pipe(Layer.provide(ManuscriptEvents.layer));
+
+      const serviceDeps = Layer.mergeAll(
+        baseDeps,
+        interceptingEventsLayer,
+        papilotSettingsLayer.pipe(Layer.provide(baseDeps)),
+        annotationServiceLayer.pipe(
+          Layer.provide(Layer.mergeAll(baseDeps, interceptingEventsLayer)),
+        ),
+      );
+
+      const testLayer = makeManuscriptLayer({
+        maxRetainedBuildDirs: 1,
+        compileRunner: async (opts) => {
+          await NodeFS.promises.mkdir(opts.outDir, { recursive: true });
+          const pdfPath = NodePath.join(opts.outDir, "main.pdf");
+          const logPath = NodePath.join(opts.outDir, "main.log");
+          await NodeFS.promises.writeFile(pdfPath, "%PDF-1.4\n%%EOF\n");
+          await NodeFS.promises.writeFile(logPath, "(./main.tex)\n");
+          return {
+            pdfPath,
+            synctexPath: null,
+            logPath,
+            outDir: opts.outDir,
+            jobName: "main",
+            warnings: [],
+            errors: [],
+            transcript: "",
+            dependencies: ["main.tex"],
+            seconds: 0.01,
+          };
+        },
+        removeDir: async (targetDir) => {
+          removedDirs.push(targetDir);
+          await NodeFS.promises.rm(targetDir, { recursive: true, force: true });
+        },
+        progressCoalesceMs: 0,
+      }).pipe(Layer.provideMerge(serviceDeps));
+
+      return Effect.gen(function* () {
+        const manuscripts = yield* ManuscriptService;
+
+        const first = yield* manuscripts.compile({ projectId: project.projectId, force: true });
+        expect(first.status).toBe("ready");
+
+        // Arm the sync-FS bomb right before pruneSupersededBuildDirs runs on the second build.
+        armStubOnNextReady = true;
+        const secondResult = yield* manuscripts
+          .compile({ projectId: project.projectId, force: true })
+          .pipe(Effect.result);
+        for (const spy of syncSpies) spy.mockRestore();
+        syncSpies = [];
+        NodeModule.syncBuiltinESMExports();
+
+        expect(syncCalls).toEqual([]);
+        expect(Result.isSuccess(secondResult)).toBe(true);
+        if (Result.isSuccess(secondResult)) {
+          expect(secondResult.success.status).toBe("ready");
+          expect(secondResult.success.key).not.toBe(first.key);
+        }
+        expect(removedDirs.some((dir) => dir.endsWith(first.key!))).toBe(true);
+      }).pipe(
+        Effect.provide(testLayer),
+        Effect.ensuring(
+          Effect.sync(() => {
+            for (const spy of syncSpies) spy.mockRestore();
+            syncSpies = [];
+            NodeModule.syncBuiltinESMExports();
+            workspace.cleanup();
+          }),
+        ),
+      );
     },
   );
 });

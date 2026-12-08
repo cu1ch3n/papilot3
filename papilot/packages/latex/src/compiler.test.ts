@@ -1,9 +1,10 @@
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
+import * as NodeModule from "node:module";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 
 import {
   affectedTargets,
@@ -153,7 +154,7 @@ describe("@papilot/latex compiler", () => {
     expect(hugeUpdates.at(-1)?.total).toBe(5);
   });
 
-  it("retains workspace recorder dependencies that were deleted before TeX exited while excluding outDir and external files", () => {
+  it("marks missing, dangling, and escaping workspace recorder paths as unresolvable while skipping outDir and external system files", async () => {
     const temp = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-fls-deleted-"));
     const workspace = NodePath.join(temp, "workspace");
     const outDir = NodePath.join(temp, "out");
@@ -163,6 +164,8 @@ describe("@papilot/latex compiler", () => {
     NodeFS.mkdirSync(outside, { recursive: true });
     try {
       NodeFS.writeFileSync(NodePath.join(workspace, "main.tex"), "\\documentclass{article}\n");
+      const externalSystemFile = NodePath.join(outside, "article.cls");
+      NodeFS.writeFileSync(externalSystemFile, "\\ProvidesClass{article}\n");
       // Dangling symlink whose in-workspace target was deleted after TeX consumed it.
       NodeFS.symlinkSync(
         NodePath.join(workspace, "deleted-target.png"),
@@ -180,22 +183,24 @@ describe("@papilot/latex compiler", () => {
           "INPUT ./dangling-link.png",
           "INPUT ../outside/deleted-external.png",
           `INPUT ${NodePath.join(outDir, "deleted.aux")}`,
-          `INPUT ${NodePath.join(outside, "deleted-external.png")}`,
+          `INPUT ${externalSystemFile}`,
         ].join("\n") + "\n",
       );
-      const deps = collectBuildDependencies({
+      const collected = await collectBuildDependencies({
         flsPath,
         fdbPath: NodePath.join(outDir, "main.fdb_latexmk"),
         cwd: workspace,
         workspaceRoot: workspace,
         outDir,
       });
-      expect(deps).toEqual([
-        "..dir/..chart.png",
-        "..fig.png",
-        "dangling-link.png",
-        "figures/deleted-plot.png",
-        "main.tex",
+      expect(collected.dependencies).toEqual(["main.tex"]);
+      expect(collected.cacheable).toBe(false);
+      expect(collected.unresolvable).toEqual([
+        "../outside/deleted-external.png",
+        "./..dir/..chart.png",
+        "./..fig.png",
+        "./dangling-link.png",
+        "./figures/deleted-plot.png",
       ]);
     } finally {
       NodeFS.rmSync(temp, { recursive: true, force: true });
@@ -396,7 +401,7 @@ describe("@papilot/latex compiler", () => {
     },
   );
 
-  it("preserves in-workspace symlink leaf names in collectBuildDependencies so symlink retargets invalidate cache", () => {
+  it("records raw symlink paths alongside OS realpaths in collectBuildDependencies so retargets invalidate cache", async () => {
     const temp = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-symlink-leaf-"));
     try {
       const outDir = NodePath.join(temp, "out");
@@ -409,21 +414,26 @@ describe("@papilot/latex compiler", () => {
         [`PWD ${temp}`, "INPUT ./main.tex", "INPUT ./linked-fig.png", ""].join("\n"),
       );
 
-      const deps = collectBuildDependencies({
+      const collected = await collectBuildDependencies({
         flsPath: NodePath.join(outDir, "main.fls"),
         fdbPath: NodePath.join(outDir, "main.fdb_latexmk"),
         cwd: temp,
         workspaceRoot: temp,
         outDir,
       });
-      expect(deps).toContain("linked-fig.png");
-      expect(deps).toContain("target1.png");
+      expect(collected.cacheable).toBe(true);
+      expect(collected.dependencies).toEqual(["main.tex", "target1.png"]);
+      expect(collected.recordedInputs).toContainEqual({
+        rawPath: "./linked-fig.png",
+        realPath: NodeFS.realpathSync(NodePath.join(temp, "target1.png")),
+        relative: "target1.png",
+      });
     } finally {
       NodeFS.rmSync(temp, { recursive: true, force: true });
     }
   });
 
-  it("retains dependencies and workspace containment across mixed-case paths on case-insensitive filesystems", () => {
+  it("retains dependencies and workspace containment across mixed-case paths on case-insensitive filesystems", async () => {
     const temp = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-case-path-"));
     try {
       const paperDir = NodePath.join(temp, "Paper");
@@ -447,14 +457,167 @@ describe("@papilot/latex compiler", () => {
         NodePath.join(outDir, "main.fls"),
         [`PWD ${paperDir}`, "INPUT ./main.tex", `INPUT ${mixedCasePng}`, ""].join("\n"),
       );
-      const deps = collectBuildDependencies({
+      const collected = await collectBuildDependencies({
         flsPath: NodePath.join(outDir, "main.fls"),
         fdbPath: NodePath.join(outDir, "main.fdb_latexmk"),
         cwd: paperDir,
         workspaceRoot: paperDir,
         outDir,
       });
-      expect(deps).toContain("a.png");
+      expect(collected.cacheable).toBe(true);
+      expect(collected.dependencies).toContain("a.png");
+    } finally {
+      NodeFS.rmSync(temp, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(!whichExecutable("latexmk"))(
+    "resolves symlink/.. inputs through OS realpath matching TeX in a real latexmk compile",
+    async () => {
+      const temp = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-symlink-dotdot-"));
+      const outDir = NodePath.join(temp, "out");
+      try {
+        NodeFS.mkdirSync(NodePath.join(temp, "b", "deep"), { recursive: true });
+        NodeFS.writeFileSync(NodePath.join(temp, "x.tex"), "From root X.\n");
+        NodeFS.writeFileSync(NodePath.join(temp, "b", "x.tex"), "From B X.\n");
+        NodeFS.symlinkSync(NodePath.join(temp, "b", "deep"), NodePath.join(temp, "alias"));
+        NodeFS.writeFileSync(
+          NodePath.join(temp, "main.tex"),
+          [
+            "\\documentclass{article}",
+            "\\begin{document}",
+            "\\input{alias/../x}",
+            "\\end{document}",
+            "",
+          ].join("\n"),
+        );
+
+        const result = await compileLatex({
+          cwd: temp,
+          workspaceRoot: temp,
+          mainFile: "main.tex",
+          outDir,
+          engine: "pdflatex",
+          compiler: "latexmk",
+        });
+
+        expect(result.dependencies).toContain("b/x.tex");
+        expect(result.dependencies).not.toContain("x.tex");
+        expect(result.unresolvableDependencies).toEqual([]);
+        expect(
+          result.recordedInputs?.some(
+            (entry) => entry.rawPath.includes("alias/../x") && entry.relative === "b/x.tex",
+          ),
+        ).toBe(true);
+      } finally {
+        NodeFS.rmSync(temp, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it("fails closed on in-workspace symlinks pointing to existing external files", async () => {
+    const temp = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-ext-link-"));
+    const workspace = NodePath.join(temp, "workspace");
+    const outDir = NodePath.join(temp, "out");
+    const outside = NodePath.join(temp, "outside");
+    NodeFS.mkdirSync(workspace, { recursive: true });
+    NodeFS.mkdirSync(outDir, { recursive: true });
+    NodeFS.mkdirSync(outside, { recursive: true });
+    try {
+      const externalFile = NodePath.join(outside, "external.png");
+      NodeFS.writeFileSync(externalFile, "OUTSIDE-PNG-BYTES");
+      NodeFS.writeFileSync(NodePath.join(workspace, "main.tex"), "\\documentclass{article}\n");
+      NodeFS.symlinkSync(externalFile, NodePath.join(workspace, "ext.png"));
+
+      NodeFS.writeFileSync(
+        NodePath.join(outDir, "main.fls"),
+        [`PWD ${workspace}`, "INPUT ./main.tex", "INPUT ./ext.png", ""].join("\n"),
+      );
+
+      const collected = await collectBuildDependencies({
+        flsPath: NodePath.join(outDir, "main.fls"),
+        fdbPath: NodePath.join(outDir, "main.fdb_latexmk"),
+        cwd: workspace,
+        workspaceRoot: workspace,
+        outDir,
+      });
+
+      expect(collected.cacheable).toBe(false);
+      expect(collected.unresolvable).toContain("./ext.png");
+    } finally {
+      NodeFS.rmSync(temp, { recursive: true, force: true });
+    }
+  });
+
+  it("uses zero synchronous filesystem APIs in collectBuildDependencies", async () => {
+    const temp = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-nosync-collect-"));
+    try {
+      const outDir = NodePath.join(temp, "out");
+      const figsV1 = NodePath.join(temp, "figs-v1");
+      NodeFS.mkdirSync(outDir, { recursive: true });
+      NodeFS.mkdirSync(figsV1, { recursive: true });
+      NodeFS.writeFileSync(NodePath.join(temp, "main.tex"), "\\documentclass{article}\n");
+      NodeFS.writeFileSync(NodePath.join(figsV1, "fig.png"), "IMG-V1");
+      NodeFS.symlinkSync(figsV1, NodePath.join(temp, "figs"));
+
+      const repeatedLines = Array.from({ length: 1_000 }, () => "INPUT ./figs/fig.png");
+      NodeFS.writeFileSync(
+        NodePath.join(outDir, "main.fls"),
+        [`PWD ${temp}`, "INPUT ./main.tex", ...repeatedLines, ""].join("\n"),
+      );
+
+      const cjsFs = NodeModule.createRequire(import.meta.url)("node:fs") as typeof NodeFS;
+      const syncCalls: string[] = [];
+      const syncStubs = [
+        vi.spyOn(cjsFs, "statSync").mockImplementation(() => {
+          syncCalls.push("statSync");
+          throw new Error("statSync forbidden in collectBuildDependencies");
+        }),
+        vi.spyOn(cjsFs, "lstatSync").mockImplementation(() => {
+          syncCalls.push("lstatSync");
+          throw new Error("lstatSync forbidden in collectBuildDependencies");
+        }),
+        vi.spyOn(cjsFs, "realpathSync").mockImplementation(() => {
+          syncCalls.push("realpathSync");
+          throw new Error("realpathSync forbidden in collectBuildDependencies");
+        }),
+        vi.spyOn(cjsFs, "readdirSync").mockImplementation(() => {
+          syncCalls.push("readdirSync");
+          throw new Error("readdirSync forbidden in collectBuildDependencies");
+        }),
+        vi.spyOn(cjsFs, "readFileSync").mockImplementation(() => {
+          syncCalls.push("readFileSync");
+          throw new Error("readFileSync forbidden in collectBuildDependencies");
+        }),
+        vi.spyOn(cjsFs, "existsSync").mockImplementation(() => {
+          syncCalls.push("existsSync");
+          throw new Error("existsSync forbidden in collectBuildDependencies");
+        }),
+      ];
+      NodeModule.syncBuiltinESMExports();
+
+      let collected: Awaited<ReturnType<typeof collectBuildDependencies>>;
+      try {
+        collected = await collectBuildDependencies({
+          flsPath: NodePath.join(outDir, "main.fls"),
+          fdbPath: NodePath.join(outDir, "main.fdb_latexmk"),
+          cwd: temp,
+          workspaceRoot: temp,
+          outDir,
+        });
+      } finally {
+        for (const spy of syncStubs) spy.mockRestore();
+        NodeModule.syncBuiltinESMExports();
+      }
+
+      expect(syncCalls).toEqual([]);
+      expect(collected.cacheable).toBe(true);
+      expect(collected.dependencies).toEqual(["figs-v1/fig.png", "main.tex"]);
+      expect(collected.recordedInputs).toContainEqual({
+        rawPath: "./figs/fig.png",
+        realPath: NodeFS.realpathSync(NodePath.join(figsV1, "fig.png")),
+        relative: "figs-v1/fig.png",
+      });
     } finally {
       NodeFS.rmSync(temp, { recursive: true, force: true });
     }
@@ -462,7 +625,7 @@ describe("@papilot/latex compiler", () => {
 
   // oxlint-disable-next-line t3code/no-global-process-runtime -- POSIX process-group SIGKILL escalation test.
   it.skipIf(process.platform === "win32")(
-    "keeps SIGKILL process-group escalation running after parent exits when a descendant traps SIGTERM and closes stdio",
+    "escalates POSIX cancellation to SIGKILL for an un-reaped leader and its group",
     async () => {
       const temp = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-kill-tree-"));
       const prevPath = process.env.PATH;
@@ -488,7 +651,7 @@ describe("@papilot/latex compiler", () => {
             'const descScript = "process.on(\\"SIGTERM\\", () => {}); require(\\"node:fs\\").writeFileSync(" + JSON.stringify(pidFile) + ", String(process.pid)); setInterval(() => {}, 10000);";',
             'const child = cp.spawn(process.execPath, ["-e", descScript], { stdio: "ignore" });',
             "child.unref();",
-            'process.on("SIGTERM", () => { process.exit(0); });',
+            'process.on("SIGTERM", () => {});',
             "const timer = setInterval(() => {",
             "  if (fs.existsSync(pidFile)) {",
             "    clearInterval(timer);",
@@ -547,117 +710,175 @@ describe("@papilot/latex compiler", () => {
     },
   );
 
-  it("tracks ancestor directory symlinks in collectBuildDependencies and deduplicates repeated recorder paths", () => {
-    const temp = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-dir-symlink-"));
+  it("never sends any POSIX signal after the child leader is reaped", async () => {
+    vi.useFakeTimers();
     try {
-      const outDir = NodePath.join(temp, "out");
-      const figsV1 = NodePath.join(temp, "figs-v1");
-      NodeFS.mkdirSync(outDir, { recursive: true });
-      NodeFS.mkdirSync(figsV1, { recursive: true });
-      NodeFS.writeFileSync(NodePath.join(temp, "main.tex"), "\\documentclass{article}\n");
-      NodeFS.writeFileSync(NodePath.join(figsV1, "fig.png"), "IMG-V1");
-      NodeFS.symlinkSync(figsV1, NodePath.join(temp, "figs"));
-
-      const repeatedLines = Array.from({ length: 1_000 }, () => "INPUT ./figs/fig.png");
-      NodeFS.writeFileSync(
-        NodePath.join(outDir, "main.fls"),
-        [`PWD ${temp}`, "INPUT ./main.tex", ...repeatedLines, ""].join("\n"),
-      );
-
-      const deps = collectBuildDependencies({
-        flsPath: NodePath.join(outDir, "main.fls"),
-        fdbPath: NodePath.join(outDir, "main.fdb_latexmk"),
-        cwd: temp,
-        workspaceRoot: temp,
-        outDir,
+      const signalsAfterStart: Array<{ readonly pid: number; readonly sig: unknown }> = [];
+      const term = startProcessTreeTermination(4242, 100, {
+        platform: "linux",
+        kill: (pid, sig) => {
+          signalsAfterStart.push({ pid, sig });
+          return true;
+        },
       });
-      expect(deps).toContain("figs/fig.png");
-      expect(deps).toContain("figs-v1/fig.png");
+      expect(signalsAfterStart).toEqual([{ pid: -4242, sig: "SIGTERM" }]);
+
+      // Leader exits and is reaped before graceMs elapses: zero further signals may be sent.
+      term.markReaped();
+      const result = await term.settled;
+      expect(result).toEqual({ status: "terminated" });
+
+      await vi.advanceTimersByTimeAsync(500);
+      expect(signalsAfterStart).toEqual([{ pid: -4242, sig: "SIGTERM" }]);
+
+      // Starting termination for an already-reaped leader sends ZERO signals (not even SIGTERM).
+      const alreadyReapedSignals: Array<{ readonly pid: number; readonly sig: unknown }> = [];
+      const alreadyReapedTerm = startProcessTreeTermination(4243, 100, {
+        platform: "darwin",
+        isAlreadyReaped: () => true,
+        kill: (pid, sig) => {
+          alreadyReapedSignals.push({ pid, sig });
+          return true;
+        },
+      });
+      expect(await alreadyReapedTerm.settled).toEqual({ status: "terminated" });
+      await vi.advanceTimersByTimeAsync(500);
+      expect(alreadyReapedSignals).toEqual([]);
     } finally {
-      NodeFS.rmSync(temp, { recursive: true, force: true });
+      vi.useRealTimers();
     }
   });
 
-  it("waits for Windows taskkill exit and PID death before settling termination", async () => {
-    const listeners = new Map<string, Array<(...args: unknown[]) => void>>();
-    let pidAlive = true;
-    let settled = false;
-    let probeCount = 0;
-    let onProbe: (() => void) | null = null;
+  it("enforces a single overall Windows deadline, bounds hung taskkill, never settles before taskkill exits, and reports failure when PID remains alive", async () => {
+    vi.useFakeTimers();
+    try {
+      // Case 1: Hung taskkill that never exits while PID stays alive -> kills helper, reports failure at single deadline, no leader-only fallback kill.
+      const fallbackKills: Array<{ readonly pid: number; readonly sig: unknown }> = [];
+      let helperKilled = false;
+      let hungSettled = false;
 
-    const term = startProcessTreeTermination(9999, 250, {
-      platform: "win32",
-      spawn: () => ({
-        unref() {},
-        once(event, listener) {
-          const list = listeners.get(event) ?? [];
-          list.push(listener);
-          listeners.set(event, list);
+      const hungTerm = startProcessTreeTermination(8888, 100, {
+        platform: "win32",
+        taskkillTimeoutMs: 60,
+        spawn: () => ({
+          unref() {},
+          kill() {
+            helperKilled = true;
+            return true;
+          },
+          once() {},
+          on() {},
+        }),
+        kill: (pid, sig) => {
+          if (sig !== 0) {
+            fallbackKills.push({ pid, sig });
+          }
+          return true;
         },
-        on(event, listener) {
-          const list = listeners.get(event) ?? [];
-          list.push(listener);
-          listeners.set(event, list);
-        },
-      }),
-      kill: (_pid, sig) => {
-        if (sig === 0) {
-          probeCount += 1;
-          onProbe?.();
-          onProbe = null;
-          if (!pidAlive) {
+      });
+      const hungPromise = hungTerm.settled.then((res) => {
+        hungSettled = true;
+        return res;
+      });
+
+      // markReaped before taskkill finishes must NOT settle early.
+      hungTerm.markReaped();
+      await vi.advanceTimersByTimeAsync(59);
+      expect(helperKilled).toBe(false);
+      expect(hungSettled).toBe(false);
+
+      // Helper timeout kills hung taskkill at 60ms, but overall deadline is 100ms.
+      await vi.advanceTimersByTimeAsync(1);
+      expect(helperKilled).toBe(true);
+      expect(hungSettled).toBe(false);
+
+      // Single overall deadline fires at 100ms total and reports failure because PID is still alive.
+      await vi.advanceTimersByTimeAsync(40);
+      const hungResult = await hungPromise;
+      expect(hungResult.status).toBe("failed");
+      if (hungResult.status === "failed") {
+        expect(hungResult.message).toMatch(/may still be running/i);
+      }
+      expect(fallbackKills).toEqual([]);
+
+      // Case 2: Single overall deadline starts at termination start, NOT after killer close event.
+      const closeListeners: Array<(...args: unknown[]) => void> = [];
+      let delayedSettled = false;
+      const delayedTerm = startProcessTreeTermination(8889, 100, {
+        platform: "win32",
+        spawn: () => ({
+          unref() {},
+          kill() {
+            return true;
+          },
+          once(event, listener) {
+            if (event === "close") closeListeners.push(listener);
+          },
+          on(event, listener) {
+            if (event === "close") closeListeners.push(listener);
+          },
+        }),
+        kill: () => true,
+      });
+      const delayedPromise = delayedTerm.settled.then((res) => {
+        delayedSettled = true;
+        return res;
+      });
+
+      await vi.advanceTimersByTimeAsync(70);
+      for (const fn of closeListeners) fn(0);
+      await vi.advanceTimersByTimeAsync(29);
+      expect(delayedSettled).toBe(false);
+
+      // Only 30ms remain from the original 100ms deadline (total 100ms, NOT 170ms).
+      await vi.advanceTimersByTimeAsync(1);
+      const delayedResult = await delayedPromise;
+      expect(delayedResult.status).toBe("failed");
+      if (delayedResult.status === "failed") {
+        expect(delayedResult.message).toMatch(/may still be running/i);
+      }
+
+      // Case 3: markReaped before taskkill exits must wait for taskkill, then settle terminated once PID is gone.
+      const okCloseListeners: Array<(...args: unknown[]) => void> = [];
+      let okPidAlive = false;
+      let okSettled = false;
+      const okTerm = startProcessTreeTermination(8890, 200, {
+        platform: "win32",
+        spawn: () => ({
+          unref() {},
+          once(event, listener) {
+            if (event === "close") okCloseListeners.push(listener);
+          },
+          on(event, listener) {
+            if (event === "close") okCloseListeners.push(listener);
+          },
+        }),
+        kill: (_pid, sig) => {
+          if (sig === 0 && !okPidAlive) {
             const err = new Error("ESRCH") as NodeJS.ErrnoException;
             err.code = "ESRCH";
             throw err;
           }
           return true;
-        }
-        return true;
-      },
-    });
-    void term.settled.then(() => {
-      settled = true;
-    });
+        },
+      });
+      const okPromise = okTerm.settled.then((res) => {
+        okSettled = true;
+        return res;
+      });
 
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(settled).toBe(false);
-    expect(probeCount).toBe(0);
+      // Even though PID is already gone, markReaped MUST NOT settle before taskkill finishes.
+      okTerm.markReaped();
+      await vi.advanceTimersByTimeAsync(20);
+      expect(okSettled).toBe(false);
 
-    // Emit taskkill exit while target PID is still alive: settled must wait until PID is gone.
-    const firstProbe = new Promise<void>((resolve) => {
-      onProbe = resolve;
-    });
-    for (const fn of listeners.get("close") ?? []) fn(0);
-    await firstProbe;
-    await Promise.resolve();
-    expect(settled).toBe(false);
-    expect(probeCount).toBeGreaterThanOrEqual(1);
-
-    pidAlive = false;
-    await term.settled;
-    expect(settled).toBe(true);
-  });
-
-  it("skips POSIX SIGKILL escalation when leader start time changes (PGID reuse guard)", async () => {
-    const signals: Array<{ readonly pid: number; readonly sig: unknown }> = [];
-    let currentStartTime = "Mon Dec 9 01:00:00 2026";
-
-    const term = startProcessTreeTermination(4242, 40, {
-      platform: "linux",
-      leaderStartTime: currentStartTime,
-      readProcessStartTime: () => currentStartTime,
-      kill: (pid, sig) => {
-        signals.push({ pid, sig });
-        return true;
-      },
-    });
-
-    // Simulate PID/PGID reuse by a replacement group leader before graceMs elapses.
-    currentStartTime = "Mon Dec 9 01:00:05 2026";
-    await term.settled;
-
-    expect(signals.some((entry) => entry.sig === "SIGKILL")).toBe(false);
-    expect(signals.some((entry) => entry.pid === -4242 && entry.sig === "SIGTERM")).toBe(true);
+      // Once taskkill closes and PID is confirmed gone, settle terminated immediately.
+      for (const fn of okCloseListeners) fn(0);
+      expect(await okPromise).toEqual({ status: "terminated" });
+      okPidAlive = true;
+      expect(okPidAlive).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

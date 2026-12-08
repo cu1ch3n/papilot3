@@ -344,6 +344,28 @@ export interface CompileOptions {
   onProgress?: (progress: BuildProgress) => void;
 }
 
+export interface RecordedInputDependency {
+  /** Raw path exactly as recorded by TeX (.fls / .fdb_latexmk), with no lexical normalization. */
+  readonly rawPath: string;
+  /** OS-resolved realpath returned by fs.promises.realpath. */
+  readonly realPath: string;
+  /** POSIX workspace-relative path of `realPath` inside canonical `workspaceRoot`. */
+  readonly relative: string;
+}
+
+export interface CollectedDependencies {
+  /** Recorder PWD (from `.fls` `PWD <dir>`, falling back to `options.cwd`). */
+  readonly cwd: string;
+  /** Sorted unique workspace-relative canonical dependency paths. */
+  readonly dependencies: string[];
+  /** Every in-workspace recorded file resolved by the OS without lexical normalization. */
+  readonly recordedInputs: RecordedInputDependency[];
+  /** Recorded paths that could not be resolved or escaped `workspaceRoot` via a relative/in-workspace path. */
+  readonly unresolvable: string[];
+  /** False when any recorded input could not be resolved or escaped `workspaceRoot` (fail closed). */
+  readonly cacheable: boolean;
+}
+
 export interface CompileResult {
   pdfPath: string;
   synctexPath: string | null;
@@ -354,11 +376,15 @@ export interface CompileResult {
   errors: string[];
   transcript: string;
   dependencies: string[];
+  recordedInputs?: RecordedInputDependency[];
+  unresolvableDependencies?: string[];
+  dependencyCwd?: string;
   seconds: number;
 }
 
 interface KillSpawnHandle {
   readonly unref?: () => void;
+  readonly kill?: (signal?: NodeJS.Signals | number) => boolean | void;
   readonly on?: (event: string, listener: (...args: unknown[]) => void) => void;
   readonly once?: (event: string, listener: (...args: unknown[]) => void) => void;
 }
@@ -371,48 +397,21 @@ export interface KillProcessTreeDeps {
     args: ReadonlyArray<string>,
     options: NodeChildProcess.SpawnOptions,
   ) => KillSpawnHandle;
-  readonly readProcessStartTime?: (pid: number) => string | null;
-  readonly leaderStartTime?: string | null;
+  /** Windows-only per-invocation timeout for the async `taskkill` helper (capped at overall deadline). */
+  readonly taskkillTimeoutMs?: number;
+  /** Optional guard returning true if the leader process has already exited and been reaped. */
+  readonly isAlreadyReaped?: () => boolean;
 }
 
-export function readProcessStartTime(
-  pid: number,
-  deps?: Pick<KillProcessTreeDeps, "platform" | "readProcessStartTime">,
-): string | null {
-  if (deps?.readProcessStartTime) {
-    return deps.readProcessStartTime(pid);
-  }
-  // oxlint-disable-next-line t3code/no-global-process-runtime -- Pure non-Effect POSIX start-time probe.
-  const platform = deps?.platform ?? process.platform;
-  if (platform === "win32" || !Number.isInteger(pid) || pid <= 0) {
-    return null;
-  }
-  if (platform === "linux") {
-    try {
-      const stat = NodeFS.readFileSync(`/proc/${pid}/stat`, "utf8");
-      const rparen = stat.lastIndexOf(")");
-      if (rparen === -1) return null;
-      const fields = stat
-        .slice(rparen + 2)
-        .trim()
-        .split(/\s+/);
-      // Field 22 in /proc/<pid>/stat is starttime (index 19 after comm + state).
-      return fields[19] ?? null;
-    } catch {
-      return null;
-    }
-  }
-  try {
-    const res = NodeChildProcess.spawnSync("ps", ["-o", "lstart=", "-p", String(pid)], {
-      encoding: "utf8",
-      timeout: 500,
-    });
-    if (res.status !== 0) return null;
-    const value = (res.stdout ?? "").trim();
-    return value.length > 0 ? value : null;
-  } catch {
-    return null;
-  }
+export type ProcessTerminationResult =
+  | { readonly status: "terminated" }
+  | { readonly status: "failed"; readonly message: string };
+
+export interface ProcessTerminationHandle {
+  /** Notify termination tracking that the spawned child leader has exited and been reaped. */
+  readonly markReaped: () => void;
+  /** Settles once termination is confirmed or the overall deadline reports failure. */
+  readonly settled: Promise<ProcessTerminationResult>;
 }
 
 export function isProcessAlive(pid: number, deps?: Pick<KillProcessTreeDeps, "kill">): boolean {
@@ -441,23 +440,15 @@ export function killProcessTree(
         stdio: "ignore",
         windowsHide: true,
       });
-      killer.on?.("error", () => {
-        try {
-          killFn(pid, signal);
-        } catch {
-          // Process already exited.
-        }
-      });
       killer.unref?.();
       return killer;
     } catch {
-      try {
-        killFn(pid, signal);
-      } catch {
-        // Process already exited.
-      }
       return null;
     }
+  }
+
+  if (deps?.isAlreadyReaped?.()) {
+    return null;
   }
 
   try {
@@ -472,157 +463,214 @@ export function killProcessTree(
   return null;
 }
 
-export function isProcessGroupAlive(
-  pgid: number,
-  deps?: Pick<KillProcessTreeDeps, "platform" | "kill">,
-): boolean {
-  // oxlint-disable-next-line t3code/no-global-process-runtime -- Pure non-Effect process-group probe.
-  const platform = deps?.platform ?? process.platform;
-  if (platform === "win32") return false;
-  const killFn = deps?.kill ?? ((targetPid, sig) => process.kill(targetPid, sig));
-  try {
-    killFn(-pgid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException)?.code === "EPERM";
-  }
-}
-
-function isPosixGroupStillOurs(
-  pid: number,
-  leaderStartTime: string | null,
-  deps?: KillProcessTreeDeps,
-): boolean {
-  if (!isProcessGroupAlive(pid, deps)) return false;
-  if (leaderStartTime === null) return true;
-  if (isProcessAlive(pid, deps)) {
-    const currentStart = readProcessStartTime(pid, deps);
-    if (currentStart !== null && currentStart !== leaderStartTime) {
-      // PID/PGID was reused by a new leader process; do not signal a replacement group.
-      return false;
-    }
-  }
-  return true;
-}
-
 export function startProcessTreeTermination(
   pid: number,
   graceMs = 2_000,
   deps?: KillProcessTreeDeps,
-): { readonly cancelIfGone: () => void; readonly settled: Promise<void> } {
+): ProcessTerminationHandle {
   // oxlint-disable-next-line t3code/no-global-process-runtime -- Pure non-Effect subprocess escalation.
   const platform = deps?.platform ?? process.platform;
+
   if (platform === "win32") {
+    const overallDeadlineMs = Math.max(0, graceMs);
+    const helperTimeoutMs = Math.max(
+      0,
+      Math.min(overallDeadlineMs, deps?.taskkillTimeoutMs ?? Math.floor(overallDeadlineMs * 0.8)),
+    );
     let done = false;
-    let resolveSettled: (() => void) | null = null;
-    const settled = new Promise<void>((resolve) => {
+    let killerFinished = false;
+    let killerFailureReason: string | null = null;
+    let killer: KillSpawnHandle | null = null;
+    let resolveSettled: ((result: ProcessTerminationResult) => void) | null = null;
+    const settled = new Promise<ProcessTerminationResult>((resolve) => {
       resolveSettled = resolve;
     });
+
+    let killerTimeoutTimer: ReturnType<typeof setTimeout> | undefined;
     let pollTimer: ReturnType<typeof setInterval> | undefined;
     let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
-    const finish = () => {
-      if (done) return;
-      done = true;
-      if (pollTimer !== undefined) clearInterval(pollTimer);
-      if (deadlineTimer !== undefined) clearTimeout(deadlineTimer);
-      resolveSettled?.();
-    };
-    const waitUntilPidGone = () => {
-      if (!isProcessAlive(pid, deps)) {
-        finish();
-        return;
+
+    const abortHungKiller = () => {
+      try {
+        killer?.kill?.("SIGKILL");
+      } catch {
+        // Ignore if taskkill already exited.
       }
-      pollTimer = setInterval(
-        () => {
-          if (!isProcessAlive(pid, deps)) {
-            finish();
-          }
-        },
-        Math.min(50, Math.max(10, Math.floor(graceMs / 4))),
-      );
-      pollTimer.unref();
-      deadlineTimer = setTimeout(
-        () => {
-          if (isProcessAlive(pid, deps)) {
-            const killFn = deps?.kill ?? ((targetPid, sig) => process.kill(targetPid, sig));
-            try {
-              killFn(pid, "SIGKILL");
-            } catch {
-              // Process already exited.
-            }
-          }
-          finish();
-        },
-        Math.max(0, graceMs),
-      );
-      deadlineTimer.unref();
     };
 
-    const killer = killProcessTree(pid, "SIGTERM", deps);
-    if (killer && (killer.once || killer.on)) {
-      let killerDone = false;
-      const onKillerExit = () => {
-        if (killerDone) return;
-        killerDone = true;
-        waitUntilPidGone();
-      };
-      const listen = killer.once
-        ? (event: string, fn: (...args: unknown[]) => void) => killer.once!(event, fn)
-        : (event: string, fn: (...args: unknown[]) => void) => killer.on!(event, fn);
-      listen("close", onKillerExit);
-      listen("exit", onKillerExit);
-      listen("error", onKillerExit);
-    } else {
-      waitUntilPidGone();
+    const finish = (result: ProcessTerminationResult) => {
+      if (done) return;
+      done = true;
+      if (killerTimeoutTimer !== undefined) clearTimeout(killerTimeoutTimer);
+      if (pollTimer !== undefined) clearInterval(pollTimer);
+      if (deadlineTimer !== undefined) clearTimeout(deadlineTimer);
+      resolveSettled?.(result);
+    };
+
+    const checkSettledIfReady = () => {
+      if (done || !killerFinished) return;
+      if (!isProcessAlive(pid, deps)) {
+        finish({ status: "terminated" });
+      }
+    };
+
+    const startPidPoll = () => {
+      if (done || pollTimer !== undefined) return;
+      const pollIntervalMs = Math.min(50, Math.max(10, Math.floor(overallDeadlineMs / 4)));
+      pollTimer = setInterval(checkSettledIfReady, pollIntervalMs);
+      pollTimer.unref();
+    };
+
+    const onKillerDone = (reason?: string) => {
+      if (done || killerFinished) return;
+      killerFinished = true;
+      if (reason) killerFailureReason = reason;
+      if (killerTimeoutTimer !== undefined) {
+        clearTimeout(killerTimeoutTimer);
+        killerTimeoutTimer = undefined;
+      }
+      checkSettledIfReady();
+      startPidPoll();
+    };
+
+    // Single overall deadline starts immediately when termination begins.
+    deadlineTimer = setTimeout(() => {
+      if (done) return;
+      if (!killerFinished) {
+        abortHungKiller();
+        killerFinished = true;
+        killerFailureReason ??= `taskkill timed out after ${overallDeadlineMs}ms`;
+      }
+      if (!isProcessAlive(pid, deps)) {
+        finish({ status: "terminated" });
+        return;
+      }
+      const detail = killerFailureReason ? ` (${killerFailureReason})` : "";
+      finish({
+        status: "failed",
+        message: `Process ${pid} may still be running after ${overallDeadlineMs}ms termination deadline${detail}.`,
+      });
+    }, overallDeadlineMs);
+    deadlineTimer.unref();
+
+    const spawnFn = deps?.spawn ?? NodeChildProcess.spawn;
+    try {
+      killer = spawnFn("taskkill", ["/PID", String(pid), "/T", "/F"], {
+        stdio: "ignore",
+        windowsHide: true,
+      });
+      killer.unref?.();
+    } catch (error) {
+      killerFinished = true;
+      killerFailureReason = `taskkill failed to spawn: ${error instanceof Error ? error.message : String(error)}`;
     }
+
+    if (killer && (killer.once || killer.on)) {
+      const listen = killer.once
+        ? (event: string, fn: (...args: unknown[]) => void) => killer!.once!(event, fn)
+        : (event: string, fn: (...args: unknown[]) => void) => killer!.on!(event, fn);
+      listen("close", () => onKillerDone());
+      listen("exit", () => onKillerDone());
+      listen("error", (err) =>
+        onKillerDone(
+          `taskkill failed: ${err instanceof Error ? err.message : String(err ?? "unknown error")}`,
+        ),
+      );
+      killerTimeoutTimer = setTimeout(() => {
+        if (done || killerFinished) return;
+        abortHungKiller();
+        onKillerDone(`taskkill timed out after ${helperTimeoutMs}ms`);
+      }, helperTimeoutMs);
+      killerTimeoutTimer.unref();
+    } else if (!killerFinished) {
+      onKillerDone("taskkill returned no completion handle");
+    } else {
+      checkSettledIfReady();
+      startPidPoll();
+    }
+
     return {
-      cancelIfGone: () => {
-        if (!isProcessAlive(pid, deps)) {
-          finish();
-        }
-      },
+      markReaped: checkSettledIfReady,
       settled,
     };
   }
 
-  const leaderStartTime =
-    deps?.leaderStartTime !== undefined ? deps.leaderStartTime : readProcessStartTime(pid, deps);
-  killProcessTree(pid, "SIGTERM", deps);
-
+  // POSIX: signal `-pgid` strictly while the spawned child leader has not been reaped.
+  // Once the leader exits and is reaped, stop signalling the group completely to prevent
+  // ever signalling a reused PID/PGID without blocking the event loop on external probes.
+  let reaped = Boolean(deps?.isAlreadyReaped?.());
   let done = false;
-  let resolveSettled: (() => void) | null = null;
-  const settled = new Promise<void>((resolve) => {
+  let resolveSettled: ((result: ProcessTerminationResult) => void) | null = null;
+  const settled = new Promise<ProcessTerminationResult>((resolve) => {
     resolveSettled = resolve;
   });
   let killTimer: ReturnType<typeof setTimeout> | undefined;
-  let pollTimer: ReturnType<typeof setInterval> | undefined;
-  const finish = () => {
+  let postKillTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const finish = (result: ProcessTerminationResult) => {
     if (done) return;
     done = true;
     if (killTimer !== undefined) clearTimeout(killTimer);
-    if (pollTimer !== undefined) clearInterval(pollTimer);
-    resolveSettled?.();
+    if (postKillTimer !== undefined) clearTimeout(postKillTimer);
+    resolveSettled?.(result);
   };
-  const checkGone = () => {
-    if (!isPosixGroupStillOurs(pid, leaderStartTime, deps)) {
-      finish();
+
+  if (reaped) {
+    finish({ status: "terminated" });
+    return {
+      markReaped: () => {},
+      settled,
+    };
+  }
+
+  const signalGroup = (signal: NodeJS.Signals) => {
+    if (reaped || done) return;
+    const killFn = deps?.kill ?? ((targetPid, sig) => process.kill(targetPid, sig));
+    try {
+      killFn(-pid, signal);
+    } catch {
+      try {
+        killFn(pid, signal);
+      } catch {
+        // Process already exited.
+      }
     }
   };
-  pollTimer = setInterval(checkGone, Math.min(50, Math.max(10, Math.floor(graceMs / 4))));
-  pollTimer.unref();
+
+  signalGroup("SIGTERM");
+
   killTimer = setTimeout(
     () => {
-      if (isPosixGroupStillOurs(pid, leaderStartTime, deps)) {
-        killProcessTree(pid, "SIGKILL", deps);
+      if (reaped || done) return;
+      signalGroup("SIGKILL");
+      if (!isProcessAlive(pid, deps)) {
+        finish({ status: "terminated" });
+        return;
       }
-      const reapTimer = setTimeout(finish, 25);
-      reapTimer.unref();
+      postKillTimer = setTimeout(
+        () => {
+          if (reaped || !isProcessAlive(pid, deps)) {
+            finish({ status: "terminated" });
+          } else {
+            finish({
+              status: "failed",
+              message: `Process ${pid} may still be running after SIGKILL.`,
+            });
+          }
+        },
+        Math.min(250, Math.max(25, Math.floor(graceMs / 2))),
+      );
+      postKillTimer.unref();
     },
     Math.max(0, graceMs),
   );
   killTimer.unref();
+
   return {
-    cancelIfGone: checkGone,
+    markReaped: () => {
+      reaped = true;
+      finish({ status: "terminated" });
+    },
     settled,
   };
 }
@@ -701,177 +749,72 @@ export async function readBoundedFile(
   }
 }
 
-function tryNativeRealpath(filePath: string): string | null {
-  try {
-    return typeof NodeFS.realpathSync.native === "function"
-      ? NodeFS.realpathSync.native(filePath)
-      : NodeFS.realpathSync(filePath);
-  } catch {
-    try {
-      return NodeFS.realpathSync(filePath);
-    } catch {
-      return null;
-    }
-  }
-}
-
 function isRelativePathInside(rel: string): boolean {
   if (!rel || NodePath.isAbsolute(rel)) return false;
   return rel !== ".." && !rel.startsWith(`..${NodePath.sep}`);
 }
 
+function hasDotDotSegment(rawPath: string): boolean {
+  return rawPath.split(/[\\/]+/).includes("..");
+}
+
+function isStrictlyUnderDir(dir: string, absPath: string, caseInsensitive = false): boolean {
+  const lhs = caseInsensitive ? dir.toLowerCase() : dir;
+  const rhs = caseInsensitive ? absPath.toLowerCase() : absPath;
+  const rel = NodePath.relative(lhs, rhs);
+  return isRelativePathInside(rel);
+}
+
 /**
- * Resolves the workspace-relative path of `absolutePath` WITHOUT dereferencing ANY ancestor
- * or leaf symlink/junction inside `rootDir`, handling missing leaves and case-insensitive
- * roots via native realpath + `(dev, ino)` matching.
+ * Joins a recorder path against `baseDir` WITHOUT lexical normalization (`path.resolve` /
+ * `path.normalize`) so symlink/.. traversals such as `alias/../x.tex` reach the OS kernel
+ * verbatim, matching how TeX opened the file.
  */
-function resolveWorkspaceRelativeLexical(rootDir: string, absolutePath: string): string | null {
-  const resolvedRoot = NodePath.resolve(rootDir);
-  const realRoot = tryNativeRealpath(resolvedRoot);
-  const normalizedAbs = NodePath.resolve(absolutePath);
-
-  // Direct lexical containment preserves all ancestor and leaf symlink names inside workspace.
-  const directRel = NodePath.relative(resolvedRoot, normalizedAbs);
-  if (isRelativePathInside(directRel)) {
-    return directRel.split(NodePath.sep).join("/");
+export function joinRawPath(baseDir: string, rawPath: string): string {
+  if (isAbsoluteAnyPlatform(rawPath)) {
+    return rawPath;
   }
-  if (realRoot !== null) {
-    const realRel = NodePath.relative(realRoot, normalizedAbs);
-    if (isRelativePathInside(realRel)) {
-      return realRel.split(NodePath.sep).join("/");
-    }
-  }
-
-  // Case-insensitive or mount-alias root fallback via root (dev, ino) without dereferencing
-  // intermediate symlink/junction components below the workspace root.
-  let rootStat: NodeFS.Stats;
-  try {
-    rootStat = NodeFS.statSync(realRoot ?? resolvedRoot);
-  } catch {
-    return null;
-  }
-  const trailing: string[] = [];
-  let cursor = normalizedAbs;
-  while (true) {
-    try {
-      const stat = NodeFS.statSync(cursor);
-      if (stat.dev === rootStat.dev && stat.ino === rootStat.ino) {
-        return trailing.length > 0 ? trailing.reverse().join("/") : null;
-      }
-    } catch {
-      // Missing segment: keep walking up until an existing ancestor matches root (dev, ino).
-    }
-    const parent = NodePath.dirname(cursor);
-    if (parent === cursor) return null;
-    const base = NodePath.basename(cursor);
-    if (base === "..") return null;
-    trailing.push(base);
-    cursor = parent;
-  }
+  return baseDir.endsWith(NodePath.sep)
+    ? `${baseDir}${rawPath}`
+    : `${baseDir}${NodePath.sep}${rawPath}`;
 }
 
-function resolveDanglingSymlinkTarget(startPath: string, maxHops = 16): string | null {
-  let current = NodePath.resolve(startPath);
-  for (let hop = 0; hop < maxHops; hop++) {
-    let stat: NodeFS.Stats;
-    try {
-      stat = NodeFS.lstatSync(current);
-    } catch {
-      return current;
-    }
-    if (!stat.isSymbolicLink()) return null;
-    try {
-      const linkTarget = NodeFS.readlinkSync(current);
-      current = NodePath.resolve(NodePath.dirname(current), linkTarget);
-    } catch {
-      return null;
-    }
-  }
-  return null;
-}
+const DEPENDENCY_BATCH_SIZE = 32;
 
-export function collectBuildDependencies(options: {
+export async function collectBuildDependencies(options: {
   readonly flsPath: string;
   readonly fdbPath: string;
   readonly cwd: string;
   readonly workspaceRoot: string;
   readonly outDir: string;
-}): string[] {
-  const candidates = new Set<string>();
-  const seenRawPaths = new Set<string>();
-  const seenAbsolutePaths = new Set<string>();
+}): Promise<CollectedDependencies> {
+  const [flsText, fdbText] = await Promise.all([
+    NodeFS.promises.readFile(options.flsPath, "utf8").catch(() => null),
+    NodeFS.promises.readFile(options.fdbPath, "utf8").catch(() => null),
+  ]);
 
-  const recordPath = (rawPath: string) => {
-    const trimmed = rawPath.trim();
-    if (!trimmed || seenRawPaths.has(trimmed)) return;
-    seenRawPaths.add(trimmed);
-    const absolute = NodePath.resolve(options.cwd, trimmed);
-    if (seenAbsolutePaths.has(absolute)) return;
-    seenAbsolutePaths.add(absolute);
+  let recorderPwd = options.cwd;
+  const rawPaths = new Set<string>();
 
-    if (
-      canonicalInside(options.outDir, absolute) ||
-      resolveWorkspaceRelativeLexical(options.outDir, absolute) !== null
-    ) {
-      return;
-    }
-    const canonical = canonicalInside(options.workspaceRoot, absolute);
-    if (canonical) {
-      try {
-        if (!NodeFS.statSync(canonical.realPath).isFile()) return;
-      } catch {
-        return;
-      }
-      candidates.add(canonical.relative);
-      // Always record the workspace-relative requested path as well so retargeting ANY
-      // ancestor directory symlink/junction or leaf symlink invalidates cache lookups.
-      const lexicalRel = resolveWorkspaceRelativeLexical(options.workspaceRoot, absolute);
-      if (lexicalRel) {
-        candidates.add(lexicalRel);
-      }
-      return;
-    }
-    // Check target existence via statSync (follows symlinks): if the target exists on disk
-    // outside the workspace (e.g., TeX Live system files), do not track it.
-    try {
-      NodeFS.statSync(absolute);
-      return;
-    } catch {
-      // Target is missing (deleted regular file or dangling symlink).
-    }
-    const missingRel = resolveWorkspaceRelativeLexical(options.workspaceRoot, absolute);
-    if (!missingRel) return;
-    try {
-      if (NodeFS.lstatSync(absolute).isSymbolicLink()) {
-        const missingTarget = resolveDanglingSymlinkTarget(absolute);
-        if (
-          missingTarget &&
-          resolveWorkspaceRelativeLexical(options.outDir, missingTarget) !== null
-        ) {
-          return;
+  if (flsText !== null) {
+    for (const line of flsText.split(/\r?\n/)) {
+      if (line.startsWith("PWD ")) {
+        const pwdValue = line.slice("PWD ".length).trim();
+        if (pwdValue) {
+          recorderPwd = pwdValue;
+        }
+      } else if (line.startsWith("INPUT ")) {
+        const value = line.slice("INPUT ".length).trim();
+        if (value) {
+          rawPaths.add(value);
         }
       }
-    } catch {
-      // Deleted regular file (lstat ENOENT); fall through and record missingRel.
     }
-    candidates.add(missingRel);
-  };
-
-  try {
-    const fls = NodeFS.readFileSync(options.flsPath, "utf8");
-    for (const line of fls.split(/\r?\n/)) {
-      if (line.startsWith("INPUT ")) {
-        recordPath(line.slice("INPUT ".length));
-      }
-    }
-  } catch {
-    // .fls is absent for phitex or aborted builds.
   }
 
-  try {
-    const fdb = NodeFS.readFileSync(options.fdbPath, "utf8");
+  if (fdbText !== null) {
     let inSourceBlock = false;
-    for (const line of fdb.split(/\r?\n/)) {
+    for (const line of fdbText.split(/\r?\n/)) {
       if (/^\s*\["/.test(line)) {
         inSourceBlock = true;
         continue;
@@ -882,15 +825,139 @@ export function collectBuildDependencies(options: {
       }
       if (!inSourceBlock) continue;
       const quoted = /^\s*"([^"]+)"\s+\d+\s+\d+/.exec(line);
-      if (quoted?.[1]) {
-        recordPath(quoted[1]);
+      const value = quoted?.[1]?.trim();
+      if (value) {
+        rawPaths.add(value);
       }
     }
-  } catch {
-    // .fdb_latexmk is absent for phitex or aborted builds.
   }
 
-  return [...candidates].sort();
+  const uniqueRawPaths = [...rawPaths];
+  const [realRoot, realOutDir] = await Promise.all([
+    NodeFS.promises.realpath(options.workspaceRoot).catch(() => null),
+    NodeFS.promises.realpath(options.outDir).catch(() => null),
+  ]);
+
+  if (realRoot === null) {
+    const unresolvable = uniqueRawPaths.sort();
+    return {
+      cwd: recorderPwd,
+      dependencies: [],
+      recordedInputs: [],
+      unresolvable,
+      cacheable: false,
+    };
+  }
+
+  const resolvedWorkspaceRoot = NodePath.resolve(options.workspaceRoot);
+  const resolvedOutDir = NodePath.resolve(options.outDir);
+  // oxlint-disable-next-line t3code/no-global-process-runtime -- Platform case-folding check.
+  const caseInsensitivePlatform = process.platform === "darwin" || process.platform === "win32";
+
+  const isExternalSystemPath = (rawPath: string): boolean => {
+    if (!isAbsoluteAnyPlatform(rawPath) || hasDotDotSegment(rawPath)) {
+      return false;
+    }
+    const normalized = NodePath.resolve(rawPath);
+    const sameRoot = (a: string, b: string) =>
+      caseInsensitivePlatform ? a.toLowerCase() === b.toLowerCase() : a === b;
+    if (
+      sameRoot(normalized, resolvedWorkspaceRoot) ||
+      sameRoot(normalized, realRoot) ||
+      isStrictlyUnderDir(resolvedWorkspaceRoot, normalized, caseInsensitivePlatform) ||
+      isStrictlyUnderDir(realRoot, normalized, caseInsensitivePlatform)
+    ) {
+      return false;
+    }
+    return true;
+  };
+
+  const isMissingOutDirArtifact = (rawPath: string): boolean => {
+    if (hasDotDotSegment(rawPath)) return false;
+    const candidate = isAbsoluteAnyPlatform(rawPath)
+      ? NodePath.resolve(rawPath)
+      : NodePath.resolve(recorderPwd, rawPath);
+    return (
+      isStrictlyUnderDir(resolvedOutDir, candidate, caseInsensitivePlatform) ||
+      (realOutDir !== null && isStrictlyUnderDir(realOutDir, candidate, caseInsensitivePlatform))
+    );
+  };
+
+  const recordedInputs: RecordedInputDependency[] = [];
+  const unresolvable: string[] = [];
+
+  for (let i = 0; i < uniqueRawPaths.length; i += DEPENDENCY_BATCH_SIZE) {
+    const batch = uniqueRawPaths.slice(i, i + DEPENDENCY_BATCH_SIZE);
+    const results = await Promise.all(
+      batch.map(async (rawPath) => {
+        const joined = joinRawPath(recorderPwd, rawPath);
+        let realPath: string;
+        try {
+          realPath = await NodeFS.promises.realpath(joined);
+        } catch {
+          if (isMissingOutDirArtifact(rawPath)) {
+            return { kind: "skip" as const };
+          }
+          return { kind: "unresolvable" as const, rawPath };
+        }
+
+        if (realOutDir !== null && isStrictlyUnderDir(realOutDir, realPath)) {
+          return { kind: "skip" as const };
+        }
+
+        if (!isStrictlyUnderDir(realRoot, realPath)) {
+          if (realPath === realRoot) {
+            return { kind: "skip" as const };
+          }
+          if (isExternalSystemPath(rawPath)) {
+            return { kind: "skip" as const };
+          }
+          // Any relative or in-workspace path resolving outside workspaceRoot fails closed.
+          return { kind: "unresolvable" as const, rawPath };
+        }
+
+        let stat: NodeFS.Stats;
+        try {
+          stat = await NodeFS.promises.stat(realPath);
+        } catch {
+          return { kind: "unresolvable" as const, rawPath };
+        }
+        if (!stat.isFile()) {
+          return { kind: "skip" as const };
+        }
+
+        const relative = NodePath.relative(realRoot, realPath).split(NodePath.sep).join("/");
+        return {
+          kind: "input" as const,
+          entry: { rawPath, realPath, relative } satisfies RecordedInputDependency,
+        };
+      }),
+    );
+
+    for (const outcome of results) {
+      if (outcome.kind === "input") {
+        recordedInputs.push(outcome.entry);
+      } else if (outcome.kind === "unresolvable") {
+        unresolvable.push(outcome.rawPath);
+      }
+    }
+  }
+
+  recordedInputs.sort((a, b) =>
+    a.rawPath === b.rawPath
+      ? a.realPath.localeCompare(b.realPath)
+      : a.rawPath.localeCompare(b.rawPath),
+  );
+  unresolvable.sort();
+  const dependencies = [...new Set(recordedInputs.map((entry) => entry.relative))].sort();
+
+  return {
+    cwd: recorderPwd,
+    dependencies,
+    recordedInputs,
+    unresolvable,
+    cacheable: unresolvable.length === 0,
+  };
 }
 
 export async function compileLatex(options: CompileOptions): Promise<CompileResult> {
@@ -979,12 +1046,13 @@ export async function compileLatex(options: CompileOptions): Promise<CompileResu
       windowsHide: true,
     });
 
-    const leaderStartTime = child.pid ? readProcessStartTime(child.pid) : null;
-    let termination: ReturnType<typeof startProcessTreeTermination> | null = null;
+    let leaderReaped = false;
+    let termination: ProcessTerminationHandle | null = null;
     const onAbort = () => {
-      if (termination === null && child.pid) {
-        termination = startProcessTreeTermination(child.pid, killGraceMs, { leaderStartTime });
-      }
+      if (leaderReaped || termination !== null || !child.pid) return;
+      termination = startProcessTreeTermination(child.pid, killGraceMs, {
+        isAlreadyReaped: () => leaderReaped,
+      });
     };
 
     const timer = setTimeout(() => {
@@ -1010,9 +1078,15 @@ export async function compileLatex(options: CompileOptions): Promise<CompileResu
       signal?.removeEventListener("abort", onAbort);
     };
 
+    child.once("exit", () => {
+      leaderReaped = true;
+      termination?.markReaped();
+    });
+
     child.once("error", (error: NodeJS.ErrnoException) => {
+      leaderReaped = true;
       cleanupMainTimer();
-      termination?.cancelIfGone();
+      termination?.markReaped();
       if (error.code === "ENOENT") {
         reject(
           new BuildError(
@@ -1027,10 +1101,10 @@ export async function compileLatex(options: CompileOptions): Promise<CompileResu
     });
 
     child.once("close", (code) => {
+      leaderReaped = true;
       cleanupMainTimer();
       if (termination !== null) {
-        // Keep group SIGKILL escalation alive until the entire process group is gone.
-        termination.cancelIfGone();
+        termination.markReaped();
         void termination.settled.then(() => resolve(code));
         return;
       }
@@ -1075,13 +1149,19 @@ export async function compileLatex(options: CompileOptions): Promise<CompileResu
     );
   }
 
-  const synctexPath = NodeFS.existsSync(synctexGzPath)
-    ? synctexGzPath
-    : NodeFS.existsSync(synctexPlainPath)
-      ? synctexPlainPath
-      : null;
+  const [hasSynctexGz, hasSynctexPlain] = await Promise.all([
+    NodeFS.promises.access(synctexGzPath).then(
+      () => true,
+      () => false,
+    ),
+    NodeFS.promises.access(synctexPlainPath).then(
+      () => true,
+      () => false,
+    ),
+  ]);
+  const synctexPath = hasSynctexGz ? synctexGzPath : hasSynctexPlain ? synctexPlainPath : null;
 
-  const dependencies = collectBuildDependencies({
+  const collectedDeps = await collectBuildDependencies({
     flsPath,
     fdbPath,
     cwd,
@@ -1098,7 +1178,10 @@ export async function compileLatex(options: CompileOptions): Promise<CompileResu
     warnings: warningList,
     errors: exitCode === 0 ? [] : diagnostics,
     transcript,
-    dependencies,
+    dependencies: collectedDeps.dependencies,
+    recordedInputs: collectedDeps.recordedInputs,
+    unresolvableDependencies: collectedDeps.unresolvable,
+    dependencyCwd: collectedDeps.cwd,
     seconds: Number(((Date.now() - startedAt) / 1000).toFixed(2)),
   };
 }

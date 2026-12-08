@@ -396,7 +396,113 @@ describe("ManuscriptService documents & project lifecycle hook", () => {
   );
 
   it.effect(
-    "keeps all paper_projects and manuscript_builds SQL write statements actor-private inside startProjectActor",
+    "routes deletion through the actor with generation and host re-validation so a delayed ensurePaperForProject cannot recreate deleted state",
+    () => {
+      const workspace = createTestWorkspace("papilot-ensure-delete-race-");
+      const paperDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "paper"), {
+        "main.tex": "\\documentclass{article}\n\\begin{document}\nMain.\n\\end{document}\n",
+      });
+      const project = workspace.addProject("proj-ensure-del", paperDir, "Ensure Delete Paper");
+
+      return Effect.gen(function* () {
+        let compilerPaused = yield* Deferred.make<void>();
+        let releaseCompiler = yield* Deferred.make<void>();
+        let pauseNextCompiler = true;
+
+        const baseDeps = Layer.mergeAll(
+          makeTestHostLayer(workspace),
+          ServerExtensions.layerProjectLifecycleHooks,
+          PapilotSqliteModule.layerMemory,
+          manuscriptEventsLayer,
+        );
+        const pausingSettingsLayer = Layer.effect(
+          PapilotSettingsService,
+          Effect.gen(function* () {
+            const real = yield* PapilotSettingsService;
+            return PapilotSettingsService.of({
+              ...real,
+              getCompiler: () =>
+                Effect.gen(function* () {
+                  if (pauseNextCompiler) {
+                    pauseNextCompiler = false;
+                    const paused = compilerPaused;
+                    const release = releaseCompiler;
+                    yield* Deferred.succeed(paused, undefined);
+                    yield* Deferred.await(release);
+                  }
+                  return yield* real.getCompiler();
+                }),
+            });
+          }),
+        ).pipe(Layer.provide(papilotSettingsLayer.pipe(Layer.provide(baseDeps))));
+
+        const raceLayer = manuscriptServiceLayer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              baseDeps,
+              pausingSettingsLayer,
+              annotationServiceLayer.pipe(Layer.provide(baseDeps)),
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const manuscripts = yield* ManuscriptService;
+
+          // 1. Start ensurePaperForProject and pause it mid-flight (before SQLite insert).
+          const ensureFiber = yield* manuscripts
+            .ensurePaperForProject(project)
+            .pipe(Effect.forkChild);
+          yield* Deferred.await(compilerPaused);
+
+          // 2. Delete the project from host inventory and run deletePaperForProject while ensure is paused.
+          workspace.projects.delete(project.projectId);
+          const deleteFiber = yield* manuscripts
+            .deletePaperForProject(project.projectId)
+            .pipe(Effect.forkChild);
+          for (let i = 0; i < 10; i++) {
+            yield* Effect.yieldNow;
+          }
+
+          // 3. Release the delayed ensure; both fibers settle and zero rows may be resurrected.
+          yield* Deferred.succeed(releaseCompiler, undefined);
+          const ensured = yield* Fiber.join(ensureFiber);
+          yield* Fiber.join(deleteFiber);
+          expect(ensured).toBeNull();
+          expect(yield* manuscripts.getPaper(project.projectId)).toBeNull();
+
+          // 4. A subsequent stale ensure with a captured project object for the deleted project is also a no-op.
+          const lateEnsured = yield* manuscripts.ensurePaperForProject(project);
+          expect(lateEnsured).toBeNull();
+          expect(yield* manuscripts.getPaper(project.projectId)).toBeNull();
+
+          // 5. Generation guard also stops a paused ensure even when the project remains in host inventory.
+          const project2 = workspace.addProject("proj-ensure-gen", paperDir, "Ensure Gen Paper");
+          compilerPaused = yield* Deferred.make<void>();
+          releaseCompiler = yield* Deferred.make<void>();
+          pauseNextCompiler = true;
+          const genEnsure = yield* manuscripts
+            .ensurePaperForProject(project2)
+            .pipe(Effect.forkChild);
+          yield* Deferred.await(compilerPaused);
+          const genDelete = yield* manuscripts
+            .deletePaperForProject(project2.projectId)
+            .pipe(Effect.forkChild);
+          for (let i = 0; i < 10; i++) {
+            yield* Effect.yieldNow;
+          }
+          yield* Deferred.succeed(releaseCompiler, undefined);
+          const genResult = yield* Fiber.join(genEnsure);
+          yield* Fiber.join(genDelete);
+          expect(genResult).toBeNull();
+          expect(yield* manuscripts.getPaper(project2.projectId)).toBeNull();
+        }).pipe(Effect.provide(raceLayer));
+      }).pipe(Effect.ensuring(Effect.sync(() => workspace.cleanup())));
+    },
+  );
+
+  it.effect(
+    "keeps all paper_projects and manuscript_builds SQL write and delete statements module-private inside startProjectActor",
     () =>
       Effect.sync(() => {
         const sourcePath = NodePath.resolve(import.meta.dirname, "ManuscriptService.ts");
@@ -406,12 +512,30 @@ describe("ManuscriptService documents & project lifecycle hook", () => {
         expect(actorStart).toBeGreaterThan(0);
         expect(actorEnd).toBeGreaterThan(actorStart);
 
+        // Structural check: actor SQL writers stay unexported and local to startProjectActor.
+        const actorBody = source.slice(actorStart, actorEnd);
+        expect(actorBody).toContain("const actorUpsertPaper =");
+        expect(actorBody).toContain("const actorInsertPaperIfMissing =");
+        expect(actorBody).toContain("const actorSaveBuildRow =");
+        expect(actorBody).toContain("const actorDeleteProjectRows =");
+        expect(
+          /export\s+(?:const|function)\s+actor(?:Upsert|Insert|Save|Delete)/u.test(source),
+        ).toBe(false);
+
+        // Static backstop: forbid INSERT, UPDATE, and DELETE (unquoted or quoted) outside startProjectActor.
         const outsideActor = source.slice(0, actorStart) + "\n" + source.slice(actorEnd);
+        const tablePattern = (table: string) =>
+          `(?:["'\`\\[]\\s*${table}\\s*["'\`\\]]|\\b${table}\\b)`;
         const forbiddenWrites = [
-          /INSERT\s+INTO\s+paper_projects\b/i,
-          /UPDATE\s+paper_projects\b/i,
-          /INSERT\s+INTO\s+manuscript_builds\b/i,
-          /UPDATE\s+manuscript_builds\b/i,
+          new RegExp(`INSERT\\s+(?:OR\\s+\\w+\\s+)?INTO\\s+${tablePattern("paper_projects")}`, "i"),
+          new RegExp(`UPDATE\\s+(?:OR\\s+\\w+\\s+)?${tablePattern("paper_projects")}`, "i"),
+          new RegExp(`DELETE\\s+FROM\\s+${tablePattern("paper_projects")}`, "i"),
+          new RegExp(
+            `INSERT\\s+(?:OR\\s+\\w+\\s+)?INTO\\s+${tablePattern("manuscript_builds")}`,
+            "i",
+          ),
+          new RegExp(`UPDATE\\s+(?:OR\\s+\\w+\\s+)?${tablePattern("manuscript_builds")}`, "i"),
+          new RegExp(`DELETE\\s+FROM\\s+${tablePattern("manuscript_builds")}`, "i"),
         ];
         for (const pattern of forbiddenWrites) {
           expect(pattern.test(outsideActor)).toBe(false);
