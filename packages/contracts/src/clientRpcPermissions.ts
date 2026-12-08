@@ -120,6 +120,24 @@ const decodePrepareThread = Schema.decodeUnknownSync(GitPreparePullRequestThread
 const decodeStackedAction = Schema.decodeUnknownSync(GitRunStackedActionInput);
 const decodeLinkPairing = Schema.decodeUnknownSync(PeerLinkLinkPairingInput);
 
+const extensionClientGuardedRpcScopes = new Map<string, AuthEnvironmentScope>();
+
+export function registerClientGuardedRpcScopes(
+  scopes: Readonly<Record<string, AuthEnvironmentScope>>,
+): () => void {
+  const entries = Object.entries(scopes);
+  for (const [method, scope] of entries) {
+    extensionClientGuardedRpcScopes.set(method, scope);
+  }
+  return () => {
+    for (const [method, scope] of entries) {
+      if (extensionClientGuardedRpcScopes.get(method) === scope) {
+        extensionClientGuardedRpcScopes.delete(method);
+      }
+    }
+  };
+}
+
 export function clientRpcRequiredScopes(
   method: string,
   input: unknown,
@@ -149,7 +167,9 @@ export function clientRpcRequiredScopes(
   if (method === WS_METHODS.serverCheckSecretSource) {
     return [AuthSettingsWriteScope, AuthProvidersManageScope];
   }
-  return Object.hasOwn(CLIENT_GUARDED_RPC_SCOPES, method)
-    ? [CLIENT_GUARDED_RPC_SCOPES[method as ClientGuardedRpcTag]]
-    : [];
+  if (Object.hasOwn(CLIENT_GUARDED_RPC_SCOPES, method)) {
+    return [CLIENT_GUARDED_RPC_SCOPES[method as ClientGuardedRpcTag]];
+  }
+  const extensionScope = extensionClientGuardedRpcScopes.get(method);
+  return extensionScope !== undefined ? [extensionScope] : [];
 }

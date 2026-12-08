@@ -14,8 +14,8 @@ against the merge base with `upstream/main`.
 
 | File                                  | Seam                                                 | Why                                                                                    |
 | ------------------------------------- | ---------------------------------------------------- | -------------------------------------------------------------------------------------- |
-| `pnpm-workspace.yaml`                 | Workspace glob (`papilot/*`)                         | Include `@papilot/*` packages in pnpm workspace resolution, typecheck, lint, and tests |
-| `pnpm-lock.yaml`                      | Workspace lockfile                                   | Record workspace links for `@papilot/web` and `@papilot/server`                        |
+| `pnpm-workspace.yaml`                 | Workspace globs (`papilot/*`, `papilot/packages/*`)  | Include `@papilot/*` packages in pnpm workspace resolution, typecheck, lint, and tests |
+| `pnpm-lock.yaml`                      | Workspace lockfile                                   | Record workspace links for `@papilot/{contracts,latex,server,web}`                     |
 | `package.json`                        | Root scripts (`check:upstream-diff`, `check:parity`) | Expose the upstream-diff guard and the parity coverage checker as repo scripts         |
 | `apps/web/package.json`               | `@papilot/web` workspace dependency                  | Allow the web app entry point to import Papilot's web registrations                    |
 | `apps/web/src/main.tsx`               | Extension entry import                               | Load `@papilot/web` registrations before app boot                                      |
@@ -196,3 +196,18 @@ against the merge base with `upstream/main`.
 | `apps/server/src/environment/ServerEnvironment.ts`                                  | Capability gate for npm release lookup       | Expose `npmReleaseLookup` only when `getAppBranding().urls.npmPackageName !== null`                                    |
 | `packages/shared/src/cliRelease.ts`                                                 | Branded CLI release repository               | Read `desktopReleaseRepository` from `getAppBranding()` for release download and index URLs                            |
 | `packages/shared/src/providerAuthReturnUrl.ts`                                      | Branded OAuth return URL schemes and origin  | Allow registered `urlScheme`/`devUrlScheme` and optional `defaultHostedAppUrl` instead of hardcoded T3 origins         |
+
+## Generic server extension seam
+
+| File                                               | Seam                                                                      | Why                                                                                                                      |
+| -------------------------------------------------- | ------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `packages/shared/src/serverExtensions.ts`          | `ServerExtensionRegistry`, `ProjectLifecycleHooks`, `ServerExtensionHost` | Let server extensions register runtime layers, RPC groups/handlers/scopes, HTTP routes, capabilities, and project hooks  |
+| `packages/shared/package.json`                     | Subpath export (`./serverExtensions`)                                     | Expose the generic server extension contracts to `@papilot/server` and `apps/server` without circular dependencies       |
+| `packages/contracts/src/clientRpcPermissions.ts`   | `registerClientGuardedRpcScopes`                                          | Allow extensions to register RPC method scopes consulted by `clientRpcRequiredScopes`                                    |
+| `packages/contracts/src/environment.ts`            | `ExecutionEnvironmentCapabilities.extensions`                             | Advertise registered server extension capability flags on the environment descriptor                                     |
+| `packages/client-runtime/src/rpc/session.ts`       | `RpcSession.makeExtensionClient`                                          | Let client extensions build typed `RpcClient` instances for extension `RpcGroup`s sharing the active WebSocket transport |
+| `apps/server/src/auth/RpcAuthorization.ts`         | `getExtensionRpcScope` lookup                                             | Enforce registered extension RPC authorization scopes in `requiredScopeForRpcMethod`                                     |
+| `apps/server/src/project/ProjectService.ts`        | Optional `ProjectLifecycleHooks` notifications                            | Notify registered server extensions when projects are created or deleted                                                 |
+| `apps/server/src/environment/ServerEnvironment.ts` | `getExtensionCapabilities()` merge                                        | Publish registered extension capability flags in `ExecutionEnvironmentCapabilities.extensions`                           |
+| `apps/server/src/ws.ts`                            | Dynamic extension `RpcGroup` & handler layer merge                        | Compose registered extension RPC groups and handlers into the live WebSocket RPC server                                  |
+| `apps/server/src/server.ts`                        | Extension host, lifecycle hooks, runtime & HTTP route wiring              | Provide `ServerExtensionHost` and `ProjectLifecycleHooks`, run extension runtime layers, and mount extension HTTP routes |
