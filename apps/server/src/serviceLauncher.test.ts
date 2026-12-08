@@ -397,9 +397,9 @@ setInterval(() => {}, 1_000);
             "PAPILOT_HOME=/bad",
             "papilot_home=/bad",
             "PAPILOT_BOOT_SERVICE_UNIT=bad",
-            "t3_boot_service_unit=bad",
+            "papilot_boot_service_unit=bad",
             "PAPILOT_SERVICE_LAUNCHER_CONTEXT=bad",
-            "t3_service_launcher_context=bad",
+            "papilot_service_launcher_context=bad",
           ].join("\n"),
         );
         assert.deepEqual(yield* Effect.promise(() => readServiceEnvironment(root, inherited)), {
