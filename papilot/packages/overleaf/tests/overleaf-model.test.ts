@@ -7,7 +7,8 @@ import * as NodePath from "node:path";
 import * as fc from "fast-check";
 import { test } from "vite-plus/test";
 import { canMutateRemote, classifyEntity } from "../src/engine.ts";
-import { ignored, isCaseInsensitive, unsafeName } from "../src/files.ts";
+import { ignored, isCaseInsensitive, moveNoClobber, unsafeName } from "../src/files.ts";
+import { OverleafStore } from "../src/store.ts";
 import {
   nodeFileSystem,
   type EntitySyncMode,
@@ -17,12 +18,16 @@ import {
 import type { FakeOperation } from "./fixtures/overleaf-server.ts";
 import { insert, setup, until } from "./fixtures/overleaf-sync-setup.ts";
 
-// Compile-time check: exclusion persistence is required on OverleafPersistence (never optional).
+// Compile-time check: atomic sync-state persistence is required on OverleafPersistence (never optional).
 type AssertRequired<T> = undefined extends T ? never : true;
 const _excludedRequired: AssertRequired<OverleafPersistence["excluded"]> = true;
 const _saveExcludedRequired: AssertRequired<OverleafPersistence["saveExcluded"]> = true;
+const _syncStateRequired: AssertRequired<OverleafPersistence["syncState"]> = true;
+const _saveSyncStateRequired: AssertRequired<OverleafPersistence["saveSyncState"]> = true;
 void _excludedRequired;
 void _saveExcludedRequired;
+void _syncStateRequired;
+void _saveSyncStateRequired;
 
 const FIXED_SEEDS = [0x5a17_2026, 0x1357_9bdf, 0x2468_ace0, 0x0bad_c0de] as const;
 
@@ -341,6 +346,7 @@ async function runModelSequence(seed: number, options: { caseInsensitive?: boole
       server.addFile("paper.pdf", Buffer.from("%PDF-paper-remote"));
       server.addDoc("figures/plot.tex", "\\begin{tikzpicture}\\end{tikzpicture}\n");
       server.addFile("figures/plot.pdf", Buffer.from([0x25, 0x50, 0x44, 0x46, 0x2d, 0x01]));
+      server.addFile("figures/diagram.pdf", Buffer.from([0x25, 0x50, 0x44, 0x46, 0x2d, 0x02]));
       server.addFile("logo.png", Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01]));
       server.addDoc("alpha.tex", "Alpha v0\n");
       server.addDoc("beta.tex", "Beta v0\n");
@@ -360,7 +366,6 @@ async function runModelSequence(seed: number, options: { caseInsensitive?: boole
     },
     {
       ignored: ignoredSet,
-      compileRoots: ["main.tex", "paper.tex", "renamed-src.tex"],
     },
   );
 
@@ -378,6 +383,7 @@ async function runModelSequence(seed: number, options: { caseInsensitive?: boole
             changed: () => {},
             busy: () => false,
             ignored: async (files) => new Set(files.filter((file) => ignoredSet.has(file))),
+            ignoredSync: (file) => ignoredSet.has(file),
             status: () => {},
           },
           customFs ? { fs: customFs } : undefined,
@@ -778,10 +784,11 @@ async function runModelSequence(seed: number, options: { caseInsensitive?: boole
       if (roll < 0.25 && mutableDocs.length > 0) {
         const picked = mutableDocs[Math.floor(rand() * mutableDocs.length)]!;
         const modeRoll = rand();
+        const wasSkipped = expectedSkipped.has(picked.path);
         if (modeRoll < 0.35) {
           const destPath = `.private/${NodePath.posix.basename(picked.path)}`;
           if (!t.server.byPath(destPath)) {
-            expectedSkipped.delete(picked.path);
+            if (!wasSkipped) expectedSkipped.delete(picked.path);
             remoteMove(picked.path, ".private");
             expectedSkipped.add(destPath);
           }
@@ -789,14 +796,13 @@ async function runModelSequence(seed: number, options: { caseInsensitive?: boole
           const name = excludedTargets[Math.floor(rand() * excludedTargets.length)]!;
           const dir = NodePath.posix.dirname(picked.path);
           if (dir === "." && !t.server.byPath(name)) {
-            expectedSkipped.delete(picked.path);
+            if (!wasSkipped) expectedSkipped.delete(picked.path);
             remoteRename(picked.path, name);
             expectedSkipped.add(name);
           }
         } else {
           const name = allowedNames[Math.floor(rand() * allowedNames.length)]!;
           if (!t.server.byPath(name)) {
-            expectedSkipped.delete(picked.path);
             if (NodePath.posix.dirname(picked.path) !== ".") {
               remoteMove(picked.path, "");
             }
@@ -804,6 +810,8 @@ async function runModelSequence(seed: number, options: { caseInsensitive?: boole
             if (current.path !== name && !t.server.byPath(name)) {
               remoteRename(current.path, name);
             }
+            // Sticky exclusions: moving an already-excluded doc keeps it excluded.
+            if (wasSkipped) expectedSkipped.add(name);
           }
         }
         await sync.quiesce();
@@ -903,19 +911,23 @@ async function runModelSequence(seed: number, options: { caseInsensitive?: boole
         assertModelAndOps(`text-bbl-coauthor-${stepCounter}`);
       } else if (action === "non-root-plot-pdf" && !plotPdfEdited) {
         plotPdfEdited = true;
+        // PDF without same-stem .tex (figures/diagram.pdf) syncs normally; PDF with same-stem .tex (figures/plot.pdf) stays local-only.
         const nextBytes = Buffer.from([0x25, 0x50, 0x44, 0x46, 0x2d, 0x99, stepCounter & 0xff]);
-        const oldPlot = t.server.byPath("figures/plot.pdf")!;
-        t.write("figures/plot.pdf", nextBytes);
+        const oldDiag = t.server.byPath("figures/diagram.pdf")!;
+        t.write("figures/diagram.pdf", nextBytes);
+        t.write("figures/plot.pdf", Buffer.from(`%PDF-plot-rebuilt-${stepCounter}`));
+        rebuiltLocalOutputs.add("figures/plot.pdf");
+        expectedSkipped.add("figures/plot.pdf");
         await sync.quiesce();
-        const updatedPlot = t.server.byPath("figures/plot.pdf")!;
-        modelRemote.delete(oldPlot.entity.id);
-        modelRemote.set(updatedPlot.entity.id, {
+        const updatedDiag = t.server.byPath("figures/diagram.pdf")!;
+        modelRemote.delete(oldDiag.entity.id);
+        modelRemote.set(updatedDiag.entity.id, {
           kind: "file",
-          path: "figures/plot.pdf",
+          path: "figures/diagram.pdf",
           bytes: nextBytes,
         });
         assertModelAndOps(`non-root-plot-pdf-${stepCounter}`, {
-          uploads: new Set(["figures/plot.pdf"]),
+          uploads: new Set(["figures/diagram.pdf"]),
         });
       } else if (action === "ignore-add-and-remove" && !ignoreCycleDone) {
         ignoreCycleDone = true;
@@ -1115,6 +1127,8 @@ test("legacy base.json and legacy array excluded.json model startup performs zer
 
     const linkDir = NodePath.join(NodePath.dirname(t.root), "data", "links", t.link.id);
     const currentBase = t.store.base(t.link.id);
+    // Simulate genuine pre-journal legacy state (no sync-state.json on disk yet).
+    NodeFS.rmSync(NodePath.join(linkDir, "sync-state.json"), { force: true });
     // Mixed base: legacy path-keyed entries PLUS an ID-keyed entry for keep.tex so omitting
     // `!input.legacyMigration` from canMutateRemote would delete keep.tex on migration startup.
     const mixedLegacyBase: Record<
@@ -1166,18 +1180,21 @@ test("legacy base.json and legacy array excluded.json model startup performs zer
     NodeAssert.equal(sync.status("paper").state, "synced-with-skips");
     NodeAssert.ok(sync.status("paper").skipped.includes("absent.tex"));
     NodeAssert.ok(sync.status("paper").skipped.includes("main.pdf"));
+    NodeAssert.ok(NodeFS.existsSync(NodePath.join(linkDir, "base.json.migrated")));
+    NodeAssert.ok(NodeFS.existsSync(NodePath.join(linkDir, "excluded.json.migrated")));
   } finally {
     await t.close(sync);
   }
 });
 
-test("model invariants: relocate destination ignore, batched state writes, crash consistency, concurrent folder delete, and case-sensitive volume", async () => {
-  // 1. Explicit case-sensitive OverleafFileSystem probe must return false (kills isCaseInsensitive() => true).
+test("model invariants: relocate destination ignore, batched state writes, crash consistency, no-fsync, hardlink no-clobber, and per-device case probe", async () => {
+  // 1. Explicit case-sensitive OverleafFileSystem probe: caches by device ID (kills isCaseInsensitive() => true and cache-by-path).
   const createdCaseSensitive = new Set<string>();
+  let probeWrites = 0;
   const caseSensitiveFs: OverleafFileSystem = {
     ...nodeFileSystem,
     statSync: (path) => {
-      if (path === "/virtual/cs-root") {
+      if (path === "/virtual/cs-root-a" || path === "/virtual/cs-root-b") {
         return {
           isFile: () => false,
           isDirectory: () => true,
@@ -1205,6 +1222,7 @@ test("model invariants: relocate destination ignore, batched state writes, crash
       throw err;
     },
     writeFileSync: (path) => {
+      probeWrites++;
       createdCaseSensitive.add(path);
     },
     rmSync: (path) => {
@@ -1212,10 +1230,106 @@ test("model invariants: relocate destination ignore, batched state writes, crash
     },
   };
   NodeAssert.equal(
-    isCaseInsensitive("/virtual/cs-root", caseSensitiveFs),
+    isCaseInsensitive("/virtual/cs-root-a", caseSensitiveFs),
     false,
     "case-sensitive volume must detect isCaseInsensitive === false",
   );
+  NodeAssert.equal(
+    isCaseInsensitive("/virtual/cs-root-b", caseSensitiveFs),
+    false,
+    "second directory on same device must hit device cache",
+  );
+  NodeAssert.equal(
+    probeWrites,
+    1,
+    "per-device cache must probe once across different paths on the same device",
+  );
+
+  // 1b. Hardlink-only moveNoClobber with post-lstat race (kills hardlink replaced by renameSync).
+  const moveDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-model-move-"));
+  try {
+    NodeFS.writeFileSync(NodePath.join(moveDir, "src.tex"), "SRC\n");
+    const dstAbs = NodePath.join(moveDir, "dst.tex");
+    const postLstatFs: OverleafFileSystem = {
+      ...nodeFileSystem,
+      linkSync: (from, to) => {
+        if (to === dstAbs && !nodeFileSystem.existsSync(dstAbs)) {
+          nodeFileSystem.writeFileSync(dstAbs, "CONCURRENT DST\n");
+        }
+        nodeFileSystem.linkSync!(from, to);
+      },
+      renameSync: (from, to) => {
+        if (to === dstAbs && !nodeFileSystem.existsSync(dstAbs)) {
+          nodeFileSystem.writeFileSync(dstAbs, "CONCURRENT DST\n");
+        }
+        nodeFileSystem.renameSync(from, to);
+      },
+    };
+    NodeAssert.throws(() => moveNoClobber(moveDir, "src.tex", "dst.tex", postLstatFs));
+    NodeAssert.equal(
+      NodeFS.readFileSync(dstAbs, "utf8"),
+      "CONCURRENT DST\n",
+      "post-lstat destination must never be clobbered (kills renameSync replacement)",
+    );
+  } finally {
+    NodeFS.rmSync(moveDir, { recursive: true, force: true });
+  }
+
+  // 1c. Crash-simulating FS verifying file fsync + dir fsync durability (kills no-fsync mutation).
+  const crashRoot = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-model-fsync-"));
+  try {
+    const unsyncedFiles = new Set<string>();
+    const unsyncedRenames = new Map<string, string>();
+    const crashFs: OverleafFileSystem = {
+      ...nodeFileSystem,
+      writeFileSync: (filePath, data, options) => {
+        nodeFileSystem.writeFileSync(filePath, data, options);
+        if (!options?.fsync) unsyncedFiles.add(filePath);
+        else unsyncedFiles.delete(filePath);
+      },
+      renameSync: (fromPath, toPath) => {
+        const wasUnsynced = unsyncedFiles.has(fromPath);
+        nodeFileSystem.renameSync(fromPath, toPath);
+        unsyncedFiles.delete(fromPath);
+        if (wasUnsynced) unsyncedFiles.add(toPath);
+        unsyncedRenames.set(toPath, NodePath.dirname(toPath));
+      },
+      fsyncDirSync: (dirPath) => {
+        nodeFileSystem.fsyncDirSync!(dirPath);
+        for (const [target, parent] of unsyncedRenames) {
+          if (parent === dirPath) unsyncedRenames.delete(target);
+        }
+      },
+    };
+    const store = new OverleafStore(crashRoot, { fs: crashFs });
+    const link = store.createLink({
+      projectId: "p",
+      origin: "https://www.overleaf.com",
+      overleafId: "507f1f77bcf86cd799439011",
+      name: "Durability",
+    });
+    store.saveSyncState(
+      link.id,
+      {
+        base: { doc1: { kind: "doc", hash: "abc", path: "main.tex" } },
+        excluded: {
+          "path:sec.tex": { path: "sec.tex", mode: "skip-local-owned", reason: "git-ignored" },
+        },
+      },
+      new Map([["doc1", "Main\n"]]),
+    );
+    for (const file of new Set([...unsyncedFiles, ...unsyncedRenames.keys()])) {
+      nodeFileSystem.rmSync(file, { force: true });
+    }
+    const survived = store.syncState(link.id);
+    NodeAssert.ok("doc1" in survived.base, "base must survive crash (requires file+dir fsync)");
+    NodeAssert.ok(
+      "path:sec.tex" in survived.excluded,
+      "excluded must survive crash (requires file+dir fsync)",
+    );
+  } finally {
+    NodeFS.rmSync(crashRoot, { recursive: true, force: true });
+  }
 
   // 2. Relocate destination ignore, batched state writes, crash consistency, and concurrent child DELETE.
   const ignoredSet = new Set<string>(["dest-ignored.tex"]);
@@ -1313,20 +1427,25 @@ test("model invariants: relocate destination ignore, batched state writes, crash
     t.store.saveExcluded = origSaveExcluded;
     t.store.saveSyncState = origSaveSyncState;
 
-    // Also test defense-in-depth when a stale/torn base.json + objects/<hash> still holds the pre-ignore entry.
+    // Also test defense-in-depth when a stale journal still holds the pre-ignore base entry alongside excluded.
     const linkDir = NodePath.join(NodePath.dirname(t.root), "data", "links", t.link.id);
     const batch1Hash = NodeCrypto.createHash("sha1").update("blob 8\0Batch 1\n").digest("hex");
     NodeFS.mkdirSync(NodePath.join(linkDir, "objects"), { recursive: true });
     NodeFS.writeFileSync(NodePath.join(linkDir, "objects", batch1Hash), "Batch 1\n");
+    const currentSnapshot = t.store.syncState(t.link.id);
     NodeFS.writeFileSync(
-      NodePath.join(linkDir, "base.json"),
+      NodePath.join(linkDir, "sync-state.json"),
       JSON.stringify({
-        ...preIgnoreBase,
-        [batch1Id]: {
-          kind: "doc",
-          hash: batch1Hash,
-          path: "batch-1.tex",
+        version: 1,
+        base: {
+          ...preIgnoreBase,
+          [batch1Id]: {
+            kind: "doc",
+            hash: batch1Hash,
+            path: "batch-1.tex",
+          },
         },
+        excluded: currentSnapshot.excluded,
       }),
     );
 

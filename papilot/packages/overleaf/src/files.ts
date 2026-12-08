@@ -31,13 +31,13 @@ export function ignored(file: string) {
 }
 
 export interface LocalOnlyOptions {
-  /** Configured compile root `.tex` paths (e.g. `["main.tex"]` or `["paper/main.tex"]`). */
-  compileRoots?: ReadonlySet<string> | readonly string[] | undefined;
-  /** When true, compile-root `.bbl` files sync normally instead of staying local-only. */
+  /** Lowercased stems of every `.tex` file anywhere in the project (e.g. `main`, `other`). */
+  texStems?: ReadonlySet<string> | undefined;
+  /** When true, `.bbl` files sync normally instead of staying local-only. */
   uploadBbl?: boolean | undefined;
 }
 
-/** Whether a local file stays local unless Overleaf already has it. */
+/** Whether a file is a local-only build output or secret (permanently excluded from upload/overwrite). */
 export function localOnly(
   file: string,
   exists: (sibling: string) => boolean,
@@ -50,17 +50,12 @@ export function localOnly(
   const ext = output[2]!.toLowerCase();
   if (ext === "bbl" && options?.uploadBbl) return false;
   const sourceTex = `${output[1]!}.tex`;
-  if (options?.compileRoots !== undefined) {
-    const lowerSource = sourceTex.toLowerCase();
-    if (options.compileRoots instanceof Set) {
-      return options.compileRoots.has(lowerSource) && exists(sourceTex);
-    }
-    for (const root of options.compileRoots) {
-      if (root.toLowerCase() === lowerSource) return exists(sourceTex);
-    }
-    return false;
+  if (exists(sourceTex)) return true;
+  if (options?.texStems) {
+    const stem = NodePath.posix.basename(output[1]!).toLowerCase();
+    return options.texStems.has(stem);
   }
-  return exists(sourceTex);
+  return false;
 }
 
 /** A name Overleaf may hold but this computer cannot. */
@@ -89,6 +84,8 @@ export const blobHash = (data: Buffer | string) => {
 export interface LocalFile {
   size: number;
   mtimeMs: number;
+  dev: number;
+  ino: number;
 }
 
 /** Whether the paper folder is present so an unmounted disk never reads as empty. */
@@ -141,9 +138,20 @@ export function isCaseInsensitive(dir: string, fs: OverleafFileSystem = nodeFile
   try {
     fs.writeFileSync(probeLower, "", { mode: 0o600, flag: TEMP_FILE_WRITE_FLAGS });
     created = true;
-    const result = sameFile(probeLower, probeUpper, fs);
-    perDev.set(dev, result);
-    return result;
+    const lowerStat = fs.statSync(probeLower);
+    try {
+      const upperStat = fs.statSync(probeUpper);
+      const confirmed = upperStat.dev === lowerStat.dev && upperStat.ino === lowerStat.ino;
+      perDev.set(dev, confirmed);
+      return confirmed;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        perDev.set(dev, false);
+        return false;
+      }
+      // Indeterminate I/O error (e.g. EIO, EACCES): fail safe to case-insensitive and do NOT cache.
+      return true;
+    }
   } catch {
     return true;
   } finally {
@@ -245,7 +253,9 @@ export function stat(
   try {
     const value = fs.lstatSync(inside(root, file, fs));
     if (value.isSymbolicLink()) throw new Error("Invalid file path.");
-    return value.isFile() ? { size: value.size, mtimeMs: value.mtimeMs } : null;
+    return value.isFile()
+      ? { size: value.size, mtimeMs: value.mtimeMs, dev: value.dev, ino: value.ino }
+      : null;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
     throw error;
@@ -412,9 +422,17 @@ export class DestinationExistsError extends Error {
   }
 }
 
+export class MoveUnsupportedError extends Error {
+  constructor(path: string, reason: string) {
+    super(`Cannot atomically hardlink-move ${path}: ${reason}`);
+    this.name = "MoveUnsupportedError";
+  }
+}
+
 /**
- * Moves a local regular file without overwriting an existing destination file.
- * Uses atomic hardlink + unlink when available, throwing `DestinationExistsError` on collision.
+ * Moves a regular file strictly via atomic hardlink (`linkSync`) + unlink (`rmSync`), never `renameSync`.
+ * Throws `DestinationExistsError` on `EEXIST` and `MoveUnsupportedError` for case-only renames,
+ * directories, symlinks, missing `linkSync`, `EXDEV`, or unsupported mounts.
  */
 export function moveNoClobber(
   root: string,
@@ -423,49 +441,31 @@ export function moveNoClobber(
   fs: OverleafFileSystem = nodeFileSystem,
 ) {
   if (from.toLowerCase() === to.toLowerCase()) {
-    move(root, from, to, fs);
-    return;
+    throw new MoveUnsupportedError(to, "case-only-rename");
+  }
+  if (!fs.linkSync) {
+    throw new MoveUnsupportedError(to, "hardlink-unavailable");
   }
   const source = inside(root, from, fs);
   const sourceStat = fs.lstatSync(source);
   if (sourceStat.isSymbolicLink() || !sourceStat.isFile()) {
-    throw new Error("Invalid file path.");
+    throw new MoveUnsupportedError(to, "not-a-regular-file");
   }
   const target = inside(root, to, fs);
   fs.mkdirSync(NodePath.dirname(target), { recursive: true });
   verifyParentInside(root, to, fs);
 
-  if (fs.linkSync) {
-    try {
-      fs.linkSync(source, target);
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code === "EEXIST") throw new DestinationExistsError(to);
-      if (code !== "EXDEV" && code !== "EPERM" && code !== "ENOTSUP" && code !== "EOPNOTSUPP") {
-        throw error;
-      }
-      // Fallback when hardlinks are unsupported on this mount: re-check immediately before rename.
-      try {
-        fs.lstatSync(target);
-        throw new DestinationExistsError(to);
-      } catch (statError) {
-        if (statError instanceof DestinationExistsError) throw statError;
-        if ((statError as NodeJS.ErrnoException).code !== "ENOENT") throw statError;
-      }
-      fs.renameSync(source, target);
-      return;
+  try {
+    fs.linkSync(source, target);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "EEXIST") throw new DestinationExistsError(to);
+    if (code === "EXDEV" || code === "EPERM" || code === "ENOTSUP" || code === "EOPNOTSUPP") {
+      throw new MoveUnsupportedError(to, code);
     }
-    fs.rmSync(source, { force: true });
-  } else {
-    try {
-      fs.lstatSync(target);
-      throw new DestinationExistsError(to);
-    } catch (statError) {
-      if (statError instanceof DestinationExistsError) throw statError;
-      if ((statError as NodeJS.ErrnoException).code !== "ENOENT") throw statError;
-    }
-    fs.renameSync(source, target);
+    throw error;
   }
+  fs.rmSync(source, { force: true });
   for (
     let folder = NodePath.posix.dirname(from);
     folder !== ".";

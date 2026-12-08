@@ -36,7 +36,6 @@ export async function setup(
     busy?: () => boolean;
     ignored?: string[] | Set<string>;
     deps?: PaperSyncDeps;
-    compileRoots?: string[];
     uploadBbl?: boolean;
   } = {},
 ) {
@@ -59,10 +58,13 @@ export async function setup(
     origin: server.origin,
     overleafId: server.projectId,
     name: "Fake paper",
-    ...(options.compileRoots ? { compileRoots: options.compileRoots } : {}),
     ...(options.uploadBbl !== undefined ? { uploadBbl: options.uploadBbl } : {}),
   });
   let changed = 0;
+  const isIgnored = (file: string) =>
+    options.ignored instanceof Set
+      ? options.ignored.has(file)
+      : Boolean(options.ignored?.includes(file));
   const sync = (
     instance = new PaperSync(
       link,
@@ -73,14 +75,8 @@ export async function setup(
           changed++;
         },
         busy: options.busy ?? (() => false),
-        ignored: async (files) =>
-          new Set(
-            files.filter((file) =>
-              options.ignored instanceof Set
-                ? options.ignored.has(file)
-                : Boolean(options.ignored?.includes(file)),
-            ),
-          ),
+        ignored: async (files) => new Set(files.filter(isIgnored)),
+        ignoredSync: isIgnored,
         status: () => {},
       },
       options.deps,

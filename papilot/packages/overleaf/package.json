@@ -69,6 +69,7 @@
     "@types/proxy-from-env": "1.0.4",
     "@types/ws": "catalog:",
     "fast-check": "4.10.2",
+    "typescript": "~6.0.3",
     "vite-plus": "catalog:"
   }
 }

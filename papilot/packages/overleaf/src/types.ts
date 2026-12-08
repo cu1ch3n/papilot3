@@ -149,9 +149,7 @@ export interface Link {
   createdAt: number;
   /** Whose version stays where both sides differ, until the first sync completes. */
   choice?: "overleaf" | "local";
-  /** Configured compile root `.tex` documents whose outputs (`.pdf`/`.bbl`) stay local by default. */
-  compileRoots?: string[] | undefined;
-  /** When true, compile-root `.bbl` files sync/upload normally (for Overleaf projects without biber). */
+  /** When true, `.bbl` files sync/upload normally (for Overleaf projects without biber). */
   uploadBbl?: boolean | undefined;
 }
 
@@ -171,6 +169,8 @@ export interface ExcludedEntity {
   path: string;
   mode: Exclude<EntitySyncMode, "sync">;
   reason?: SkipReason | undefined;
+  /** When true (e.g. after a remote rename of an excluded entity), only explicit user action can release it. */
+  sticky?: boolean | undefined;
 }
 
 export type ExcludedEntities = Record<string, ExcludedEntity>;
@@ -223,10 +223,10 @@ export interface OverleafPersistence {
   saveConflicts(id: string, conflicts: StoredConflict[]): void;
   excluded(id: string): ExcludedEntities;
   saveExcluded(id: string, excluded: ExcludedEntities): void;
-  /** Reads the combined atomic sync state (base + excluded), falling back to legacy files. */
-  syncState?(id: string): SyncStateSnapshot;
-  /** Atomically persists base + excluded together (temp + fsync + rename) so crashes stay consistent. */
-  saveSyncState?(
+  /** Reads the authoritative atomic sync state (base + excluded), migrating legacy files only if absent. */
+  syncState(id: string): SyncStateSnapshot;
+  /** Atomically persists base + excluded together (temp + fsync + rename + dir fsync). */
+  saveSyncState(
     id: string,
     state: SyncStateSnapshot,
     texts: Map<string, string>,
@@ -278,6 +278,7 @@ export interface OverleafFileSystem {
     },
   ): void;
   linkSync?(existingPath: string, newPath: string): void;
+  fsyncDirSync?(dirPath: string): void;
   mkdirSync(dirPath: string, options?: { recursive?: boolean; mode?: number }): void;
   renameSync(fromPath: string, toPath: string): void;
   rmSync(filePath: string, options?: { recursive?: boolean; force?: boolean }): void;
@@ -411,6 +412,26 @@ export const nodeFileSystem: OverleafFileSystem = {
     if (options?.onStat) options.onStat(NodeFS.lstatSync(filePath));
   },
   linkSync: (existingPath, newPath) => NodeFS.linkSync(existingPath, newPath),
+  fsyncDirSync: (dirPath) => {
+    let fd: number | undefined;
+    try {
+      fd = NodeFS.openSync(dirPath, NodeFS.constants.O_RDONLY);
+      NodeFS.fsyncSync(fd);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "EINVAL" && code !== "EBADF" && code !== "EPERM" && code !== "EISDIR") {
+        throw error;
+      }
+    } finally {
+      if (fd !== undefined) {
+        try {
+          NodeFS.closeSync(fd);
+        } catch {
+          // Best-effort close.
+        }
+      }
+    }
+  },
   mkdirSync: (dirPath, options) => {
     NodeFS.mkdirSync(dirPath, options);
   },

@@ -50,6 +50,7 @@ export class OverleafStore implements OverleafPersistence {
       this.fs.writeFileSync(temporary, content, { mode: 0o600, fsync: true });
       this.fs.renameSync(temporary, file);
       created = false;
+      this.fs.fsyncDirSync?.(NodePath.dirname(file));
     } finally {
       if (created) {
         try {
@@ -171,14 +172,23 @@ export class OverleafStore implements OverleafPersistence {
     const journal = this.readJson<{ version?: number; base?: Base; excluded?: unknown }>(
       NodePath.join(dir, "sync-state.json"),
     );
-    const standaloneBase = this.readJson<Base>(NodePath.join(dir, "base.json"));
-    const standaloneExcluded = this.readJson<unknown>(NodePath.join(dir, "excluded.json"));
-    const base = standaloneBase ?? journal?.base ?? {};
-    const excluded =
-      standaloneExcluded !== undefined
-        ? this.parseExcluded(standaloneExcluded)
-        : this.parseExcluded(journal?.excluded);
-    return { base, excluded };
+    // Authoritative journal: if a valid sync-state.json exists, ignore legacy files entirely.
+    if (
+      journal &&
+      typeof journal === "object" &&
+      journal.base &&
+      typeof journal.base === "object"
+    ) {
+      return {
+        base: journal.base,
+        excluded: this.parseExcluded(journal.excluded),
+      };
+    }
+    const legacyBase = this.readJson<Base>(NodePath.join(dir, "base.json")) ?? {};
+    const legacyExcluded = this.parseExcluded(
+      this.readJson<unknown>(NodePath.join(dir, "excluded.json")),
+    );
+    return { base: legacyBase, excluded: legacyExcluded };
   }
 
   saveSyncState(
@@ -209,23 +219,26 @@ export class OverleafStore implements OverleafPersistence {
     } else {
       for (const entry of Object.values(this.authors(id)?.docs ?? {})) wanted.add(entry.hash);
     }
-    // Single atomic commit point for base + excluded (temp + fsync + rename).
+    // Single atomic commit point for base + excluded (temp + file fsync + rename + dir fsync).
     this.writeJson(NodePath.join(dir, "sync-state.json"), {
       version: 1,
       base: state.base,
       excluded: state.excluded,
     });
-    // Remove superseded standalone legacy files once sync-state.json is durable.
+    // Migrate standalone legacy files once by renaming to *.migrated (never deleting).
+    let migratedAny = false;
     for (const legacyFile of ["base.json", "excluded.json"]) {
       const full = NodePath.join(dir, legacyFile);
       if (this.fs.existsSync(full)) {
         try {
-          this.fs.rmSync(full, { force: true });
+          this.fs.renameSync(full, `${full}.migrated`);
+          migratedAny = true;
         } catch {
-          // Non-fatal cleanup.
+          // Non-fatal migration rename.
         }
       }
     }
+    if (migratedAny) this.fs.fsyncDirSync?.(dir);
     for (const name of this.fs.readdirSync(objects)) {
       if (!wanted.has(name)) this.fs.rmSync(NodePath.join(objects, name), { force: true });
     }

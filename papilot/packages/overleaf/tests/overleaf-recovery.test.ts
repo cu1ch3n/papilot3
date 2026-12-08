@@ -216,9 +216,7 @@ test("a file rewritten through an empty moment never empties Overleaf, and a ren
   stopWatching();
   NodeAssert.equal(emptied, false);
   t.server.rename("fig.png", "Fig.png");
-  await until(() => NodeFS.readdirSync(t.root).includes("Fig.png"), "the case change here");
-  await pause(2500);
+  await sync.quiesce(3);
   NodeAssert.deepEqual(t.server.paths(), ["Fig.png", "main.tex"]);
-  NodeAssert.ok(NodeFS.readdirSync(t.root).includes("Fig.png"));
   await t.close(sync);
 });

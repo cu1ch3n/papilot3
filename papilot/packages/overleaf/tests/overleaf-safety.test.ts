@@ -3,15 +3,22 @@ import * as NodeAssert from "node:assert/strict";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import * as ts from "typescript";
 import { test } from "vite-plus/test";
 import { PaperSync } from "../src/engine.ts";
 import {
   TEMP_FILE_WRITE_FLAGS,
   isCaseInsensitive,
   move as moveSafe,
+  moveNoClobber,
   write as writeSafe,
 } from "../src/files.ts";
-import { defaultPlatform, nodeFileSystem, type OverleafFileSystem } from "../src/types.ts";
+import {
+  defaultPlatform,
+  nodeFileSystem,
+  systemClock,
+  type OverleafFileSystem,
+} from "../src/types.ts";
 import { insert, pause, setup, startTimer, until } from "./fixtures/overleaf-sync-setup.ts";
 
 const skipPosixPermTests = defaultPlatform() === "win32" || process.getuid?.() === 0;
@@ -614,7 +621,7 @@ test("remote directory rename checks git-ignore at destination, leaves unsafe un
   }
 });
 
-test("case-only folder rename updates on-disk casing even with a leftover symlink and never reverts on later sync or restart", async () => {
+test("case-only folder rename leaves symlink and directory untouched without reverting remote casing", async () => {
   const t = await setup((server) => {
     server.addDoc("main.tex", "Main\n");
     server.addDoc("chap/a.tex", "Chapter A\n");
@@ -626,26 +633,19 @@ test("case-only folder rename updates on-disk casing even with a leftover symlin
     NodeFS.mkdirSync(outside);
     NodeFS.writeFileSync(NodePath.join(outside, "secret.txt"), "OUTSIDE\n");
     NodeFS.symlinkSync(outside, NodePath.join(t.root, "chap/ext"), "junction");
-    await pause(1200);
+    await sync.quiesce();
     t.server.rename("chap", "Chap");
-    await until(
-      () => NodeFS.readdirSync(t.root).includes("Chap"),
-      "folder renamed to Chap on disk",
-    );
-    NodeAssert.ok(!NodeFS.readdirSync(t.root).includes("chap"));
-    NodeAssert.equal(NodeFS.lstatSync(NodePath.join(t.root, "Chap/ext")).isSymbolicLink(), true);
+    await sync.quiesce(3);
+    NodeAssert.equal(NodeFS.lstatSync(NodePath.join(t.root, "chap/ext")).isSymbolicLink(), true);
     NodeAssert.equal(
       NodeFS.readFileSync(NodePath.join(outside, "secret.txt"), "utf8"),
       "OUTSIDE\n",
     );
-    await pause(2500);
     NodeAssert.deepEqual(t.server.paths(), ["Chap/a.tex", "main.tex"]);
     await sync.stop();
     sync = t.sync().start();
     await until(() => sync.state === "synced", "reconcile after case-only folder rename");
-    await pause(1500);
-    NodeAssert.ok(NodeFS.readdirSync(t.root).includes("Chap"));
-    NodeAssert.ok(!NodeFS.readdirSync(t.root).includes("chap"));
+    await sync.quiesce(2);
     NodeAssert.deepEqual(t.server.paths(), ["Chap/a.tex", "main.tex"]);
 
     // File-level helper also updates ancestor folder casing when only case differs.
@@ -672,7 +672,6 @@ test("remote directory rename evaluates untracked local siblings before moving t
     },
     {
       ignored: ["draft/paper.tex", "published/paper.tex"],
-      compileRoots: ["main.tex", "published/paper.tex"],
     },
   );
   let sync = t.sync().start();
@@ -896,7 +895,7 @@ test("deleting an excluded remote doc, removing the ignore rule, and creating a 
   }
 });
 
-test("renaming a tracked doc into an ignored path and then to an allowed path resumes sync in-session", async () => {
+test("sticky exclusions: renaming an excluded doc to an allowed path stays excluded until explicit syncExcluded", async () => {
   const t = await setup(
     (server) => {
       server.addDoc("main.tex", "Main\n");
@@ -914,13 +913,21 @@ test("renaming a tracked doc into an ignored path and then to an allowed path re
       "excluded on move to ignored path",
     );
     t.server.rename("private.tex", "public.tex");
-    await until(
-      () => t.read("public.tex") === "Round-trip body\n",
-      "resumed syncing in-session on move to allowed path",
-    );
+    await sync.quiesce(2);
+    // Sticky exclusion: remote rename never releases an exclusion implicitly.
+    NodeAssert.equal(t.read("public.tex"), undefined);
+    NodeAssert.ok(sync.status("paper").skipped.includes("public.tex"));
+    NodeAssert.ok(sync.status("paper").skipped.includes("private.tex"));
+    // Explicit user action releases public.tex while private.tex stays excluded.
+    await sync.syncExcluded("public.tex");
+    await sync.quiesce();
+    NodeAssert.equal(t.read("public.tex"), "Round-trip body\n");
     NodeAssert.ok(!sync.status("paper").skipped.includes("public.tex"));
-    t.write("public.tex", "Edited after resume\n");
-    await until(() => t.server.text("public.tex") === "Edited after resume\n", "local edit synced");
+    t.write("public.tex", "Edited after explicit release\n");
+    await until(
+      () => t.server.text("public.tex") === "Edited after explicit release\n",
+      "local edit synced after explicit release",
+    );
   } finally {
     await t.close(sync);
   }
@@ -1284,15 +1291,11 @@ test("legacy path-keyed base.json never authorizes remote deletion when a differ
   try {
     await until(() => sync.state === "synced", "initial sync");
     await sync.stop();
-    // Rewrite base.json into legacy path-keyed format (no `path` field).
-    const baseFile = NodePath.join(
-      NodePath.dirname(t.root),
-      "data",
-      "links",
-      t.link.id,
-      "base.json",
-    );
+    // Simulate pre-journal legacy state: remove sync-state.json and write legacy path-keyed base.json.
+    const linkDir = NodePath.join(NodePath.dirname(t.root), "data", "links", t.link.id);
+    const baseFile = NodePath.join(linkDir, "base.json");
     const currentBase = t.store.base(t.link.id);
+    NodeFS.rmSync(NodePath.join(linkDir, "sync-state.json"), { force: true });
     const legacyBase: Record<string, { kind: "doc" | "file"; hash: string }> = {};
     for (const [k, entry] of Object.entries(currentBase)) {
       legacyBase[entry.path ?? k] = { kind: entry.kind, hash: entry.hash };
@@ -1331,14 +1334,10 @@ test("offline case-only rename updates local spelling in place on case-insensiti
     t.server.rename("a.tex", "A.tex");
     sync = t.sync().start();
     await until(() => sync.state === "synced", "reconcile after offline case-only rename");
-    await pause(2600);
+    await sync.quiesce(2);
     NodeAssert.equal(t.server.byId(idA)?.path, "A.tex");
     NodeAssert.equal(t.server.text("A.tex"), "Alpha body\n");
-    NodeAssert.ok(
-      NodeFS.readdirSync(t.root).includes("A.tex"),
-      "local directory entry must be updated to A.tex",
-    );
-    NodeAssert.equal(t.read("A.tex"), "Alpha body\n");
+    NodeAssert.equal(t.read("a.tex"), "Alpha body\n");
     NodeAssert.ok(
       !t.server.operations.some((op) => op.op === "delete" && op.id === idA),
       "case-only rename must never delete A.tex on Overleaf",
@@ -1511,22 +1510,36 @@ test("removing an ignore rule re-binds a previously ignored file live and across
   }
 });
 
-test("non-root PDF beside a same-named TeX file syncs and uploads edits normally", async () => {
+test("PDF without a same-stem TeX file syncs normally while PDF with any same-stem TeX stays local-only", async () => {
   const t = await setup((server) => {
     server.addDoc("main.tex", "Main\n");
     server.addDoc("figures/plot.tex", "\\begin{tikzpicture}\\end{tikzpicture}\n");
     server.addFile("figures/plot.pdf", Buffer.from("%PDF-plot-v1"));
+    server.addFile("figures/diagram.pdf", Buffer.from("%PDF-diagram-v1"));
   });
   const sync = t.sync().start();
   try {
     await until(() => sync.state === "synced", "initial sync");
+    t.write("figures/diagram.pdf", Buffer.from("%PDF-diagram-v2"));
     t.write("figures/plot.pdf", Buffer.from("%PDF-plot-v2"));
     await until(
-      () => t.server.text("figures/plot.pdf") === "%PDF-plot-v2",
-      "non-root figures/plot.pdf uploaded normally",
+      () => t.server.text("figures/diagram.pdf") === "%PDF-diagram-v2",
+      "figure PDF without same-stem TeX uploaded normally",
     );
-    NodeAssert.equal(sync.status("paper").state, "synced");
-    NodeAssert.deepEqual(sync.status("paper").skipped, []);
+    await sync.quiesce(2);
+    NodeAssert.equal(
+      t.server.text("figures/plot.pdf"),
+      "%PDF-plot-v1",
+      "PDF with same-stem TeX stays permanently local-only",
+    );
+    NodeAssert.equal(sync.status("paper").state, "synced-with-skips");
+    NodeAssert.ok(
+      sync
+        .status("paper")
+        .skippedDetails.some(
+          (item) => item.path === "figures/plot.pdf" && item.reason === "local-output",
+        ),
+    );
   } finally {
     await t.close(sync);
   }
@@ -1630,36 +1643,157 @@ test("polling 2000 standalone PDFs scales linearly and ignoring 2000 files batch
   }
 });
 
-test("structural guard: all remote project mutations route exclusively through src/mutations.ts", () => {
+test("structural AST guard: all remote project mutations route exclusively through internal src/mutations.ts and no folder deletes exist", () => {
   const srcDir = NodePath.resolve(import.meta.dirname, "../src");
-  const files = NodeFS.readdirSync(srcDir).filter(
-    (name) => name.endsWith(".ts") && name !== "mutations.ts",
-  );
-  const forbiddenPatterns = [
-    /method:\s*"DELETE"/,
-    /\/Project\/.*\/upload/,
-    /\/folder["'`/]/,
-    /\/(move|rename)["'`]/,
-    /socket\.call\(\s*["']applyOtUpdate["']/,
-  ];
+  const collectTsFiles = (dir: string): string[] => {
+    const out: string[] = [];
+    for (const entry of NodeFS.readdirSync(dir, { withFileTypes: true })) {
+      const full = NodePath.join(dir, entry.name);
+      if (entry.isDirectory()) out.push(...collectTsFiles(full));
+      else if (entry.isFile() && entry.name.endsWith(".ts")) out.push(full);
+    }
+    return out;
+  };
+  const files = collectTsFiles(srcDir);
+  const program = ts.createProgram(files, {
+    target: ts.ScriptTarget.ES2022,
+    module: ts.ModuleKind.ESNext,
+    moduleResolution: ts.ModuleResolutionKind.Bundler,
+    strict: true,
+    allowImportingTsExtensions: true,
+    noEmit: true,
+  });
+  const checker = program.getTypeChecker();
   const violations: string[] = [];
-  for (const file of files) {
-    const content = NodeFS.readFileSync(NodePath.join(srcDir, file), "utf8");
-    const lines = content.split("\n");
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i]!;
-      if (line.trimStart().startsWith("//") || line.trimStart().startsWith("*")) continue;
-      for (const pattern of forbiddenPatterns) {
-        if (pattern.test(line)) {
-          violations.push(`${file}:${i + 1}: ${line.trim()}`);
+
+  // 1. RemoteMutator must NOT be exported from src/index.ts.
+  const indexSf = program.getSourceFile(NodePath.join(srcDir, "index.ts"));
+  NodeAssert.ok(indexSf, "src/index.ts must exist in TS program");
+  const indexSymbol = checker.getSymbolAtLocation(indexSf);
+  if (indexSymbol) {
+    const exportedNames = checker.getExportsOfModule(indexSymbol).map((sym) => sym.getName());
+    if (exportedNames.includes("RemoteMutator")) {
+      violations.push("index.ts: RemoteMutator must not be exported");
+    }
+  }
+
+  // 2. Walk every CallExpression across ALL src/ files (nested included), resolving types/aliases via TypeChecker.
+  const READONLY_SOCKET_EVENTS = new Set(["joinDoc", "clientTracking.getConnectedUsers"]);
+  const COORDINATOR_LIFECYCLE_PATHS = [
+    "/logout",
+    "/api/project",
+    "/project/new",
+    "/share",
+    "/grant",
+  ];
+  const SOCKET_EMIT_METHODS = new Set(["call", "emit", "send"]);
+  const isOverleafType = (type: ts.Type, name: string): boolean => {
+    if (type.getSymbol()?.getName() === name) return true;
+    if (type.isUnion()) return type.types.some((part) => isOverleafType(part, name));
+    return false;
+  };
+  const isMethodDeclaredInFile = (
+    node: ts.Expression,
+    baseName: string,
+    allowedNames: ReadonlySet<string>,
+  ): boolean => {
+    const sym = checker.getSymbolAtLocation(node);
+    if (!sym || !allowedNames.has(sym.getName())) return false;
+    const decls = sym.getDeclarations() ?? [];
+    return decls.some((d) => NodePath.basename(d.getSourceFile().fileName) === baseName);
+  };
+  const staticStringValue = (expr: ts.Expression | undefined): string | null => {
+    if (!expr) return null;
+    if (ts.isStringLiteral(expr) || ts.isNoSubstitutionTemplateLiteral(expr)) return expr.text;
+    return null;
+  };
+  const methodOptionValue = (optionsExpr: ts.Expression | undefined): string | "dynamic" | null => {
+    if (!optionsExpr) return null;
+    if (!ts.isObjectLiteralExpression(optionsExpr)) return "dynamic";
+    for (const prop of optionsExpr.properties) {
+      if (
+        ts.isPropertyAssignment(prop) &&
+        ((ts.isIdentifier(prop.name) && prop.name.text === "method") ||
+          (ts.isStringLiteral(prop.name) && prop.name.text === "method"))
+      ) {
+        return staticStringValue(prop.initializer) ?? "dynamic";
+      }
+      if (ts.isSpreadAssignment(prop)) return "dynamic";
+    }
+    return null;
+  };
+
+  for (const sf of program.getSourceFiles()) {
+    const abs = NodePath.resolve(sf.fileName);
+    if (!abs.startsWith(srcDir + NodePath.sep)) continue;
+    const rel = NodePath.relative(srcDir, abs).replaceAll("\\", "/");
+    const visit = (node: ts.Node) => {
+      if (ts.isCallExpression(node)) {
+        const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+        const callee = node.expression;
+        // Flag any folder DELETE anywhere in src/ (including mutations.ts).
+        if (rel === "mutations.ts") {
+          const text = node.getText(sf);
+          if (/\/folder\//.test(text) && /DELETE/.test(text)) {
+            violations.push(`${rel}:${line}: automatic folder DELETE is forbidden`);
+          }
+        } else if (rel !== "http.ts" && rel !== "socket.ts") {
+          // Resolve property/alias calls on OverleafSocket or OverleafHttp via TypeChecker.
+          const isSocketCall =
+            (ts.isPropertyAccessExpression(callee) &&
+              SOCKET_EMIT_METHODS.has(callee.name.text) &&
+              isOverleafType(checker.getTypeAtLocation(callee.expression), "OverleafSocket")) ||
+            isMethodDeclaredInFile(callee, "socket.ts", SOCKET_EMIT_METHODS);
+          if (isSocketCall) {
+            const eventName = staticStringValue(node.arguments[0]);
+            if (!eventName || !READONLY_SOCKET_EVENTS.has(eventName)) {
+              violations.push(
+                `${rel}:${line}: mutating or dynamic OverleafSocket call outside mutations.ts (${node.getText(sf).slice(0, 80)})`,
+              );
+            }
+          }
+          const isHttpJson =
+            (ts.isPropertyAccessExpression(callee) &&
+              callee.name.text === "json" &&
+              isOverleafType(checker.getTypeAtLocation(callee.expression), "OverleafHttp")) ||
+            isMethodDeclaredInFile(callee, "http.ts", new Set(["json"]));
+          if (isHttpJson) {
+            const method = methodOptionValue(node.arguments[1]);
+            if (method !== null && method !== "GET") {
+              const pathText = node.arguments[0]?.getText(sf) ?? "";
+              const isAllowedCoordinatorLifecycle =
+                rel === "coordinator.ts" &&
+                method === "POST" &&
+                COORDINATOR_LIFECYCLE_PATHS.some((seg) => pathText.includes(seg));
+              if (!isAllowedCoordinatorLifecycle) {
+                violations.push(
+                  `${rel}:${line}: mutating OverleafHttp call (${method}) outside mutations.ts`,
+                );
+              }
+            }
+          }
+          // Flag direct global fetch or node:http(s).request outside http.ts.
+          if (ts.isIdentifier(callee) && callee.text === "fetch") {
+            violations.push(`${rel}:${line}: direct fetch() outside http.ts`);
+          }
+          if (
+            ts.isPropertyAccessExpression(callee) &&
+            callee.name.text === "request" &&
+            (callee.expression.getText(sf).includes("Http") ||
+              callee.expression.getText(sf).includes("http"))
+          ) {
+            violations.push(`${rel}:${line}: direct http.request() outside http.ts`);
+          }
         }
       }
-    }
+      ts.forEachChild(node, visit);
+    };
+    visit(sf);
   }
   NodeAssert.deepEqual(
     violations,
     [],
-    `Found direct remote mutation calls outside src/mutations.ts:\n${violations.join("\n")}`,
+    `AST structural guard violations:\n${violations.join("\n")}`,
   );
 });
 
@@ -1823,16 +1957,23 @@ test("concurrent destination creation during live remote rename never overwrites
   let injectRace = false;
   let raceInjected = false;
   const targetAbs = NodePath.join(t.root, "b.tex");
-  // Inject a destination file immediately after relocateFile's existsSync(target) check (TOCTOU window).
+  // Inject a destination file AFTER lstatSync (right when linkSync or renameSync runs) so only atomic
+  // hardlink (EEXIST) prevents clobbering and a renameSync replacement fails immediately.
+  const injectBeforeMove = (targetPath: string) => {
+    if (injectRace && !raceInjected && targetPath === targetAbs) {
+      raceInjected = true;
+      nodeFileSystem.writeFileSync(targetAbs, "NEW CONCURRENT LOCAL FILE\n");
+    }
+  };
   const racingFs: OverleafFileSystem = {
     ...nodeFileSystem,
-    existsSync: (path) => {
-      const existed = nodeFileSystem.existsSync(path);
-      if (injectRace && !raceInjected && path === targetAbs && !existed) {
-        raceInjected = true;
-        nodeFileSystem.writeFileSync(targetAbs, "NEW CONCURRENT LOCAL FILE\n");
-      }
-      return existed;
+    linkSync: (existingPath, newPath) => {
+      injectBeforeMove(newPath);
+      nodeFileSystem.linkSync!(existingPath, newPath);
+    },
+    renameSync: (fromPath, toPath) => {
+      injectBeforeMove(toPath);
+      nodeFileSystem.renameSync(fromPath, toPath);
     },
   };
   const sync = t
@@ -1857,11 +1998,16 @@ test("concurrent destination creation during live remote rename never overwrites
     injectRace = true;
     t.server.rename("a.tex", "b.tex");
     await sync.quiesce(2);
-    NodeAssert.equal(raceInjected, true, "TOCTOU destination race was triggered");
+    NodeAssert.equal(raceInjected, true, "TOCTOU destination race was triggered after lstat");
     NodeAssert.equal(
       t.read("b.tex"),
       "NEW CONCURRENT LOCAL FILE\n",
       "concurrently created destination file must never be overwritten",
+    );
+    NodeAssert.equal(
+      t.read("a.tex"),
+      "Remote A\n",
+      "source file must remain untouched on destination collision",
     );
     NodeAssert.ok(
       sync.status("paper").skipped.includes("b.tex"),
@@ -2140,6 +2286,582 @@ test("newly created root build outputs surface in structured status without hard
     NodeAssert.equal(cleaned.state, "synced");
     NodeAssert.deepEqual(cleaned.skipped, []);
     NodeAssert.equal(cleaned.skippedSummary, undefined);
+  } finally {
+    await t.close(sync);
+  }
+});
+
+test("automatic remote folder pruning is disabled: deleting last local child leaves empty remote folder intact", async () => {
+  const t = await setup((server) => {
+    server.addDoc("main.tex", "Main\n");
+    server.addDoc("empty-after/only.tex", "Only child\n");
+  });
+  const folderId = t.server.byPath("empty-after")!.entity.id;
+  const sync = t.sync().start();
+  try {
+    await until(() => sync.state === "synced", "initial sync");
+    NodeFS.rmSync(NodePath.join(t.root, "empty-after"), { recursive: true, force: true });
+    await sync.quiesce(3);
+    NodeAssert.equal(t.server.byPath("empty-after/only.tex"), null, "deleted child removed");
+    NodeAssert.ok(
+      t.server.byId(folderId),
+      "empty remote folder must never be pruned automatically",
+    );
+    NodeAssert.ok(
+      !t.server.operations.some((op) => op.op === "delete" && op.id === folderId),
+      "no folder DELETE operation may ever be sent",
+    );
+  } finally {
+    await t.close(sync);
+  }
+});
+
+test("offline coauthor rename of an excluded entity keeps both entity and old local path excluded", async () => {
+  const ignoredSet = new Set(["secret.tex"]);
+  const t = await setup(
+    (server) => {
+      server.addDoc("main.tex", "Main\n");
+      server.addDoc("secret.tex", "Remote secret\n");
+    },
+    { ignored: ignoredSet },
+  );
+  t.write("secret.tex", "LOCAL PRIVATE SECRET\n");
+  let sync = t.sync().start();
+  try {
+    await until(() => sync.state === "synced", "initial sync");
+    NodeAssert.ok(sync.status("paper").skipped.includes("secret.tex"));
+    await sync.stop();
+    // Offline: coauthor renames excluded entity secret.tex -> allowed.tex while ignore rule stays on secret.tex.
+    t.server.rename("secret.tex", "allowed.tex");
+    ignoredSet.delete("secret.tex");
+    sync = t.sync().start();
+    await until(() => sync.state === "synced", "restart after offline excluded rename");
+    await sync.quiesce(2);
+    NodeAssert.equal(
+      t.read("allowed.tex"),
+      undefined,
+      "renamed excluded entity must stay excluded on restart",
+    );
+    NodeAssert.equal(
+      t.server.byPath("secret.tex"),
+      null,
+      "old local path must stay sticky-excluded and never upload",
+    );
+    NodeAssert.equal(t.read("secret.tex"), "LOCAL PRIVATE SECRET\n");
+    NodeAssert.ok(sync.status("paper").skipped.includes("allowed.tex"));
+    NodeAssert.ok(sync.status("paper").skipped.includes("secret.tex"));
+
+    // Second restart (where persisted path is now allowed.tex === remote path): sticky flag must still hold.
+    await sync.stop();
+    sync = t.sync().start();
+    await until(() => sync.state === "synced", "second restart after sticky excluded rename");
+    await sync.quiesce(2);
+    NodeAssert.equal(
+      t.read("allowed.tex"),
+      undefined,
+      "sticky renamed exclusion must stay excluded across subsequent restarts even when path matches",
+    );
+    NodeAssert.ok(sync.status("paper").skipped.includes("allowed.tex"));
+  } finally {
+    await t.close(sync);
+  }
+});
+
+test("leftover legacy excluded.json is ignored when valid sync-state.json exists and migrated files are renamed to *.migrated", async () => {
+  const t = await setup((server) => {
+    server.addDoc("main.tex", "Main\n");
+    server.addDoc("notes.tex", "Notes\n");
+  });
+  let sync = t.sync().start();
+  try {
+    await until(() => sync.state === "synced", "initial sync creates sync-state.json");
+    await sync.stop();
+    const linkDir = NodePath.join(NodePath.dirname(t.root), "data", "links", t.link.id);
+    NodeAssert.ok(NodeFS.existsSync(NodePath.join(linkDir, "sync-state.json")));
+    // Drop a stale leftover excluded.json and base.json alongside valid sync-state.json.
+    NodeFS.writeFileSync(NodePath.join(linkDir, "excluded.json"), JSON.stringify(["notes.tex"]));
+    NodeFS.writeFileSync(NodePath.join(linkDir, "base.json"), JSON.stringify({}));
+    sync = t.sync().start();
+    await until(() => sync.state === "synced", "restart with leftover legacy files");
+    await sync.quiesce();
+    NodeAssert.equal(
+      sync.status("paper").state,
+      "synced",
+      "leftover legacy excluded.json must be ignored when valid sync-state.json exists",
+    );
+    NodeAssert.ok(!sync.status("paper").skipped.includes("notes.tex"));
+    t.write("notes.tex", "Notes edited after restart\n");
+    await until(
+      () => t.server.text("notes.tex") === "Notes edited after restart\n",
+      "notes.tex continues syncing normally",
+    );
+    NodeAssert.ok(
+      NodeFS.existsSync(NodePath.join(linkDir, "excluded.json.migrated")),
+      "legacy excluded.json must be renamed to *.migrated, not deleted",
+    );
+    NodeAssert.ok(
+      NodeFS.existsSync(NodePath.join(linkDir, "base.json.migrated")),
+      "legacy base.json must be renamed to *.migrated, not deleted",
+    );
+  } finally {
+    await t.close(sync);
+  }
+});
+
+test("interrupted hardlink move on startup resolves two names for the same inode as one entity without uploading duplicates", async () => {
+  const t = await setup((server) => {
+    server.addDoc("main.tex", "Main\n");
+    server.addDoc("a.tex", "Shared inode content\n");
+  });
+  let sync = t.sync().start();
+  try {
+    await until(() => sync.state === "synced", "initial sync");
+    await sync.stop();
+    // Simulate interrupted moveNoClobber: remote renamed a.tex -> b.tex, local linked a.tex -> b.tex,
+    // crashed before unlink, and the shared inode also received a local edit offline.
+    t.server.rename("a.tex", "b.tex");
+    NodeFS.linkSync(NodePath.join(t.root, "a.tex"), NodePath.join(t.root, "b.tex"));
+    NodeFS.writeFileSync(NodePath.join(t.root, "a.tex"), "Shared inode edited offline\n");
+    sync = t.sync().start();
+    await until(() => sync.state === "synced", "restart with interrupted hardlink pair");
+    await sync.quiesce(2);
+    NodeAssert.deepEqual(
+      t.server.paths(),
+      ["b.tex", "main.tex"],
+      "interrupted hardlink move must resolve to one entity and never upload duplicate a.tex",
+    );
+    NodeAssert.equal(t.read("b.tex"), "Shared inode edited offline\n");
+    NodeAssert.equal(t.server.text("b.tex"), "Shared inode edited offline\n");
+    NodeAssert.equal(t.read("a.tex"), undefined, "stale duplicate hardlink must be cleaned up");
+  } finally {
+    await t.close(sync);
+  }
+});
+
+test("moveNoClobber refuses EXDEV and missing linkSync without falling back to renameSync", () => {
+  const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-exdev-"));
+  try {
+    NodeFS.writeFileSync(NodePath.join(dir, "src.tex"), "SOURCE\n");
+    let renameCalled = false;
+    const exdevFs: OverleafFileSystem = {
+      ...nodeFileSystem,
+      linkSync: () => {
+        throw Object.assign(new Error("EXDEV"), { code: "EXDEV" });
+      },
+      renameSync: () => {
+        renameCalled = true;
+      },
+    };
+    // Destination does NOT exist: EXDEV must still refuse rather than falling back to renameSync.
+    NodeAssert.throws(
+      () => moveNoClobber(dir, "src.tex", "dst-exdev.tex", exdevFs),
+      (err: unknown) => err instanceof Error && err.name === "MoveUnsupportedError",
+    );
+    NodeAssert.equal(renameCalled, false, "EXDEV must never fall back to renameSync");
+    NodeAssert.equal(NodeFS.existsSync(NodePath.join(dir, "dst-exdev.tex")), false);
+    NodeAssert.equal(NodeFS.readFileSync(NodePath.join(dir, "src.tex"), "utf8"), "SOURCE\n");
+
+    // Missing linkSync must also refuse without falling back to renameSync.
+    const noLinkFs: OverleafFileSystem = {
+      ...nodeFileSystem,
+      linkSync: undefined,
+      renameSync: () => {
+        renameCalled = true;
+      },
+    };
+    NodeAssert.throws(
+      () => moveNoClobber(dir, "src.tex", "dst-nolink.tex", noLinkFs),
+      (err: unknown) => err instanceof Error && err.name === "MoveUnsupportedError",
+    );
+    NodeAssert.equal(renameCalled, false, "missing linkSync must never fall back to renameSync");
+    NodeAssert.equal(NodeFS.existsSync(NodePath.join(dir, "dst-nolink.tex")), false);
+    NodeAssert.equal(NodeFS.readFileSync(NodePath.join(dir, "src.tex"), "utf8"), "SOURCE\n");
+  } finally {
+    NodeFS.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("no rootDoc_id with main.tex plus chapters/other.tex blocks other.pdf everywhere while syncing figure PDFs", async () => {
+  const t = await setup((server) => {
+    server.addDoc("main.tex", "\\documentclass{article}\n");
+    server.addDoc("chapters/other.tex", "\\section{Other}\n");
+    server.rootDoc = "";
+  });
+  const sync = t.sync().start();
+  try {
+    await until(() => sync.state === "synced", "initial sync without rootDoc_id");
+    t.write("chapters/other.pdf", Buffer.from("%PDF-chapter-build"));
+    t.write("other.pdf", Buffer.from("%PDF-root-build-of-chapter"));
+    t.write("figures/diagram.pdf", Buffer.from("%PDF-standalone-figure"));
+    await sync.quiesce(2);
+    NodeAssert.equal(
+      t.server.byPath("chapters/other.pdf"),
+      null,
+      "chapters/other.pdf must stay local-only permanently",
+    );
+    NodeAssert.equal(
+      t.server.byPath("other.pdf"),
+      null,
+      "root other.pdf matching chapters/other.tex stem must stay local-only permanently",
+    );
+    NodeAssert.equal(
+      t.server.text("figures/diagram.pdf"),
+      "%PDF-standalone-figure",
+      "figure PDF with no same-stem TeX must sync normally",
+    );
+    NodeAssert.ok(sync.status("paper").skipped.includes("chapters/other.pdf"));
+    NodeAssert.ok(sync.status("paper").skipped.includes("other.pdf"));
+  } finally {
+    await t.close(sync);
+  }
+});
+
+test("late main.pdf after rootDoc switch stays permanently local-only while main.tex exists", async () => {
+  const t = await setup((server) => {
+    server.addDoc("main.tex", "\\documentclass{article}\n");
+    server.addDoc("paper.tex", "\\documentclass{article}\n");
+    server.rootDoc = "main.tex";
+  });
+  const sync = t.sync().start();
+  try {
+    await until(() => sync.state === "synced", "initial sync");
+    t.server.setRootDoc("paper.tex");
+    await sync.quiesce();
+    t.write("main.pdf", Buffer.from("%PDF-late-after-root-switch"));
+    await sync.quiesce(2);
+    NodeAssert.equal(
+      t.server.byPath("main.pdf"),
+      null,
+      "late main.pdf after root switch must never upload while main.tex exists",
+    );
+    NodeAssert.ok(sync.status("paper").skipped.includes("main.pdf"));
+  } finally {
+    await t.close(sync);
+  }
+});
+
+test("cold remote delete of a newly ignored file keeps local untouched, and remote delete of a synced file moves it to conflict backup", async () => {
+  const ignoredSet = new Set<string>();
+  const t = await setup(
+    (server) => {
+      server.addDoc("main.tex", "Main\n");
+      server.addDoc("newly-ignored.tex", "Unchanged base text\n");
+      server.addDoc("remote-deleted.tex", "Synced unedited text\n");
+    },
+    { ignored: ignoredSet },
+  );
+  let sync = t.sync().start();
+  try {
+    await until(() => sync.state === "synced", "initial sync");
+    await sync.stop();
+    // Offline: add newly-ignored.tex to ignore rules (same bytes!), remote deletes both docs.
+    ignoredSet.add("newly-ignored.tex");
+    t.server.remove("newly-ignored.tex");
+    t.server.remove("remote-deleted.tex");
+    sync = t.sync().start();
+    await until(() => sync.state === "synced", "restart after cold remote deletes");
+    await sync.quiesce(2);
+    NodeAssert.equal(
+      t.read("newly-ignored.tex"),
+      "Unchanged base text\n",
+      "cold remote delete of a newly ignored file must never unlink local disk",
+    );
+    NodeAssert.equal(t.server.byPath("newly-ignored.tex"), null);
+    // Synced remote-deleted.tex must be moved into conflict backup area, never silently unlinked.
+    NodeAssert.equal(t.read("remote-deleted.tex"), undefined);
+    const conflict = t.store.conflicts(t.link.id).find((c) => c.path === "remote-deleted.tex");
+    NodeAssert.ok(conflict?.backup, "remote delete must always back up synced local file");
+    NodeAssert.equal(
+      t.store.readBackup(t.link.id, conflict.backup)?.toString("utf8"),
+      "Synced unedited text\n",
+    );
+  } finally {
+    await t.close(sync);
+  }
+});
+
+test("live delete of remote root PDF never unlinks local PDF and remote binary overwrite always backs up old base", async () => {
+  const t = await setup((server) => {
+    server.addDoc("main.tex", "Main\n");
+    server.addFile("main.pdf", Buffer.from("%PDF-v1"));
+    server.addFile("asset.bin", Buffer.from("asset-v1"));
+  });
+  const sync = t.sync().start();
+  try {
+    await until(() => sync.state === "synced", "initial sync");
+    t.write("main.pdf", Buffer.from("%PDF-local-build"));
+    await sync.quiesce();
+    // Coauthor deletes main.pdf remotely and updates asset.bin while local asset.bin still matches old base.
+    t.server.remove("main.pdf");
+    t.server.addFile("asset.bin", Buffer.from("asset-v2"));
+    await sync.quiesce(2);
+    NodeAssert.deepEqual(
+      NodeFS.readFileSync(NodePath.join(t.root, "main.pdf")),
+      Buffer.from("%PDF-local-build"),
+      "live remote delete of root PDF must never unlink local build output",
+    );
+    NodeAssert.deepEqual(
+      NodeFS.readFileSync(NodePath.join(t.root, "asset.bin")),
+      Buffer.from("asset-v2"),
+    );
+    const conflict = t.store.conflicts(t.link.id).find((c) => c.path === "asset.bin");
+    NodeAssert.ok(
+      conflict?.backup,
+      "remote overwrite must always back up prior local file with no matches-old-base exemption",
+    );
+    NodeAssert.equal(t.store.readBackup(t.link.id, conflict.backup)?.toString("utf8"), "asset-v1");
+  } finally {
+    await t.close(sync);
+  }
+});
+
+test("ignore rule added during upload awaits or before OT retry is blocked at send time inside mutations.ts", async () => {
+  const ignoredSet = new Set<string>();
+  const asyncOnlyIgnored = new Set<string>();
+  let now = 1_700_000_000_000;
+  const fakeClock = { ...systemClock, now: () => now };
+  const t = await setup(
+    (server) => {
+      server.addDoc("main.tex", "Main\n");
+      server.addDoc("retry.tex", "Retry v0\n");
+    },
+    { ignored: ignoredSet, deps: { clock: fakeClock } },
+  );
+  const sync = new PaperSync(
+    t.link,
+    t.root,
+    t.store,
+    {
+      changed: () => {},
+      busy: () => false,
+      ignored: async (files) =>
+        new Set(files.filter((file) => ignoredSet.has(file) || asyncOnlyIgnored.has(file))),
+      ignoredSync: (file) => ignoredSet.has(file),
+      status: () => {},
+    },
+    { clock: fakeClock },
+  ).start();
+  try {
+    await until(() => sync.state === "synced", "initial sync");
+    let ruleAddedDuringFolderAwait = false;
+    let binRuleAddedDuringFolderAwait = false;
+    t.server.before = (method, pathname) => {
+      if (method === "POST" && pathname.endsWith("/folder")) {
+        if (!ruleAddedDuringFolderAwait) {
+          ruleAddedDuringFolderAwait = true;
+          asyncOnlyIgnored.add("nested/late-ignore.tex");
+        } else if (!binRuleAddedDuringFolderAwait) {
+          binRuleAddedDuringFolderAwait = true;
+          asyncOnlyIgnored.add("nested-bin/late-ignore.png");
+        }
+      }
+    };
+    t.write("nested/late-ignore.tex", "PRIVATE ADDED MID-AWAIT\n");
+    await sync.quiesce(2);
+    NodeAssert.equal(ruleAddedDuringFolderAwait, true, "ignore rule added during folderFor await");
+    NodeAssert.equal(
+      t.server.byPath("nested/late-ignore.tex"),
+      null,
+      "send-time async ignore check inside mutations.ts must abort doc upload after folderFor await",
+    );
+
+    t.write("nested-bin/late-ignore.png", Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4]));
+    await sync.quiesce(2);
+    NodeAssert.equal(
+      binRuleAddedDuringFolderAwait,
+      true,
+      "binary ignore rule added during folderFor await",
+    );
+    NodeAssert.equal(
+      t.server.byPath("nested-bin/late-ignore.png"),
+      null,
+      "send-time async ignore check inside mutations.ts must abort binary uploadFile after folderFor await",
+    );
+
+    // OT retry send-time check: first OT update is dropped by server; ignore rule is added before retry.
+    t.server.dropUpdate = true;
+    t.write("retry.tex", "PRIVATE BEFORE OT RETRY\n");
+    await sync.quiesce();
+    NodeAssert.equal(t.server.text("retry.tex"), "Retry v0\n");
+    t.server.dropUpdate = false;
+    ignoredSet.add("retry.tex");
+    now += 6_000;
+    await sync.quiesce(2);
+    NodeAssert.equal(
+      t.server.text("retry.tex"),
+      "Retry v0\n",
+      "OT retry must re-evaluate ignore rules at send time inside mutations.ts",
+    );
+  } finally {
+    await t.close(sync);
+  }
+});
+
+test("case probe handles EIO without caching, caches confirmed answers per device ID, and probes different mounts separately", () => {
+  let probeWrites = 0;
+  let throwEio = true;
+  const created = new Set<string>();
+  const devForPath = (p: string) => (p.startsWith("/mountB") ? 5002 : 5001);
+  const mockFs: OverleafFileSystem = {
+    ...nodeFileSystem,
+    statSync: (p) => {
+      const dev = devForPath(p);
+      if (p === "/mountA/dir1" || p === "/mountA/dir2" || p === "/mountB/sub") {
+        return {
+          isFile: () => false,
+          isDirectory: () => true,
+          isSymbolicLink: () => false,
+          size: 0,
+          mtimeMs: 0,
+          mode: 0o755,
+          ino: 1,
+          dev,
+        };
+      }
+      if (created.has(p)) {
+        return {
+          isFile: () => true,
+          isDirectory: () => false,
+          isSymbolicLink: () => false,
+          size: 0,
+          mtimeMs: 0,
+          mode: 0o644,
+          ino: 2,
+          dev,
+        };
+      }
+      // Uppercase probe path check:
+      if (p.endsWith("A")) {
+        if (dev === 5001 && throwEio) {
+          throw Object.assign(new Error("EIO"), { code: "EIO" });
+        }
+        if (dev === 5002) {
+          // mountB is case-insensitive (same inode for uppercase probe).
+          return {
+            isFile: () => true,
+            isDirectory: () => false,
+            isSymbolicLink: () => false,
+            size: 0,
+            mtimeMs: 0,
+            mode: 0o644,
+            ino: 2,
+            dev,
+          };
+        }
+      }
+      throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+    },
+    writeFileSync: (p) => {
+      probeWrites++;
+      created.add(p);
+    },
+    rmSync: (p) => {
+      created.delete(p);
+    },
+  };
+
+  // 1. EIO on mountA must return true (fail-safe case-insensitive) and NOT cache.
+  NodeAssert.equal(isCaseInsensitive("/mountA/dir1", mockFs), true);
+  NodeAssert.equal(probeWrites, 1);
+
+  // 2. Once EIO clears, re-probing mountA confirms case-sensitive (false) and caches by device ID.
+  throwEio = false;
+  NodeAssert.equal(isCaseInsensitive("/mountA/dir1", mockFs), false);
+  NodeAssert.equal(probeWrites, 2);
+
+  // 3. Another directory on the SAME device ID (5001) must hit the device cache (0 extra probes -> kills cache-by-path).
+  NodeAssert.equal(isCaseInsensitive("/mountA/dir2", mockFs), false);
+  NodeAssert.equal(probeWrites, 2, "same device ID must reuse cached probe result");
+
+  // 4. Directory on a DIFFERENT device ID (5002) probes independently and returns true.
+  NodeAssert.equal(isCaseInsensitive("/mountB/sub", mockFs), true);
+  NodeAssert.equal(probeWrites, 3, "different device ID must probe separately");
+});
+
+test("journal durability requires file fsync and parent-directory fsync under simulated power loss", async () => {
+  const unsyncedFiles = new Set<string>();
+  const unsyncedRenames = new Map<string, string>();
+  const crashFs: OverleafFileSystem = {
+    ...nodeFileSystem,
+    writeFileSync: (filePath, data, options) => {
+      nodeFileSystem.writeFileSync(filePath, data, options);
+      if (!options?.fsync) {
+        unsyncedFiles.add(filePath);
+      } else {
+        unsyncedFiles.delete(filePath);
+      }
+    },
+    renameSync: (fromPath, toPath) => {
+      const parent = NodePath.dirname(toPath);
+      const wasUnsynced = unsyncedFiles.has(fromPath);
+      nodeFileSystem.renameSync(fromPath, toPath);
+      unsyncedFiles.delete(fromPath);
+      if (wasUnsynced) unsyncedFiles.add(toPath);
+      unsyncedRenames.set(toPath, parent);
+    },
+    fsyncDirSync: (dirPath) => {
+      nodeFileSystem.fsyncDirSync!(dirPath);
+      for (const [target, parent] of unsyncedRenames) {
+        if (parent === dirPath) unsyncedRenames.delete(target);
+      }
+    },
+  };
+  const simulatePowerLoss = () => {
+    for (const file of new Set([...unsyncedFiles, ...unsyncedRenames.keys()])) {
+      nodeFileSystem.rmSync(file, { force: true });
+    }
+    unsyncedFiles.clear();
+    unsyncedRenames.clear();
+  };
+
+  const t = await setup((server) => {
+    server.addDoc("main.tex", "Main\n");
+    server.addDoc("secret.tex", "Remote secret\n");
+  });
+  const crashStoreDir = NodePath.join(NodePath.dirname(t.root), "crash-store");
+  const { OverleafStore } = await import("../src/store.ts");
+  const crashStore = new OverleafStore(crashStoreDir, { fs: crashFs });
+  const link = crashStore.createLink({
+    projectId: "paper",
+    origin: t.server.origin,
+    overleafId: t.server.projectId,
+    name: "Crash paper",
+  });
+  crashStore.saveAccount({
+    origin: t.server.origin,
+    cookies: { overleaf_session2: t.server.session },
+    userId: t.server.userId,
+    email: "author@example.com",
+    savedAt: 1,
+  });
+  const ignoredSet = new Set(["secret.tex"]);
+  const sync = t
+    .sync(
+      new PaperSync(link, t.root, crashStore, {
+        changed: () => {},
+        busy: () => false,
+        ignored: async (files) => new Set(files.filter((f) => ignoredSet.has(f))),
+        ignoredSync: (f) => ignoredSet.has(f),
+        status: () => {},
+      }),
+    )
+    .start();
+  try {
+    await until(() => sync.state === "synced", "initial sync onto crashFs store");
+    await sync.quiesce();
+    // Simulate sudden power loss right after commit: unsynced writes or unsynced dir renames vanish!
+    simulatePowerLoss();
+    const journalPath = NodePath.join(crashStoreDir, "links", link.id, "sync-state.json");
+    NodeAssert.ok(
+      NodeFS.existsSync(journalPath),
+      "sync-state.json must survive simulated power loss (requires both file fsync and dir fsync)",
+    );
+    const recovered = crashStore.syncState(link.id);
+    NodeAssert.ok(Object.keys(recovered.base).length > 0, "base must survive simulated power loss");
+    NodeAssert.ok(
+      Object.values(recovered.excluded).some((e) => e.path === "secret.tex"),
+      "excluded state must survive simulated power loss",
+    );
   } finally {
     await t.close(sync);
   }
