@@ -2,7 +2,7 @@
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodePerfHooks from "node:perf_hooks";
-import { mupdfPdfBackend } from "../render/pdf.ts";
+import { pdfiumPdfBackend } from "../render/pdf.ts";
 import type { PdfBackendAdapter } from "../render/pdfAdapter.ts";
 import { SynctexIndex } from "../render/synctex.ts";
 
@@ -160,7 +160,7 @@ export function runPdfProbe(options: PdfProbeOptions): PdfProbeResult {
   const scale = options.scale ?? 2;
 
   const openStart = NodePerfHooks.performance.now();
-  const doc = (options.backend ?? mupdfPdfBackend).open(pdfPath);
+  const doc = (options.backend ?? pdfiumPdfBackend).open(pdfPath);
   const openPdfMs = NodePerfHooks.performance.now() - openStart;
 
   let pageCount = 0;

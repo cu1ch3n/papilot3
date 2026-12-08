@@ -563,7 +563,9 @@ export default defineConfig(({ command, mode }) => {
         : thirdPartyLicensesPlugin({
             bundleName: "web",
             configFile: new URL("../../third-party-licenses.config.json", import.meta.url),
-            disallowedPackagesByBundle: { web: ["mupdf"] },
+            // Reject AGPL/GPL/LGPL across all bundles and custom WASM/assets; only pre-existing upstream LGPL-3.0 packages are grandfathered.
+            disallowCopyleftLicenses: true,
+            allowedCopyleftPackages: ["@breezystack/lamejs", "heic-to"],
             packageManifests: [
               { bundle: "web", path: new URL("./package.json", import.meta.url) },
               { bundle: "server", path: new URL("../server/package.json", import.meta.url) },

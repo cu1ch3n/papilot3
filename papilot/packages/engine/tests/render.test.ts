@@ -2,7 +2,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, it, expect } from "vite-plus/test";
-import { mupdf, PdfDocument, containsCenter } from "../src/render/pdf.ts";
+import { type PdfDocument, containsCenter } from "../src/render/pdf.ts";
+import { buildPdfFixture } from "./pdfFixture.ts";
 import { textChanges, pixelDifference } from "../src/render/pdfdiff.ts";
 import {
   Strips,
@@ -37,48 +38,34 @@ it("keeps at least a page of context on each side of an isolated edit", () => {
       expect(part.bottom - part.top).toBeGreaterThanOrEqual(720);
 });
 export function document(pages: string[]) {
-  const doc = new mupdf.PDFDocument(),
-    font = new mupdf.Font("Helvetica"),
-    resource = doc.addSimpleFont(font);
-  for (const text of pages) {
-    const content =
-      "BT /F1 12 Tf 30 550 Td 18 TL " +
-      text
-        .split("\n")
-        .map(
-          (line, i) =>
-            (i ? "T* " : "") + "(" + line.replace(/[()\\]/g, "\\$&") + ") Tj",
-        )
-        .join("\n") +
-      " ET";
-    const page = doc.addPage(
-      [0, 0, 600, 600],
-      0,
-      { Font: { F1: resource } },
-      content,
-    );
-    doc.insertPage(-1, page);
-    page.destroy();
-  }
-  const buffer = doc.saveToBuffer("");
-  const result = new PdfDocument(buffer.asUint8Array());
-  buffer.destroy();
-  resource.destroy();
-  font.destroy();
-  doc.destroy();
+  const result = buildPdfFixture((builder) => {
+    const resource = builder.standardFont("Helvetica");
+    for (const text of pages) {
+      const content =
+        "BT /F1 12 Tf 30 550 Td 18 TL " +
+        text
+          .split("\n")
+          .map(
+            (line, i) =>
+              (i ? "T* " : "") + "(" + line.replace(/[()\\]/g, "\\$&") + ") Tj",
+          )
+          .join("\n") +
+        " ET";
+      builder.addPage({
+        bounds: [0, 0, 600, 600],
+        resources: { Font: { F1: resource } },
+        content,
+      });
+    }
+  });
   documents.push(result);
   return result;
 }
 function drawing(content: string) {
-  const raw = new mupdf.PDFDocument(),
-    page = raw.addPage([0, 0, 200, 200], 0, {}, content);
-  raw.insertPage(-1, page);
-  const buffer = raw.saveToBuffer(""),
-    doc = new PdfDocument(buffer.asUint8Array().slice());
+  const doc = buildPdfFixture((builder) => {
+    builder.addPage({ bounds: [0, 0, 200, 200], content });
+  });
   documents.push(doc);
-  buffer.destroy();
-  page.destroy();
-  raw.destroy();
   return doc;
 }
 const positions = (doc: PdfDocument): Position[] =>
@@ -471,9 +458,6 @@ it("partitions nested headings without losing child context or jumping back in r
   expect(scoped.sections.map((s) => s.node)).toEqual(["1"]);
 });
 it("splits a wide source crop into the page's reading lanes and sections", () => {
-  const raw = new mupdf.PDFDocument(),
-    font = new mupdf.Font("Helvetica"),
-    resource = raw.addSimpleFont(font);
   let content = "";
   for (const [x, side] of [
     [30, "LEFT"],
@@ -481,21 +465,14 @@ it("splits a wide source crop into the page's reading lanes and sections", () =>
   ] as const)
     for (let line = 0; line < 12; line++)
       content += `BT /F1 10 Tf ${x} ${550 - line * 18} Td (${side} line ${line} has several readable words.) Tj ET\n`;
-  const page = raw.addPage(
-    [0, 0, 600, 600],
-    0,
-    { Font: { F1: resource } },
-    content,
-  );
-  raw.insertPage(-1, page);
-  page.destroy();
-  const buffer = raw.saveToBuffer(""),
-    doc = new PdfDocument(buffer.asUint8Array());
+  const doc = buildPdfFixture((builder) => {
+    builder.addPage({
+      bounds: [0, 0, 600, 600],
+      resources: { Font: { F1: builder.standardFont("Helvetica") } },
+      content,
+    });
+  });
   documents.push(doc);
-  buffer.destroy();
-  resource.destroy();
-  font.destroy();
-  raw.destroy();
   const build = sectioned(doc, [0, 5]);
   build.locator.lookup = (_file, line) => [
     [0, 40 + line * 18, 52 + line * 18, 30, 260],
@@ -682,23 +659,13 @@ it("emits vector strips with selectable text and unmarked clean version", () => 
   expect(doc.page(0).text()).toBe("A changed word");
 });
 it("writes strips a browser can parse when a glyph maps to a control character", () => {
-  const raw = new mupdf.PDFDocument(),
-    font = raw.addObject(raw.newDictionary());
-  font.put("Type", raw.newName("Font"));
-  font.put("Subtype", raw.newName("Type1"));
-  font.put("BaseFont", raw.newName("ZapfDingbats"));
-  // ✓ and ✗, whose glyph names mupdf reads as U+0013 and U+0017.
-  const page = raw.addPage(
-    [0, 0, 200, 100],
-    0,
-    { Font: { F1: font } },
-    "BT /F1 12 Tf 30 50 Td (37) Tj ET",
-  );
-  raw.insertPage(-1, page);
-  page.destroy();
-  const buffer = raw.saveToBuffer(""),
-    doc = new PdfDocument(buffer.asUint8Array());
-  buffer.destroy();
+  const doc = buildPdfFixture((builder) => {
+    builder.addPage({
+      bounds: [0, 0, 200, 100],
+      resources: { Font: { F1: builder.standardFont("ZapfDingbats") } },
+      content: "BT /F1 12 Tf 30 50 Td (37) Tj ET",
+    });
+  });
   documents.push(doc);
   const svg = doc.page(0).svg(0, 100);
   expect(svg).toContain("<use");
@@ -775,16 +742,15 @@ it("never makes the blank space a crop reaches into a change of its own", () => 
   // line 7. The edit's crop reaches from that blank space into section 1,
   // and a speck of ink at its top edge, such as the foot of a glyph above,
   // keeps trimming from removing the space.
-  const raw = new mupdf.PDFDocument(),
-    font = new mupdf.Font("Helvetica"),
-    resource = raw.addSimpleFont(font),
-    lines = Array.from({ length: 12 }, (_, i) => (i === 5 || i === 6 ? "" : `Line ${i} has distinct words here`)),
+  const lines = Array.from({ length: 12 }, (_, i) => (i === 5 || i === 6 ? "" : `Line ${i} has distinct words here`)),
     content = "BT /F1 12 Tf 30 550 Td 18 TL " + lines.map((line, i) => (i ? "T* " : "") + "(" + line + ") Tj").join("\n") + " ET 0 0 0 rg 300 471.5 0.3 0.3 re f",
-    page = raw.addPage([0, 0, 600, 600], 0, { Font: { F1: resource } }, content);
-  raw.insertPage(-1, page);
-  const buffer = raw.saveToBuffer(""),
-    doc = new PdfDocument(buffer.asUint8Array());
-  buffer.destroy(); page.destroy(); resource.destroy(); font.destroy(); raw.destroy();
+    doc = buildPdfFixture((builder) => {
+      builder.addPage({
+        bounds: [0, 0, 600, 600],
+        resources: { Font: { F1: builder.standardFont("Helvetica") } },
+        content,
+      });
+    });
   documents.push(doc);
   const build = sectioned(doc, [0, 7]),
     top = doc.page(0).search("Line 4")[0][3] + 1,

@@ -37,6 +37,8 @@ export interface ThirdPartyLicensesPluginOptions {
   readonly packageManifests: ReadonlyArray<ThirdPartyLicensePackageManifest>;
   readonly bundleName: string;
   readonly disallowedPackagesByBundle?: Readonly<Record<string, ReadonlyArray<string>>>;
+  readonly disallowCopyleftLicenses?: boolean;
+  readonly allowedCopyleftPackages?: ReadonlyArray<string>;
 }
 
 interface GeneratedNoticeConfigEntry {
@@ -1014,12 +1016,115 @@ function assertAllowedBundlePackages(
   }
 }
 
+const COPYLEFT_TOKEN_PATTERN =
+  /^(?:A|L)?GPL(?:[-.\s0-9]|$)|\b(?:affero|lesser|library)?\s*general\s+public\s+license\b/i;
+
+function tokenizeSpdx(expression: string): string[] {
+  const tokens: string[] = [];
+  let index = 0;
+  while (index < expression.length) {
+    const ch = expression[index]!;
+    if (/\s/.test(ch)) {
+      index += 1;
+    } else if (ch === "(" || ch === ")") {
+      tokens.push(ch);
+      index += 1;
+    } else {
+      let end = index;
+      while (end < expression.length && !/[\s()]/.test(expression[end]!)) end += 1;
+      tokens.push(expression.slice(index, end));
+      index = end;
+    }
+  }
+  return tokens;
+}
+
+/**
+ * Returns true if the SPDX license expression requires copyleft (AGPL, GPL, or LGPL).
+ * Dual-licensed `OR` expressions with at least one non-copyleft branch are permitted.
+ */
+export function isCopyleftLicenseExpression(expression: string): boolean {
+  const trimmed = expression.trim();
+  if (trimmed.length === 0) return false;
+  const tokens = tokenizeSpdx(trimmed);
+  let pos = 0;
+
+  const parseOr = (): boolean => {
+    let allCopyleft = parseAnd();
+    while (pos < tokens.length && tokens[pos]!.toUpperCase() === "OR") {
+      pos += 1;
+      const right = parseAnd();
+      allCopyleft = allCopyleft && right;
+    }
+    return allCopyleft;
+  };
+
+  const parseAnd = (): boolean => {
+    let anyCopyleft = parsePrimary();
+    while (pos < tokens.length && tokens[pos]!.toUpperCase() === "AND") {
+      pos += 1;
+      const right = parsePrimary();
+      anyCopyleft = anyCopyleft || right;
+    }
+    return anyCopyleft;
+  };
+
+  const parsePrimary = (): boolean => {
+    if (pos >= tokens.length) return false;
+    if (tokens[pos] === "(") {
+      pos += 1;
+      const value = parseOr();
+      if (pos < tokens.length && tokens[pos] === ")") pos += 1;
+      return value;
+    }
+    const parts: string[] = [];
+    while (
+      pos < tokens.length &&
+      tokens[pos] !== "(" &&
+      tokens[pos] !== ")" &&
+      tokens[pos]!.toUpperCase() !== "AND" &&
+      tokens[pos]!.toUpperCase() !== "OR"
+    ) {
+      parts.push(tokens[pos]!);
+      pos += 1;
+    }
+    const baseLicense = parts.join(" ").split(/\s+WITH\s+/i, 1)[0] ?? "";
+    return COPYLEFT_TOKEN_PATTERN.test(baseLicense.trim());
+  };
+
+  return parseOr();
+}
+
+function assertNoCopyleftLicenses(
+  entries: ReadonlyArray<ThirdPartyLicenseEntry>,
+  disallowCopyleftLicenses: boolean | undefined,
+  allowedCopyleftPackages: ReadonlyArray<string> | undefined,
+): void {
+  if (!disallowCopyleftLicenses) return;
+  const allowlist = new Set(allowedCopyleftPackages ?? []);
+  const violations: string[] = [];
+  for (const entry of entries) {
+    if (!isCopyleftLicenseExpression(entry.license)) continue;
+    if (entry.kind === "package" && allowlist.has(entry.name)) continue;
+    violations.push(
+      `${entry.name}${entry.version ? `@${entry.version}` : ""} (${entry.license}, ${entry.kind}, bundles: ${entry.bundles.join(",")})`,
+    );
+  }
+  if (violations.length > 0) {
+    throw new Error(
+      `Disallowed copyleft license(s) (AGPL/GPL/LGPL) detected:\n${violations.map((v) => `- ${v}`).join("\n")}`,
+    );
+  }
+}
+
 export async function generateThirdPartyLicenseManifest(input: {
   readonly configFile?: string | URL;
   readonly packageManifests: ReadonlyArray<ThirdPartyLicensePackageManifest>;
   readonly bundledModuleIds?: ReadonlyArray<string>;
   readonly bundleName?: string;
   readonly disallowedPackagesByBundle?: Readonly<Record<string, ReadonlyArray<string>>>;
+  readonly disallowCopyleftLicenses?: boolean;
+  readonly allowedCopyleftPackages?: ReadonlyArray<string>;
 }): Promise<ThirdPartyLicenseManifest> {
   const [{ config, directory }, collection] = await Promise.all([
     readConfig(input.configFile),
@@ -1061,6 +1166,7 @@ export async function generateThirdPartyLicenseManifest(input: {
   const manualEntries = await customEntries(config, directory, includedBundles);
   const entries = [...packageEntries, ...manualEntries].sort(entrySort);
   assertUniqueEntries(entries);
+  assertNoCopyleftLicenses(entries, input.disallowCopyleftLicenses, input.allowedCopyleftPackages);
   return {
     schemaVersion: 1,
     entries,
@@ -1098,6 +1204,12 @@ export function thirdPartyLicensesPlugin(options: ThirdPartyLicensesPluginOption
           ...(options.disallowedPackagesByBundle !== undefined
             ? { disallowedPackagesByBundle: options.disallowedPackagesByBundle }
             : {}),
+          ...(options.disallowCopyleftLicenses !== undefined
+            ? { disallowCopyleftLicenses: options.disallowCopyleftLicenses }
+            : {}),
+          ...(options.allowedCopyleftPackages !== undefined
+            ? { allowedCopyleftPackages: options.allowedCopyleftPackages }
+            : {}),
         }).catch((error: unknown) => {
           manifestPromise = null;
           throw error;
@@ -1123,6 +1235,12 @@ export function thirdPartyLicensesPlugin(options: ThirdPartyLicensesPluginOption
         ...(options.configFile !== undefined ? { configFile: options.configFile } : {}),
         ...(options.disallowedPackagesByBundle !== undefined
           ? { disallowedPackagesByBundle: options.disallowedPackagesByBundle }
+          : {}),
+        ...(options.disallowCopyleftLicenses !== undefined
+          ? { disallowCopyleftLicenses: options.disallowCopyleftLicenses }
+          : {}),
+        ...(options.allowedCopyleftPackages !== undefined
+          ? { allowedCopyleftPackages: options.allowedCopyleftPackages }
           : {}),
       });
       this.emitFile({

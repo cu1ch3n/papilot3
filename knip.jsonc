@@ -77,7 +77,6 @@
         "@t3tools/web",
         "ffi-rs",
         "koffi",
-        "mupdf",
         "speech-rule-engine",
         "transcribe-cpp",
       ],

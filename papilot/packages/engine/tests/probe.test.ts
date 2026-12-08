@@ -99,20 +99,25 @@ describe("engine notices and runtime assets", () => {
     expect(contributorsIndex).toBeGreaterThan(originalIndex);
   });
 
-  it("registers both synctex.wasm and its SyncTeX/zlib license notice as staged assets", () => {
+  it("registers pdfium.wasm, synctex.wasm, and their license notices as staged assets", () => {
     const unregister = registerPapilotEngineRuntimeAssets();
     try {
       const assets = getServerRuntimeAssets();
       expect(assets.map((asset) => asset.fileName)).toEqual([
+        "pdfium.wasm",
+        "pdfium.wasm.LICENSE",
         "synctex.wasm",
         "synctex.wasm.LICENSE",
       ]);
       for (const asset of assets) {
         expect(NodeFS.existsSync(asset.sourcePath)).toBe(true);
       }
-      const notice = NodeFS.readFileSync(assets[1]!.sourcePath, "utf8");
-      expect(notice).toContain("SyncTeX");
-      expect(notice).toContain("zlib");
+      const pdfiumNotice = NodeFS.readFileSync(assets[1]!.sourcePath, "utf8");
+      expect(pdfiumNotice).toContain("PDFium");
+      expect(pdfiumNotice).toContain("Apache License");
+      const synctexNotice = NodeFS.readFileSync(assets[3]!.sourcePath, "utf8");
+      expect(synctexNotice).toContain("SyncTeX");
+      expect(synctexNotice).toContain("zlib");
     } finally {
       unregister();
     }

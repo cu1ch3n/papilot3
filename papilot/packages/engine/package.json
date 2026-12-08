@@ -38,13 +38,14 @@
     "test": "vp test run --config ../../../vite.config.ts --dir ."
   },
   "dependencies": {
+    "@embedpdf/pdfium": "2.15.1",
     "@t3tools/shared": "workspace:*",
     "cross-spawn": "7.0.6",
     "diff": "8.0.3",
-    "mupdf": "1.28.6",
     "proper-lockfile": "4.1.2"
   },
   "devDependencies": {
+    "@cantoo/pdf-lib": "2.11.1",
     "@types/node": "catalog:",
     "@types/proper-lockfile": "^4.1.4",
     "vite-plus": "catalog:"

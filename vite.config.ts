@@ -107,7 +107,7 @@ const RESTRICTED_PULL_REQUEST_GLYPH_IMPORTS = {
 };
 
 // Verbatim ported Papilot 0.15 engine files kept unchanged during the runtime spike.
-// New files under papilot/packages/engine (e.g. mupdfRuntime.ts, runtimeAssets.ts, probe/*, new tests) stay linted and formatted.
+// New and rewritten files under papilot/packages/engine (pdfiumRuntime.ts, png.ts, svg.ts, pdf.ts, glyphs.ts, paint.ts, runtimeAssets.ts, probe/*, new tests) stay linted and formatted.
 const VERBATIM_PORTED_ENGINE_FILES = [
   "papilot/packages/engine/src/types.ts",
   "papilot/packages/engine/src/core/bib.ts",
@@ -127,11 +127,8 @@ const VERBATIM_PORTED_ENGINE_FILES = [
   "papilot/packages/engine/src/core/verify.ts",
   "papilot/packages/engine/src/render/align.ts",
   "papilot/packages/engine/src/render/effects.ts",
-  "papilot/packages/engine/src/render/glyphs.ts",
   "papilot/packages/engine/src/render/inline.ts",
   "papilot/packages/engine/src/render/locate.ts",
-  "papilot/packages/engine/src/render/paint.ts",
-  "papilot/packages/engine/src/render/pdf.ts",
   "papilot/packages/engine/src/render/pdfdiff.ts",
   "papilot/packages/engine/src/render/plan.ts",
   "papilot/packages/engine/src/render/round.ts",

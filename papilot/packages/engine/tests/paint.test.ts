@@ -7,43 +7,28 @@ import { Strips } from "../src/render/inline.ts";
 import { changesOf, shownBy, renderPlace } from "../src/render/effects.ts";
 import type { Build } from "../src/render/locate.ts";
 import { afterEach, expect, it } from "vite-plus/test";
-import { mupdf, PdfDocument } from "../src/render/pdf.ts";
+import { type PdfDocument } from "../src/render/pdf.ts";
 import { paintChanges } from "../src/render/paint.ts";
+import { buildPdfFixture, type PdfFixtureBuilder } from "./pdfFixture.ts";
 const documents: PdfDocument[] = [];
-function collectPdfObjects(value: unknown, out = new Set<mupdf.PDFObject>()) {
-  if (value instanceof mupdf.PDFObject) out.add(value);
-  else if (value && typeof value === "object")
-    for (const child of Object.values(value)) collectPdfObjects(child, out);
-  return out;
-}
 function pdf(
   content: string,
   resources:
     | Record<string, unknown>
-    | ((doc: mupdf.PDFDocument) => Record<string, unknown>) = {},
+    | ((doc: PdfFixtureBuilder) => Record<string, unknown>) = {},
 ) {
-  const doc = new mupdf.PDFDocument(),
-    font = new mupdf.Font("Helvetica"),
-    ref = doc.addSimpleFont(font),
-    extra = typeof resources === "function" ? resources(doc) : resources,
-    page = doc.addPage(
-      [0, 0, 300, 300],
-      0,
-      {
-        Font: { F: ref },
+  const value = buildPdfFixture((builder) => {
+    const fontRef = builder.standardFont("Helvetica");
+    const extra = typeof resources === "function" ? resources(builder) : resources;
+    builder.addPage({
+      bounds: [0, 0, 300, 300],
+      content,
+      resources: {
+        Font: { F: fontRef },
         ...extra,
       },
-      content,
-    );
-  doc.insertPage(-1, page);
-  page.destroy();
-  const buffer = doc.saveToBuffer("");
-  const value = new PdfDocument(buffer.asUint8Array());
-  buffer.destroy();
-  for (const obj of collectPdfObjects(extra)) obj.destroy();
-  ref.destroy();
-  font.destroy();
-  doc.destroy();
+    });
+  });
   documents.push(value);
   return value;
 }
@@ -134,17 +119,9 @@ it.each([
 it("detects changed pixels in an image and ignores unchanged image translations", () => {
   const image = (blue: boolean, shift = 0) =>
     pdf(`q 50 0 0 40 ${40 + shift} 100 cm /Im Do Q`, (doc) => {
-      const pixmap = new mupdf.Pixmap(
-        mupdf.ColorSpace.DeviceRGB,
-        [0, 0, 2, 2],
-        false,
-      );
-      pixmap.clear(255);
-      pixmap.getPixels().set(blue ? [0, 0, 255] : [255, 0, 0]);
-      const image = new mupdf.Image(pixmap),
-        ref = doc.addImage(image);
-      image.destroy();
-      pixmap.destroy();
+      const pixels = new Uint8Array(2 * 2 * 3).fill(255);
+      pixels.set(blue ? [0, 0, 255] : [255, 0, 0]);
+      const ref = doc.addRgbImage(2, 2, pixels);
       return { XObject: { Im: ref } };
     });
   expect(paintChanges(image(false), image(true))).toHaveLength(1);

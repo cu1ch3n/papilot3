@@ -241,6 +241,13 @@
     },
     {
       "bundles": ["server", "desktop"],
+      "license": "MIT AND BSD-3-Clause AND Apache-2.0",
+      "name": "PDFium WebAssembly runtime (pdfium.wasm)",
+      "noticeFile": "papilot/packages/engine/src/render/pdfium.wasm.LICENSE",
+      "sourceUrl": "https://pdfium.googlesource.com/pdfium/"
+    },
+    {
+      "bundles": ["server", "desktop"],
       "license": "MIT AND Zlib",
       "name": "SyncTeX parser (synctex.wasm) and zlib",
       "noticeFile": "papilot/packages/engine/src/render/synctex.wasm.LICENSE",

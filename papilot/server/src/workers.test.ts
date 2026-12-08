@@ -30,6 +30,8 @@ describe("@papilot/server worker and build-asset entry points", () => {
     const unregister = registerPapilotServerBuildAssets();
     try {
       expect(getServerRuntimeAssets().map((asset) => asset.fileName)).toEqual([
+        "pdfium.wasm",
+        "pdfium.wasm.LICENSE",
         "synctex.wasm",
         "synctex.wasm.LICENSE",
       ]);
