@@ -278,7 +278,7 @@ export const findWindowsShim = Effect.fn("cli.update.find_windows_shim")(functio
   const environment = yield* HostProcess.Environment;
   const shimName = `${getAppBranding().cliCommand}.cmd`;
   const candidates = [
-    ...(environment["T3CODE_INSTALL_BIN_DIR"] ? [environment["T3CODE_INSTALL_BIN_DIR"]] : []),
+    ...(environment["PAPILOT_INSTALL_BIN_DIR"] ? [environment["PAPILOT_INSTALL_BIN_DIR"]] : []),
     ...(environment["PATH"] ?? environment["Path"] ?? "").split(";"),
   ]
     .filter((entry) => entry.trim().length > 0)

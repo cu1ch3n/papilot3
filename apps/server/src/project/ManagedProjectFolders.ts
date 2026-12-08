@@ -41,7 +41,7 @@ export class ScratchUnavailableError extends Schema.TaggedError<ScratchUnavailab
       return "Threads without a project are not available on this environment.";
     }
     const baseName = getAppBranding().baseName;
-    return `Threads without a project are off because the ${baseName} home ${this.baseDir} is inside the Git repository ${this.repositoryRoot}. If that repository was created by mistake, move ${this.repositoryRoot}/.git out of the way; otherwise point T3CODE_HOME (or --base-dir) at a folder outside it. Then restart ${baseName}.`;
+    return `Threads without a project are off because the ${baseName} home ${this.baseDir} is inside the Git repository ${this.repositoryRoot}. If that repository was created by mistake, move ${this.repositoryRoot}/.git out of the way; otherwise point PAPILOT_HOME (or --base-dir) at a folder outside it. Then restart ${baseName}.`;
   }
 }
 

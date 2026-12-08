@@ -28,10 +28,10 @@ To keep upstream merges routine, we deploy `infra/relay` as it is and configure 
 environment variables and secrets. The apps point at it through build-time public config:
 
 ```dotenv
-T3CODE_CLERK_PUBLISHABLE_KEY=<our Clerk publishable key>
-T3CODE_CLERK_JWT_TEMPLATE=papilot-relay
-T3CODE_CLERK_CLI_OAUTH_CLIENT_ID=<our Clerk CLI OAuth client ID>
-T3CODE_RELAY_URL=https://relay.<our domain>
+PAPILOT_CLERK_PUBLISHABLE_KEY=<our Clerk publishable key>
+PAPILOT_CLERK_JWT_TEMPLATE=papilot-relay
+PAPILOT_CLERK_CLI_OAUTH_CLIENT_ID=<our Clerk CLI OAuth client ID>
+PAPILOT_RELAY_URL=https://relay.<our domain>
 ```
 
 Relay-side configuration (Alchemy stage `prod`, plus a `staging` stage):

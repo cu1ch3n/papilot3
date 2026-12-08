@@ -103,7 +103,7 @@ jobs:
         run: vp run --filter t3code-relay deploy --stage "${{ inputs.stage }}" --yes --no-input ${{ inputs.force && '--force' || '' }}
         env:
           # Redirect PublishClientConfig away from repo-root .env on the runner.
-          T3CODE_RELAY_CLIENT_CONFIG_ENV: ${{ runner.temp }}/relay-client-config.env
+          PAPILOT_RELAY_CLIENT_CONFIG_ENV: ${{ runner.temp }}/relay-client-config.env
           CLOUDFLARE_API_TOKEN: ${{ secrets.PAPILOT_RELAY_CLOUDFLARE_API_TOKEN }}
           PLANETSCALE_API_TOKEN_ID: ${{ secrets.PAPILOT_RELAY_PLANETSCALE_API_TOKEN_ID }}
           PLANETSCALE_API_TOKEN: ${{ secrets.PAPILOT_RELAY_PLANETSCALE_API_TOKEN }}
