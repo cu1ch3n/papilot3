@@ -6,7 +6,11 @@ import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NetService from "@t3tools/shared/Net";
 import { getAppBranding } from "@t3tools/shared/branding";
-import { resolveGitWorktreePath, resolveWorktreeT3Home } from "@t3tools/shared/devHome";
+import {
+  isLiveSharedHome,
+  resolveGitWorktreePath,
+  resolveWorktreeT3Home,
+} from "@t3tools/shared/devHome";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import * as Config from "effect/Config";
@@ -322,7 +326,11 @@ export const createDevRunnerEnv = Effect.fn("dev-runner.createDevRunnerEnv")(fun
   host,
   port,
   devUrl,
-}: CreateDevRunnerEnvInput): Effect.fn.Return<NodeJS.ProcessEnv, never, Path.Path> {
+}: CreateDevRunnerEnvInput): Effect.fn.Return<
+  NodeJS.ProcessEnv,
+  never,
+  FileSystem.FileSystem | Path.Path
+> {
   const serverPort = port ?? BASE_SERVER_PORT + serverOffset;
   const webPort = BASE_WEB_PORT + webOffset;
   const configuredBaseDir = t3Home?.trim() || undefined;
@@ -338,12 +346,9 @@ export const createDevRunnerEnv = Effect.fn("dev-runner.createDevRunnerEnv")(fun
     VITE_DEV_SERVER_URL: devUrl?.toString() ?? `http://${DEV_WEB_LOOPBACK_HOST}:${webPort}`,
   };
 
-  const path = yield* Path.Path;
   // The server stores an explicit home's state in userdata, which for the shared home is the live
   // install. Left implicit, dev state goes to ~/<defaultHomeDirName>/dev.
-  const isLiveHome =
-    resolvedBaseDir ===
-    path.join(yield* HostProcess.HomeDirectory, getAppBranding().defaultHomeDirName);
+  const isLiveHome = yield* isLiveSharedHome(resolvedBaseDir);
   if (configuredBaseDir !== undefined && !isLiveHome) {
     output.PAPILOT_HOME = resolvedBaseDir;
   } else {

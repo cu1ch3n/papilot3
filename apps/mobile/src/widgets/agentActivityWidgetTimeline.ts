@@ -89,9 +89,10 @@ export function agentActivityWidgetTimeline(
   source: AgentActivityWidgetSource,
   now: number,
   resolve: MessageResolver = m,
+  appVariant?: unknown,
 ) {
   const updatedAt = new Date(now).toISOString();
-  const urlScheme = getAppUrlScheme();
+  const urlScheme = getAppUrlScheme(appVariant);
   if (source.kind !== "snapshot" || !source.aggregate) {
     const branding = getAppBranding();
     const props: AgentActivityProps = {

@@ -10,10 +10,12 @@ import { ChildProcessSpawner } from "effect/process";
 import * as HostProcess from "./HostProcess.ts";
 
 import {
+  macosManagedPreferencesPath,
   MACOS_MANAGED_PREFERENCES_PATH,
   managedPolicyPath,
   readManagedPolicy,
   type RegistryKey,
+  windowsPolicyKey,
   WINDOWS_POLICY_KEY,
   layerWindowsRegistry,
   WindowsRegistry,
@@ -355,4 +357,30 @@ describe("readManagedPolicy", () => {
         assert.isTrue(parent?.subkeys.includes("CurrentVersion"));
       }).pipe(Effect.provide(layerWindowsRegistry(() => import("ffi-rs")))),
   );
+
+  it("derives managed policy file, macOS preferences, and Windows registry paths from active branding", async () => {
+    const { registerAppBranding } = await import("./branding.ts");
+    const unregister = registerAppBranding({
+      baseName: "Papilot",
+      managedPolicy: {
+        macosAppSupportDirName: "Papilot",
+        windowsProgramFilesDirName: "Papilot",
+        linuxEtcDirName: "papilot",
+        macosManagedPreferencesDomain: "ai.papilot.desktop",
+        windowsRegistrySubkey: "SOFTWARE\\Policies\\Papilot\\Papilot",
+      },
+    });
+    try {
+      assert.equal(managedPolicyPath("darwin"), "/Library/Application Support/Papilot/policy.json");
+      assert.equal(managedPolicyPath("win32"), "C:\\Program Files\\Papilot\\policy.json");
+      assert.equal(managedPolicyPath("linux"), "/etc/papilot/policy.json");
+      assert.equal(
+        macosManagedPreferencesPath(),
+        "/Library/Managed Preferences/ai.papilot.desktop.plist",
+      );
+      assert.equal(windowsPolicyKey(), "HKLM\\SOFTWARE\\Policies\\Papilot\\Papilot");
+    } finally {
+      unregister();
+    }
+  });
 });

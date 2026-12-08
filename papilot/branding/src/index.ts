@@ -117,6 +117,7 @@ export const PAPILOT_BRANDING = {
       "Papilot is an AI workspace for writing, reviewing, and compiling LaTeX papers with your existing coding agent subscriptions.",
     linuxMetainfoRelativePath: "papilot/branding/assets/desktop/ai.papilot.desktop.metainfo.xml",
     linuxMetainfoId: "ai.papilot.desktop",
+    gnomeExtensionUuid: "snap-shot@papilot.ai",
     userDataDirName: "papilot3",
     devUserDataDirName: "papilot3-dev",
     legacyUserDataDirName: null,
@@ -153,6 +154,13 @@ export const PAPILOT_BRANDING = {
     easProjectId: null,
     updatesUrl: null,
     defaultOtlpTracesUrl: null,
+  },
+  managedPolicy: {
+    macosAppSupportDirName: "Papilot",
+    windowsProgramFilesDirName: "Papilot",
+    linuxEtcDirName: "papilot",
+    macosManagedPreferencesDomain: "ai.papilot.desktop",
+    windowsRegistrySubkey: "SOFTWARE\\Policies\\Papilot\\Papilot",
   },
   assets: PAPILOT_BRAND_ASSETS,
 } as const satisfies AppBrandingPatch;

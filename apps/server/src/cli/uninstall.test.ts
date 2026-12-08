@@ -8,6 +8,7 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as TestConsole from "effect/testing/TestConsole";
 import { Command } from "effect/cli";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NetService from "@t3tools/shared/Net";
 import {
@@ -277,6 +278,116 @@ it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("t3 uninstall com
         assert.include(error.message, legacyPlist);
         assert.include(error.message, "unreadable");
         assert.isTrue(yield* fs.exists(runtimeDir));
+      }),
+  );
+
+  it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+    "refuses to uninstall when a legacy LaunchAgent plist is binary1 targeting this home or unparseable binary data",
+    () =>
+      Effect.gen(function* () {
+        registerAppBranding(TEST_PAPILOT_BRANDING);
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs
+          .makeTempDirectoryScoped({ prefix: "t3-uninstall-binary-plist-" })
+          .pipe(Effect.flatMap(fs.realPath));
+        const baseDir = path.join(root, ".papilot3");
+        const otherDir = path.join(root, ".other-home");
+        const runtimeDir = path.join(baseDir, "runtime");
+        yield* fs.makeDirectory(path.join(runtimeDir, "versions", "1.0.0"), { recursive: true });
+        yield* fs.writeFileString(path.join(runtimeDir, "versions", "1.0.0", "papilot"), "");
+        yield* fs.makeDirectory(otherDir, { recursive: true });
+
+        const legacyPlist = path.join(
+          root,
+          "Library/LaunchAgents/com.t3tools.t3code.service.plist",
+        );
+        yield* fs.makeDirectory(path.dirname(legacyPlist), { recursive: true });
+
+        const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const writeBinaryOrStub = (targetBaseDir: string) =>
+          Effect.gen(function* () {
+            const xml = [
+              `<?xml version="1.0" encoding="UTF-8"?>`,
+              `<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">`,
+              `<plist version="1.0"><dict>`,
+              `<key>Label</key><string>com.t3tools.t3code.service</string>`,
+              `<key>ProgramArguments</key><array><string>${targetBaseDir}/runtime/versions/1.0.0/t3</string></array>`,
+              `<key>EnvironmentVariables</key><dict><key>${DEFAULT_APP_BRANDING.envPrefix}HOME</key><string>${targetBaseDir}</string></dict>`,
+              `</dict></plist>`,
+            ].join("\n");
+            yield* fs.writeFileString(legacyPlist, xml);
+            if (HostProcess.Platform.defaultValue() === "darwin") {
+              const handle = yield* spawner.spawn(
+                ChildProcess.make("/usr/bin/plutil", ["-convert", "binary1", legacyPlist]),
+              );
+              const exitCode = yield* handle.exitCode;
+              assert.equal(Number(exitCode), 0);
+            } else {
+              // On non-macOS hosts without plutil, raw bplist00 bytes must still be treated as unknown -> refuse.
+              yield* fs.writeFile(legacyPlist, new TextEncoder().encode("bplist00\x00unparseable"));
+            }
+          });
+
+        vi.spyOn(BootService, "layer").mockReturnValue(
+          Layer.succeed(
+            BootService.BootService,
+            BootService.BootService.of({
+              status: Effect.succeed({
+                supported: true,
+                installed: false,
+                current: false,
+                unitPath: path.join(root, "Library/LaunchAgents/ai.papilot.desktop.service.plist"),
+                logPath: path.join(baseDir, "userdata/logs/boot-service.log"),
+              }),
+              withStopped: (operation) => operation,
+              restart: Effect.die("unexpected restart"),
+              install: () => Effect.die("unexpected install"),
+              uninstall: Effect.succeed(false),
+            }),
+          ),
+        );
+
+        const runUninstall = (targetDir: string) => {
+          const env = { HOME: root };
+          return Command.runWith(uninstallCommand, { version: packageJson.version })([
+            "--base-dir",
+            targetDir,
+            "--yes",
+          ]).pipe(
+            Effect.provideService(HostProcess.Platform, "darwin"),
+            Effect.provideService(HostProcess.Environment, env),
+            Effect.provideService(HostProcess.HomeDirectory, root),
+            Effect.provideService(HostProcess.IsExecutable, false),
+            Effect.provide(
+              Layer.mergeAll(
+                ConfigProvider.layer(ConfigProvider.fromEnv({ env })),
+                Layer.fresh(TestConsole.layer),
+              ),
+            ),
+          );
+        };
+
+        // Case 1: valid binary1 plist pointing to baseDir must block uninstall.
+        yield* writeBinaryOrStub(baseDir);
+        const binaryError = yield* runUninstall(baseDir).pipe(Effect.flip);
+        assert.equal(binaryError._tag, "CliUninstallError");
+        assert.include(binaryError.message, legacyPlist);
+        assert.isTrue(yield* fs.exists(runtimeDir));
+
+        // Case 2: corrupted/unparseable binary plist must also refuse rather than silently matching zero.
+        yield* fs.writeFile(legacyPlist, new TextEncoder().encode("bplist00\x00corrupt"));
+        const corruptError = yield* runUninstall(baseDir).pipe(Effect.flip);
+        assert.equal(corruptError._tag, "CliUninstallError");
+        assert.include(corruptError.message, legacyPlist);
+        assert.isTrue(yield* fs.exists(runtimeDir));
+
+        // Case 3: on macOS, a valid binary1 plist pointing to a different home allows uninstalling baseDir.
+        if (HostProcess.Platform.defaultValue() === "darwin") {
+          yield* writeBinaryOrStub(otherDir);
+          yield* runUninstall(baseDir);
+          assert.isFalse(yield* fs.exists(runtimeDir));
+        }
       }),
   );
 });

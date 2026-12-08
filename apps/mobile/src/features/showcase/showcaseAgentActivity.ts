@@ -47,6 +47,7 @@ export function buildShowcaseAgentActivity(
   threads: ReadonlyArray<EnvironmentThreadShell>,
   projects: ReadonlyArray<EnvironmentProject>,
   now: number,
+  appVariant?: unknown,
 ): AgentActivityProps | null {
   const rows: AgentActivityRowProps[] = [];
   for (const definition of SHOWCASE_AGENT_ACTIVITY_ROWS) {
@@ -72,7 +73,7 @@ export function buildShowcaseAgentActivity(
     });
   }
   return {
-    urlScheme: getAppUrlScheme(),
+    urlScheme: getAppUrlScheme(appVariant),
     title: getAppBranding().baseName,
     subtitle: m(msg("Agent work in progress")),
     activeCount: rows.filter((row) => ACTIVE_PHASES.has(row.phase)).length,

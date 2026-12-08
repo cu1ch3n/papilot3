@@ -62,6 +62,7 @@ export interface AppBrandingDesktop {
   readonly linuxDescription: string;
   readonly linuxMetainfoRelativePath: string;
   readonly linuxMetainfoId: string;
+  readonly gnomeExtensionUuid: string;
   readonly userDataDirName: string;
   readonly devUserDataDirName: string;
   readonly legacyUserDataDirName: string | null;
@@ -167,6 +168,14 @@ export interface AppBrandingVectorMark {
   readonly appIconUrl?: string;
 }
 
+export interface AppBrandingManagedPolicy {
+  readonly macosAppSupportDirName: string;
+  readonly windowsProgramFilesDirName: string;
+  readonly linuxEtcDirName: string;
+  readonly macosManagedPreferencesDomain: string;
+  readonly windowsRegistrySubkey: string;
+}
+
 export interface AppBranding {
   readonly baseName: string;
   readonly shortName: string;
@@ -186,6 +195,7 @@ export interface AppBranding {
   readonly urls: AppBrandingUrls;
   readonly desktop: AppBrandingDesktop;
   readonly mobile: AppBrandingMobile;
+  readonly managedPolicy: AppBrandingManagedPolicy;
   readonly assets?: AppBrandingAssets;
 }
 
@@ -205,6 +215,7 @@ export interface AppBrandingPatch {
   readonly urls?: Partial<AppBrandingUrls>;
   readonly desktop?: Partial<AppBrandingDesktop>;
   readonly mobile?: Partial<AppBrandingMobile>;
+  readonly managedPolicy?: Partial<AppBrandingManagedPolicy>;
   readonly assets?: AppBrandingAssets;
 }
 
@@ -257,6 +268,7 @@ export const DEFAULT_APP_BRANDING: AppBranding = {
       "T3 Code is an open-source desktop app for coding agents. Work with your existing agent subscriptions, review code changes, and run commands in your projects. Connect from desktop, web, or mobile to continue working remotely.",
     linuxMetainfoRelativePath: "apps/desktop/resources/linux/com.t3tools.t3code.metainfo.xml",
     linuxMetainfoId: "com.t3tools.t3code",
+    gnomeExtensionUuid: "snap-shot@t3.codes",
     userDataDirName: "t3code-v2",
     devUserDataDirName: "t3code-dev",
     legacyUserDataDirName: "T3 Code (Alpha)",
@@ -290,6 +302,13 @@ export const DEFAULT_APP_BRANDING: AppBranding = {
     easProjectId: "d763fcb8-d37c-41ea-a773-b54a0ab4a454",
     updatesUrl: "https://u.expo.dev/d763fcb8-d37c-41ea-a773-b54a0ab4a454",
     defaultOtlpTracesUrl: "https://api.axiom.co/v1/traces",
+  },
+  managedPolicy: {
+    macosAppSupportDirName: "T3Code",
+    windowsProgramFilesDirName: "T3Code",
+    linuxEtcDirName: "t3code",
+    macosManagedPreferencesDomain: "com.t3tools.t3code",
+    windowsRegistrySubkey: "SOFTWARE\\Policies\\T3Tools\\T3Code",
   },
 };
 
@@ -335,8 +354,54 @@ function mergeBranding(base: AppBranding, patch: AppBrandingPatch): AppBranding 
       ...base.mobile,
       ...patch.mobile,
     },
+    managedPolicy: {
+      ...base.managedPolicy,
+      ...patch.managedPolicy,
+    },
     ...(mergedAssets !== undefined ? { assets: mergedAssets } : {}),
   };
+}
+
+export type MobileAppVariant = "development" | "preview" | "production";
+
+export function resolveMobileAppVariant(value: unknown): MobileAppVariant {
+  switch (value) {
+    case "development":
+    case "preview":
+    case "production":
+      return value;
+    default:
+      return "production";
+  }
+}
+
+export function resolveMobileAppScheme(
+  appVariant: unknown,
+  branding: AppBranding = getAppBranding(),
+): string {
+  switch (resolveMobileAppVariant(appVariant)) {
+    case "development":
+      return branding.mobile.devScheme;
+    case "preview":
+      return branding.mobile.previewScheme;
+    case "production":
+      return branding.mobile.scheme;
+  }
+}
+
+export function renderGnomeExtensionMetadata(
+  rawTemplate: string,
+  branding: AppBranding = getAppBranding(),
+): string {
+  const parsed = JSON.parse(rawTemplate) as Record<string, unknown>;
+  const branded = {
+    ...parsed,
+    uuid: branding.desktop.gnomeExtensionUuid,
+    name: `${branding.baseName} SnapShots`,
+    description: `Allows ${branding.baseName} to capture the focused window, identify it for optional accessibility text, and animate it into ${branding.baseName}. Disable this extension to revoke access.`,
+    url: branding.urls.repository,
+  };
+  return `${JSON.stringify(branded, null, 2)}\n`;
 }
 
 let activePatch: AppBrandingPatch | null = null;

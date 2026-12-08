@@ -4,6 +4,7 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NetService from "@t3tools/shared/Net";
+import { PAPILOT_BRANDING } from "@papilot/branding";
 import {
   DEFAULT_APP_BRANDING,
   registerAppBranding,
@@ -13,6 +14,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import { afterAll, assert, describe, it } from "@effect/vitest";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
@@ -225,6 +227,40 @@ it.layer(NodeServices.layer)("dev-runner", (it) => {
         assert.equal(yield* homeFor("~/.t3"), undefined);
         assert.equal(yield* homeFor("/home/dev/.t3/"), undefined);
       }),
+    );
+
+    it.effect(
+      "treats a symlink alias to the live branded home (~/.papilot3) as live userdata",
+      () =>
+        Effect.gen(function* () {
+          const unregister = registerAppBranding(PAPILOT_BRANDING);
+          yield* Effect.addFinalizer(() => Effect.sync(unregister));
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const fakeHome = yield* fs.makeTempDirectoryScoped({
+            prefix: "dev-runner-symlink-home-",
+          });
+          const liveHome = path.join(fakeHome, ".papilot3");
+          const aliasHome = path.join(fakeHome, "alias-home");
+          yield* fs.makeDirectory(liveHome, { recursive: true });
+          yield* fs.symlink(liveHome, aliasHome);
+
+          const env = yield* createDevRunnerEnv({
+            mode: "dev",
+            baseEnv: { HOME: fakeHome },
+            serverOffset: 0,
+            webOffset: 0,
+            t3Home: aliasHome,
+            browser: undefined,
+            autoBootstrapProjectFromCwd: undefined,
+            logWebSocketEvents: undefined,
+            host: undefined,
+            port: undefined,
+            devUrl: undefined,
+          }).pipe(Effect.provideService(HostProcess.HomeDirectory, fakeHome));
+
+          assert.equal(env.PAPILOT_HOME, undefined);
+        }),
     );
 
     // A shared origin means a remote browser, where unbundled dev's

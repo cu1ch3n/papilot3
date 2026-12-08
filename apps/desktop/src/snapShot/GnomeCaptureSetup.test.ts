@@ -94,3 +94,15 @@ it("requires login for local installs and updates until the new version is loade
   expect((await setup.state()).status).toBe("disabled");
   setup.close();
 });
+
+it("ships Papilot-branded GNOME extension metadata and UUID", async () => {
+  const metadata = JSON.parse(
+    await NodeFSP.readFile(NodePath.join(bundle, "metadata.json"), "utf8"),
+  ) as { uuid: string; name: string; description: string; url: string };
+  expect(GNOME_CAPTURE_UUID).toBe("snap-shot@papilot.ai");
+  expect(metadata.uuid).toBe("snap-shot@papilot.ai");
+  expect(metadata.name).toBe("Papilot SnapShots");
+  expect(metadata.description).toContain("Papilot");
+  expect(metadata.description).not.toContain("T3 Code");
+  expect(metadata.url).toBe("https://github.com/cu1ch3n/papilot3");
+});

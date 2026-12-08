@@ -74,7 +74,7 @@ import {
   browserApiCorsAllowedHeaders,
   browserApiCorsAllowedMethods,
   browserApiCorsExposedHeaders,
-  DESKTOP_RENDERER_ORIGINS,
+  getDesktopRendererOrigins,
   MCP_HTTP_PATH,
 } from "./httpCors.ts";
 import { matchesConditionalHeaders, matchesIfNoneMatch, weakFileEtag } from "./httpConditional.ts";
@@ -497,7 +497,7 @@ export const layerBrowserApiCors = Layer.unwrap(
     });
     const devCors = devOrigin
       ? HttpMiddleware.cors({
-          allowedOrigins: [devOrigin, ...DESKTOP_RENDERER_ORIGINS, ...config.devAllowedOrigins],
+          allowedOrigins: [devOrigin, ...getDesktopRendererOrigins(), ...config.devAllowedOrigins],
           credentials: true,
           allowedMethods: browserApiCorsAllowedMethods,
           allowedHeaders: browserApiCorsAllowedHeaders,

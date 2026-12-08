@@ -77,6 +77,7 @@ import {
   workflowInboxPrimaryLink,
   workflowInboxQueue,
   workflowInboxRows,
+  getWorkflowsGuideUrl,
   workflowInboxRunList,
   workflowInboxRunRows,
   workflowInboxStep,
@@ -96,7 +97,6 @@ const workflowReasonsAtom = Atom.family((_environmentId: EnvironmentId) =>
 const EVERY_KIND = "*";
 const EVERY_WORKFLOW = "";
 const SKELETON_ROWS = Array.from({ length: 14 }, (_, index) => index);
-const WORKFLOWS_GUIDE_URL = "https://github.com/pingdotgg/t3code/blob/main/docs/user/workflows.md";
 
 const isEditable = (target: EventTarget | null) =>
   target instanceof HTMLElement &&
@@ -1066,7 +1066,7 @@ export function WorkflowInbox({
               </button>
               , or ask an agent to.{" "}
               <a
-                href={WORKFLOWS_GUIDE_URL}
+                href={getWorkflowsGuideUrl()}
                 target="_blank"
                 rel="noreferrer"
                 className="underline underline-offset-2 hover:text-foreground"

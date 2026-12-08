@@ -45,7 +45,7 @@ const makeHarness = Effect.fn("CodexCliAuth.test.makeHarness")(function* (
     launch: {
       binaryPath: options.missingBinary ? path.join(dir, "missing-codex") : binaryPath,
       homePath: dir,
-      environment: { T3_CODEX_LOGIN_LOG: log, T3_CODEX_LOGIN_SCENARIO: scenario },
+      environment: { PAPILOT_CODEX_LOGIN_LOG: log, PAPILOT_CODEX_LOGIN_SCENARIO: scenario },
     },
     onChanged: Effect.sync(() => {
       changed += 1;

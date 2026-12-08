@@ -9,6 +9,7 @@ import {
 import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import { AsyncResult } from "effect/reactivity";
 import { requireOptionalNativeModule } from "expo";
+import Constants from "expo-constants";
 
 import { connectPairingUrl } from "../../connection/onboarding";
 import {
@@ -228,6 +229,7 @@ export function installShowcaseCapture(
           appAtomRegistry.get(environmentThreadShells.threadShellsAtom),
           appAtomRegistry.get(environmentProjects.projectsAtom),
           now,
+          Constants.expoConfig?.extra?.appVariant,
         );
         const outcome =
           activity === null

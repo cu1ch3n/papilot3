@@ -2,15 +2,36 @@ import * as NodeModule from "node:module";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import type { NavigationState } from "@react-navigation/native";
+import { PAPILOT_BRANDING } from "@papilot/branding";
+import { registerAppBranding } from "@t3tools/shared/branding";
 import {
   consumeInitialAppURL,
   FILE_PATH_LINK_PARAM,
   findLinkedRoute,
   findStackRoute,
+  getAppUrlScheme,
   restoreDraftLinkState,
+  setRuntimeAppVariant,
   shouldHandleAppLink,
   updateLinkedRoute,
 } from "./appLinking";
+
+describe("getAppUrlScheme", () => {
+  it("derives development, preview, and production schemes from build variant", () => {
+    const unregister = registerAppBranding(PAPILOT_BRANDING);
+    try {
+      expect(getAppUrlScheme("development")).toBe("papilot-dev");
+      expect(getAppUrlScheme("preview")).toBe("papilot-preview");
+      expect(getAppUrlScheme("production")).toBe("papilot");
+
+      setRuntimeAppVariant("preview");
+      expect(getAppUrlScheme()).toBe("papilot-preview");
+    } finally {
+      setRuntimeAppVariant(undefined);
+      unregister();
+    }
+  });
+});
 
 describe("shouldHandleAppLink", () => {
   it.each(["t3code://"])("ignores scheme-only URL %s", (url) => {

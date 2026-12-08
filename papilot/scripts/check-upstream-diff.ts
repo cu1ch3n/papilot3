@@ -3,7 +3,12 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
-import { isRebrandTargetPath, rebrandContent, resolveVpBinary } from "./rebrand.ts";
+import {
+  extractUsedT3EnvVars,
+  isRebrandTargetPath,
+  rebrandContent,
+  resolveVpBinary,
+} from "./rebrand.ts";
 
 const PAPILOT_OWNED_PREFIXES = ["papilot/", "docs/papilot/"] as const;
 const PAPILOT_OWNED_PATTERNS = [".github/workflows/papilot-*.yml"] as const;
@@ -171,9 +176,10 @@ export function isCodemodOnlyDiff(
   upstreamContent: string,
   currentContent: string,
   formatContent?: (content: string) => string | undefined,
+  extraEnvVars?: ReadonlySet<string>,
 ): boolean {
   if (currentContent === upstreamContent) return false;
-  const expected = rebrandContent(upstreamContent);
+  const expected = rebrandContent(upstreamContent, extraEnvVars);
   if (expected === upstreamContent) return false;
   if (currentContent === expected) return true;
   if (formatContent === undefined) return false;
@@ -215,12 +221,47 @@ function loadGitModeMap(cwd: string, args: ReadonlyArray<string>): ReadonlyMap<s
   return modes;
 }
 
+function collectUpstreamUsedT3EnvVars(
+  cwd: string,
+  mergeBase: string,
+  files: ReadonlyArray<string>,
+): ReadonlySet<string> {
+  const targetFiles = files.filter(isRebrandTargetPath);
+  if (targetFiles.length === 0) return new Set();
+  const grep = runGit(cwd, [
+    "grep",
+    "-l",
+    "-I",
+    "--fixed-strings",
+    "-e",
+    ["T3", ""].join("_"),
+    mergeBase,
+    "--",
+    ...targetFiles,
+  ]);
+  if (!grep.ok) return new Set();
+  const envVars = new Set<string>();
+  const prefix = `${mergeBase}:`;
+  for (const rawLine of grep.stdout.split(/\r?\n/u)) {
+    if (!rawLine.startsWith(prefix)) continue;
+    const file = rawLine.slice(prefix.length).trim();
+    if (file.length === 0) continue;
+    const upstream = runGitBuffer(cwd, ["show", `${mergeBase}:${file}`]);
+    if (!upstream.ok || upstream.stdout.includes(0)) continue;
+    for (const token of extractUsedT3EnvVars(upstream.stdout.toString("utf8"))) {
+      envVars.add(token);
+    }
+  }
+  return envVars;
+}
+
 function isCodemodOnlyUpstreamFile(
   cwd: string,
   mergeBase: string,
   file: string,
   upstreamModes: ReadonlyMap<string, string>,
   indexModes: ReadonlyMap<string, string>,
+  upstreamEnvVars: ReadonlySet<string>,
 ): boolean {
   if (!isRebrandTargetPath(file)) return false;
 
@@ -255,6 +296,7 @@ function isCodemodOnlyUpstreamFile(
     upstream.stdout.toString("utf8"),
     currentBytes.toString("utf8"),
     (content) => formatWithVp(cwd, file, content),
+    upstreamEnvVars,
   );
 }
 
@@ -340,9 +382,15 @@ export function runUpstreamDiffCheck(options?: {
     candidates.length > 0 ? loadGitModeMap(cwd, ["ls-tree", "-r", "-z", mergeBase]) : new Map();
   const indexModes =
     candidates.length > 0 ? loadGitModeMap(cwd, ["ls-files", "--stage", "-z"]) : new Map();
+  const upstreamEnvVars =
+    candidates.length > 0
+      ? collectUpstreamUsedT3EnvVars(cwd, mergeBase, changedUpstreamFiles)
+      : new Set<string>();
 
   for (const file of candidates) {
-    if (isCodemodOnlyUpstreamFile(cwd, mergeBase, file, upstreamModes, indexModes)) {
+    if (
+      isCodemodOnlyUpstreamFile(cwd, mergeBase, file, upstreamModes, indexModes, upstreamEnvVars)
+    ) {
       codemodOnlyFiles.push(file);
     } else {
       unrecordedFiles.push(file);

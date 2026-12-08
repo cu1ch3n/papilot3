@@ -15,6 +15,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
+import { getAppBranding } from "./branding.ts";
 import * as HostProcess from "./HostProcess.ts";
 
 export class ManagedPolicyFileError extends Schema.TaggedError<ManagedPolicyFileError>()(
@@ -28,21 +29,23 @@ export class ManagedPolicyFileError extends Schema.TaggedError<ManagedPolicyFile
   override readonly [Runtime.errorExitCode] = SERVER_EXIT_CODE_MANAGED_POLICY;
 
   override get message(): string {
-    return `T3 Code cannot use the managed policy at ${this.path}: ${this.reason}. It will not start until an administrator fixes this.`;
+    return `${getAppBranding().baseName} cannot use the managed policy at ${this.path}: ${this.reason}. It will not start until an administrator fixes this.`;
   }
 }
 
 /** The system path an administrator deploys the policy to on `platform`. */
 export function managedPolicyPath(platform: NodeJS.Platform): string {
+  const { macosAppSupportDirName, windowsProgramFilesDirName, linuxEtcDirName } =
+    getAppBranding().managedPolicy;
   switch (platform) {
     case "darwin":
-      return "/Library/Application Support/T3Code/policy.json";
+      return `/Library/Application Support/${macosAppSupportDirName}/policy.json`;
     case "win32":
       // Not ProgramData, where a user can create the folder first and own it; and not
       // %ProgramFiles%, which a user can point somewhere they write.
-      return "C:\\Program Files\\T3Code\\policy.json";
+      return `C:\\Program Files\\${windowsProgramFilesDirName}\\policy.json`;
     default:
-      return "/etc/t3code/policy.json";
+      return `/etc/${linuxEtcDirName}/policy.json`;
   }
 }
 
@@ -94,15 +97,28 @@ export const readManagedPolicyFile = Effect.fn("readManagedPolicyFile")(function
   return yield* decodeDocument(path, raw);
 });
 
+/** Where a configuration profile's managed preferences land on macOS for the active brand. */
+export function macosManagedPreferencesPath(): string {
+  return `/Library/Managed Preferences/${getAppBranding().managedPolicy.macosManagedPreferencesDomain}.plist`;
+}
+
+/** Registry subkey under HKLM for the active brand's Group Policy settings. */
+export function windowsPolicySubkey(): string {
+  return getAppBranding().managedPolicy.windowsRegistrySubkey;
+}
+
+/** Full HKLM registry key Group Policy and Intune write to on Windows for the active brand. */
+export function windowsPolicyKey(): string {
+  return `HKLM\\${windowsPolicySubkey()}`;
+}
+
 /** Where a configuration profile's managed preferences land on macOS. */
-export const MACOS_MANAGED_PREFERENCES_PATH =
-  "/Library/Managed Preferences/com.t3tools.t3code.plist";
-const WINDOWS_POLICY_SUBKEY = "SOFTWARE\\Policies\\T3Tools\\T3Code";
+export const MACOS_MANAGED_PREFERENCES_PATH = macosManagedPreferencesPath();
 /**
  * The registry key Group Policy and Intune write to on Windows. It holds either the Group Policy
  * template's values, one per control, or a `Policy` string with the whole policy as JSON.
  */
-export const WINDOWS_POLICY_KEY = `HKLM\\${WINDOWS_POLICY_SUBKEY}`;
+export const WINDOWS_POLICY_KEY = windowsPolicyKey();
 
 /** Each value a Group Policy control writes, and where it lands in the document. */
 export const WINDOWS_POLICY_VALUES = {
@@ -429,7 +445,7 @@ function windowsPolicyDocument(
     }
     if (Object.hasOwn(WINDOWS_POLICY_GROUPS, value.name)) continue;
     if (!Object.hasOwn(WINDOWS_POLICY_VALUES, value.name)) {
-      return { error: `${value.name} is not a T3 Code policy value` };
+      return { error: `${value.name} is not a ${getAppBranding().baseName} policy value` };
     }
     const field = WINDOWS_POLICY_VALUES[value.name as keyof typeof WINDOWS_POLICY_VALUES];
     if (field.type === "boolean") {
@@ -456,7 +472,9 @@ function windowsPolicyDocument(
   if (Object.keys(document).length === 1) return { document: undefined };
   // The schema would name `["organization"]`, which an admin cannot map to a Group Policy setting.
   if (document.organization === undefined) {
-    return { error: "set the Organization policy whenever another T3 Code policy is set" };
+    return {
+      error: `set the Organization policy whenever another ${getAppBranding().baseName} policy is set`,
+    };
   }
   return { document };
 }
@@ -498,7 +516,7 @@ const readPlatformPolicy = Effect.fnUntraced(function* (
   knownDrivers: ReadonlyArray<string>,
 ) {
   if (platform === "darwin") {
-    const path = MACOS_MANAGED_PREFERENCES_PATH;
+    const path = macosManagedPreferencesPath();
     const exists = yield* (yield* FileSystem.FileSystem)
       .exists(path)
       .pipe(
@@ -520,7 +538,9 @@ const readPlatformPolicy = Effect.fnUntraced(function* (
     return { source: path, document: yield* decodeDocument(path, unwrapForced(converted.stdout)) };
   }
   if (platform === "win32") {
-    const path = WINDOWS_POLICY_KEY;
+    const brandName = getAppBranding().baseName;
+    const policySubkey = windowsPolicySubkey();
+    const path = windowsPolicyKey();
     const registry = yield* WindowsRegistry;
     const readKey = (subkey: string) =>
       registry.readMachineKey(subkey).pipe(
@@ -530,14 +550,14 @@ const readPlatformPolicy = Effect.fnUntraced(function* (
               path,
               reason:
                 cause.code === undefined
-                  ? "this T3 Code install cannot load its registry reader; reinstall T3 Code"
+                  ? `this ${brandName} install cannot load its registry reader; reinstall ${brandName}`
                   : `the registry cannot be read (${cause.message})`,
               cause,
             }),
         ),
       );
     const refuse = (reason: string) => new ManagedPolicyFileError({ path, reason });
-    const root = yield* readKey(WINDOWS_POLICY_SUBKEY);
+    const root = yield* readKey(policySubkey);
     if (root === undefined) return undefined;
     const json = root.values.find((value) => value.name.toLowerCase() === "policy");
     if (json !== undefined) {
@@ -545,7 +565,7 @@ const readPlatformPolicy = Effect.fnUntraced(function* (
       let templateSettings = root.values.length > 1;
       for (const subkey of root.subkeys) {
         if (templateSettings) break;
-        const child = yield* readKey(`${WINDOWS_POLICY_SUBKEY}\\${subkey}`);
+        const child = yield* readKey(`${policySubkey}\\${subkey}`);
         templateSettings =
           child !== undefined && (child.values.length > 0 || child.subkeys.length > 0);
       }
@@ -563,11 +583,13 @@ const readPlatformPolicy = Effect.fnUntraced(function* (
       const list = Object.keys(WINDOWS_POLICY_LISTS).find(
         (name) => name.toLowerCase() === subkey.toLowerCase(),
       );
-      if (list === undefined) return yield* refuse(`${subkey} is not a T3 Code policy key`);
-      const checkboxes = yield* readKey(`${WINDOWS_POLICY_SUBKEY}\\${subkey}`);
+      if (list === undefined) return yield* refuse(`${subkey} is not a ${brandName} policy key`);
+      const checkboxes = yield* readKey(`${policySubkey}\\${subkey}`);
       if (checkboxes === undefined) continue;
       if (checkboxes.subkeys.length > 0) {
-        return yield* refuse(`${subkey}\\${checkboxes.subkeys[0]} is not a T3 Code policy key`);
+        return yield* refuse(
+          `${subkey}\\${checkboxes.subkeys[0]} is not a ${brandName} policy key`,
+        );
       }
       values.push(...checkboxes.values.map((value) => ({ ...value, key: list })));
     }

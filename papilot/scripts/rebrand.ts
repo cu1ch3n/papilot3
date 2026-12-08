@@ -19,20 +19,6 @@ const PAPILOT_EXPO_ENV_PREFIX = "EXPO_PUBLIC_PAPILOT_";
  */
 export const REBRAND_MARKER_PREFIXES = ["VITE_", "__"] as const;
 
-/**
- * Live runtime/protocol env var families that upstream prefixed with `T3_` instead of `T3CODE_`.
- * Each prefix matches at a token boundary and rewrites `T3_` -> `PAPILOT_`, while leaving
- * internal TypeScript/C/CMake identifiers (such as `T3_CHAT_THEME` or `T3_PROJECT_FILE_NAME`)
- * untouched.
- */
-export const REBRAND_T3_ENV_PREFIXES = [
-  `${UPSTREAM_SHORT_ENV_PREFIX}BOOT_SERVICE_`,
-  `${UPSTREAM_SHORT_ENV_PREFIX}SERVICE_LAUNCHER_`,
-  `${UPSTREAM_SHORT_ENV_PREFIX}WORKTREE_`,
-  `${UPSTREAM_SHORT_ENV_PREFIX}PROJECT_ROOT`,
-  `${UPSTREAM_SHORT_ENV_PREFIX}SSH_AUTH_`,
-] as const;
-
 const TOKEN_BOUNDARY = "(?:(?<![A-Za-z0-9_])|(?<=\\\\[nrt]))";
 
 // Matches:
@@ -44,11 +30,6 @@ const REBRAND_TOKEN_PATTERN = new RegExp(
   "gu",
 );
 
-const REBRAND_SHORT_ENV_PATTERN = new RegExp(
-  `${TOKEN_BOUNDARY}${UPSTREAM_SHORT_ENV_PREFIX}(?=(?:BOOT_SERVICE_|SERVICE_LAUNCHER_|WORKTREE_|PROJECT_ROOT(?![A-Za-z0-9_])|SSH_AUTH_))`,
-  "gu",
-);
-
 const REBRAND_EXPO_SHORT_ENV_PATTERN = new RegExp(
   `${TOKEN_BOUNDARY}${UPSTREAM_EXPO_SHORT_ENV_PREFIX}`,
   "gu",
@@ -56,9 +37,71 @@ const REBRAND_EXPO_SHORT_ENV_PATTERN = new RegExp(
 
 const CANDIDATE_FIXED_STRINGS: ReadonlyArray<string> = [
   UPSTREAM_ENV_PREFIX,
-  ...REBRAND_T3_ENV_PREFIXES,
+  UPSTREAM_SHORT_ENV_PREFIX,
   UPSTREAM_EXPO_SHORT_ENV_PREFIX,
 ];
+
+const SHORT_ENV_TOKEN = `${UPSTREAM_SHORT_ENV_PREFIX}[A-Z0-9_]+`;
+const SHORT_ENV_USAGE_PATTERNS: ReadonlyArray<RegExp> = [
+  // Direct JS/TS env object access (process.env, NodeProcess.env, import.meta.env, HostProcess.Environment, env/environment variables).
+  new RegExp(
+    `\\b(?:process|NodeProcess|import\\.meta)\\.env(?:\\?\\.)?\\.(${SHORT_ENV_TOKEN})\\b`,
+    "gu",
+  ),
+  new RegExp(
+    `\\b(?:process|NodeProcess|import\\.meta)\\.env\\[\\s*["'](${SHORT_ENV_TOKEN})["']\\s*\\]`,
+    "gu",
+  ),
+  new RegExp(`HostProcess\\.Environment\\s*\\)\\s*(?:\\?\\.)?\\.(${SHORT_ENV_TOKEN})\\b`, "gu"),
+  new RegExp(
+    `HostProcess\\.Environment\\s*\\)\\s*\\[\\s*["'](${SHORT_ENV_TOKEN})["']\\s*\\]`,
+    "gu",
+  ),
+  new RegExp(
+    `\\b(?:env|environment|hostEnv|baseEnv|inheritedEnv|inheritedEnvironment|remoteEnv|metroEnv|childEnv|repoEnv)(?:\\?\\.)?\\.(${SHORT_ENV_TOKEN})\\b`,
+    "gu",
+  ),
+  new RegExp(
+    `\\b(?:env|environment|hostEnv|baseEnv|inheritedEnv|inheritedEnvironment|remoteEnv|metroEnv|childEnv|repoEnv)\\[\\s*["'](${SHORT_ENV_TOKEN})["']\\s*\\]`,
+    "gu",
+  ),
+  new RegExp(
+    `["'](${SHORT_ENV_TOKEN})["']\\s+in\\s+(?:process\\.env|NodeProcess\\.env|env|environment)\\b`,
+    "gu",
+  ),
+  new RegExp(`\\bvi\\.stubEnv\\(\\s*["'](${SHORT_ENV_TOKEN})["']`, "gu"),
+  new RegExp(`\\bConfig\\.\\w+\\(\\s*["'](${SHORT_ENV_TOKEN})["']`, "gu"),
+  // Env-name constant declarations like `SERVICE_UNIT_ENV = "T3_BOOT_SERVICE_UNIT"`.
+  new RegExp(
+    `_ENV(?:_KEY|_NAME|_VAR)?\\s*(?::\\s*[\\w.<>| ]{1,60})?=\\s*["'](${SHORT_ENV_TOKEN})["']`,
+    "gu",
+  ),
+  // Provider/process env entry objects: `{ name: "T3_...", value: ... }`.
+  new RegExp(`\\{\\s*name:\\s*["'](${SHORT_ENV_TOKEN})["']\\s*,\\s*value:`, "gu"),
+  // PowerShell, systemd, launchd, shell export/unset, Cursor/VS Code `${env:...}`.
+  new RegExp(`\\$env:(${SHORT_ENV_TOKEN})\\b`, "gu"),
+  new RegExp(`\\bEnvironment=["']?(${SHORT_ENV_TOKEN})=`, "gu"),
+  new RegExp(`--setenv=(${SHORT_ENV_TOKEN})=`, "gu"),
+  new RegExp(`<key>(${SHORT_ENV_TOKEN})</key>`, "gu"),
+  new RegExp(`\\$\\{env:(${SHORT_ENV_TOKEN})\\}`, "gu"),
+  new RegExp(`\\bunset\\s+(?:[A-Z0-9_]+\\s+){0,10}(${SHORT_ENV_TOKEN})\\b`, "gu"),
+  new RegExp(`\\bexport\\s+(${SHORT_ENV_TOKEN})=`, "gu"),
+  // Env-prefix checks such as `name.startsWith("T3_ACP_MCP_")`.
+  new RegExp(`\\.startsWith\\(\\s*["'](${UPSTREAM_SHORT_ENV_PREFIX}[A-Z0-9_]+_)["']\\s*\\)`, "gu"),
+];
+
+const BATCH_ENV_USAGE_PATTERNS: ReadonlyArray<RegExp> = [
+  new RegExp(`%(${SHORT_ENV_TOKEN})%`, "gu"),
+  new RegExp(`\\bif\\s+(?:not\\s+)?defined\\s+(${SHORT_ENV_TOKEN})\\b`, "giu"),
+];
+
+const BATCH_LOCAL_SET_PATTERN = new RegExp(`\\bset\\s+"?(${SHORT_ENV_TOKEN})=`, "giu");
+const INLINE_ENV_BLOCK_PATTERN = /\b(?:env|environment|remoteEnv)\s*:\s*\{/u;
+const INLINE_ENV_KEY_PATTERN = new RegExp(`["']?(${SHORT_ENV_TOKEN})["']?\\s*:`, "gu");
+const ENV_DESTRUCTURE_PATTERN =
+  /\{([^{}]{1,200})\}\s*=\s*(?:process\.env|NodeProcess\.env|env|environment|\(yield\*\s*HostProcess\.Environment\))/gu;
+const SHORT_ENV_WORD_PATTERN = new RegExp(`\\b(${SHORT_ENV_TOKEN})\\b`, "gu");
+const DECLARATION_PREFIX_PATTERN = /\b(?:const|let|var|function|type|interface|class|enum)\s+$/u;
 
 export interface RebrandExcludeRule {
   readonly pattern: string;
@@ -119,6 +162,9 @@ export const REBRAND_EXCLUDE_RULES: ReadonlyArray<RebrandExcludeRule> = [
   // Tooling and Papilot docs that explicitly document or test the upstream-to-Papilot rewrite.
   { pattern: "papilot/scripts/rebrand.ts", reason: "rebrand codemod source" },
   { pattern: "papilot/scripts/rebrand.test.ts", reason: "rebrand codemod unit tests" },
+  { pattern: "papilot/scripts/check-identity.ts", reason: "upstream identity scanner source" },
+  { pattern: "papilot/scripts/check-identity.test.ts", reason: "upstream identity scanner tests" },
+  { pattern: "papilot/identity-allowlist.json", reason: "explicit upstream identity allowlist" },
   { pattern: "papilot/scripts/check-upstream-diff.ts", reason: "codemod-aware diff guard" },
   {
     pattern: "papilot/scripts/check-upstream-diff.test.ts",
@@ -235,29 +281,157 @@ function hasCandidatePrefix(content: string): boolean {
 }
 
 /**
- * Deterministically and idempotently rewrites complete upstream env tokens, explicitly listed
- * internal marker families (`VITE_T3CODE_*`, `__T3CODE_*`), and live `T3_*` protocol/runtime
- * env var families (`T3_BOOT_SERVICE_*`, `T3_SERVICE_LAUNCHER_*`, `T3_WORKTREE_*`,
- * `T3_PROJECT_ROOT`, `T3_SSH_AUTH_*`, `EXPO_PUBLIC_T3_*`) to `PAPILOT_`.
+ * Extracts `T3_*` tokens used in environment-variable contexts (e.g. `process.env.T3_*`,
+ * `environment.T3_*`, `HostProcess.Environment`, `Config.*`, `*_ENV = "T3_*"`, unit/plist/shell
+ * env blocks) while ignoring internal constants such as `const T3_WORKTREE_LAYOUT_VERSION = 1`
+ * or local batch/shell variables.
  */
-export function rebrandContent(content: string): string {
-  if (!hasCandidatePrefix(content)) return content;
-  return content
-    .replace(REBRAND_TOKEN_PATTERN, (_match, prefix = "") => `${prefix}${PAPILOT_ENV_PREFIX}`)
-    .replace(REBRAND_SHORT_ENV_PATTERN, PAPILOT_ENV_PREFIX)
-    .replace(REBRAND_EXPO_SHORT_ENV_PATTERN, PAPILOT_EXPO_ENV_PREFIX);
+export function extractUsedT3EnvVars(content: string): ReadonlySet<string> {
+  if (!content.includes(UPSTREAM_SHORT_ENV_PREFIX)) return new Set();
+
+  const localBatchVars = new Set<string>();
+  const discovered = new Set<string>();
+  const batchCandidates = new Set<string>();
+  let envBlockDepth = 0;
+
+  for (const line of content.split(/\r?\n/u)) {
+    const startsEnvBlock = envBlockDepth === 0 && INLINE_ENV_BLOCK_PATTERN.test(line);
+    if (startsEnvBlock) {
+      envBlockDepth = 1;
+    }
+
+    if (line.includes(UPSTREAM_SHORT_ENV_PREFIX) && line.length <= 8192) {
+      for (const match of line.matchAll(BATCH_LOCAL_SET_PATTERN)) {
+        if (match[1]) localBatchVars.add(match[1].toUpperCase());
+      }
+      for (const pattern of SHORT_ENV_USAGE_PATTERNS) {
+        for (const match of line.matchAll(pattern)) {
+          if (match[1]) discovered.add(match[1]);
+        }
+      }
+      for (const pattern of BATCH_ENV_USAGE_PATTERNS) {
+        for (const match of line.matchAll(pattern)) {
+          if (match[1]) batchCandidates.add(match[1]);
+        }
+      }
+      if (envBlockDepth === 1) {
+        for (const match of line.matchAll(INLINE_ENV_KEY_PATTERN)) {
+          if (match[1]) discovered.add(match[1]);
+        }
+      }
+      for (const match of line.matchAll(ENV_DESTRUCTURE_PATTERN)) {
+        const bindings = match[1] ?? "";
+        for (const word of bindings.matchAll(SHORT_ENV_WORD_PATTERN)) {
+          if (word[1]) discovered.add(word[1]);
+        }
+      }
+    }
+
+    if (envBlockDepth > 0) {
+      const scanFrom = startsEnvBlock
+        ? line.indexOf("{", line.search(INLINE_ENV_BLOCK_PATTERN)) + 1
+        : 0;
+      for (let i = scanFrom; i < line.length; i += 1) {
+        const ch = line[i];
+        if (ch === "{") envBlockDepth += 1;
+        else if (ch === "}") {
+          envBlockDepth -= 1;
+          if (envBlockDepth === 0) break;
+        }
+      }
+    }
+  }
+
+  for (const candidate of batchCandidates) {
+    if (!localBatchVars.has(candidate.toUpperCase())) {
+      discovered.add(candidate);
+    }
+  }
+
+  return discovered;
 }
 
-function countPrefixOccurrences(content: string): number {
+function buildShortEnvReplacePattern(envVars: ReadonlySet<string>): RegExp | undefined {
+  if (envVars.size === 0) return undefined;
+  const sorted = Array.from(envVars).toSorted((left, right) => right.length - left.length);
+  const parts = sorted.map((token) =>
+    token.endsWith("_") ? escapeRegExp(token) : `${escapeRegExp(token)}(?![A-Za-z0-9_])`,
+  );
+  return new RegExp(`${TOKEN_BOUNDARY}(${parts.join("|")})`, "giu");
+}
+
+function replaceUsedShortEnvVars(
+  content: string,
+  envVars: ReadonlySet<string>,
+): { readonly rewritten: string; readonly replacements: number } {
+  const pattern = buildShortEnvReplacePattern(envVars);
+  if (pattern === undefined) return { rewritten: content, replacements: 0 };
+
+  let replacements = 0;
+  const rewritten = content.replace(pattern, (matched, _group, offset: number, source: string) => {
+    const lineStart = source.lastIndexOf("\n", offset) + 1;
+    const before = source.slice(lineStart, offset);
+    if (DECLARATION_PREFIX_PATTERN.test(before)) {
+      return matched;
+    }
+    // Only rewrite exact uppercase `T3_*` or mixed-case `t3_*` env-name variants of discovered vars.
+    const prefix = matched.slice(0, UPSTREAM_SHORT_ENV_PREFIX.length);
+    const suffix = matched.slice(UPSTREAM_SHORT_ENV_PREFIX.length);
+    if (
+      prefix !== UPSTREAM_SHORT_ENV_PREFIX &&
+      prefix !== UPSTREAM_SHORT_ENV_PREFIX.toLowerCase()
+    ) {
+      return matched;
+    }
+    replacements += 1;
+    const nextPrefix =
+      prefix === UPSTREAM_SHORT_ENV_PREFIX ? PAPILOT_ENV_PREFIX : PAPILOT_ENV_PREFIX.toLowerCase();
+    return `${nextPrefix}${suffix}`;
+  });
+  return { rewritten, replacements };
+}
+
+/**
+ * Deterministically and idempotently rewrites complete upstream env tokens (`T3CODE_*`),
+ * explicitly listed internal marker families (`VITE_T3CODE_*`, `__T3CODE_*`),
+ * `EXPO_PUBLIC_T3_*`, and any `T3_*` token used as an environment variable to `PAPILOT_`.
+ */
+export function rebrandContent(content: string, extraEnvVars?: ReadonlySet<string>): string {
+  if (!hasCandidatePrefix(content)) return content;
+
+  const usedEnvVars = new Set<string>(extractUsedT3EnvVars(content));
+  if (extraEnvVars !== undefined) {
+    for (const token of extraEnvVars) {
+      usedEnvVars.add(token);
+    }
+  }
+
+  let next = content
+    .replace(REBRAND_TOKEN_PATTERN, (_match, prefix = "") => `${prefix}${PAPILOT_ENV_PREFIX}`)
+    .replace(REBRAND_EXPO_SHORT_ENV_PATTERN, PAPILOT_EXPO_ENV_PREFIX);
+
+  if (usedEnvVars.size > 0) {
+    next = replaceUsedShortEnvVars(next, usedEnvVars).rewritten;
+  }
+
+  return next;
+}
+
+function countPrefixOccurrences(content: string, extraEnvVars?: ReadonlySet<string>): number {
   let count = 0;
-  for (const pattern of [
-    REBRAND_TOKEN_PATTERN,
-    REBRAND_SHORT_ENV_PATTERN,
-    REBRAND_EXPO_SHORT_ENV_PATTERN,
-  ]) {
+  for (const pattern of [REBRAND_TOKEN_PATTERN, REBRAND_EXPO_SHORT_ENV_PATTERN]) {
     for (const _match of content.matchAll(pattern)) {
       count += 1;
     }
+  }
+  const usedEnvVars = new Set<string>(extractUsedT3EnvVars(content));
+  if (extraEnvVars !== undefined) {
+    for (const token of extraEnvVars) {
+      usedEnvVars.add(token);
+    }
+  }
+  if (usedEnvVars.size > 0) {
+    count += replaceUsedShortEnvVars(content, usedEnvVars).replacements;
   }
   return count;
 }
@@ -365,6 +539,12 @@ export function runRebrand(options?: {
 
   let totalReplacements = 0;
   const changedFiles: Array<RebrandFileChange> = [];
+  const loadedCandidates: Array<{
+    readonly file: string;
+    readonly absolutePath: string;
+    readonly current: string;
+  }> = [];
+  const repoUsedEnvVars = new Set<string>();
 
   for (const file of candidateFiles) {
     if (!isRebrandTargetPath(file)) continue;
@@ -384,10 +564,17 @@ export function runRebrand(options?: {
     const current = buffer.toString("utf8");
     if (!hasCandidatePrefix(current)) continue;
 
-    const replacements = countPrefixOccurrences(current);
-    const rewritten = rebrandContent(current);
+    loadedCandidates.push({ file, absolutePath, current });
+    for (const token of extractUsedT3EnvVars(current)) {
+      repoUsedEnvVars.add(token);
+    }
+  }
+
+  for (const { file, absolutePath, current } of loadedCandidates) {
+    const rewritten = rebrandContent(current, repoUsedEnvVars);
     if (rewritten === current) continue;
 
+    const replacements = countPrefixOccurrences(current, repoUsedEnvVars);
     if (!check) {
       NodeFS.writeFileSync(absolutePath, rewritten, "utf8");
     }

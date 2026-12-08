@@ -1,9 +1,10 @@
 import type { ManagedPolicyDocument } from "@t3tools/contracts";
+import { getAppBranding } from "@t3tools/shared/branding";
 import {
-  WINDOWS_POLICY_KEY,
   WINDOWS_POLICY_GROUPS,
   WINDOWS_POLICY_LISTS,
   WINDOWS_POLICY_VALUES,
+  windowsPolicySubkey,
 } from "@t3tools/shared/managedPolicyFile";
 
 import { knownDriverLabels } from "./managedProviders.ts";
@@ -49,145 +50,152 @@ const RUNTIME_MODES = [
   { value: "full-access", label: "Full access" },
 ];
 
-const policies = (): ReadonlyArray<Policy> => [
-  {
-    id: "Organization",
-    title: "Organization",
-    help: 'Required whenever any other T3 Code policy is set: T3 Code will not start with policies that do not name an organization.\n\nUsers see the name as "Managed by <organization>" beside every control the policy locks. The support URL is optional.',
-    elements: [
-      { kind: "text", name: "Organization", label: "Organization name" },
-      { kind: "text", name: "SupportUrl", label: "Support URL (optional)" },
-    ],
-  },
-  {
-    id: "MaxRuntimeMode",
-    title: "Broadest permission mode",
-    help: "The broadest permission mode any thread may use, including threads agents and scheduled tasks start.\n\nA thread already above it cannot run another turn until someone lowers its mode. Under this limit, each provider's launch settings (binary path, launch arguments, environment variables) come only from the policy.\n\nDisabled or Not Configured: no restriction.",
-    elements: [
-      {
-        kind: "enum",
-        name: "MaxRuntimeMode",
-        label: "Broadest permission mode",
-        items: RUNTIME_MODES,
-        defaultItem: 1,
-      },
-    ],
-  },
-  {
-    id: "Clients",
-    title: "Allowed clients",
-    help: "What may connect to T3 Code on this machine.\n\nWithout Remote, T3 Code only listens on this machine, does not create pairing links, signs out devices that paired earlier, and turns T3 Connect off. Check at least one client.\n\nDisabled or Not Configured: no restriction.",
-    elements: [
-      {
-        kind: "checkbox",
-        list: "Clients",
-        name: "desktop",
-        label: "Desktop app on this machine",
-        defaultChecked: true,
-      },
-      {
-        kind: "checkbox",
-        list: "Clients",
-        name: "local-browser",
-        label: "A browser on this machine",
-        defaultChecked: true,
-      },
-      {
-        kind: "checkbox",
-        list: "Clients",
-        name: "remote",
-        label: "Remote: phones, other computers, app.t3.codes",
-        defaultChecked: false,
-      },
-    ],
-  },
-  {
-    id: "Connect",
-    title: "Allow T3 Connect",
-    help: "Disabled turns T3 Connect off and unlinks this machine. Other remote access still follows Allowed clients.\n\nEnabled or Not Configured leaves T3 Connect available.",
-    toggle: "Connect",
-  },
-  {
-    id: "WebhookTasks",
-    title: "Allow webhook tasks",
-    help: "Disabled stops scheduled tasks from using webhook triggers. Existing webhook tasks are kept but do not run.",
-    toggle: "WebhookTasks",
-  },
-  {
-    id: "BrowserCookieImport",
-    title: "Allow importing browser cookies",
-    help: "Disabled stops users from importing cookies from another browser into T3 Code's browser.",
-    toggle: "BrowserCookieImport",
-  },
-  {
-    id: "PreviewTunnel",
-    title: "Allow the preview tunnel",
-    help: "Disabled stops other devices from opening this machine's local servers through T3 Code: no in-app browser tabs loaded on the device, no Open on this device, no port forwarding. Browser tabs still stream from this machine.",
-    toggle: "PreviewTunnel",
-  },
-  {
-    id: "WorktreeLayoutCommands",
-    title: "Allow project worktree layout commands",
-    help: "Disabled stops T3 Code from running the worktreeLayout commands a project's t3.json declares, whether or not a user approved them. Such a project gets no new worktree threads; existing thread folders are restored and removed without the project's commands.",
-    toggle: "WorktreeLayoutCommands",
-  },
-  {
-    id: "Telemetry",
-    title: "Allow usage data",
-    help: "Disabled stops T3 Code from sending product usage data and relay connection traces. Enabled cannot turn them on for a user who turned them off.",
-    toggle: "Telemetry",
-  },
-  {
-    id: "AllowedDrivers",
-    title: "Allowed providers",
-    help: "Only the checked providers may run. Threads on other providers stay, marked unavailable.\n\nDisabled or Not Configured: no restriction.",
-    elements: knownDriverLabels().map(({ driver, label }) => ({
-      kind: "checkbox" as const,
-      list: "AllowedDrivers" as const,
-      name: driver,
-      label,
-      defaultChecked: driver === "codex" || driver === "claudeAgent",
-    })),
-  },
-  {
-    id: "Updates",
-    title: "Updates",
-    help: "Off stops T3 Code from checking for updates, for machines that receive T3 Code through device management.\n\nA feed URL makes the desktop app update from your own mirror of the release feed instead of GitHub; it must be https. Unchecking nightly makes the nightly channel unavailable.\n\nDisabled or Not Configured: no restriction.",
-    elements: [
-      {
-        kind: "enum",
-        name: "UpdatesMode",
-        label: "Updates",
-        items: [
-          { value: "auto", label: "Automatic" },
-          { value: "off", label: "Off" },
-        ],
-        defaultItem: 0,
-      },
-      { kind: "text", name: "UpdatesFeedUrl", label: "Feed URL (optional)" },
-      {
-        kind: "checkbox",
-        name: "AllowNightly",
-        label: "Allow the nightly channel",
-        defaultChecked: true,
-      },
-    ],
-  },
-  {
-    id: "Settings",
-    title: "Managed settings (JSON)",
-    help: 'Defaults and locks for server settings, as the "settings" object of a T3 Code policy. Each key is a setting path; each value is {"value": ..., "locked": true|false}.\n\nExample: {"enableAgentBrowserAccess": {"value": false, "locked": true}}\n\nRun "t3 policy check" on a policy file with the same object to validate it first.',
-    elements: [{ kind: "text", name: "Settings", label: "Settings JSON", json: true }],
-  },
-  {
-    id: "ProviderInstances",
-    title: "Provider settings (JSON)",
-    help: 'Fields set on every instance of a provider, as the "limits.providers.instances" object of a T3 Code policy: environment variables, binaryPath, launchArgs.\n\nExample: {"claudeAgent": {"locked": true, "environment": [{"name": "CLAUDE_CODE_USE_BEDROCK", "value": "1"}]}}\n\nEvery user on the machine can read this value, so do not put credentials in it.',
-    elements: [
-      { kind: "text", name: "ProviderInstances", label: "Provider settings JSON", json: true },
-    ],
-  },
-];
+const policies = (): ReadonlyArray<Policy> => {
+  const branding = getAppBranding();
+  const appName = branding.baseName;
+  const connectName = branding.connectName;
+  const hostedApp =
+    branding.urls.hostedAppHost ?? branding.urls.defaultHostedAppUrl ?? branding.urls.website;
+  return [
+    {
+      id: "Organization",
+      title: "Organization",
+      help: `Required whenever any other ${appName} policy is set: ${appName} will not start with policies that do not name an organization.\n\nUsers see the name as "Managed by <organization>" beside every control the policy locks. The support URL is optional.`,
+      elements: [
+        { kind: "text", name: "Organization", label: "Organization name" },
+        { kind: "text", name: "SupportUrl", label: "Support URL (optional)" },
+      ],
+    },
+    {
+      id: "MaxRuntimeMode",
+      title: "Broadest permission mode",
+      help: "The broadest permission mode any thread may use, including threads agents and scheduled tasks start.\n\nA thread already above it cannot run another turn until someone lowers its mode. Under this limit, each provider's launch settings (binary path, launch arguments, environment variables) come only from the policy.\n\nDisabled or Not Configured: no restriction.",
+      elements: [
+        {
+          kind: "enum",
+          name: "MaxRuntimeMode",
+          label: "Broadest permission mode",
+          items: RUNTIME_MODES,
+          defaultItem: 1,
+        },
+      ],
+    },
+    {
+      id: "Clients",
+      title: "Allowed clients",
+      help: `What may connect to ${appName} on this machine.\n\nWithout Remote, ${appName} only listens on this machine, does not create pairing links, signs out devices that paired earlier, and turns ${connectName} off. Check at least one client.\n\nDisabled or Not Configured: no restriction.`,
+      elements: [
+        {
+          kind: "checkbox",
+          list: "Clients",
+          name: "desktop",
+          label: "Desktop app on this machine",
+          defaultChecked: true,
+        },
+        {
+          kind: "checkbox",
+          list: "Clients",
+          name: "local-browser",
+          label: "A browser on this machine",
+          defaultChecked: true,
+        },
+        {
+          kind: "checkbox",
+          list: "Clients",
+          name: "remote",
+          label: `Remote: phones, other computers, ${hostedApp}`,
+          defaultChecked: false,
+        },
+      ],
+    },
+    {
+      id: "Connect",
+      title: `Allow ${connectName}`,
+      help: `Disabled turns ${connectName} off and unlinks this machine. Other remote access still follows Allowed clients.\n\nEnabled or Not Configured leaves ${connectName} available.`,
+      toggle: "Connect",
+    },
+    {
+      id: "WebhookTasks",
+      title: "Allow webhook tasks",
+      help: "Disabled stops scheduled tasks from using webhook triggers. Existing webhook tasks are kept but do not run.",
+      toggle: "WebhookTasks",
+    },
+    {
+      id: "BrowserCookieImport",
+      title: "Allow importing browser cookies",
+      help: `Disabled stops users from importing cookies from another browser into ${appName}'s browser.`,
+      toggle: "BrowserCookieImport",
+    },
+    {
+      id: "PreviewTunnel",
+      title: "Allow the preview tunnel",
+      help: `Disabled stops other devices from opening this machine's local servers through ${appName}: no in-app browser tabs loaded on the device, no Open on this device, no port forwarding. Browser tabs still stream from this machine.`,
+      toggle: "PreviewTunnel",
+    },
+    {
+      id: "WorktreeLayoutCommands",
+      title: "Allow project worktree layout commands",
+      help: `Disabled stops ${appName} from running the worktreeLayout commands a project's t3.json declares, whether or not a user approved them. Such a project gets no new worktree threads; existing thread folders are restored and removed without the project's commands.`,
+      toggle: "WorktreeLayoutCommands",
+    },
+    {
+      id: "Telemetry",
+      title: "Allow usage data",
+      help: `Disabled stops ${appName} from sending product usage data and relay connection traces. Enabled cannot turn them on for a user who turned them off.`,
+      toggle: "Telemetry",
+    },
+    {
+      id: "AllowedDrivers",
+      title: "Allowed providers",
+      help: "Only the checked providers may run. Threads on other providers stay, marked unavailable.\n\nDisabled or Not Configured: no restriction.",
+      elements: knownDriverLabels().map(({ driver, label }) => ({
+        kind: "checkbox" as const,
+        list: "AllowedDrivers" as const,
+        name: driver,
+        label,
+        defaultChecked: driver === "codex" || driver === "claudeAgent",
+      })),
+    },
+    {
+      id: "Updates",
+      title: "Updates",
+      help: `Off stops ${appName} from checking for updates, for machines that receive ${appName} through device management.\n\nA feed URL makes the desktop app update from your own mirror of the release feed instead of GitHub; it must be https. Unchecking nightly makes the nightly channel unavailable.\n\nDisabled or Not Configured: no restriction.`,
+      elements: [
+        {
+          kind: "enum",
+          name: "UpdatesMode",
+          label: "Updates",
+          items: [
+            { value: "auto", label: "Automatic" },
+            { value: "off", label: "Off" },
+          ],
+          defaultItem: 0,
+        },
+        { kind: "text", name: "UpdatesFeedUrl", label: "Feed URL (optional)" },
+        {
+          kind: "checkbox",
+          name: "AllowNightly",
+          label: "Allow the nightly channel",
+          defaultChecked: true,
+        },
+      ],
+    },
+    {
+      id: "Settings",
+      title: "Managed settings (JSON)",
+      help: `Defaults and locks for server settings, as the "settings" object of a ${appName} policy. Each key is a setting path; each value is {"value": ..., "locked": true|false}.\n\nExample: {"enableAgentBrowserAccess": {"value": false, "locked": true}}\n\nRun "${branding.cliCommand} policy check" on a policy file with the same object to validate it first.`,
+      elements: [{ kind: "text", name: "Settings", label: "Settings JSON", json: true }],
+    },
+    {
+      id: "ProviderInstances",
+      title: "Provider settings (JSON)",
+      help: `Fields set on every instance of a provider, as the "limits.providers.instances" object of a ${appName} policy: environment variables, binaryPath, launchArgs.\n\nExample: {"claudeAgent": {"locked": true, "environment": [{"name": "CLAUDE_CODE_USE_BEDROCK", "value": "1"}]}}\n\nEvery user on the machine can read this value, so do not put credentials in it.`,
+      elements: [
+        { kind: "text", name: "ProviderInstances", label: "Provider settings JSON", json: true },
+      ],
+    },
+  ];
+};
 
 const escapeXml = (text: string) =>
   text
@@ -199,13 +207,29 @@ const escapeXml = (text: string) =>
     .replaceAll("\r", "&#13;");
 
 // ADMX keys are relative to the hive the policy class picks.
-const ADMX_KEY = WINDOWS_POLICY_KEY.replace(/^HKLM\\/, "");
+const admxIdentity = () => {
+  const branding = getAppBranding();
+  const key = windowsPolicySubkey();
+  const category =
+    branding.managedPolicy.windowsProgramFilesDirName.replace(/[^A-Za-z0-9_]/g, "") || "App";
+  const prefix = branding.managedPolicy.linuxEtcDirName.replace(/[^A-Za-z0-9_]/g, "") || "app";
+  const vendor = key.split("\\")[2]?.replace(/[^A-Za-z0-9_]/g, "") || category;
+  return {
+    appName: branding.baseName,
+    key,
+    category,
+    prefix,
+    namespace: `${vendor}.Policies.${category}`,
+    supportedOn: `SUPPORTED_${category}`,
+  };
+};
+
 const elementId = (element: Element) =>
   element.kind === "checkbox" && element.list !== undefined
     ? `${element.list}_${element.name}`
     : element.name;
 
-const admxElement = (element: Element) => {
+const admxElement = (element: Element, admxKey: string) => {
   const id = elementId(element);
   switch (element.kind) {
     case "text":
@@ -223,16 +247,17 @@ const admxElement = (element: Element) => {
       ].join("\n          ");
     case "checkbox":
       return `<boolean id="${id}"${
-        element.list === undefined ? "" : ` key="${ADMX_KEY}\\${element.list}"`
+        element.list === undefined ? "" : ` key="${admxKey}\\${element.list}"`
       } valueName="${escapeXml(element.name)}"><trueValue><decimal value="1" /></trueValue><falseValue><decimal value="0" /></falseValue></boolean>`;
   }
 };
 
 /** The language-neutral Group Policy template. */
 export function windowsAdmx(): string {
+  const id = admxIdentity();
   const body = policies().map((policy) => {
-    const head = `<policy name="${policy.id}" class="Machine" displayName="$(string.${policy.id})" explainText="$(string.${policy.id}_Help)" key="${ADMX_KEY}"`;
-    const common = `<parentCategory ref="T3Code" />\n      <supportedOn ref="SUPPORTED_T3Code" />`;
+    const head = `<policy name="${policy.id}" class="Machine" displayName="$(string.${policy.id})" explainText="$(string.${policy.id}_Help)" key="${id.key}"`;
+    const common = `<parentCategory ref="${id.category}" />\n      <supportedOn ref="${id.supportedOn}" />`;
     if (policy.toggle !== undefined) {
       return `    ${head} valueName="${policy.toggle}">
       ${common}
@@ -244,23 +269,23 @@ export function windowsAdmx(): string {
     return `    ${head}${grouped ? ` valueName="${policy.id}"` : ""} presentation="$(presentation.${policy.id})">
       ${common}${grouped ? '\n      <enabledValue><decimal value="1" /></enabledValue>\n      <disabledValue><decimal value="0" /></disabledValue>' : ""}
       <elements>
-        ${(policy.elements ?? []).map(admxElement).join("\n        ")}
+        ${(policy.elements ?? []).map((element) => admxElement(element, id.key)).join("\n        ")}
       </elements>
     </policy>`;
   });
   return `<?xml version="1.0" encoding="utf-8"?>
 <policyDefinitions xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" revision="1.0" schemaVersion="1.0" xmlns="http://schemas.microsoft.com/GroupPolicy/2006/07/PolicyDefinitions">
   <policyNamespaces>
-    <target prefix="t3code" namespace="T3Tools.Policies.T3Code" />
+    <target prefix="${id.prefix}" namespace="${id.namespace}" />
   </policyNamespaces>
   <resources minRequiredRevision="1.0" />
   <supportedOn>
     <definitions>
-      <definition name="SUPPORTED_T3Code" displayName="$(string.SUPPORTED_T3Code)" />
+      <definition name="${id.supportedOn}" displayName="$(string.${id.supportedOn})" />
     </definitions>
   </supportedOn>
   <categories>
-    <category name="T3Code" displayName="$(string.T3Code)" />
+    <category name="${id.category}" displayName="$(string.${id.category})" />
   </categories>
   <policies>
 ${body.join("\n")}
@@ -283,9 +308,10 @@ const presentationElement = (element: Element) => {
 
 /** The en-US strings and dialog layouts for `windowsAdmx`. */
 export function windowsAdml(): string {
+  const id = admxIdentity();
   const strings: Array<readonly [string, string]> = [
-    ["T3Code", "T3 Code"],
-    ["SUPPORTED_T3Code", "T3 Code with managed policy support"],
+    [id.category, id.appName],
+    [id.supportedOn, `${id.appName} with managed policy support`],
   ];
   const presentations: Array<string> = [];
   for (const policy of policies()) {
@@ -305,11 +331,11 @@ export function windowsAdml(): string {
   }
   return `<?xml version="1.0" encoding="utf-8"?>
 <policyDefinitionResources xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" revision="1.0" schemaVersion="1.0" xmlns="http://schemas.microsoft.com/GroupPolicy/2006/07/PolicyDefinitions">
-  <displayName>T3 Code</displayName>
-  <description>Policies for T3 Code</description>
+  <displayName>${escapeXml(id.appName)}</displayName>
+  <description>Policies for ${escapeXml(id.appName)}</description>
   <resources>
     <stringTable>
-${strings.map(([id, text]) => `      <string id="${id}">${escapeXml(text)}</string>`).join("\n")}
+${strings.map(([stringId, text]) => `      <string id="${stringId}">${escapeXml(text)}</string>`).join("\n")}
     </stringTable>
     <presentationTable>
 ${presentations.join("\n")}
@@ -351,7 +377,7 @@ const nullPath = (
   return undefined;
 };
 
-/** A device configuration profile that installs `document` for `com.t3tools.t3code`. */
+/** A device configuration profile that installs `document` for the active brand's preference domain. */
 export function macosProfile(
   document: ManagedPolicyDocument,
   uuids: { readonly profile: string; readonly payload: string },
@@ -368,20 +394,23 @@ export function macosProfile(
       reason: `${setting.join(".")} is null, which a configuration profile cannot hold; deploy this policy as a file.`,
     };
   }
+  const branding = getAppBranding();
+  const appName = branding.baseName;
+  const domain = branding.managedPolicy.macosManagedPreferencesDomain;
   const profile = {
     PayloadContent: [
       {
-        PayloadDisplayName: "T3 Code policy",
-        PayloadIdentifier: `com.t3tools.t3code.policy.${uuids.payload}`,
-        PayloadType: "com.t3tools.t3code",
+        PayloadDisplayName: `${appName} policy`,
+        PayloadIdentifier: `${domain}.policy.${uuids.payload}`,
+        PayloadType: domain,
         PayloadUUID: uuids.payload,
         PayloadVersion: 1,
         ...document,
       },
     ],
-    PayloadDescription: "Configures T3 Code for every user on this Mac.",
-    PayloadDisplayName: `T3 Code policy for ${document.organization}`,
-    PayloadIdentifier: `com.t3tools.t3code.policy`,
+    PayloadDescription: `Configures ${appName} for every user on this Mac.`,
+    PayloadDisplayName: `${appName} policy for ${document.organization}`,
+    PayloadIdentifier: `${domain}.policy`,
     PayloadOrganization: document.organization,
     PayloadScope: "System",
     PayloadType: "Configuration",

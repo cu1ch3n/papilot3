@@ -15,7 +15,11 @@ import {
   type DirectoryRecord,
 } from "@electron/asar";
 
-import { getAppBranding, isCustomBrandingRegistered } from "@t3tools/shared/branding";
+import {
+  getAppBranding,
+  isCustomBrandingRegistered,
+  renderGnomeExtensionMetadata,
+} from "@t3tools/shared/branding";
 import { fromYaml } from "@t3tools/shared/schemaYaml";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { clerkFrontendApiHostnameFromPublishableKey } from "@t3tools/shared/relayAuth";
@@ -45,6 +49,8 @@ import { loadRepoEnv } from "./lib/public-config.ts";
 import { selectDesktopRuntimeExternalDependencies } from "./lib/desktop-external-packages.ts";
 import { resolveCatalogDependencies } from "./lib/resolve-catalog.ts";
 import { resolveTaggedSourceVersion } from "./lib/tagged-source-version.ts";
+
+export { renderGnomeExtensionMetadata };
 
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -4023,10 +4029,14 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
     const extensionDir = path.join(stageAppDir, "apps/desktop/gnome-extension");
     yield* fs.makeDirectory(extensionDir, { recursive: true });
     for (const file of gnomeCaptureBundle.files) {
-      yield* fs.copyFile(
-        path.join(repoRoot, "apps/desktop/gnome-extension", file),
-        path.join(extensionDir, file),
-      );
+      const sourcePath = path.join(repoRoot, "apps/desktop/gnome-extension", file);
+      const targetPath = path.join(extensionDir, file);
+      if (file === "metadata.json") {
+        const rawMetadata = yield* fs.readFileString(sourcePath);
+        yield* fs.writeFileString(targetPath, renderGnomeExtensionMetadata(rawMetadata));
+      } else {
+        yield* fs.copyFile(sourcePath, targetPath);
+      }
     }
   }
   if (options.platform === "mac" && options.target === "dmg") {

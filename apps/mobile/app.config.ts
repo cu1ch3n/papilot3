@@ -1,11 +1,15 @@
 import "@papilot/branding/register";
-import { getAppBranding } from "@t3tools/shared/branding";
+import {
+  getAppBranding,
+  resolveMobileAppScheme,
+  type MobileAppVariant,
+} from "@t3tools/shared/branding";
 import type { ExpoConfig } from "expo/config";
 
 import { BRAND_ASSET_PATHS } from "../../scripts/lib/brand-assets.ts";
 import { loadRepoEnv } from "../../scripts/lib/public-config.ts";
 
-type AppVariant = "development" | "preview" | "production";
+type AppVariant = MobileAppVariant;
 
 const repoEnv = loadRepoEnv();
 Object.assign(process.env, repoEnv);
@@ -95,7 +99,7 @@ const RELEASE_ASSETS = CUSTOM_BRAND_ASSETS ?? {
 const VARIANT_CONFIG = {
   development: {
     appName: mobileBranding.devName,
-    scheme: mobileBranding.devScheme,
+    scheme: resolveMobileAppScheme("development", branding),
     iosBundleIdentifier: mobileBranding.iosDevBundleIdentifier,
     androidPackage: mobileBranding.androidDevPackage,
     relyingParty: branding.urls.relyingPartyHost,
@@ -103,7 +107,7 @@ const VARIANT_CONFIG = {
   },
   preview: {
     appName: mobileBranding.previewName,
-    scheme: mobileBranding.previewScheme,
+    scheme: resolveMobileAppScheme("preview", branding),
     iosBundleIdentifier: mobileBranding.iosPreviewBundleIdentifier,
     androidPackage: mobileBranding.androidPreviewPackage,
     relyingParty: branding.urls.relyingPartyHost,
@@ -111,7 +115,7 @@ const VARIANT_CONFIG = {
   },
   production: {
     appName: mobileBranding.name,
-    scheme: mobileBranding.scheme,
+    scheme: resolveMobileAppScheme("production", branding),
     iosBundleIdentifier: mobileBranding.iosBundleIdentifier,
     androidPackage: mobileBranding.androidPackage,
     relyingParty: branding.urls.relyingPartyHost,
@@ -295,7 +299,7 @@ const config: ExpoConfig = {
   ios: {
     icon: variant.assets.iosIcon,
     supportsTablet: true,
-    requireFullScreen: process.env.T3_SHOWCASE_CAPTURE_BUILD === "1",
+    requireFullScreen: process.env.PAPILOT_SHOWCASE_CAPTURE_BUILD === "1",
     bundleIdentifier: iosBundleIdentifier,
     ...(mobileBranding.appleTeamId ? { appleTeamId: mobileBranding.appleTeamId } : {}),
     ...(associatedDomains.length > 0 ? { associatedDomains } : {}),
@@ -319,7 +323,7 @@ const config: ExpoConfig = {
       UIBackgroundModes: ["audio"],
       ITSAppUsesNonExemptEncryption: false,
       // Capture builds disable multitasking because iPadOS otherwise ignores orientation requests.
-      ...(process.env.T3_SHOWCASE_CAPTURE_BUILD === "1"
+      ...(process.env.PAPILOT_SHOWCASE_CAPTURE_BUILD === "1"
         ? {
             "UISupportedInterfaceOrientations~ipad": [
               "UIInterfaceOrientationPortrait",

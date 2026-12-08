@@ -20,6 +20,7 @@ import {
 import { SERVICE_LAUNCHER_CONTEXT_ENV, SERVICE_UNIT_ENV } from "../cloud/serviceProtocol.ts";
 import { renderLoopbackAuthorizationCompleteHtml } from "../cloud/cliAuthHtml.ts";
 import { hostedAppUrlConfig } from "../cloud/publicConfig.ts";
+import { getDesktopRendererOrigins } from "../httpCors.ts";
 import { resolveBaseDir } from "../os-jank.ts";
 
 it.layer(NodeServices.layer)("server branding seam", (it) => {
@@ -81,6 +82,7 @@ it.layer(NodeServices.layer)("server branding seam", (it) => {
         assert.isFalse(unit.includes("T3 Code"));
         assert.equal(SERVICE_UNIT_ENV, "PAPILOT_BOOT_SERVICE_UNIT");
         assert.equal(SERVICE_LAUNCHER_CONTEXT_ENV, "PAPILOT_SERVICE_LAUNCHER_CONTEXT");
+        assert.deepStrictEqual(getDesktopRendererOrigins(), ["papilot://app", "papilot-dev://app"]);
         assert.equal(resolveLinuxProcessName(), "papilot");
 
         const hostedUrlExit = yield* Effect.exit(

@@ -5,6 +5,69 @@ import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 
+import { getAppBranding } from "./branding.ts";
+import * as HostProcess from "./HostProcess.ts";
+
+/**
+ * Resolves the deepest existing ancestor via `fs.realPath` and re-attaches any
+ * non-existent suffix so symlinked aliases (or macOS `/var` -> `/private/var`)
+ * canonicalize identically even before leaf directories are created.
+ */
+export const resolveCanonicalPath = Effect.fn("devHome.resolveCanonicalPath")(function* (
+  targetPath: string,
+): Effect.fn.Return<string, never, FileSystem.FileSystem | Path.Path> {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  let current = path.resolve(targetPath);
+  const tail: Array<string> = [];
+  for (;;) {
+    const resolved = yield* fs.realPath(current).pipe(Effect.option);
+    if (Option.isSome(resolved)) {
+      return tail.length === 0 ? resolved.value : path.join(resolved.value, ...tail.reverse());
+    }
+    const parent = path.dirname(current);
+    if (parent === current) {
+      return path.resolve(targetPath);
+    }
+    tail.push(path.basename(current));
+    current = parent;
+  }
+});
+
+/** Resolves the branded shared live home directory (`~/<defaultHomeDirName>`). */
+export const resolveDefaultSharedHome = Effect.fn("devHome.resolveDefaultSharedHome")(function* (
+  sharedHomeOverride?: string,
+): Effect.fn.Return<string, never, Path.Path> {
+  const path = yield* Path.Path;
+  if (sharedHomeOverride !== undefined) {
+    return path.resolve(sharedHomeOverride);
+  }
+  return path.join(yield* HostProcess.HomeDirectory, getAppBranding().defaultHomeDirName);
+});
+
+export const isSameCanonicalPath = Effect.fn("devHome.isSameCanonicalPath")(function* (
+  left: string,
+  right: string,
+): Effect.fn.Return<boolean, never, FileSystem.FileSystem | Path.Path> {
+  const platform = yield* HostProcess.Platform;
+  const [resolvedLeft, resolvedRight] = yield* Effect.all([
+    resolveCanonicalPath(left),
+    resolveCanonicalPath(right),
+  ]);
+  return platform === "linux"
+    ? resolvedLeft === resolvedRight
+    : resolvedLeft.toLowerCase() === resolvedRight.toLowerCase();
+});
+
+/** Returns true when `candidateBaseDir` resolves to the branded live shared home. */
+export const isLiveSharedHome = Effect.fn("devHome.isLiveSharedHome")(function* (
+  candidateBaseDir: string,
+  sharedHomeOverride?: string,
+): Effect.fn.Return<boolean, never, FileSystem.FileSystem | Path.Path> {
+  const sharedHome = yield* resolveDefaultSharedHome(sharedHomeOverride);
+  return yield* isSameCanonicalPath(candidateBaseDir, sharedHome);
+});
+
 // Match worktrees/<name>; bare repos and GIT_COMMON_DIR need not use a directory named .git.
 const pointsAtLinkedWorktree = (gitFileContents: string, path: Path.Path): boolean => {
   const gitdir = gitFileContents

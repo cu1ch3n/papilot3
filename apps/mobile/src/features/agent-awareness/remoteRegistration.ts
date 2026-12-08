@@ -531,7 +531,7 @@ function armAgentAwarenessLiveActivityForLocalWorkNow(input: {
     const activity = startAgentLiveActivity(
       {
         text: agentActivityText(1, m),
-        urlScheme: getAppUrlScheme(),
+        urlScheme: getAppUrlScheme(Constants.expoConfig?.extra?.appVariant),
         title: getAppBranding().baseName,
         subtitle: m(msg("Agent work in progress")),
         activeCount: 1,
@@ -1134,7 +1134,7 @@ export const refreshActiveLiveActivityRemoteRegistration = Effect.fn(
                   Math.max(aggregate.activeCount, aggregate.activities.length),
                   m,
                 ),
-                urlScheme: getAppUrlScheme(),
+                urlScheme: getAppUrlScheme(Constants.expoConfig?.extra?.appVariant),
                 title: aggregate.title,
                 subtitle: aggregate.subtitle,
                 activeCount: aggregate.activeCount,

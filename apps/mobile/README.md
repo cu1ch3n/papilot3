@@ -38,17 +38,17 @@ and reuses a matching client. Otherwise it installs the build for that fingerpri
 neither has it. A build runs in the `Mobile Dev Client` workflow (Blacksmith runners with warm
 Gradle and ccache state, and a macOS runner for iOS) when `gh` may dispatch workflows on
 `pingdotgg/t3code` and HEAD is pushed; the helper waits for the client in the shared cache.
-Otherwise, or when HEAD lacks your native edits or `T3_NATIVE_CLIENT_BUILD=local` is set, it builds
+Otherwise, or when HEAD lacks your native edits or `PAPILOT_NATIVE_CLIENT_BUILD=local` is set, it builds
 on this machine. Main's client is built there on every native change, so most checkouts hit. One
 iOS simulator build serves every iPhone and iPad simulator, and one APK per ABI (x86_64 or
 arm64-v8a) serves every emulator and phone of that ABI. Build output goes to the log file it prints
-(`T3_NATIVE_CLIENT_VERBOSE=1` streams it instead). Builds are shared back when your task-cache login
-(`bash infra/task-cache/install.sh`) can write. `T3_NATIVE_CLIENT_CACHE=read` skips the upload and
+(`PAPILOT_NATIVE_CLIENT_VERBOSE=1` streams it instead). Builds are shared back when your task-cache login
+(`bash infra/task-cache/install.sh`) can write. `PAPILOT_NATIVE_CLIENT_CACHE=read` skips the upload and
 `off` skips the shared cache. Physical iPhones still use `vp run ios:dev`.
 
 A machine that must never build native clients (one short on memory, or shared with other work)
 can make this helper remote-only: create an empty `~/.config/t3-task-cache/remote-only` file, or set
-`T3_NATIVE_CLIENT_BUILD=remote`. The file wins over `T3_NATIVE_CLIENT_BUILD=local`, and a file the
+`PAPILOT_NATIVE_CLIENT_BUILD=remote`. The file wins over `PAPILOT_NATIVE_CLIENT_BUILD=local`, and a file the
 helper cannot check counts as present. It still uses installed clients, local and shared cache hits,
 and Blacksmith builds (which need the task-cache login and a `gh` that may dispatch the workflow).
 When those miss, it fails with the next steps instead of building here or on EAS. Running

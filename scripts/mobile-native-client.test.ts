@@ -1,6 +1,8 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
+import { PAPILOT_BRANDING } from "@papilot/branding";
+import { registerAppBranding } from "@t3tools/shared/branding";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -8,7 +10,12 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import { FetchHttpClient } from "effect/http";
 
-import { NativeClientError, nativeBuildMode, resolveArtifact } from "./mobile-native-client.ts";
+import {
+  NativeClientError,
+  nativeBuildMode,
+  resolveArtifact,
+  resolveNativeClientRepository,
+} from "./mobile-native-client.ts";
 
 const fingerprint = "b".repeat(40);
 // No PATH and no shared cache: a build or Blacksmith dispatch that slips through fails fast.
@@ -21,14 +28,14 @@ const isolatedHome = (environment: Record<string, string> = {}, marker = false) 
       yield* fs.makeDirectory(path.join(home, ".config/t3-task-cache"), { recursive: true });
       yield* fs.writeFileString(path.join(home, ".config/t3-task-cache/remote-only"), "");
     }
-    const env = { HOME: home, PATH: "", T3_NATIVE_CLIENT_CACHE: "off", ...environment };
+    const env = { HOME: home, PATH: "", PAPILOT_NATIVE_CLIENT_CACHE: "off", ...environment };
     return { fs, path, home, env };
   });
 
 it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, FetchHttpClient.layer))(
   "remote-only builds",
   (it) => {
-    it.effect("the marker wins over T3_NATIVE_CLIENT_BUILD=local", () =>
+    it.effect("the marker wins over PAPILOT_NATIVE_CLIENT_BUILD=local", () =>
       Effect.gen(function* () {
         const mode = (environment: Record<string, string>, marker: boolean) =>
           isolatedHome(environment, marker).pipe(
@@ -37,16 +44,18 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, FetchHttpClient.la
             ),
             Effect.map((result) => result.mode),
           );
-        assert.strictEqual(yield* mode({ T3_NATIVE_CLIENT_BUILD: "local" }, true), "remote");
-        assert.strictEqual(yield* mode({ T3_NATIVE_CLIENT_BUILD: "remote" }, false), "remote");
-        assert.strictEqual(yield* mode({ T3_NATIVE_CLIENT_BUILD: "local" }, false), "local");
+        assert.strictEqual(yield* mode({ PAPILOT_NATIVE_CLIENT_BUILD: "local" }, true), "remote");
+        assert.strictEqual(yield* mode({ PAPILOT_NATIVE_CLIENT_BUILD: "remote" }, false), "remote");
+        assert.strictEqual(yield* mode({ PAPILOT_NATIVE_CLIENT_BUILD: "local" }, false), "local");
         assert.strictEqual(yield* mode({}, false), "default");
       }),
     );
 
     it.effect("keeps local builds off if the marker cannot be checked", () =>
       Effect.gen(function* () {
-        const { home, env, fs, path } = yield* isolatedHome({ T3_NATIVE_CLIENT_BUILD: "local" });
+        const { home, env, fs, path } = yield* isolatedHome({
+          PAPILOT_NATIVE_CLIENT_BUILD: "local",
+        });
         yield* fs.writeFileString(path.join(home, ".config"), "not a directory");
         const result = yield* nativeBuildMode(home).pipe(
           Effect.provideService(HostProcess.Environment, env),
@@ -57,7 +66,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, FetchHttpClient.la
 
     it.effect("fails with next steps instead of building after a miss", () =>
       Effect.gen(function* () {
-        const { env, home } = yield* isolatedHome({ T3_NATIVE_CLIENT_BUILD: "local" }, true);
+        const { env, home } = yield* isolatedHome({ PAPILOT_NATIVE_CLIENT_BUILD: "local" }, true);
         const error = yield* resolveArtifact(home, "android", "arm64-v8a", fingerprint).pipe(
           Effect.provideService(HostProcess.Environment, env),
           Effect.flip,
@@ -71,7 +80,9 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, FetchHttpClient.la
 
     it.effect("still uses a client that is already cached here", () =>
       Effect.gen(function* () {
-        const { fs, path, env, home } = yield* isolatedHome({ T3_NATIVE_CLIENT_BUILD: "remote" });
+        const { fs, path, env, home } = yield* isolatedHome({
+          PAPILOT_NATIVE_CLIENT_BUILD: "remote",
+        });
         const directory = path.join(
           home,
           ".cache/t3code/native-clients/artifacts/android/development-x86_64",
@@ -85,5 +96,18 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, FetchHttpClient.la
         assert.strictEqual(artifact.source, "local");
       }),
     );
+
+    it("defaults the Blacksmith repository from active branding and respects PAPILOT_NATIVE_CLIENT_REPOSITORY", () => {
+      const unregister = registerAppBranding(PAPILOT_BRANDING);
+      try {
+        assert.strictEqual(resolveNativeClientRepository({}), "cu1ch3n/papilot3");
+        assert.strictEqual(
+          resolveNativeClientRepository({ PAPILOT_NATIVE_CLIENT_REPOSITORY: "acme/fork" }),
+          "acme/fork",
+        );
+      } finally {
+        unregister();
+      }
+    });
   },
 );

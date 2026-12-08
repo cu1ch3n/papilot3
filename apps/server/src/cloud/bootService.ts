@@ -14,6 +14,7 @@ import * as Path from "effect/Path";
 import * as Schedule from "effect/Schedule";
 import { CliError } from "effect/cli";
 import { HttpClient } from "effect/http";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as Schema from "effect/Schema";
 
 import { CLI_RELEASE_BASE_URL_ENV } from "@t3tools/shared/cliRelease";
@@ -641,6 +642,33 @@ export interface LegacyBootServiceUnit {
   readonly unreadable?: boolean;
 }
 
+const isBinaryPlist = (bytes: Uint8Array): boolean =>
+  bytes.length >= 6 &&
+  bytes[0] === 0x62 &&
+  bytes[1] === 0x70 &&
+  bytes[2] === 0x6c &&
+  bytes[3] === 0x69 &&
+  bytes[4] === 0x73 &&
+  bytes[5] === 0x74;
+
+const decodeLegacyServiceUnit = Effect.fn("cloud.boot_service.decode_legacy_unit")(function* (
+  candidate: LegacyBootServiceUnit,
+  bytes: Uint8Array,
+) {
+  if (candidate.kind === "launchd" && isBinaryPlist(bytes)) {
+    const spawner = yield* Effect.serviceOption(ChildProcessSpawner.ChildProcessSpawner);
+    if (Option.isNone(spawner)) {
+      return undefined;
+    }
+    return yield* spawner.value
+      .string(
+        ChildProcess.make("/usr/bin/plutil", ["-convert", "xml1", "-o", "-", candidate.unitPath]),
+      )
+      .pipe(Effect.orElseSucceed(() => undefined));
+  }
+  return decodeServiceUnit(bytes);
+});
+
 /**
  * Finds pre-rename upstream background-service units targeting `baseDir` so
  * uninstall refuses to delete the runtime directory out from under them.
@@ -747,8 +775,19 @@ export const findLegacyBootServiceUnits = Effect.fn("cloud.boot_service.find_leg
         matching.push({ ...candidate, unreadable: true });
         continue;
       }
-      const contents = decodeServiceUnit(rawResult.success);
+      const contents = yield* decodeLegacyServiceUnit(candidate, rawResult.success);
+      if (contents === undefined) {
+        // Binary plist or otherwise undecodable candidate whose target cannot be verified: refuse.
+        matching.push({ ...candidate, unreadable: true });
+        continue;
+      }
       const unitBaseDir = legacyServiceUnitBaseDirOf(contents);
+      const program = serviceUnitProgramOf(contents);
+      if (unitBaseDir === undefined && program === undefined) {
+        // Existing legacy unit could not be parsed to any home or program: treat as unknown -> refuse.
+        matching.push({ ...candidate, unreadable: true });
+        continue;
+      }
       if (unitBaseDir !== undefined) {
         const canonicalUnitBaseDir = normalizeForCompare(yield* canonical(unitBaseDir));
         if (canonicalUnitBaseDir === targetHome) {
@@ -756,7 +795,6 @@ export const findLegacyBootServiceUnits = Effect.fn("cloud.boot_service.find_leg
           continue;
         }
       }
-      const program = serviceUnitProgramOf(contents);
       if (program !== undefined) {
         const canonicalProgram = yield* canonical(program);
         if (
