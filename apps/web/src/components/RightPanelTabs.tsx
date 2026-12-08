@@ -149,6 +149,7 @@ export interface RightPanelTabsProps {
   defaultWidth?: number;
   inlineSize?: PreviewPanelInlineSize;
   layoutControls?: ReactNode;
+  ownsDesktopTitleBar?: boolean;
   selectionScope?: string | null;
   surfaces: readonly RightPanelSurface[];
   environmentId: EnvironmentId | null;
@@ -1248,7 +1249,7 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
     : props.surfaces.filter((surface) => !isPullRequestOrIssueSurface(surface));
   const focusedSurface = visibleSurfaces.find((surface) => surface.id === props.activeSurfaceId);
   const effectiveActiveSurfaceId = focusedSurface ? props.activeSurfaceId : null;
-  const ownsDesktopTitleBar = isElectron && props.mode === "inline";
+  const ownsDesktopTitleBar = props.ownsDesktopTitleBar ?? (isElectron && props.mode === "inline");
   const browserProfiles = useBrowserDefaults().profiles;
   const { resolvedTheme } = useTheme();
   const tabListRef = useRef<HTMLDivElement>(null);

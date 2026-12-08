@@ -10,7 +10,8 @@ import {
   SquarePenIcon,
   XIcon,
 } from "lucide-react";
-import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { use, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { BackgroundThreadContext } from "~/components/chat/backgroundThread";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import {
@@ -63,6 +64,7 @@ import {
   pushScopedHistory,
   readScopedHistory,
   resolveToolShortcut,
+  ScopedOperationQueue,
   type PdfTool,
   type ScopedAnnotationHistoryStore,
 } from "./toolRailLogic";
@@ -110,6 +112,7 @@ export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
     initialOpenPanels,
   } = props;
 
+  const backgroundThread = use(BackgroundThreadContext);
   const client = useActiveClient(clientOverride);
   const currentThreadKey = chatInstanceKey ?? resolveThreadKey(target);
   const currentChatTabId = chatTab(currentThreadKey);
@@ -159,6 +162,8 @@ export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
 
   const [historyStore, setHistoryStore] =
     useState<ScopedAnnotationHistoryStore>(EMPTY_SCOPED_HISTORY);
+  const historyStoreRef = useRef<ScopedAnnotationHistoryStore>(EMPTY_SCOPED_HISTORY);
+  const operationQueueRef = useRef<ScopedOperationQueue | null>(null);
   const activeHistory = readScopedHistory(historyStore, client, projectId);
   const sourceTabOpen = groupOf(panels.layout, SOURCE) !== undefined;
   const libraryTabOpen = groupOf(panels.layout, LIBRARY) !== undefined;
@@ -170,6 +175,14 @@ export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
     () => typeof window !== "undefined" && window.matchMedia("(max-width: 680px)").matches,
   );
   const [mobileSurface, setMobileSurface] = useState<"pdf" | "chat">("pdf");
+  const pdfSurfaceVisible =
+    !backgroundThread &&
+    mode === "pdf" &&
+    panels.filled === null &&
+    (!isPhone || mobileSurface === "pdf");
+  if (backgroundThread && spaceHand) {
+    setSpaceHand(false);
+  }
 
   const pdfRef = useRef<ManuscriptPdfHandle>(null);
   const manuscriptSurfaceRef = useRef<HTMLElement>(null);
@@ -232,60 +245,106 @@ export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
     };
   }, [client, projectId, buildState.buildKey, pdfFetchKey]);
 
-  const handleCreateAnnotation = async (input: CreateAnnotationInput) => {
-    const originClient = client;
-    const originProjectId = projectId;
-    const created = await originClient.createAnnotation(originProjectId, input);
-    setHistoryStore((current) =>
-      pushScopedHistory(current, originClient, originProjectId, {
-        kind: "create",
-        annotation: created,
-      }),
-    );
+  const applyHistoryUpdate = (
+    updater: (current: ScopedAnnotationHistoryStore) => ScopedAnnotationHistoryStore,
+  ) => {
+    const next = updater(historyStoreRef.current);
+    historyStoreRef.current = next;
+    setHistoryStore(next);
   };
 
-  const handleUpdateAnnotation = async (id: string, comment: string) => {
-    await client.updateAnnotation(projectId, id, { comment });
+  const enqueueScoped = <T,>(
+    targetClient: ManuscriptClient,
+    targetProjectId: string | null,
+    task: () => Promise<T>,
+  ): Promise<T> => {
+    let queue = operationQueueRef.current;
+    if (queue === null) {
+      queue = new ScopedOperationQueue();
+      operationQueueRef.current = queue;
+    }
+    return queue.enqueue(targetClient, targetProjectId, task);
   };
 
-  const handleDeleteAnnotation = async (annotation: ManuscriptAnnotation) => {
+  const handleCreateAnnotation = (input: CreateAnnotationInput) => {
     const originClient = client;
     const originProjectId = projectId;
-    const removed = await originClient.deleteAnnotation(originProjectId, annotation.id);
-    if (removed) {
-      setHistoryStore((current) =>
+    return enqueueScoped(originClient, originProjectId, async () => {
+      const created = await originClient.createAnnotation(originProjectId, input);
+      applyHistoryUpdate((current) =>
+        pushScopedHistory(current, originClient, originProjectId, {
+          kind: "create",
+          annotation: created,
+        }),
+      );
+    });
+  };
+
+  const handleUpdateAnnotation = (id: string, comment: string) => {
+    const originClient = client;
+    const originProjectId = projectId;
+    return enqueueScoped(originClient, originProjectId, async () => {
+      await originClient.updateAnnotation(originProjectId, id, { comment });
+    });
+  };
+
+  const handleDeleteAnnotation = (annotation: ManuscriptAnnotation) => {
+    const originClient = client;
+    const originProjectId = projectId;
+    return enqueueScoped(originClient, originProjectId, async () => {
+      const removed = await originClient.deleteAnnotation(originProjectId, annotation.id);
+      if (!removed) return;
+      applyHistoryUpdate((current) =>
         pushScopedHistory(current, originClient, originProjectId, {
           kind: "delete",
           annotation,
         }),
       );
-    }
+    });
   };
 
   const handleUndo = () => {
     const originClient = client;
     const originProjectId = projectId;
-    const { entry, next } = popScopedUndo(historyStore, originClient, originProjectId);
-    if (!entry) return;
-    setHistoryStore(next);
-    if (entry.kind === "create") {
-      void originClient.deleteAnnotation(originProjectId, entry.annotation.id);
-    } else {
-      void originClient.restoreAnnotation(originProjectId, entry.annotation);
-    }
+    void enqueueScoped(originClient, originProjectId, async () => {
+      const { entry } = popScopedUndo(historyStoreRef.current, originClient, originProjectId);
+      if (!entry) return;
+      let confirmed = false;
+      try {
+        if (entry.kind === "create") {
+          confirmed = await originClient.deleteAnnotation(originProjectId, entry.annotation.id);
+        } else {
+          await originClient.restoreAnnotation(originProjectId, entry.annotation);
+          confirmed = true;
+        }
+      } catch {
+        confirmed = false;
+      }
+      if (!confirmed) return;
+      applyHistoryUpdate((current) => popScopedUndo(current, originClient, originProjectId).next);
+    });
   };
 
   const handleRedo = () => {
     const originClient = client;
     const originProjectId = projectId;
-    const { entry, next } = popScopedRedo(historyStore, originClient, originProjectId);
-    if (!entry) return;
-    setHistoryStore(next);
-    if (entry.kind === "create") {
-      void originClient.restoreAnnotation(originProjectId, entry.annotation);
-    } else {
-      void originClient.deleteAnnotation(originProjectId, entry.annotation.id);
-    }
+    void enqueueScoped(originClient, originProjectId, async () => {
+      const { entry } = popScopedRedo(historyStoreRef.current, originClient, originProjectId);
+      if (!entry) return;
+      let confirmed = false;
+      try {
+        if (entry.kind === "create") {
+          await originClient.restoreAnnotation(originProjectId, entry.annotation);
+          confirmed = true;
+        } else {
+          confirmed = await originClient.deleteAnnotation(originProjectId, entry.annotation.id);
+        }
+      } catch {
+        confirmed = false;
+      }
+      if (!confirmed) return;
+      applyHistoryUpdate((current) => popScopedRedo(current, originClient, originProjectId).next);
+    });
   };
 
   const openExtraPanel = (panel: "source" | "library" | "history") => {
@@ -332,6 +391,7 @@ export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
     lockedStamp,
     mode,
     findOpen,
+    pdfSurfaceVisible,
     handleUndo,
     handleRedo,
     openExtraPanel,
@@ -342,6 +402,7 @@ export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
       lockedStamp,
       mode,
       findOpen,
+      pdfSurfaceVisible,
       handleUndo,
       handleRedo,
       openExtraPanel,
@@ -349,13 +410,25 @@ export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
   });
 
   useEffect(() => {
+    if (backgroundThread) return;
     const onKeyDown = (event: KeyboardEvent) => {
       const state = shortcutStateRef.current;
       if (
+        !state.pdfSurfaceVisible ||
         event.defaultPrevented ||
         event.isComposing ||
         event.keyCode === 229 ||
         hasOpenModalDialog(document)
+      ) {
+        return;
+      }
+
+      const manuscriptEl = manuscriptSurfaceRef.current;
+      if (
+        manuscriptEl === null ||
+        !manuscriptEl.isConnected ||
+        manuscriptEl.closest("[inert],[hidden]") !== null ||
+        manuscriptEl.getClientRects().length === 0
       ) {
         return;
       }
@@ -366,6 +439,13 @@ export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
         targetElement !== null;
       if (inDockedPanel) return;
 
+      const inManuscript =
+        event.target === window ||
+        event.target === document.body ||
+        event.target === document.documentElement ||
+        (event.target instanceof Node && manuscriptEl.contains(event.target));
+      if (!inManuscript) return;
+
       if (
         (event.metaKey || event.ctrlKey) &&
         !event.altKey &&
@@ -375,12 +455,6 @@ export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
         if (state.mode !== "pdf") return;
         const inPdfFindBar = targetElement?.closest("[data-pdf-find-bar]") !== null;
         if (isEditableTarget(event.target) && !inPdfFindBar) return;
-        const inManuscript =
-          event.target === document.body ||
-          event.target === document.documentElement ||
-          (event.target instanceof Node &&
-            (manuscriptSurfaceRef.current?.contains(event.target) ?? false));
-        if (!inManuscript) return;
         event.preventDefault();
         event.stopPropagation();
         if (state.findOpen) {
@@ -444,7 +518,7 @@ export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
       window.removeEventListener("keyup", onKeyUp);
       window.removeEventListener("blur", releaseSpace);
     };
-  }, []);
+  }, [backgroundThread]);
 
   const historyActions = {
     canUndo: activeHistory.past.length > 0,
@@ -633,7 +707,8 @@ export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
       ref={manuscriptSurfaceRef}
       data-papilot-manuscript-workspace
       aria-label={gt`Manuscript workspace`}
-      aria-keyshortcuts={PDF_TOOL_ARIA_KEYSHORTCUTS}
+      aria-keyshortcuts={pdfSurfaceVisible ? PDF_TOOL_ARIA_KEYSHORTCUTS : undefined}
+      data-active-surface-keyshortcuts={pdfSurfaceVisible ? PDF_TOOL_ARIA_KEYSHORTCUTS : undefined}
       className="papilot-manuscript-main flex min-h-0 min-w-0 flex-1 flex-col bg-background"
     >
       <ManuscriptTopBar
@@ -740,6 +815,7 @@ export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
       ) : (
         <ManuscriptPdfViewer
           ref={pdfRef}
+          scope={{ client, projectId }}
           pdfBytes={pdfBytes}
           loading={pdfLoading}
           loadError={pdfLoadError}

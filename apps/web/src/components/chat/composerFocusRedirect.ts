@@ -59,6 +59,8 @@ export function eventPathContainsSelector(event: Event, selector: string): boole
 const SECRET_REQUEST_SELECTOR = '[data-v2-item-type="secret_request"]';
 const SURFACE_LAUNCHER_KEYS_ATTRIBUTE = "data-surface-launcher-keys";
 const PENDING_USER_INPUT_OPTIONS_ATTRIBUTE = "data-pending-user-input-options";
+const ACTIVE_SURFACE_KEYSHORTCUTS_ATTRIBUTE = "data-active-surface-keyshortcuts";
+const DOCKED_CHAT_SELECTOR = "[data-chat-docked]";
 
 // The right-panel launcher registers its own window capture listener when it
 // mounts. When the panel opens after page load that listener runs after ours,
@@ -84,9 +86,13 @@ function isPendingUserInputOptionKey(event: KeyboardEvent): boolean {
   return Number.isInteger(optionCount) && Number.parseInt(event.key, 10) <= optionCount;
 }
 
-function isKeyClaimedInPath(event: KeyboardEvent): boolean {
+function shortcutTokenForEvent(event: KeyboardEvent): string {
   const base = event.key === " " ? "Space" : event.key.toUpperCase();
-  const key = event.shiftKey ? `Shift+${base}` : base;
+  return event.shiftKey ? `Shift+${base}` : base;
+}
+
+function isKeyClaimedInPath(event: KeyboardEvent): boolean {
+  const key = shortcutTokenForEvent(event);
   return event
     .composedPath()
     .some(
@@ -94,6 +100,22 @@ function isKeyClaimedInPath(event: KeyboardEvent): boolean {
         target instanceof Element &&
         (target.getAttribute("aria-keyshortcuts")?.split(/\s+/).includes(key) ?? false),
     );
+}
+
+// When focus sits on document.body (outside a docked chat column), yield keys
+// advertised by a visible, non-inert sibling surface so its shortcuts run first.
+function isKeyClaimedByVisibleActiveSurface(event: KeyboardEvent): boolean {
+  if (eventPathContainsSelector(event, DOCKED_CHAT_SELECTOR)) return false;
+  const key = shortcutTokenForEvent(event);
+  const surfaces = document.querySelectorAll(`[${ACTIVE_SURFACE_KEYSHORTCUTS_ATTRIBUTE}]`);
+  for (const surface of surfaces) {
+    if (surface.closest("[hidden],[inert]") !== null) continue;
+    if (surface instanceof HTMLElement && surface.getClientRects().length === 0) continue;
+    if (surface.getAttribute(ACTIVE_SURFACE_KEYSHORTCUTS_ATTRIBUTE)?.split(/\s+/).includes(key)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function shouldRedirectInputToComposer(event: Event): boolean {
@@ -115,6 +137,7 @@ export function shouldTypeToFocusComposer(event: KeyboardEvent): boolean {
   if (isSurfaceLauncherKey(event)) return false;
   if (isPendingUserInputOptionKey(event)) return false;
   if (isKeyClaimedInPath(event)) return false;
+  if (isKeyClaimedByVisibleActiveSurface(event)) return false;
 
   return true;
 }

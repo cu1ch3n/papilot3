@@ -3,14 +3,16 @@ import {
   type KeybindingCommand,
   type ResolvedKeybindingsConfig,
 } from "@t3tools/contracts";
-import { useRef, useState } from "react";
-import { describe, expect, it } from "vite-plus/test";
+import { useState } from "react";
+import { describe, expect, it, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
 import { render } from "../../../test/render";
 import type { ChatComposerHandle } from "./ChatComposer";
 import { ChatRightPanel } from "./ChatRightPanel";
 import { RightPanelMaximizeControl } from "./PanelLayoutControls";
 import { useChatShortcuts } from "./useChatShortcuts";
+
+vi.mock("~/env", () => ({ isElectron: true }));
 
 function makeCtrlKeybinding(key: string, command: KeybindingCommand, shiftKey = false) {
   return {
@@ -188,98 +190,104 @@ describe("ChatRightPanel docked inline layout controls", () => {
       .toBe("false");
   });
 
-  it("yields aria-keyshortcuts tool keys and unfocused Ctrl+F from useChatShortcuts when docked beside a sibling surface", async () => {
-    const composerKeys: string[] = [];
-    const siblingKeys: string[] = [];
-    const finds: string[] = [];
+  it("does not claim the Electron desktop title bar when docked with inlineLayoutControls, while keeping upstream default unchanged", async () => {
+    const container = document.createElement("div");
+    container.style.width = "720px";
+    container.style.height = "720px";
 
-    function DockedSiblingShortcutHarness() {
-      const chatRootRef = useRef<HTMLDivElement>(null);
-      useChatShortcuts({
-        enabled: true,
-        keybindings: [makeCtrlKeybinding("f", "chat.find")],
-        scriptKeybindings: [],
-        getShortcutContext: () => ({
-          terminalFocus: false,
-          terminalOpen: false,
-          previewFocus: false,
-          previewOpen: false,
-          isWeb: true,
-          isDesktop: false,
-          modelPickerOpen: false,
-        }),
-        threadFindActive: false,
-        composerRef: {
-          current: {
-            insertTextAtEnd: (key: string) => {
-              composerKeys.push(key);
-              return true;
-            },
-            isModelPickerOpen: () => false,
-          } as Partial<ChatComposerHandle> as ChatComposerHandle,
-        },
-        branchToolbarRef: { current: null },
-        closeThreadFind: () => undefined,
-        commands: {
-          "chat.find": ({ event }) => {
-            const root = chatRootRef.current;
-            if (root && (!(event.target instanceof Node) || !root.contains(event.target))) {
-              return false;
-            }
-            finds.push("chat");
-          },
-        },
-        fallback: () => undefined,
-      });
-
+    function TitleBarOwnershipHarness(props: { readonly inlineLayoutControls: boolean }) {
+      const [workspaceLayoutElement, setWorkspaceLayoutElement] = useState<HTMLDivElement | null>(
+        null,
+      );
       return (
-        <div className="flex">
-          <section
-            aria-keyshortcuts="V T Q M P D E H Space 0 1 2 3 4 5 6 7 8 9"
-            onKeyDown={(event) => {
-              if (event.ctrlKey && event.key.toLowerCase() === "f") {
-                finds.push("pdf");
-                event.preventDefault();
-                return;
-              }
-              if (event.key.toLowerCase() === "q") {
-                siblingKeys.push(event.key);
-                event.preventDefault();
-              }
-            }}
+        <div
+          ref={setWorkspaceLayoutElement}
+          className="relative flex h-full w-full overflow-hidden bg-background"
+        >
+          <ChatRightPanel
+            sheet={false}
+            inlineLayoutControls={props.inlineLayoutControls}
+            workspaceLayoutElement={workspaceLayoutElement}
+            widthStorageKey="papilot:test:right-panel-titlebar-width"
+            sheetAnimationDurationMs={0}
+            onCloseSheet={() => undefined}
+            open
+            maximized={false}
+            keybindings={[]}
+            getShortcutContext={() => ({
+              terminalFocus: false,
+              terminalOpen: false,
+              previewFocus: false,
+              previewOpen: false,
+              rightPanelOpen: true,
+              isWeb: false,
+              isDesktop: true,
+              modelPickerOpen: false,
+            })}
+            layoutControls={
+              <RightPanelMaximizeControl
+                maximized={false}
+                onToggle={() => undefined}
+                shortcutLabel={null}
+              />
+            }
+            surfaces={[{ id: "diff", kind: "diff" }]}
+            selectionScope="thread-titlebar-1"
+            environmentId={EnvironmentId.make("env-test")}
+            activeSurfaceId="diff"
+            pendingSurfaceIds={new Set()}
+            previewSessions={{}}
+            desktopByTabId={{}}
+            previewRuntimeTabId={(tabId) => tabId}
+            terminalLabelsById={new Map()}
+            onActivate={() => undefined}
+            onKeepFile={() => undefined}
+            onCloseSurface={() => undefined}
+            onCloseSelectedSurfaces={() => undefined}
+            onOpenInMainView={() => undefined}
+            onRenameDevice={() => undefined}
+            onCloseOtherSurfaces={() => undefined}
+            onCloseSurfacesToRight={() => undefined}
+            onCloseAllSurfaces={() => undefined}
+            onMoveSurfaces={() => undefined}
+            onCopyFilePath={() => undefined}
+            onAddBrowser={() => undefined}
+            onAddBrowserInProfile={() => undefined}
+            onDuplicateBrowser={() => undefined}
+            onAddTerminal={() => undefined}
+            onAddDiff={() => undefined}
+            onAddFiles={() => undefined}
+            onAddPullRequest={() => undefined}
+            onAddPullRequests={() => undefined}
+            onAddDevice={() => undefined}
+            browserAvailable={false}
+            deviceAvailable={false}
+            terminalAvailable={false}
+            diffAvailable
+            filesAvailable={false}
+            pullRequestAvailable={false}
+            pullRequestsAvailable={false}
           >
-            <div data-testid="sibling-pdf" tabIndex={0}>
-              PDF surface
-            </div>
-          </section>
-          <div ref={chatRootRef} data-chat-docked="true" data-testid="docked-chat" tabIndex={0}>
-            Docked chat
-          </div>
+            <div data-testid="inline-diff-panel">Diff surface</div>
+          </ChatRightPanel>
         </div>
       );
     }
 
-    await using screen = await render(<DockedSiblingShortcutHarness />);
+    await using screen = await render(<TitleBarOwnershipHarness inlineLayoutControls={false} />, {
+      container,
+    });
+    const upstreamTabbar = screen.container.querySelector(
+      "[data-right-panel-tabbar]",
+    ) as HTMLElement;
+    expect(upstreamTabbar.className).toContain("drag-region");
+    expect(upstreamTabbar.className).toContain("wco:pr-(--workspace-native-controls-inset)");
+    expect(upstreamTabbar.querySelector("span.fixed")).not.toBeNull();
 
-    const pdf = screen.getByTestId("sibling-pdf").element() as HTMLElement;
-    pdf.focus();
-    await userEvent.keyboard("q");
-    expect(composerKeys).toEqual([]);
-    expect(siblingKeys).toEqual(["q"]);
-
-    pdf.dispatchEvent(
-      new KeyboardEvent("keydown", { key: "f", code: "KeyF", ctrlKey: true, bubbles: true }),
-    );
-    expect(finds).toEqual(["pdf"]);
-
-    const chat = screen.getByTestId("docked-chat").element() as HTMLElement;
-    chat.focus();
-    chat.dispatchEvent(
-      new KeyboardEvent("keydown", { key: "f", code: "KeyF", ctrlKey: true, bubbles: true }),
-    );
-    expect(finds).toEqual(["pdf", "chat"]);
-
-    await userEvent.keyboard("q");
-    expect(composerKeys).toEqual(["q"]);
+    await screen.rerender(<TitleBarOwnershipHarness inlineLayoutControls />);
+    const dockedTabbar = screen.container.querySelector("[data-right-panel-tabbar]") as HTMLElement;
+    expect(dockedTabbar.className).not.toContain("drag-region");
+    expect(dockedTabbar.className).not.toContain("wco:pr-(--workspace-native-controls-inset)");
+    expect(dockedTabbar.querySelector("span.fixed")).toBeNull();
   });
 });

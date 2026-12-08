@@ -323,3 +323,29 @@ export function popScopedRedo(
   if (!entry) return { entry: null, next: store };
   return { entry, next: writeScopedHistory(store, client, projectId, next) };
 }
+
+export class ScopedOperationQueue {
+  private readonly tails = new WeakMap<object, Map<string, Promise<void>>>();
+
+  enqueue<T>(client: object, projectId: string | null, task: () => Promise<T>): Promise<T> {
+    const scopeKey = projectId ?? "\0";
+    let byProject = this.tails.get(client);
+    if (!byProject) {
+      byProject = new Map();
+      this.tails.set(client, byProject);
+    }
+    const previous = byProject.get(scopeKey) ?? Promise.resolve();
+    const result = previous.then(task, task);
+    const settled = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    byProject.set(scopeKey, settled);
+    void settled.finally(() => {
+      if (byProject.get(scopeKey) === settled) {
+        byProject.delete(scopeKey);
+      }
+    });
+    return result;
+  }
+}

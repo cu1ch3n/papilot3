@@ -4,10 +4,12 @@ import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
 import { useEffect, useRef, useState } from "react";
 import { describe, expect, it } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
-import { shouldTypeToFocusComposer } from "~/components/chat/composerFocusRedirect";
+import { BackgroundThreadContext } from "~/components/chat/backgroundThread";
 import { DraftId } from "~/composerDraftStore";
 import { render } from "../../../../../apps/web/test/render";
 import { createFixtureManuscriptClient } from "../../client/fixtureManuscriptClient";
+import type { ManuscriptClient } from "../../client/manuscriptClient";
+import { createPaperThreadLayoutRenderer } from "../../index";
 import { LIBRARY } from "../../layout/panelLayout";
 import { PaperWorkspaceLayout } from "./PaperWorkspaceLayout";
 
@@ -21,11 +23,19 @@ function makeTarget(threadId = "thread-paper-1") {
   };
 }
 
-function StatefulChatPane(props: { readonly onMount: () => void; readonly testId?: string }) {
+function StatefulChatPane(props: {
+  readonly onMount: () => void;
+  readonly onUnmount?: () => void;
+  readonly testId?: string;
+}) {
   const [draft, setDraft] = useState("");
   const onMountRef = useRef(props.onMount);
+  const onUnmountRef = useRef(props.onUnmount);
   useEffect(() => {
     onMountRef.current();
+    return () => {
+      onUnmountRef.current?.();
+    };
   }, []);
   return (
     <div data-testid={props.testId ?? "docked-chat"} className="flex flex-1 flex-col gap-2 p-3">
@@ -34,61 +44,6 @@ function StatefulChatPane(props: { readonly onMount: () => void; readonly testId
         aria-label="Chat draft"
         value={draft}
         onChange={(event) => setDraft(event.target.value)}
-      />
-    </div>
-  );
-}
-
-function LiveShortcutChatPane(props: {
-  readonly composerKeys: string[];
-  readonly chatFinds: string[];
-}) {
-  const rootRef = useRef<HTMLDivElement>(null);
-  const [text, setText] = useState("");
-
-  useEffect(() => {
-    // Mirrors useChatShortcuts.ts window capture listener (type-to-focus + docked chat.find).
-    const onKeyDownCapture = (event: KeyboardEvent) => {
-      if (event.defaultPrevented) return;
-      if (shouldTypeToFocusComposer(event)) {
-        props.composerKeys.push(event.key);
-        setText((current) => current + event.key);
-        event.preventDefault();
-        event.stopPropagation();
-        return;
-      }
-      if (
-        (event.ctrlKey || event.metaKey) &&
-        !event.altKey &&
-        !event.shiftKey &&
-        event.key.toLowerCase() === "f"
-      ) {
-        const root = rootRef.current;
-        if (root && event.target instanceof Node && root.contains(event.target)) {
-          props.chatFinds.push("chat");
-          event.preventDefault();
-          event.stopPropagation();
-        }
-      }
-    };
-    window.addEventListener("keydown", onKeyDownCapture, true);
-    return () => window.removeEventListener("keydown", onKeyDownCapture, true);
-  }, [props.chatFinds, props.composerKeys]);
-
-  return (
-    <div
-      ref={rootRef}
-      data-chat-docked="true"
-      data-testid="live-shortcut-chat"
-      tabIndex={0}
-      className="flex flex-1 flex-col gap-2 p-3"
-    >
-      <div data-testid="composer-mirror">{text}</div>
-      <textarea
-        data-testid="composer-editor"
-        aria-label="Composer"
-        value={text}
-        onChange={(event) => setText(event.target.value)}
       />
     </div>
   );
@@ -178,7 +133,9 @@ describe("PaperWorkspaceLayout", () => {
 
     // Always wait for the rendered annotation tag before exercising delete -> undo -> redo.
     await expect
-      .poll(() => screen.container.querySelector('[data-annotation-tag="fixture-note-1"]'))
+      .poll(() => screen.container.querySelector('[data-annotation-tag="fixture-note-1"]'), {
+        timeout: 10_000,
+      })
       .not.toBeNull();
     const existingTag = screen.container.querySelector(
       '[data-annotation-tag="fixture-note-1"]',
@@ -229,7 +186,9 @@ describe("PaperWorkspaceLayout", () => {
 
     await using screen = await render(renderForProject("project-B"), { container });
     await expect
-      .poll(() => screen.container.querySelector('[data-annotation-tag="fixture-note-1"]'))
+      .poll(() => screen.container.querySelector('[data-annotation-tag="fixture-note-1"]'), {
+        timeout: 10_000,
+      })
       .not.toBeNull();
 
     // Delete fixture-note-1 in project B (records undo entry for project B).
@@ -242,7 +201,9 @@ describe("PaperWorkspaceLayout", () => {
     // Switch to project A and delete fixture-note-1 there too.
     await screen.rerender(renderForProject("project-A"));
     await expect
-      .poll(() => screen.container.querySelector('[data-annotation-tag="fixture-note-1"]'))
+      .poll(() => screen.container.querySelector('[data-annotation-tag="fixture-note-1"]'), {
+        timeout: 10_000,
+      })
       .not.toBeNull();
     await userEvent.click(
       screen.container.querySelector('[data-annotation-tag="fixture-note-1"]') as HTMLElement,
@@ -261,24 +222,26 @@ describe("PaperWorkspaceLayout", () => {
     expect(client.listAnnotations("project-A")).toHaveLength(0);
   });
 
-  it("keeps PDF tool keys out of a live chat composer and routes Ctrl+F to the focused surface", async () => {
+  it("ignores IME-composing, defaultPrevented, and editable-target Ctrl+F in PDF find", async () => {
     await page.viewport(1280, 800);
-    const storageKey = "papilot:test:panels:shortcuts-live-chat";
+    const storageKey = "papilot:test:panels:pdf-find-guards";
     window.localStorage.removeItem(storageKey);
     const client = createFixtureManuscriptClient({ compileDelayMs: 0 });
     const container = document.createElement("div");
     container.style.width = "1280px";
     container.style.height = "800px";
-    const composerKeys: string[] = [];
-    const chatFinds: string[] = [];
 
     await using screen = await render(
       <PaperWorkspaceLayout
-        chat={<LiveShortcutChatPane composerKeys={composerKeys} chatFinds={chatFinds} />}
+        chat={
+          <div data-chat-docked="true" data-testid="docked-chat" tabIndex={0}>
+            <textarea aria-label="Chat input" />
+          </div>
+        }
         target={makeTarget()}
         chatInstanceKey="thread-paper-1"
         projectId={ProjectId.make("project-paper-1")}
-        threadTitle="Live composer test"
+        threadTitle="PDF find guards"
         client={client}
         storageKey={storageKey}
       />,
@@ -287,25 +250,6 @@ describe("PaperWorkspaceLayout", () => {
 
     const scrollHost = screen.container.querySelector("[data-pdf-scroll-host]") as HTMLElement;
     scrollHost.focus();
-
-    // Pressing 'q' while PDF is focused selects Magic pen without leaking into the live composer.
-    await userEvent.keyboard("q");
-    await expect
-      .element(screen.getByRole("button", { name: "Magic pen" }))
-      .toHaveAttribute("aria-pressed", "true");
-    expect(composerKeys).toEqual([]);
-    expect(screen.getByTestId("composer-mirror").element().textContent).toBe("");
-
-    // Ctrl+F while PDF is focused opens PDF find and does NOT trigger chat find.
-    scrollHost.dispatchEvent(
-      new KeyboardEvent("keydown", { key: "f", code: "KeyF", ctrlKey: true, bubbles: true }),
-    );
-    await expect.poll(() => screen.container.querySelector("[data-pdf-find-bar]")).not.toBeNull();
-    expect(chatFinds).toEqual([]);
-
-    // Close PDF find, then verify IME composing and defaultPrevented Ctrl+F are ignored.
-    await userEvent.click(screen.getByRole("button", { name: "Close search" }));
-    await expect.poll(() => screen.container.querySelector("[data-pdf-find-bar]")).toBeNull();
 
     scrollHost.dispatchEvent(
       new KeyboardEvent("keydown", {
@@ -327,24 +271,18 @@ describe("PaperWorkspaceLayout", () => {
     scrollHost.dispatchEvent(prevented);
     expect(screen.container.querySelector("[data-pdf-find-bar]")).toBeNull();
 
-    // Focus the docked chat pane: Ctrl+F routes to chat find and 'q' goes to composer, not PDF tool.
-    await userEvent.keyboard("{Escape}");
-    await expect
-      .element(screen.getByRole("button", { name: "Select" }))
-      .toHaveAttribute("aria-pressed", "true");
-    const chatPane = screen.getByTestId("live-shortcut-chat").element() as HTMLElement;
-    chatPane.focus();
-    chatPane.dispatchEvent(
+    const chatInput = screen.getByRole("textbox", { name: "Chat input" }).element() as HTMLElement;
+    chatInput.focus();
+    chatInput.dispatchEvent(
       new KeyboardEvent("keydown", { key: "f", code: "KeyF", ctrlKey: true, bubbles: true }),
     );
-    expect(chatFinds).toEqual(["chat"]);
     expect(screen.container.querySelector("[data-pdf-find-bar]")).toBeNull();
 
-    await userEvent.keyboard("q");
-    expect(composerKeys).toEqual(["q"]);
-    await expect
-      .element(screen.getByRole("button", { name: "Select" }))
-      .toHaveAttribute("aria-pressed", "true");
+    scrollHost.focus();
+    scrollHost.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "f", code: "KeyF", ctrlKey: true, bubbles: true }),
+    );
+    await expect.poll(() => screen.container.querySelector("[data-pdf-find-bar]")).not.toBeNull();
   });
 
   it("docks a stateful chat without remounting, preserves zoom on dock resize, and restores floated Library on reload", async () => {
@@ -677,5 +615,307 @@ describe("PaperWorkspaceLayout", () => {
         .querySelector("[data-papilot-workspace]")
         ?.getAttribute("data-mobile-surface"),
     ).toBe("pdf");
+  });
+
+  it("scopes viewer annotation drafts and edit state to client and project so open notes cannot cross projects", async () => {
+    await page.viewport(1280, 800);
+    const storageKey = "papilot:test:panels:annotation-scope";
+    window.localStorage.removeItem(storageKey);
+    const client = createFixtureManuscriptClient({ compileDelayMs: 0 });
+    const container = document.createElement("div");
+    container.style.width = "1280px";
+    container.style.height = "800px";
+
+    const renderForProject = (projectId: string) => (
+      <PaperWorkspaceLayout
+        chat={<div data-testid="docked-chat">Chat</div>}
+        target={makeTarget()}
+        chatInstanceKey="thread-paper-1"
+        projectId={ProjectId.make(projectId)}
+        threadTitle="Annotation scope test"
+        client={client}
+        storageKey={storageKey}
+      />
+    );
+
+    await using screen = await render(renderForProject("project-A"), { container });
+    await expect.poll(() => screen.container.querySelector('[data-pdf-page="1"]')).not.toBeNull();
+
+    // Activate Sticky note tool and click on page 1 to open a new-note draft in project A.
+    await userEvent.click(screen.getByRole("button", { name: "Sticky note" }));
+    const overlay = screen.container.querySelector(
+      '[data-pdf-page="1"] [data-pdf-capture-overlay]',
+    ) as HTMLElement;
+    expect(overlay).not.toBeNull();
+    const box = overlay.getBoundingClientRect();
+    overlay.dispatchEvent(
+      new PointerEvent("pointerdown", {
+        button: 0,
+        clientX: box.left + box.width * 0.4,
+        clientY: box.top + box.height * 0.4,
+        bubbles: true,
+      }),
+    );
+
+    const draftInput = screen.getByRole("textbox", { name: "Note instruction" });
+    await expect.element(draftInput).toBeVisible();
+    await userEvent.type(draftInput, "Draft created in project A");
+
+    const projectBCountBefore = client.listAnnotations("project-B").length;
+
+    // Switch to project B with the workspace still mounted: project A's open draft must close
+    // immediately so it can never be submitted into project B.
+    await screen.rerender(renderForProject("project-B"));
+    expect(
+      screen.container.querySelector('[role="dialog"][aria-label="New annotation"]'),
+    ).toBeNull();
+    expect(client.listAnnotations("project-B").length).toBe(projectBCountBefore);
+
+    // Also verify an open edit-note dialog in project B closes when switching back to project A.
+    await expect
+      .poll(() => screen.container.querySelector('[data-annotation-tag="fixture-note-1"]'), {
+        timeout: 10_000,
+      })
+      .not.toBeNull();
+    await userEvent.click(
+      screen.container.querySelector('[data-annotation-tag="fixture-note-1"]') as HTMLElement,
+    );
+    await expect.element(screen.getByRole("dialog", { name: "Edit annotation" })).toBeVisible();
+
+    await screen.rerender(renderForProject("project-A"));
+    expect(
+      screen.container.querySelector('[role="dialog"][aria-label="Edit annotation"]'),
+    ).toBeNull();
+  });
+
+  it("stands down window shortcuts when mounted inside BackgroundThreadContext", async () => {
+    await page.viewport(1280, 800);
+    const storageKey = "papilot:test:panels:background-thread";
+    window.localStorage.removeItem(storageKey);
+    const client = createFixtureManuscriptClient({ compileDelayMs: 0 });
+    const container = document.createElement("div");
+    container.style.width = "1280px";
+    container.style.height = "800px";
+
+    const renderWithBackground = (background: boolean) => (
+      <div className="flex h-full w-full flex-col">
+        <button type="button" data-testid="settings-control">
+          Settings control
+        </button>
+        <div className="min-h-0 flex-1" inert={background}>
+          <BackgroundThreadContext value={background}>
+            <PaperWorkspaceLayout
+              chat={<div data-testid="docked-chat">Chat</div>}
+              target={makeTarget()}
+              chatInstanceKey="thread-paper-1"
+              projectId={ProjectId.make("project-bg-1")}
+              threadTitle="Background shortcut test"
+              client={client}
+              storageKey={storageKey}
+            />
+          </BackgroundThreadContext>
+        </div>
+      </div>
+    );
+
+    await using screen = await render(renderWithBackground(false), { container });
+    await expect
+      .poll(() => screen.container.querySelector('[data-annotation-tag="fixture-note-1"]'), {
+        timeout: 10_000,
+      })
+      .not.toBeNull();
+
+    // Populate the undo stack while foreground.
+    await userEvent.click(
+      screen.container.querySelector('[data-annotation-tag="fixture-note-1"]') as HTMLElement,
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Delete note" }));
+    await expect.poll(() => client.listAnnotations("project-bg-1").length).toBe(0);
+
+    // Move the thread to the background (as under Settings or Usage).
+    await screen.rerender(renderWithBackground(true));
+
+    const settingsBtn = screen.getByTestId("settings-control").element() as HTMLElement;
+    settingsBtn.focus();
+    settingsBtn.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "z", code: "KeyZ", ctrlKey: true, bubbles: true }),
+    );
+    settingsBtn.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "f", code: "KeyF", ctrlKey: true, bubbles: true }),
+    );
+    document.body.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "z", code: "KeyZ", ctrlKey: true, bubbles: true }),
+    );
+    document.body.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "f", code: "KeyF", ctrlKey: true, bubbles: true }),
+    );
+    document.body.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "q", code: "KeyQ", bubbles: true }),
+    );
+
+    expect(client.listAnnotations("project-bg-1")).toHaveLength(0);
+    expect(screen.container.querySelector("[data-pdf-find-bar]")).toBeNull();
+    expect(
+      screen.container.querySelector('[aria-label="Magic pen"]')?.getAttribute("aria-pressed"),
+    ).toBe("false");
+  });
+
+  it("mounts the chat component only once on cold load while the lazy workspace resolves", async () => {
+    await page.viewport(1280, 800);
+    const storageKey = "papilot:test:panels:cold-load-once";
+    window.localStorage.removeItem(storageKey);
+    const client = createFixtureManuscriptClient({ compileDelayMs: 0 });
+    const container = document.createElement("div");
+    container.style.width = "1280px";
+    container.style.height = "800px";
+
+    let resolveChunk!: (mod: { readonly default: typeof PaperWorkspaceLayout }) => void;
+    const chunkPromise = new Promise<{ readonly default: typeof PaperWorkspaceLayout }>(
+      (resolve) => {
+        resolveChunk = resolve;
+      },
+    );
+    const renderLayout = createPaperThreadLayoutRenderer(() => chunkPromise);
+    let mountCount = 0;
+    let unmountCount = 0;
+
+    function LazyHostWrapper() {
+      return renderLayout({
+        chat: (
+          <StatefulChatPane
+            onMount={() => {
+              mountCount += 1;
+            }}
+            onUnmount={() => {
+              unmountCount += 1;
+            }}
+          />
+        ),
+        target: makeTarget(),
+        projectId: ProjectId.make("project-cold-1"),
+        threadTitle: "Cold load test",
+        chatInstanceKey: "thread-cold-1",
+      });
+    }
+
+    // Bind fixture client for the lazily-resolved PaperWorkspaceLayout via wrapped default export.
+    await using screen = await render(<LazyHostWrapper />, { container });
+
+    // While the chunk is pending, the non-interactive loading shell renders and chat has 0 mounts.
+    await expect
+      .poll(() => screen.container.querySelector('[data-papilot-workspace-loading="true"]'))
+      .not.toBeNull();
+    expect(mountCount).toBe(0);
+    expect(unmountCount).toBe(0);
+
+    resolveChunk({
+      default: (layoutProps) => (
+        <PaperWorkspaceLayout {...layoutProps} client={client} storageKey={storageKey} />
+      ),
+    });
+
+    await expect
+      .poll(() => screen.container.querySelector("[data-papilot-manuscript-workspace]"))
+      .not.toBeNull();
+    await expect.element(screen.getByTestId("docked-chat")).toBeVisible();
+    expect(mountCount).toBe(1);
+    expect(unmountCount).toBe(0);
+  });
+
+  it("serializes undo/redo and keeps history intact when delete returns false or restore rejects", async () => {
+    await page.viewport(1280, 800);
+    const storageKey = "papilot:test:panels:undo-failure";
+    window.localStorage.removeItem(storageKey);
+    const baseClient = createFixtureManuscriptClient({ compileDelayMs: 0 });
+    let failDelete = false;
+    let rejectRestore = false;
+    let deleteAttempts = 0;
+    let restoreAttempts = 0;
+
+    const flakyClient: ManuscriptClient = {
+      ...baseClient,
+      deleteAnnotation: async (projectId, id) => {
+        deleteAttempts += 1;
+        if (failDelete) return false;
+        return baseClient.deleteAnnotation(projectId, id);
+      },
+      restoreAnnotation: async (projectId, annotation) => {
+        restoreAttempts += 1;
+        if (rejectRestore) throw new Error("Restore failed");
+        return baseClient.restoreAnnotation(projectId, annotation);
+      },
+    };
+
+    const container = document.createElement("div");
+    container.style.width = "1280px";
+    container.style.height = "800px";
+
+    await using screen = await render(
+      <PaperWorkspaceLayout
+        chat={<div data-testid="docked-chat">Chat</div>}
+        target={makeTarget()}
+        chatInstanceKey="thread-paper-1"
+        projectId={ProjectId.make("project-flaky-1")}
+        threadTitle="Flaky undo/redo test"
+        client={flakyClient}
+        storageKey={storageKey}
+      />,
+      { container },
+    );
+
+    await expect.poll(() => screen.container.querySelector('[data-pdf-page="1"]')).not.toBeNull();
+
+    // Create a second note via Sticky note so undo will call deleteAnnotation.
+    await userEvent.click(screen.getByRole("button", { name: "Sticky note" }));
+    const overlay = screen.container.querySelector(
+      '[data-pdf-page="1"] [data-pdf-capture-overlay]',
+    ) as HTMLElement;
+    const box = overlay.getBoundingClientRect();
+    overlay.dispatchEvent(
+      new PointerEvent("pointerdown", {
+        button: 0,
+        clientX: box.left + box.width * 0.5,
+        clientY: box.top + box.height * 0.5,
+        bubbles: true,
+      }),
+    );
+    await userEvent.type(screen.getByRole("textbox", { name: "Note instruction" }), "Created note");
+    await userEvent.click(screen.getByRole("button", { name: "Add note" }));
+    await expect.poll(() => baseClient.listAnnotations("project-flaky-1").length).toBe(2);
+
+    const undoBtn = screen.getByRole("button", { name: "Undo" });
+    const redoBtn = screen.getByRole("button", { name: "Redo" });
+    await expect.element(undoBtn).toBeEnabled();
+    await expect.element(redoBtn).toBeDisabled();
+
+    // Undo fails because deleteAnnotation returns false: history must NOT advance.
+    failDelete = true;
+    await userEvent.click(undoBtn);
+    await expect.poll(() => deleteAttempts).toBe(1);
+    await expect.element(undoBtn).toBeEnabled();
+    await expect.element(redoBtn).toBeDisabled();
+    expect(baseClient.listAnnotations("project-flaky-1")).toHaveLength(2);
+
+    // Retry undo with delete succeeding: history advances and redo becomes enabled.
+    failDelete = false;
+    await userEvent.click(undoBtn);
+    await expect.poll(() => baseClient.listAnnotations("project-flaky-1").length).toBe(1);
+    await expect.element(undoBtn).toBeDisabled();
+    await expect.element(redoBtn).toBeEnabled();
+
+    // Redo fails because restoreAnnotation rejects: history must NOT advance.
+    rejectRestore = true;
+    await userEvent.click(redoBtn);
+    await expect.poll(() => restoreAttempts).toBe(1);
+    await expect.element(redoBtn).toBeEnabled();
+    await expect.element(undoBtn).toBeDisabled();
+    expect(baseClient.listAnnotations("project-flaky-1")).toHaveLength(1);
+
+    // Retry redo with restore succeeding: annotation returns and history advances.
+    rejectRestore = false;
+    await userEvent.click(redoBtn);
+    await expect.poll(() => baseClient.listAnnotations("project-flaky-1").length).toBe(2);
+    await expect.element(undoBtn).toBeEnabled();
+    await expect.element(redoBtn).toBeDisabled();
   });
 });

@@ -40,7 +40,9 @@ export function ChatRightPanel(props: ChatRightPanelProps) {
         mode="inline"
         maximized={maximized}
         inlineSize={inlineSize}
-        {...(inlineLayoutControls ? { layoutControls } : {})}
+        {...(inlineLayoutControls
+          ? { layoutControls, ownsDesktopTitleBar: tabs.ownsDesktopTitleBar ?? false }
+          : {})}
       />
     );
   }

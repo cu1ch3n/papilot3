@@ -7,11 +7,12 @@ import {
   registerFeatureFlag,
 } from "@t3tools/client-runtime/feature-flags";
 import { msg } from "gt-i18n";
-import { createElement, lazy, Suspense } from "react";
+import { createElement, lazy, Suspense, type ComponentType } from "react";
 import {
   notifyThreadLayoutsChanged,
   registerThreadLayout,
   type ThreadLayoutProps,
+  type ThreadLayoutRenderer,
 } from "~/extensions/threadLayout";
 import {
   isPaperThread,
@@ -63,19 +64,31 @@ async function loadPapilotTranslations(locale: string): Promise<Readonly<Record<
   return module.default;
 }
 
-const LazyPaperWorkspaceLayout = lazy(() =>
+export function createPaperThreadLayoutRenderer(
+  loader: () => Promise<{ readonly default: ComponentType<ThreadLayoutProps> }>,
+): ThreadLayoutRenderer {
+  const LazyLayout = lazy(loader);
+  return function renderPaperThreadLayout(props: ThreadLayoutProps) {
+    return createElement(
+      Suspense,
+      {
+        fallback: createElement("div", {
+          "data-papilot-workspace-loading": "true",
+          role: "status",
+          "aria-busy": "true",
+          className: "flex h-full min-h-0 w-full flex-1 bg-background",
+        }),
+      },
+      createElement(LazyLayout, props),
+    );
+  };
+}
+
+const renderPaperThreadLayout = createPaperThreadLayoutRenderer(() =>
   import("./surfaces/manuscript/PaperWorkspaceLayout").then((module) => ({
     default: module.PaperWorkspaceLayout,
   })),
 );
-
-function renderPaperThreadLayout(props: ThreadLayoutProps) {
-  return createElement(
-    Suspense,
-    { fallback: props.chat },
-    createElement(LazyPaperWorkspaceLayout, props),
-  );
-}
 
 export function registerPapilotWeb(): () => void {
   const unregisterBranding = registerPapilotBranding();

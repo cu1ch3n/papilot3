@@ -126,6 +126,8 @@ function ManuscriptPdfPage(props: {
   readonly width: number;
   readonly query: string;
   readonly tool: PdfTool;
+  readonly scopeClient: unknown;
+  readonly scopeProjectId: string | null;
   readonly annotations: ReadonlyArray<{
     readonly annotation: ManuscriptAnnotation;
     readonly number: number;
@@ -147,10 +149,28 @@ function ManuscriptPdfPage(props: {
   const textRef = useRef<HTMLDivElement>(null);
   const pageBoxRef = useRef<HTMLDivElement>(null);
   const paintedRef = useRef<PDFDocumentProxy | null>(null);
-  const [regionDraft, setRegionDraft] = useState<ManuscriptRect | null>(null);
-  const dragStartRef = useRef<{ readonly x: number; readonly y: number } | null>(null);
+  const [regionDraftState, setRegionDraftState] = useState<{
+    readonly scopeClient: unknown;
+    readonly scopeProjectId: string | null;
+    readonly rect: ManuscriptRect;
+  } | null>(null);
+  const dragStartRef = useRef<{
+    readonly scopeClient: unknown;
+    readonly scopeProjectId: string | null;
+    readonly x: number;
+    readonly y: number;
+  } | null>(null);
 
-  const { document: pdf, index, width, query, onSize } = props;
+  const { document: pdf, index, width, query, onSize, scopeClient, scopeProjectId } = props;
+  const regionDraft =
+    regionDraftState !== null &&
+    regionDraftState.scopeClient === scopeClient &&
+    regionDraftState.scopeProjectId === scopeProjectId
+      ? regionDraftState.rect
+      : null;
+  if (regionDraftState !== null && regionDraft === null) {
+    setRegionDraftState(null);
+  }
 
   useEffect(() => {
     let cancelled = false;
@@ -300,8 +320,8 @@ function ManuscriptPdfPage(props: {
     }
     if (props.tool === "region") {
       event.preventDefault();
-      dragStartRef.current = { x, y };
-      setRegionDraft([x, y, x, y]);
+      dragStartRef.current = { scopeClient, scopeProjectId, x, y };
+      setRegionDraftState({ scopeClient, scopeProjectId, rect: [x, y, x, y] });
       try {
         event.currentTarget.setPointerCapture(event.pointerId);
       } catch {
@@ -313,27 +333,37 @@ function ManuscriptPdfPage(props: {
   const handleOverlayPointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
     const start = dragStartRef.current;
     if (!start || !pageBoxRef.current) return;
+    if (start.scopeClient !== scopeClient || start.scopeProjectId !== scopeProjectId) {
+      dragStartRef.current = null;
+      setRegionDraftState(null);
+      return;
+    }
     const box = pageBoxRef.current.getBoundingClientRect();
     if (box.width <= 0 || box.height <= 0) return;
     const x = clampUnit((event.clientX - box.left) / box.width);
     const y = clampUnit((event.clientY - box.top) / box.height);
-    setRegionDraft([
-      Math.min(start.x, x),
-      Math.min(start.y, y),
-      Math.max(start.x, x),
-      Math.max(start.y, y),
-    ]);
+    setRegionDraftState({
+      scopeClient,
+      scopeProjectId,
+      rect: [
+        Math.min(start.x, x),
+        Math.min(start.y, y),
+        Math.max(start.x, x),
+        Math.max(start.y, y),
+      ],
+    });
   };
 
   const handleOverlayPointerUp = (event: ReactPointerEvent<HTMLDivElement>) => {
     const start = dragStartRef.current;
     dragStartRef.current = null;
     const current = regionDraft;
-    setRegionDraft(null);
+    setRegionDraftState(null);
     if (event.currentTarget.hasPointerCapture(event.pointerId)) {
       event.currentTarget.releasePointerCapture(event.pointerId);
     }
     if (!start || !current) return;
+    if (start.scopeClient !== scopeClient || start.scopeProjectId !== scopeProjectId) return;
     if (current[2] - current[0] < 0.015 || current[3] - current[1] < 0.015) return;
     props.onCreateDraft({
       page: index,
@@ -374,7 +404,7 @@ function ManuscriptPdfPage(props: {
           onPointerUp={handleOverlayPointerUp}
           onPointerCancel={() => {
             dragStartRef.current = null;
-            setRegionDraft(null);
+            setRegionDraftState(null);
           }}
         />
       ) : null}
@@ -463,8 +493,27 @@ function ManuscriptPdfPage(props: {
   );
 }
 
+export interface ManuscriptViewerScope {
+  readonly client: unknown;
+  readonly projectId: string | null;
+}
+
+const DEFAULT_VIEWER_SCOPE: ManuscriptViewerScope = {
+  client: null,
+  projectId: null,
+};
+
+interface DraftAnnotationPayload {
+  readonly page: number;
+  readonly rect: ManuscriptRect;
+  readonly rects: ReadonlyArray<ManuscriptRect>;
+  readonly quote: string;
+  readonly kind: "text" | "region" | "point" | "delete";
+}
+
 export function ManuscriptPdfViewer(props: {
   readonly ref?: Ref<ManuscriptPdfHandle>;
+  readonly scope?: ManuscriptViewerScope | undefined;
   readonly pdfBytes: ArrayBuffer | null;
   readonly loading: boolean;
   readonly loadError: string | null;
@@ -494,6 +543,7 @@ export function ManuscriptPdfViewer(props: {
   const resolveMessage = useMessages();
   const {
     ref,
+    scope,
     pdfBytes,
     loading,
     loadError,
@@ -548,16 +598,38 @@ export function ManuscriptPdfViewer(props: {
     readonly page: number;
     readonly rect: ManuscriptRect;
   } | null>(null);
-  const [selectedAnnotationId, setSelectedAnnotationId] = useState<string | null>(null);
-  const [draftAnnotation, setDraftAnnotation] = useState<{
-    readonly page: number;
-    readonly rect: ManuscriptRect;
-    readonly rects: ReadonlyArray<ManuscriptRect>;
-    readonly quote: string;
-    readonly kind: "text" | "region" | "point" | "delete";
+  const scopeClient = scope?.client ?? DEFAULT_VIEWER_SCOPE.client;
+  const scopeProjectId = scope?.projectId ?? DEFAULT_VIEWER_SCOPE.projectId;
+  const [editState, setEditState] = useState<{
+    readonly scopeClient: unknown;
+    readonly scopeProjectId: string | null;
+    readonly annotationId: string;
+    readonly comment: string;
   } | null>(null);
-  const [draftComment, setDraftComment] = useState("");
-  const [editComment, setEditComment] = useState("");
+  const [draftState, setDraftState] = useState<{
+    readonly scopeClient: unknown;
+    readonly scopeProjectId: string | null;
+    readonly draft: DraftAnnotationPayload;
+    readonly comment: string;
+  } | null>(null);
+  const activeDraftState =
+    draftState !== null &&
+    draftState.scopeClient === scopeClient &&
+    draftState.scopeProjectId === scopeProjectId
+      ? draftState
+      : null;
+  if (draftState !== null && activeDraftState === null) {
+    setDraftState(null);
+  }
+  const activeEditState =
+    editState !== null &&
+    editState.scopeClient === scopeClient &&
+    editState.scopeProjectId === scopeProjectId
+      ? editState
+      : null;
+  if (editState !== null && activeEditState === null) {
+    setEditState(null);
+  }
   const [panning, setPanning] = useState(false);
   const panStateRef = useRef<{
     readonly pointerId: number;
@@ -852,13 +924,7 @@ export function ManuscriptPdfViewer(props: {
     });
   };
 
-  const handleCreateDraft = (draft: {
-    readonly page: number;
-    readonly rect: ManuscriptRect;
-    readonly rects: ReadonlyArray<ManuscriptRect>;
-    readonly quote: string;
-    readonly kind: "text" | "region" | "point" | "delete";
-  }) => {
+  const handleCreateDraft = (draft: DraftAnnotationPayload) => {
     if (tool === "magic" && lockedStamp !== null) {
       const stamp = PRESET_STAMPS[lockedStamp];
       if (stamp) {
@@ -879,14 +945,18 @@ export function ManuscriptPdfViewer(props: {
       });
       return;
     }
-    setSelectedAnnotationId(null);
-    setDraftAnnotation(draft);
-    setDraftComment("");
+    setEditState(null);
+    setDraftState({
+      scopeClient,
+      scopeProjectId,
+      draft,
+      comment: "",
+    });
   };
 
   const selectedAnnotation =
-    selectedAnnotationId !== null
-      ? (annotations.find((item) => item.id === selectedAnnotationId) ?? null)
+    activeEditState !== null
+      ? (annotations.find((item) => item.id === activeEditState.annotationId) ?? null)
       : null;
 
   const numberedByPage = new Map<
@@ -1118,14 +1188,20 @@ export function ManuscriptPdfViewer(props: {
                   width={width}
                   query={findOpen ? query : ""}
                   tool={effectiveTool}
+                  scopeClient={scopeClient}
+                  scopeProjectId={scopeProjectId}
                   annotations={numberedByPage.get(index) ?? []}
-                  activeAnnotationId={selectedAnnotationId}
+                  activeAnnotationId={activeEditState?.annotationId ?? null}
                   flashRect={activeFlash && activeFlash.page === index ? activeFlash.rect : null}
                   onSize={handlePageRatio}
                   onSelectAnnotation={(annotation) => {
-                    setDraftAnnotation(null);
-                    setSelectedAnnotationId(annotation.id);
-                    setEditComment(annotation.comment);
+                    setDraftState(null);
+                    setEditState({
+                      scopeClient,
+                      scopeProjectId,
+                      annotationId: annotation.id,
+                      comment: annotation.comment,
+                    });
                   }}
                   onCreateDraft={handleCreateDraft}
                 />
@@ -1254,7 +1330,7 @@ export function ManuscriptPdfViewer(props: {
         </div>
       ) : null}
 
-      {draftAnnotation ? (
+      {activeDraftState ? (
         <div
           role="dialog"
           aria-label={gt`New annotation`}
@@ -1262,47 +1338,50 @@ export function ManuscriptPdfViewer(props: {
         >
           <div className="flex items-center justify-between">
             <span className="text-xs font-semibold text-foreground">
-              {gt`New note · Page ${{ page: String(draftAnnotation.page + 1) }}`}
+              {gt`New note · Page ${{ page: String(activeDraftState.draft.page + 1) }}`}
             </span>
             <Button
               type="button"
               variant="ghost"
               size="icon-xs"
               aria-label={gt`Cancel`}
-              onClick={() => setDraftAnnotation(null)}
+              onClick={() => setDraftState(null)}
             >
               <XIcon className="size-3.5" />
             </Button>
           </div>
-          {draftAnnotation.quote ? (
+          {activeDraftState.draft.quote ? (
             <blockquote className="line-clamp-2 border-l-2 border-primary/60 pl-2 text-xs text-muted-foreground">
-              {draftAnnotation.quote}
+              {activeDraftState.draft.quote}
             </blockquote>
           ) : null}
           <Textarea
             autoFocus
             aria-label={gt`Note instruction`}
             placeholder={gt`Write a note for your agent…`}
-            value={draftComment}
-            onChange={(event) => setDraftComment(event.target.value)}
+            value={activeDraftState.comment}
+            onChange={(event) => {
+              const nextComment = event.target.value;
+              setDraftState((current) =>
+                current === activeDraftState ? { ...current, comment: nextComment } : current,
+              );
+            }}
             onKeyDown={(event) => {
               if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
                 event.preventDefault();
+                const submitted = activeDraftState;
                 void onCreateAnnotation({
-                  ...draftAnnotation,
-                  comment: draftComment.trim() || gt`Review this passage.`,
+                  ...submitted.draft,
+                  comment: submitted.comment.trim() || gt`Review this passage.`,
                   ...(group !== null ? { group } : {}),
-                }).then(() => setDraftAnnotation(null));
+                }).then(() => {
+                  setDraftState((current) => (current === submitted ? null : current));
+                });
               }
             }}
           />
           <div className="flex items-center justify-end gap-1.5">
-            <Button
-              type="button"
-              variant="ghost"
-              size="xs"
-              onClick={() => setDraftAnnotation(null)}
-            >
+            <Button type="button" variant="ghost" size="xs" onClick={() => setDraftState(null)}>
               <T>Cancel</T>
             </Button>
             <Button
@@ -1310,11 +1389,14 @@ export function ManuscriptPdfViewer(props: {
               variant="default"
               size="xs"
               onClick={() => {
+                const submitted = activeDraftState;
                 void onCreateAnnotation({
-                  ...draftAnnotation,
-                  comment: draftComment.trim() || gt`Review this passage.`,
+                  ...submitted.draft,
+                  comment: submitted.comment.trim() || gt`Review this passage.`,
                   ...(group !== null ? { group } : {}),
-                }).then(() => setDraftAnnotation(null));
+                }).then(() => {
+                  setDraftState((current) => (current === submitted ? null : current));
+                });
               }}
             >
               <T>Add note</T>
@@ -1323,7 +1405,7 @@ export function ManuscriptPdfViewer(props: {
         </div>
       ) : null}
 
-      {selectedAnnotation ? (
+      {selectedAnnotation && activeEditState ? (
         <div
           role="dialog"
           aria-label={gt`Edit annotation`}
@@ -1349,7 +1431,7 @@ export function ManuscriptPdfViewer(props: {
                 aria-label={gt`Delete note`}
                 onClick={() => {
                   const target = selectedAnnotation;
-                  setSelectedAnnotationId(null);
+                  setEditState(null);
                   void onDeleteAnnotation(target);
                 }}
               >
@@ -1360,7 +1442,7 @@ export function ManuscriptPdfViewer(props: {
                 variant="ghost"
                 size="icon-xs"
                 aria-label={gt`Close`}
-                onClick={() => setSelectedAnnotationId(null)}
+                onClick={() => setEditState(null)}
               >
                 <XIcon className="size-3.5" />
               </Button>
@@ -1373,8 +1455,13 @@ export function ManuscriptPdfViewer(props: {
           ) : null}
           <Textarea
             aria-label={gt`Edit note instruction`}
-            value={editComment}
-            onChange={(event) => setEditComment(event.target.value)}
+            value={activeEditState.comment}
+            onChange={(event) => {
+              const nextComment = event.target.value;
+              setEditState((current) =>
+                current === activeEditState ? { ...current, comment: nextComment } : current,
+              );
+            }}
           />
           <div className="flex items-center justify-end gap-1.5">
             <Button
@@ -1382,10 +1469,11 @@ export function ManuscriptPdfViewer(props: {
               variant="default"
               size="xs"
               onClick={() => {
+                const submitted = activeEditState;
                 const id = selectedAnnotation.id;
-                void onUpdateAnnotation(id, editComment.trim()).then(() =>
-                  setSelectedAnnotationId(null),
-                );
+                void onUpdateAnnotation(id, submitted.comment.trim()).then(() => {
+                  setEditState((current) => (current === submitted ? null : current));
+                });
               }}
             >
               <T>Save</T>
