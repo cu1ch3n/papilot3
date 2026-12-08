@@ -115,10 +115,22 @@ export interface PanelLayoutController {
 export function usePanelLayout(options?: {
   readonly storageKey?: string;
   readonly initialChatTab?: string;
+  readonly initialTabs?: ReadonlyArray<string>;
 }): PanelLayoutController {
   const storageKey = options?.storageKey ?? PANEL_LAYOUT_STORAGE_KEY;
   const initialChatTab = options?.initialChatTab;
-  const [layout, setLayout] = useState<Layout>(() => readSavedLayout(storageKey, initialChatTab));
+  const initialTabs = options?.initialTabs;
+  const [layout, setLayout] = useState<Layout>(() => {
+    let base = readSavedLayout(storageKey, initialChatTab);
+    if (initialTabs) {
+      for (const tabId of initialTabs) {
+        if (!groupOf(base, tabId)) {
+          base = openTab(base, tabId, false);
+        }
+      }
+    }
+    return base;
+  });
   const [filledId, setFilled] = useState<string | null>(null);
   const [active, setActive] = useState<string>(() => initialChatTab ?? NEW_TASK);
   const layoutRef = useRef(layout);
@@ -291,11 +303,13 @@ export function PanelGroups(props: {
   readonly lead?: ReactNode;
   readonly label: string;
   readonly show?: string | undefined;
+  readonly forceShow?: boolean | undefined;
   readonly className?: string | undefined;
   readonly onResize?: (() => void) | undefined;
 }) {
   const gt = useGT();
-  const { panels, tabs, enabled, middle, lead, label, show, className, onResize } = props;
+  const { panels, tabs, enabled, middle, lead, label, show, forceShow, className, onResize } =
+    props;
   const { layout, update, filled, place } = panels;
   const uid = useId().replace(/:/g, "");
   const byId = new Map(tabs.map((tab) => [tab.id, tab]));
@@ -384,7 +398,7 @@ export function PanelGroups(props: {
   const right = docked("right");
   const bottom = docked("bottom");
   const floating = docked("float");
-  const hidden = Boolean(layout.hidden) && show === undefined;
+  const hidden = Boolean(layout.hidden) && !forceShow && show === undefined;
 
   const fallbackWidth = clamp(size.width * 0.32, 320, 420);
   const sideWidth = (side: "left" | "right"): number => {
@@ -468,7 +482,11 @@ export function PanelGroups(props: {
 
   useLayoutEffect(() => {
     let changed = false;
-    const hosts = (hostsRef.current ??= new Map());
+    let hosts = hostsRef.current;
+    if (hosts === null) {
+      hosts = new Map();
+      hostsRef.current = hosts;
+    }
     for (const tab of mountedTabs) {
       if (!hosts.has(tab.id)) {
         const host = document.createElement("div");

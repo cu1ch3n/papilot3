@@ -2,13 +2,20 @@ import { describe, expect, it } from "vite-plus/test";
 import type { ManuscriptAnnotation } from "../../client/manuscriptClient";
 import {
   EMPTY_ANNOTATION_HISTORY,
+  EMPTY_SCOPED_HISTORY,
+  PDF_TOOL_ARIA_KEYSHORTCUTS,
   popRedoEntry,
+  popScopedRedo,
+  popScopedUndo,
   popUndoEntry,
   PRESET_STAMPS,
   pushAnnotationHistory,
+  pushScopedHistory,
+  readScopedHistory,
   resolveToolShortcut,
   type ShortcutKeyEventLike,
 } from "./toolRailLogic";
+import { createFixtureManuscriptClient } from "../../client/fixtureManuscriptClient";
 
 function makeKey(overrides: Partial<ShortcutKeyEventLike> & { key: string }): ShortcutKeyEventLike {
   return {
@@ -143,5 +150,37 @@ describe("toolRailLogic", () => {
     expect(redone.entry?.annotation.id).toBe("n-1");
     expect(redone.next.past).toHaveLength(1);
     expect(redone.next.future).toHaveLength(0);
+  });
+
+  it("scopes undo and redo history per client and project", () => {
+    const clientA = createFixtureManuscriptClient({ compileDelayMs: 0 });
+    const clientB = createFixtureManuscriptClient({ compileDelayMs: 0 });
+    const noteB: ManuscriptAnnotation = { ...sampleAnnotation, id: "note-b" };
+    const noteA: ManuscriptAnnotation = { ...sampleAnnotation, id: "note-a" };
+    const noteClientB: ManuscriptAnnotation = { ...sampleAnnotation, id: "note-client-b" };
+
+    let store = pushScopedHistory(EMPTY_SCOPED_HISTORY, clientA, "project-B", {
+      kind: "create",
+      annotation: noteB,
+    });
+    store = pushScopedHistory(store, clientA, "project-A", {
+      kind: "create",
+      annotation: noteA,
+    });
+    store = pushScopedHistory(store, clientB, "project-B", {
+      kind: "create",
+      annotation: noteClientB,
+    });
+
+    // Undoing in (clientA, project-B) must only pop project-B's entry, leaving project-A and clientB intact.
+    const undoB = popScopedUndo(store, clientA, "project-B");
+    expect(undoB.entry?.annotation.id).toBe("note-b");
+    expect(readScopedHistory(undoB.next, clientA, "project-A").past).toHaveLength(1);
+    expect(readScopedHistory(undoB.next, clientB, "project-B").past).toHaveLength(1);
+
+    const redoB = popScopedRedo(undoB.next, clientA, "project-B");
+    expect(redoB.entry?.annotation.id).toBe("note-b");
+    expect(PDF_TOOL_ARIA_KEYSHORTCUTS.split(/\s+/)).toContain("Q");
+    expect(PDF_TOOL_ARIA_KEYSHORTCUTS.split(/\s+/)).toContain("Space");
   });
 });

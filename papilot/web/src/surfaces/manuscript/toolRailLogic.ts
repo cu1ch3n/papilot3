@@ -1,5 +1,9 @@
 import { msg, type Msg } from "gt-i18n";
-import type { AnnotationColorGroup, ManuscriptAnnotation } from "../../client/manuscriptClient";
+import type {
+  AnnotationColorGroup,
+  ManuscriptAnnotation,
+  ManuscriptClient,
+} from "../../client/manuscriptClient";
 
 export type PdfTool =
   | "select"
@@ -21,6 +25,26 @@ export const TOOL_KEYS: Readonly<Record<string, PdfTool>> = {
   e: "source",
   h: "hand",
 };
+
+/**
+ * Space-delimited ARIA keyshortcuts string matching `composerFocusRedirect.ts`'s
+ * `isKeyClaimedInPath` check so T3's type-to-focus capture listener yields tool
+ * keys while the PDF surface holds focus.
+ */
+export const PDF_TOOL_ARIA_KEYSHORTCUTS = [
+  ...Object.keys(TOOL_KEYS).map((key) => key.toUpperCase()),
+  "Space",
+  "0",
+  "1",
+  "2",
+  "3",
+  "4",
+  "5",
+  "6",
+  "7",
+  "8",
+  "9",
+].join(" ");
 
 export interface QuickNoteStamp {
   readonly id: string;
@@ -224,4 +248,78 @@ export function popRedoEntry(state: AnnotationHistoryState): {
       future: state.future.slice(1),
     },
   };
+}
+
+export interface ScopedAnnotationHistoryBucket {
+  readonly client: ManuscriptClient;
+  readonly projectId: string | null;
+  readonly state: AnnotationHistoryState;
+}
+
+export type ScopedAnnotationHistoryStore = ReadonlyArray<ScopedAnnotationHistoryBucket>;
+
+export const EMPTY_SCOPED_HISTORY: ScopedAnnotationHistoryStore = [];
+
+export function readScopedHistory(
+  store: ScopedAnnotationHistoryStore,
+  client: ManuscriptClient,
+  projectId: string | null,
+): AnnotationHistoryState {
+  return (
+    store.find((bucket) => bucket.client === client && bucket.projectId === projectId)?.state ??
+    EMPTY_ANNOTATION_HISTORY
+  );
+}
+
+function writeScopedHistory(
+  store: ScopedAnnotationHistoryStore,
+  client: ManuscriptClient,
+  projectId: string | null,
+  state: AnnotationHistoryState,
+): ScopedAnnotationHistoryStore {
+  const index = store.findIndex(
+    (bucket) => bucket.client === client && bucket.projectId === projectId,
+  );
+  if (index < 0) {
+    return [...store, { client, projectId, state }];
+  }
+  return store.map((bucket, idx) => (idx === index ? { client, projectId, state } : bucket));
+}
+
+export function pushScopedHistory(
+  store: ScopedAnnotationHistoryStore,
+  client: ManuscriptClient,
+  projectId: string | null,
+  entry: AnnotationHistoryEntry,
+): ScopedAnnotationHistoryStore {
+  const current = readScopedHistory(store, client, projectId);
+  return writeScopedHistory(store, client, projectId, pushAnnotationHistory(current, entry));
+}
+
+export function popScopedUndo(
+  store: ScopedAnnotationHistoryStore,
+  client: ManuscriptClient,
+  projectId: string | null,
+): {
+  readonly entry: AnnotationHistoryEntry | null;
+  readonly next: ScopedAnnotationHistoryStore;
+} {
+  const current = readScopedHistory(store, client, projectId);
+  const { entry, next } = popUndoEntry(current);
+  if (!entry) return { entry: null, next: store };
+  return { entry, next: writeScopedHistory(store, client, projectId, next) };
+}
+
+export function popScopedRedo(
+  store: ScopedAnnotationHistoryStore,
+  client: ManuscriptClient,
+  projectId: string | null,
+): {
+  readonly entry: AnnotationHistoryEntry | null;
+  readonly next: ScopedAnnotationHistoryStore;
+} {
+  const current = readScopedHistory(store, client, projectId);
+  const { entry, next } = popRedoEntry(current);
+  if (!entry) return { entry: null, next: store };
+  return { entry, next: writeScopedHistory(store, client, projectId, next) };
 }

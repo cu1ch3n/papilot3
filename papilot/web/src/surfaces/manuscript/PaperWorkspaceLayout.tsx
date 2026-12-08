@@ -31,10 +31,12 @@ import {
   type CreateAnnotationInput,
   type ManuscriptAnnotation,
   type ManuscriptClient,
+  type ManuscriptRect,
   type OutlineItem,
 } from "../../client/manuscriptClient";
 import {
   chatTab,
+  groupOf,
   HISTORY,
   LIBRARY,
   NEW_TASK,
@@ -43,23 +45,30 @@ import {
   usePanelLayout,
   type PanelTab,
 } from "../../layout";
-import { ManuscriptPdfViewer, type ManuscriptPdfHandle } from "./ManuscriptPdfViewer";
+import {
+  ManuscriptPdfViewer,
+  type ManuscriptPdfHandle,
+  type PdfJumpDestination,
+} from "./ManuscriptPdfViewer";
 import { ManuscriptTopBar, type ManuscriptMode } from "./ManuscriptTopBar";
 import { CompactToolGroup, PdfToolRail } from "./PdfToolRail";
 import {
-  EMPTY_ANNOTATION_HISTORY,
+  EMPTY_SCOPED_HISTORY,
   hasOpenModalDialog,
   isEditableTarget,
-  popRedoEntry,
-  popUndoEntry,
+  PDF_TOOL_ARIA_KEYSHORTCUTS,
+  popScopedRedo,
+  popScopedUndo,
   PRESET_STAMPS,
-  pushAnnotationHistory,
+  pushScopedHistory,
+  readScopedHistory,
   resolveToolShortcut,
-  type AnnotationHistoryState,
   type PdfTool,
+  type ScopedAnnotationHistoryStore,
 } from "./toolRailLogic";
 
-export interface PaperWorkspaceLayoutProps extends ThreadLayoutProps {
+export interface PaperWorkspaceLayoutProps extends Omit<ThreadLayoutProps, "chatInstanceKey"> {
+  readonly chatInstanceKey?: string | undefined;
   readonly client?: ManuscriptClient | undefined;
   readonly storageKey?: string | undefined;
   readonly onToggleSidebar?: (() => void) | undefined;
@@ -80,6 +89,12 @@ function resolveThreadKey(target: ThreadLayoutProps["target"]): string {
   return target.kind === "server" ? target.threadRef.threadId : target.draftId;
 }
 
+function extraPanelTabId(panel: "source" | "library" | "history"): string {
+  if (panel === "source") return SOURCE;
+  if (panel === "library") return LIBRARY;
+  return HISTORY;
+}
+
 export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
   const gt = useGT();
   const {
@@ -87,6 +102,7 @@ export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
     target,
     projectId,
     threadTitle,
+    chatInstanceKey,
     client: clientOverride,
     storageKey,
     onToggleSidebar,
@@ -95,12 +111,15 @@ export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
   } = props;
 
   const client = useActiveClient(clientOverride);
-  const currentThreadKey = resolveThreadKey(target);
+  const currentThreadKey = chatInstanceKey ?? resolveThreadKey(target);
   const currentChatTabId = chatTab(currentThreadKey);
 
   const panels = usePanelLayout({
     ...(storageKey !== undefined ? { storageKey } : {}),
     initialChatTab: currentChatTabId,
+    ...(initialOpenPanels && initialOpenPanels.length > 0
+      ? { initialTabs: initialOpenPanels.map(extraPanelTabId) }
+      : {}),
   });
 
   const [mode, setMode] = useState<ManuscriptMode>(initialMode);
@@ -112,6 +131,12 @@ export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
   const [problemsOpen, setProblemsOpen] = useState(false);
   const [currentPage, setCurrentPage] = useState(1);
   const [outline, setOutline] = useState<ReadonlyArray<OutlineItem>>([]);
+  const [pendingDestination, setPendingDestination] = useState<PdfJumpDestination | null>(null);
+  const [flashTarget, setFlashTarget] = useState<{
+    readonly page: number;
+    readonly rect: ManuscriptRect;
+  } | null>(null);
+  const nextDestinationIdRef = useRef(1);
   const [pdfFetch, setPdfFetch] = useState<{
     readonly key: string;
     readonly bytes: ArrayBuffer | null;
@@ -132,11 +157,12 @@ export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
   const pdfBytes = pdfFetch?.key === pdfFetchKey ? pdfFetch.bytes : null;
   const pdfLoadError = pdfFetch?.key === pdfFetchKey ? pdfFetch.error : null;
 
-  const [historyState, setHistoryState] =
-    useState<AnnotationHistoryState>(EMPTY_ANNOTATION_HISTORY);
-  const [openExtraTabs, setOpenExtraTabs] = useState<ReadonlySet<"source" | "library" | "history">>(
-    () => new Set(initialOpenPanels ?? []),
-  );
+  const [historyStore, setHistoryStore] =
+    useState<ScopedAnnotationHistoryStore>(EMPTY_SCOPED_HISTORY);
+  const activeHistory = readScopedHistory(historyStore, client, projectId);
+  const sourceTabOpen = groupOf(panels.layout, SOURCE) !== undefined;
+  const libraryTabOpen = groupOf(panels.layout, LIBRARY) !== undefined;
+  const historyTabOpen = groupOf(panels.layout, HISTORY) !== undefined;
   const [isDesktopDock, setIsDesktopDock] = useState(
     () => typeof window === "undefined" || window.matchMedia("(min-width: 768px)").matches,
   );
@@ -146,6 +172,13 @@ export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
   const [mobileSurface, setMobileSurface] = useState<"pdf" | "chat">("pdf");
 
   const pdfRef = useRef<ManuscriptPdfHandle>(null);
+  const manuscriptSurfaceRef = useRef<HTMLElement>(null);
+
+  useEffect(() => {
+    if (!flashTarget) return;
+    const timer = setTimeout(() => setFlashTarget(null), 2000);
+    return () => clearTimeout(timer);
+  }, [flashTarget]);
 
   useEffect(() => {
     const desktopQuery = window.matchMedia("(min-width: 768px)");
@@ -200,9 +233,14 @@ export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
   }, [client, projectId, buildState.buildKey, pdfFetchKey]);
 
   const handleCreateAnnotation = async (input: CreateAnnotationInput) => {
-    const created = await client.createAnnotation(projectId, input);
-    setHistoryState((current) =>
-      pushAnnotationHistory(current, { kind: "create", annotation: created }),
+    const originClient = client;
+    const originProjectId = projectId;
+    const created = await originClient.createAnnotation(originProjectId, input);
+    setHistoryStore((current) =>
+      pushScopedHistory(current, originClient, originProjectId, {
+        kind: "create",
+        annotation: created,
+      }),
     );
   };
 
@@ -211,55 +249,52 @@ export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
   };
 
   const handleDeleteAnnotation = async (annotation: ManuscriptAnnotation) => {
-    const removed = await client.deleteAnnotation(projectId, annotation.id);
+    const originClient = client;
+    const originProjectId = projectId;
+    const removed = await originClient.deleteAnnotation(originProjectId, annotation.id);
     if (removed) {
-      setHistoryState((current) => pushAnnotationHistory(current, { kind: "delete", annotation }));
+      setHistoryStore((current) =>
+        pushScopedHistory(current, originClient, originProjectId, {
+          kind: "delete",
+          annotation,
+        }),
+      );
     }
   };
 
   const handleUndo = () => {
-    const { entry, next } = popUndoEntry(historyState);
+    const originClient = client;
+    const originProjectId = projectId;
+    const { entry, next } = popScopedUndo(historyStore, originClient, originProjectId);
     if (!entry) return;
-    setHistoryState(next);
+    setHistoryStore(next);
     if (entry.kind === "create") {
-      void client.deleteAnnotation(projectId, entry.annotation.id);
+      void originClient.deleteAnnotation(originProjectId, entry.annotation.id);
     } else {
-      void client.restoreAnnotation(projectId, entry.annotation);
+      void originClient.restoreAnnotation(originProjectId, entry.annotation);
     }
   };
 
   const handleRedo = () => {
-    const { entry, next } = popRedoEntry(historyState);
+    const originClient = client;
+    const originProjectId = projectId;
+    const { entry, next } = popScopedRedo(historyStore, originClient, originProjectId);
     if (!entry) return;
-    setHistoryState(next);
+    setHistoryStore(next);
     if (entry.kind === "create") {
-      void client.restoreAnnotation(projectId, entry.annotation);
+      void originClient.restoreAnnotation(originProjectId, entry.annotation);
     } else {
-      void client.deleteAnnotation(projectId, entry.annotation.id);
+      void originClient.deleteAnnotation(originProjectId, entry.annotation.id);
     }
   };
 
   const openExtraPanel = (panel: "source" | "library" | "history") => {
-    setOpenExtraTabs((prev) => {
-      if (prev.has(panel)) return prev;
-      const next = new Set(prev);
-      next.add(panel);
-      return next;
-    });
-    const tabId = panel === "source" ? SOURCE : panel === "library" ? LIBRARY : HISTORY;
-    panels.reveal(tabId, { show: true });
+    panels.reveal(extraPanelTabId(panel), { show: true });
     if (isPhone) setMobileSurface("chat");
   };
 
   const closeExtraPanel = (panel: "source" | "library" | "history") => {
-    setOpenExtraTabs((prev) => {
-      if (!prev.has(panel)) return prev;
-      const next = new Set(prev);
-      next.delete(panel);
-      return next;
-    });
-    const tabId = panel === "source" ? SOURCE : panel === "library" ? LIBRARY : HISTORY;
-    panels.close(tabId);
+    panels.close(extraPanelTabId(panel));
   };
 
   const handleExportPdf = () => {
@@ -275,17 +310,28 @@ export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
-  const handleJumpProblem = (problem: BuildProblem) => {
+  const queueJumpToPage = (pageNumber: number, rect?: ManuscriptRect) => {
+    const id = nextDestinationIdRef.current++;
     setMode("pdf");
-    if (problem.page !== undefined) {
-      pdfRef.current?.flashLocation(problem.page, problem.rect);
+    setPendingDestination({ id, page: pageNumber, ...(rect ? { rect } : {}) });
+    if (rect) {
+      setFlashTarget({ page: Math.max(0, pageNumber - 1), rect });
     }
+  };
+
+  const handleJumpProblem = (problem: BuildProblem) => {
+    if (problem.page !== undefined) {
+      queueJumpToPage(problem.page + 1, problem.rect);
+      return;
+    }
+    setMode("pdf");
   };
 
   const shortcutStateRef = useRef({
     tool,
     lockedStamp,
     mode,
+    findOpen,
     handleUndo,
     handleRedo,
     openExtraPanel,
@@ -295,6 +341,7 @@ export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
       tool,
       lockedStamp,
       mode,
+      findOpen,
       handleUndo,
       handleRedo,
       openExtraPanel,
@@ -304,11 +351,41 @@ export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       const state = shortcutStateRef.current;
-      if (hasOpenModalDialog(document)) return;
+      if (
+        event.defaultPrevented ||
+        event.isComposing ||
+        event.keyCode === 229 ||
+        hasOpenModalDialog(document)
+      ) {
+        return;
+      }
 
-      if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === "f") {
-        if (state.mode === "pdf") {
-          event.preventDefault();
+      const targetElement = event.target instanceof Element ? event.target : null;
+      const inDockedPanel =
+        targetElement?.closest(".papilot-panel-group, [data-chat-docked]") !== null &&
+        targetElement !== null;
+      if (inDockedPanel) return;
+
+      if (
+        (event.metaKey || event.ctrlKey) &&
+        !event.altKey &&
+        !event.shiftKey &&
+        event.key.toLowerCase() === "f"
+      ) {
+        if (state.mode !== "pdf") return;
+        const inPdfFindBar = targetElement?.closest("[data-pdf-find-bar]") !== null;
+        if (isEditableTarget(event.target) && !inPdfFindBar) return;
+        const inManuscript =
+          event.target === document.body ||
+          event.target === document.documentElement ||
+          (event.target instanceof Node &&
+            (manuscriptSurfaceRef.current?.contains(event.target) ?? false));
+        if (!inManuscript) return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (state.findOpen) {
+          pdfRef.current?.focusFind();
+        } else {
           setFindOpen(true);
         }
         return;
@@ -317,8 +394,7 @@ export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
       if (isEditableTarget(event.target)) return;
 
       const isButtonTarget =
-        event.target instanceof Element &&
-        Boolean(event.target.closest('button, a, [role="button"]'));
+        targetElement !== null && Boolean(targetElement.closest('button, a, [role="button"]'));
       const action = resolveToolShortcut(event, {
         tool: state.tool,
         lockedStamp: state.lockedStamp,
@@ -371,8 +447,8 @@ export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
   }, []);
 
   const historyActions = {
-    canUndo: historyState.past.length > 0,
-    canRedo: historyState.future.length > 0,
+    canUndo: activeHistory.past.length > 0,
+    canRedo: activeHistory.future.length > 0,
     undo: handleUndo,
     redo: handleRedo,
   };
@@ -469,7 +545,7 @@ export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
       keep: true,
       content: <div className="flex min-h-0 flex-1 flex-col">{chat}</div>,
     },
-    ...(openExtraTabs.has("source")
+    ...(sourceTabOpen
       ? [
           {
             id: SOURCE,
@@ -498,7 +574,7 @@ export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
           } satisfies PanelTab,
         ]
       : []),
-    ...(openExtraTabs.has("library")
+    ...(libraryTabOpen
       ? [
           {
             id: LIBRARY,
@@ -524,7 +600,7 @@ export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
           } satisfies PanelTab,
         ]
       : []),
-    ...(openExtraTabs.has("history")
+    ...(historyTabOpen
       ? [
           {
             id: HISTORY,
@@ -554,8 +630,10 @@ export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
 
   const mainArea = (
     <section
+      ref={manuscriptSurfaceRef}
       data-papilot-manuscript-workspace
       aria-label={gt`Manuscript workspace`}
+      aria-keyshortcuts={PDF_TOOL_ARIA_KEYSHORTCUTS}
       className="papilot-manuscript-main flex min-h-0 min-w-0 flex-1 flex-col bg-background"
     >
       <ManuscriptTopBar
@@ -566,8 +644,7 @@ export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
         outline={outline}
         currentPage={currentPage}
         onSelectOutline={(item) => {
-          setMode("pdf");
-          pdfRef.current?.goToPage(item.page);
+          queueJumpToPage(item.page);
         }}
         onOpenHistory={() => openExtraPanel("history")}
         onExportPdf={handleExportPdf}
@@ -680,6 +757,11 @@ export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
           onOpenProblems={() => setProblemsOpen(true)}
           findOpen={findOpen}
           onFindOpenChange={setFindOpen}
+          pendingDestination={pendingDestination}
+          onDestinationApplied={(id) => {
+            setPendingDestination((current) => (current?.id === id ? null : current));
+          }}
+          flashTarget={flashTarget}
           rail={
             <PdfToolRail
               tool={spaceHand ? "hand" : tool}
@@ -752,9 +834,8 @@ export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
         enabled={isDesktopDock}
         middle={mainArea}
         label={gt`Workspace panels`}
-        show={isPhone ? currentChatTabId : undefined}
+        forceShow={isPhone && mobileSurface === "chat"}
         className={isPhone ? (mobileSurface === "pdf" ? "show-middle" : "show-panel") : undefined}
-        onResize={() => pdfRef.current?.fitWidth()}
         lead={
           <Button type="button" variant="ghost" size="xs" onClick={() => panels.setFilled(null)}>
             <FileTextIcon className="size-3.5" />

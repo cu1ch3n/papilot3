@@ -33,6 +33,7 @@ import {
   pdfPageScrollTop,
   pdfPageText,
   pdfPageWidth,
+  pdfResizedScrollTop,
   stepPdfZoom,
   visiblePdfPages,
 } from "~/components/files/pdfLayout";
@@ -62,10 +63,17 @@ import { COLOR_GROUPS, PRESET_STAMPS, type PdfTool } from "./toolRailLogic";
 
 const ZOOM_PRESETS = ["page-width", "page-fit", "0.5", "0.75", "1", "1.25", "1.5", "2"] as const;
 
+export interface PdfJumpDestination {
+  readonly id: number;
+  readonly page: number;
+  readonly rect?: ManuscriptRect | undefined;
+}
+
 export interface ManuscriptPdfHandle {
   readonly goToPage: (pageNumber: number) => void;
   readonly flashLocation: (pageIndex: number, rect?: ManuscriptRect) => void;
   readonly openFind: () => void;
+  readonly focusFind: () => void;
   readonly fitWidth: () => void;
 }
 
@@ -474,6 +482,12 @@ export function ManuscriptPdfViewer(props: {
   readonly onOpenProblems: () => void;
   readonly findOpen: boolean;
   readonly onFindOpenChange: (open: boolean) => void;
+  readonly pendingDestination?: PdfJumpDestination | null | undefined;
+  readonly onDestinationApplied?: ((id: number) => void) | undefined;
+  readonly flashTarget?:
+    | { readonly page: number; readonly rect: ManuscriptRect }
+    | null
+    | undefined;
   readonly rail?: ReactNode;
 }) {
   const gt = useGT();
@@ -497,6 +511,9 @@ export function ManuscriptPdfViewer(props: {
     onOpenProblems,
     findOpen,
     onFindOpenChange,
+    pendingDestination,
+    onDestinationApplied,
+    flashTarget,
     rail,
   } = props;
 
@@ -691,6 +708,37 @@ export function ManuscriptPdfViewer(props: {
   const pageInput = editingPageInput ?? String(activePageNumber);
   const visible = visiblePdfPages(ratios, offsets, scrollTop, viewport.height);
 
+  const lastLayoutRef = useRef<{ readonly doc: PDFDocumentProxy; readonly width: number } | null>(
+    null,
+  );
+  useLayoutEffect(() => {
+    const host = scrollRef.current;
+    const prev = lastLayoutRef.current;
+    if (pdf && host && prev && prev.doc === pdf && prev.width !== width && ratios.length > 0) {
+      host.scrollTop = pdfResizedScrollTop(
+        ratios,
+        { top: host.scrollTop, width: prev.width },
+        width,
+      );
+    }
+    lastLayoutRef.current = pdf ? { doc: pdf, width } : null;
+  }, [pdf, width, ratios]);
+
+  const onDestinationAppliedRef = useRef(onDestinationApplied);
+  useLayoutEffect(() => {
+    onDestinationAppliedRef.current = onDestinationApplied;
+  });
+  const appliedDestinationIdRef = useRef<number | null>(null);
+  useLayoutEffect(() => {
+    const host = scrollRef.current;
+    if (!pendingDestination || !pdf || pageCount === 0 || !host) return;
+    if (appliedDestinationIdRef.current === pendingDestination.id) return;
+    appliedDestinationIdRef.current = pendingDestination.id;
+    const clamped = Math.max(1, Math.min(pageCount, pendingDestination.page));
+    host.scrollTop = pdfPageScrollTop(offsets, clamped - 1);
+    onDestinationAppliedRef.current?.(pendingDestination.id);
+  }, [pdf, pageCount, offsets, pendingDestination]);
+
   const onPageChangeRef = useRef(onPageChange);
   useLayoutEffect(() => {
     onPageChangeRef.current = onPageChange;
@@ -774,6 +822,10 @@ export function ManuscriptPdfViewer(props: {
     openFind() {
       onFindOpenChange(true);
     },
+    focusFind() {
+      findInputRef.current?.focus({ preventScroll: true });
+      findInputRef.current?.select();
+    },
     fitWidth() {
       setZoomMode("page-width");
     },
@@ -848,9 +900,16 @@ export function ManuscriptPdfViewer(props: {
   });
 
   const handlePanDown = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const target = event.target instanceof Element ? event.target : null;
+    if (
+      scrollRef.current &&
+      target &&
+      !target.closest('button, input, textarea, select, a, [role="dialog"], [contenteditable]')
+    ) {
+      scrollRef.current.focus({ preventScroll: true });
+    }
     if (effectiveTool !== "hand" || event.button !== 0 || !scrollRef.current) return;
-    const target = event.target as Element;
-    if (target.closest("button, input, textarea, [role='dialog']")) return;
+    if (target?.closest("button, input, textarea, [role='dialog']")) return;
     event.preventDefault();
     panStateRef.current = {
       pointerId: event.pointerId,
@@ -892,6 +951,8 @@ export function ManuscriptPdfViewer(props: {
     const numeric = Number(value);
     return Number.isFinite(numeric) ? `${Math.round(numeric * 100)}%` : value;
   };
+
+  const activeFlash = flash ?? flashTarget ?? null;
 
   return (
     <div
@@ -1059,7 +1120,7 @@ export function ManuscriptPdfViewer(props: {
                   tool={effectiveTool}
                   annotations={numberedByPage.get(index) ?? []}
                   activeAnnotationId={selectedAnnotationId}
-                  flashRect={flash && flash.page === index ? flash.rect : null}
+                  flashRect={activeFlash && activeFlash.page === index ? activeFlash.rect : null}
                   onSize={handlePageRatio}
                   onSelectAnnotation={(annotation) => {
                     setDraftAnnotation(null);

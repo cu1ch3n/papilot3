@@ -143,8 +143,8 @@ export function ManuscriptTopBar(props: {
               : "text-muted-foreground hover:text-foreground",
           )}
         >
-          <FileTextIcon className="size-3.5 shrink-0" />
-          <span className="hidden sm:inline">PDF</span>
+          <FileTextIcon aria-hidden="true" className="size-3.5 shrink-0" />
+          <span className="sr-only sm:not-sr-only sm:inline">PDF</span>
         </button>
         <button
           type="button"
@@ -158,8 +158,8 @@ export function ManuscriptTopBar(props: {
               : "text-muted-foreground hover:text-foreground",
           )}
         >
-          <FileDiffIcon className="size-3.5 shrink-0" />
-          <span className="hidden sm:inline">
+          <FileDiffIcon aria-hidden="true" className="size-3.5 shrink-0" />
+          <span className="sr-only sm:not-sr-only sm:inline">
             <T>Changes</T>
           </span>
         </button>
