@@ -200,6 +200,14 @@ export class OverleafStore implements OverleafPersistence {
     this.writeJson(NodePath.join(this.dir(id), "conflicts.json"), conflicts);
   }
 
+  excluded(id: string): string[] {
+    return this.readJson<string[]>(NodePath.join(this.dir(id), "excluded.json")) || [];
+  }
+
+  saveExcluded(id: string, paths: string[]) {
+    this.writeJson(NodePath.join(this.dir(id), "excluded.json"), paths);
+  }
+
   /** Stores a copy of a local file replaced by Overleaf's version. */
   backup(id: string, data: Buffer) {
     const name = NodeCrypto.randomUUID();

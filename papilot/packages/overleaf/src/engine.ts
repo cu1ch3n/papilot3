@@ -288,6 +288,7 @@ export class PaperSync extends NodeEvents.EventEmitter {
   private compiler: string | undefined;
   syncedAt: number | null = null;
   skipped = new Set<string>();
+  private excluded = new Set<string>();
   name: string;
 
   constructor(
@@ -951,11 +952,25 @@ export class PaperSync extends NodeEvents.EventEmitter {
       this.store.saveLink(this.link);
     }
     this.skipped.clear();
+    this.excluded = new Set(this.store.excluded?.(this.link.id) ?? []);
     const root = join.project.rootFolder[0]!;
     this.rootFolder = root._id;
     const tree = this.flatten(root);
     const base = this.store.base(this.link.id);
     let local = scan(this.root, this.fs);
+    const presentLower = new Set<string>([
+      ...[...tree.entries.keys()].map((file) => file.toLowerCase()),
+      ...[...tree.folders.values()].filter(Boolean).map((folder) => folder.toLowerCase()),
+      ...[...local.keys()].map((file) => file.toLowerCase()),
+    ]);
+    let prunedExcluded = false;
+    for (const item of Array.from(this.excluded)) {
+      if (!presentLower.has(item.toLowerCase())) {
+        this.excluded.delete(item);
+        prunedExcluded = true;
+      }
+    }
+    if (prunedExcluded) this.persistExcluded();
     const remotePaths = [...tree.entries.keys()];
     const gitIgnoredRemote = remotePaths.length
       ? await this.hooks.ignored(remotePaths)
@@ -967,9 +982,11 @@ export class PaperSync extends NodeEvents.EventEmitter {
       if (!known || known.path === file) continue;
       if (
         linked(local.links, file) ||
-        localOnly(file, initialSiblingExists) ||
-        (!base[file] && gitIgnoredRemote.has(file))
+        this.isExcluded(file) ||
+        gitIgnoredRemote.has(file) ||
+        localOnly(file, initialSiblingExists)
       ) {
+        this.rememberExcluded(file);
         continue;
       }
       if (local.has(known.path) && !local.has(file)) await this.relocate(known.path, file);
@@ -984,20 +1001,15 @@ export class PaperSync extends NodeEvents.EventEmitter {
     this.entities.clear();
     this.folders = new Map();
     for (const [id, folder] of tree.folders) {
-      if (folder && linked(local.links, folder)) {
+      if (folder && (linked(local.links, folder) || this.isExcluded(folder))) {
         this.skipped.add(folder);
         continue;
       }
       this.folders.set(id, folder);
       this.entities.set(id, { kind: "folder", path: folder });
     }
-    const siblingExists = (sibling: string) => local.has(sibling) || tree.entries.has(sibling);
     for (const [file, entry] of tree.entries) {
-      if (
-        linked(local.links, file) ||
-        localOnly(file, siblingExists) ||
-        (!base[file] && gitIgnoredRemote.has(file))
-      ) {
+      if (linked(local.links, file) || this.isExcluded(file)) {
         this.skipped.add(file);
         continue;
       }
@@ -1024,6 +1036,7 @@ export class PaperSync extends NodeEvents.EventEmitter {
       (file) =>
         !ignoredUnknown.has(file) &&
         !skippedLower.has(file.toLowerCase()) &&
+        !this.isExcluded(file) &&
         !localOnly(file, (sibling) => local.has(sibling) || tree.entries.has(sibling)),
     );
     if (!this.readOnly) {
@@ -1107,7 +1120,9 @@ export class PaperSync extends NodeEvents.EventEmitter {
     const ignoredByGit = added.length ? await this.hooks.ignored(added) : new Set<string>();
     for (const file of local.keys()) {
       this.check();
-      if (tree.entries.has(file) || skipped.has(file.toLowerCase())) continue;
+      if (tree.entries.has(file) || skipped.has(file.toLowerCase()) || this.isExcluded(file)) {
+        continue;
+      }
       const entry = base[file];
       if (!entry) {
         if (
@@ -1424,14 +1439,11 @@ export class PaperSync extends NodeEvents.EventEmitter {
       if (parent === undefined) return;
       const file = parent ? `${parent}/${entity.name}` : entity.name;
       const windows = this.fs.platform === "win32";
-      const siblingExists = (sibling: string) =>
-        this.fs.existsSync(NodePath.join(this.root, sibling)) ||
-        [...this.entities.values()].some((item) => item.kind !== "folder" && item.path === sibling);
       if (
         unsafeName(file, windows) ||
         ignored(file) ||
         linked(this.links, file) ||
-        localOnly(file, siblingExists)
+        this.isExcluded(file)
       ) {
         this.skipped.add(file);
         this.hooks.status();
@@ -1507,6 +1519,10 @@ export class PaperSync extends NodeEvents.EventEmitter {
       const siblingExists = (sibling: string) =>
         this.fs.existsSync(NodePath.join(this.root, sibling)) ||
         [...this.entities.values()].some((item) => item.kind !== "folder" && item.path === sibling);
+      const skippedLower = new Set([...this.skipped].map((file) => file.toLowerCase()));
+      const gitIgnoredTarget =
+        entity.kind !== "folder" ? (await this.hooks.ignored([target])).has(target) : false;
+      this.check();
       if (
         unsafeName(entity.path, windows) ||
         ignored(entity.path) ||
@@ -1514,7 +1530,11 @@ export class PaperSync extends NodeEvents.EventEmitter {
         unsafeName(target, windows) ||
         ignored(target) ||
         linked(this.links, target) ||
-        (entity.kind !== "folder" && localOnly(target, siblingExists))
+        (entity.kind !== "folder" &&
+          (gitIgnoredTarget ||
+            skippedLower.has(target.toLowerCase()) ||
+            this.isExcluded(target) ||
+            localOnly(target, siblingExists)))
       ) {
         this.leave(id, target);
       } else {
@@ -1599,6 +1619,24 @@ export class PaperSync extends NodeEvents.EventEmitter {
     }
   }
 
+  private isExcluded(file: string) {
+    const lower = file.toLowerCase();
+    for (const item of this.excluded) {
+      if (item.toLowerCase() === lower) return true;
+    }
+    return false;
+  }
+
+  private rememberExcluded(file: string) {
+    if (this.isExcluded(file)) return;
+    this.excluded.add(file);
+    this.persistExcluded();
+  }
+
+  private persistExcluded() {
+    this.store.saveExcluded?.(this.link.id, [...this.excluded].sort());
+  }
+
   private leave(id: string, target: string) {
     const entity = this.entities.get(id)!;
     const prefix = entity.path;
@@ -1615,11 +1653,19 @@ export class PaperSync extends NodeEvents.EventEmitter {
         remove(this.root, item.path, this.fs);
         this.seen.delete(item.path);
       }
+      if (item.kind !== "folder") {
+        const dest = entity.kind === "folder" ? target + item.path.slice(prefix.length) : target;
+        this.skipped.add(dest);
+        this.excluded.add(dest);
+      }
       this.entities.delete(key);
       this.drop(key);
       this.folders.delete(key);
     }
     this.skipped.add(target);
+    this.excluded.add(target);
+    this.persistExcluded();
+    this.baseDirty = true;
     this.notify();
   }
 
@@ -1682,17 +1728,19 @@ export class PaperSync extends NodeEvents.EventEmitter {
       const trackedSourcePaths = new Set(children.map(([, item]) => item.path));
       const mapPath = (file: string) =>
         file.startsWith(`${from}/`) ? to + file.slice(from.length) : file;
+      const inspected = sourceStat?.isDirectory()
+        ? this.inspectLocalTree(from)
+        : { files: [], hasSymlink: false };
+      const projectedLocalDests = new Set(inspected.files.map(mapPath));
       const siblingExistsAtSource = (sibling: string) =>
         this.fs.existsSync(NodePath.join(this.root, sibling)) ||
         [...this.entities.values()].some((item) => item.kind !== "folder" && item.path === sibling);
       const siblingExistsAtDest = (sibling: string) =>
         this.fs.existsSync(NodePath.join(this.root, sibling)) ||
+        projectedLocalDests.has(sibling) ||
         [...this.entities.values()].some(
           (item) => item.kind !== "folder" && mapPath(item.path) === sibling,
         );
-      const inspected = sourceStat?.isDirectory()
-        ? this.inspectLocalTree(from)
-        : { files: [], hasSymlink: false };
       const untracked = inspected.files.filter((file) => !trackedSourcePaths.has(file));
       const childDests = children.map(([, child]) => mapPath(child.path));
       const untrackedDests = untracked.map((file) => mapPath(file));
@@ -1714,6 +1762,7 @@ export class PaperSync extends NodeEvents.EventEmitter {
           linked(this.links, dest) ||
           gitIgnoredTo.has(dest) ||
           skippedLower.has(dest.toLowerCase()) ||
+          this.isExcluded(dest) ||
           localOnly(dest, siblingExistsAtDest)
         ) {
           excludedChildren.push([childId, dest]);
@@ -1726,29 +1775,59 @@ export class PaperSync extends NodeEvents.EventEmitter {
         ignored(file) ||
         gitIgnoredFrom.has(file) ||
         skippedLower.has(file.toLowerCase()) ||
+        this.isExcluded(file) ||
         localOnly(file, siblingExistsAtSource);
       const excludedAtDest = (file: string) =>
         ignored(file) ||
         gitIgnoredTo.has(file) ||
         skippedLower.has(file.toLowerCase()) ||
+        this.isExcluded(file) ||
         localOnly(file, siblingExistsAtDest);
-      const untrackedBecomesSyncable = untracked.some(
-        (file) => excludedAtSource(file) && !excludedAtDest(mapPath(file)),
-      );
+      const untrackedNewlySyncable = untracked.filter((file) => {
+        const dest = mapPath(file);
+        return (
+          unsafeName(dest, windows) ||
+          linked(this.links, dest) ||
+          (excludedAtSource(file) && !excludedAtDest(dest))
+        );
+      });
       const targetExistsDistinct = this.fs.existsSync(target) && !sameFile(source, target, this.fs);
-      const canMoveWholeDir =
-        Boolean(sourceStat?.isDirectory()) &&
-        !inspected.hasSymlink &&
-        !untrackedBecomesSyncable &&
-        excludedChildren.length === 0 &&
-        !targetExistsDistinct;
-
       const renamePrefix = (entryPath: string) =>
         entryPath === from
           ? to
           : entryPath.startsWith(`${from}/`)
             ? to + entryPath.slice(from.length)
             : entryPath;
+
+      // Case-only folder rename updates the directory entry itself via a two-step rename so
+      // leftover symlinks or untracked children cannot block rmdir and revert the casing.
+      if (
+        from.toLowerCase() === to.toLowerCase() &&
+        sourceStat?.isDirectory() &&
+        !targetExistsDistinct
+      ) {
+        for (const [childId, dest] of excludedChildren) this.leave(childId, dest);
+        for (const file of untrackedNewlySyncable) {
+          const dest = mapPath(file);
+          this.skipped.add(dest);
+          this.rememberExcluded(dest);
+        }
+        move(this.root, from, to, this.fs);
+        this.links = new Set([...this.links].map((entry) => renamePrefix(entry)));
+        for (const entity of this.entities.values()) entity.path = renamePrefix(entity.path);
+        for (const [id, folder] of this.folders) this.folders.set(id, renamePrefix(folder));
+        for (const doc of this.docs.values()) doc.path = renamePrefix(doc.path);
+        this.seen = new Map([...this.seen].map(([file, value]) => [renamePrefix(file), value]));
+        this.notify();
+        return;
+      }
+
+      const canMoveWholeDir =
+        Boolean(sourceStat?.isDirectory()) &&
+        !inspected.hasSymlink &&
+        untrackedNewlySyncable.length === 0 &&
+        excludedChildren.length === 0 &&
+        !targetExistsDistinct;
 
       if (canMoveWholeDir) {
         move(this.root, from, to, this.fs);
@@ -1768,49 +1847,8 @@ export class PaperSync extends NodeEvents.EventEmitter {
           to,
         );
       }
-      if (from.toLowerCase() === to.toLowerCase() && movableChildren.length > 0) {
-        // Stage through a temp sibling directory so case-only renames drop the old casing on disk.
-        const stage = `${from}.${NodeCrypto.randomUUID().slice(0, 8)}.papilot`;
-        const staged: [string, string, string][] = [];
-        for (const [, child, dest] of movableChildren) {
-          const childSource = NodePath.join(this.root, child.path);
-          const stageDest = stage + child.path.slice(from.length);
-          if (
-            this.fs.existsSync(childSource) &&
-            !this.fs.lstatSync(childSource).isSymbolicLink() &&
-            this.fs.lstatSync(childSource).isFile()
-          ) {
-            move(this.root, child.path, stageDest, this.fs);
-            staged.push([child.path, stageDest, dest]);
-          } else {
-            staged.push([child.path, "", dest]);
-          }
-        }
-        if (sourceStat?.isDirectory()) {
-          try {
-            this.fs.rmdirSync(source);
-          } catch {
-            // Non-empty folder still holds untracked or excluded local files.
-          }
-        }
-        for (const [origPath, stageDest, dest] of staged) {
-          if (stageDest) move(this.root, stageDest, dest, this.fs);
-          for (const entity of this.entities.values()) {
-            if (entity.kind !== "folder" && entity.path === origPath) entity.path = dest;
-          }
-          for (const doc of this.docs.values()) {
-            if (doc.path === origPath) doc.path = dest;
-          }
-          const seenValue = this.seen.get(origPath);
-          if (seenValue) {
-            this.seen.delete(origPath);
-            this.seen.set(dest, seenValue);
-          }
-        }
-      } else {
-        for (const [, child, dest] of movableChildren) {
-          await this.relocate(child.path, dest, false);
-        }
+      for (const [, child, dest] of movableChildren) {
+        await this.relocate(child.path, dest, false);
       }
       for (const entity of this.entities.values()) {
         if (entity.kind === "folder") entity.path = renamePrefix(entity.path);
@@ -1918,7 +1956,8 @@ export class PaperSync extends NodeEvents.EventEmitter {
       if (
         localOnly(file, (sibling) => files.has(sibling)) ||
         ignoredByGit.has(file) ||
-        this.skipped.has(file)
+        this.skipped.has(file) ||
+        this.isExcluded(file)
       ) {
         continue;
       }
@@ -2139,6 +2178,7 @@ export class PaperSync extends NodeEvents.EventEmitter {
     if (this.skipped.size) {
       const old = this.store.base(this.link.id);
       for (const file of this.skipped) {
+        if (this.isExcluded(file)) continue;
         if (old[file]) {
           base[file] = old[file];
           const text =
@@ -2150,12 +2190,13 @@ export class PaperSync extends NodeEvents.EventEmitter {
       }
     }
     for (const doc of this.docs.values()) {
+      if (this.isExcluded(doc.path)) continue;
       const hash = blobHash(doc.agreed);
       base[doc.path] = { kind: "doc", hash };
       texts.set(doc.path, doc.agreed);
     }
     for (const entity of this.entities.values()) {
-      if (entity.kind === "file" && entity.agreed) {
+      if (entity.kind === "file" && entity.agreed && !this.isExcluded(entity.path)) {
         base[entity.path] = { kind: "file", hash: entity.agreed };
       }
     }

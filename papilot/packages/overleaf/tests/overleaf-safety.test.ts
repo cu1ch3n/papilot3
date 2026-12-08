@@ -301,15 +301,16 @@ test("a coauthor renaming a file onto a local file Papilot does not sync never u
   await pause(1500);
   t.server.rename("draft.tex", "notes.tex");
   await until(
-    () => t.read("notes.tex") === "Coauthor draft\n",
-    "the coauthor’s file under its new name",
+    () => sync.status("paper").skipped.includes("notes.tex"),
+    "the git-ignored destination excluded",
   );
   await pause(2500);
+  NodeAssert.equal(t.read("notes.tex"), "PRIVATE: my reviewer notes\n");
   NodeAssert.equal(t.server.text("notes.tex"), "Coauthor draft\n");
   NodeAssert.deepEqual(t.server.paths(), ["main.tex", "notes.tex"]);
   NodeAssert.ok(
-    sync.status("paper").conflicts.some((conflict) => conflict.path === "notes.tex"),
-    "the private file is kept to put back",
+    sync.status("paper").conflicts.some((conflict) => conflict.path === "draft.tex"),
+    "the displaced tracked file is backed up",
   );
   await t.close(sync);
 });
@@ -611,7 +612,7 @@ test("remote directory rename checks git-ignore at destination, leaves unsafe un
   }
 });
 
-test("case-only folder rename updates on-disk casing and never reverts on later sync or restart", async () => {
+test("case-only folder rename updates on-disk casing even with a leftover symlink and never reverts on later sync or restart", async () => {
   const t = await setup((server) => {
     server.addDoc("main.tex", "Main\n");
     server.addDoc("chap/a.tex", "Chapter A\n");
@@ -619,12 +620,22 @@ test("case-only folder rename updates on-disk casing and never reverts on later 
   let sync = t.sync().start();
   try {
     await until(() => sync.state === "synced", "the first sync");
+    const outside = NodePath.join(NodePath.dirname(t.root), "outside-case");
+    NodeFS.mkdirSync(outside);
+    NodeFS.writeFileSync(NodePath.join(outside, "secret.txt"), "OUTSIDE\n");
+    NodeFS.symlinkSync(outside, NodePath.join(t.root, "chap/ext"), "junction");
+    await pause(1200);
     t.server.rename("chap", "Chap");
     await until(
       () => NodeFS.readdirSync(t.root).includes("Chap"),
       "folder renamed to Chap on disk",
     );
     NodeAssert.ok(!NodeFS.readdirSync(t.root).includes("chap"));
+    NodeAssert.equal(NodeFS.lstatSync(NodePath.join(t.root, "Chap/ext")).isSymbolicLink(), true);
+    NodeAssert.equal(
+      NodeFS.readFileSync(NodePath.join(outside, "secret.txt"), "utf8"),
+      "OUTSIDE\n",
+    );
     await pause(2500);
     NodeAssert.deepEqual(t.server.paths(), ["Chap/a.tex", "main.tex"]);
     await sync.stop();
@@ -632,6 +643,7 @@ test("case-only folder rename updates on-disk casing and never reverts on later 
     await until(() => sync.state === "synced", "reconcile after case-only folder rename");
     await pause(1500);
     NodeAssert.ok(NodeFS.readdirSync(t.root).includes("Chap"));
+    NodeAssert.ok(!NodeFS.readdirSync(t.root).includes("chap"));
     NodeAssert.deepEqual(t.server.paths(), ["Chap/a.tex", "main.tex"]);
 
     // File-level helper also updates ancestor folder casing when only case differs.
@@ -645,6 +657,99 @@ test("case-only folder rename updates on-disk casing and never reverts on later 
     } finally {
       NodeFS.rmSync(dir, { recursive: true, force: true });
     }
+  } finally {
+    await t.close(sync);
+  }
+});
+
+test("remote directory rename evaluates untracked local siblings before moving tracked PDFs", async () => {
+  const t = await setup(
+    (server) => {
+      server.addDoc("main.tex", "Main\n");
+      server.addFile("draft/paper.pdf", Buffer.from("%PDF-orig"));
+    },
+    { ignored: ["draft/paper.tex", "published/paper.tex"] },
+  );
+  let sync = t.sync().start();
+  try {
+    await until(() => sync.state === "synced", "the first sync");
+    t.write("draft/paper.tex", "\\documentclass{article}\n");
+    await pause(1200);
+    t.server.rename("draft", "published");
+    await until(
+      () => sync.status("paper").skipped.includes("published/paper.pdf"),
+      "tracked PDF excluded due to projected local TeX sibling",
+    );
+    NodeAssert.equal(t.read("draft/paper.tex"), "\\documentclass{article}\n");
+    NodeAssert.equal(t.read("published/paper.tex"), undefined);
+    // Writing rebuilt bytes to published/paper.pdf locally must never upload to Overleaf.
+    t.write("published/paper.pdf", Buffer.from("%PDF-rebuilt"));
+    await pause(2000);
+    const pdfBeforeRestart = t.server.byPath("published/paper.pdf")?.entity;
+    NodeAssert.equal(
+      pdfBeforeRestart?.kind === "file" ? pdfBeforeRestart.data.toString("utf8") : undefined,
+      "%PDF-orig",
+    );
+    await sync.stop();
+    sync = t.sync().start();
+    await until(() => sync.state === "synced", "reconcile after restart");
+    await pause(1200);
+    NodeAssert.ok(sync.status("paper").skipped.includes("published/paper.pdf"));
+    const pdfAfterRestart = t.server.byPath("published/paper.pdf")?.entity;
+    NodeAssert.equal(
+      pdfAfterRestart?.kind === "file" ? pdfAfterRestart.data.toString("utf8") : undefined,
+      "%PDF-orig",
+    );
+  } finally {
+    await t.close(sync);
+  }
+});
+
+test("live file rename into a git-ignored path is excluded, omitted from base, and stays skipped across restart", async () => {
+  const t = await setup(
+    (server) => {
+      server.addDoc("main.tex", "Main\n");
+      server.addDoc("draft.tex", "Draft body\n");
+    },
+    { ignored: ["private.tex"] },
+  );
+  let sync = t.sync().start();
+  try {
+    await until(() => sync.state === "synced", "the first sync");
+    t.server.rename("draft.tex", "private.tex");
+    await until(
+      () => sync.status("paper").skipped.includes("private.tex"),
+      "direct git-ignored file rename excluded",
+    );
+    NodeAssert.equal(t.read("private.tex"), undefined);
+    NodeAssert.equal(t.read("draft.tex"), undefined);
+    await sync.stop();
+    NodeAssert.equal(
+      "private.tex" in t.store.base(t.link.id),
+      false,
+      "excluded rename destination is never recorded in base",
+    );
+    sync = t.sync().start();
+    await until(() => sync.state === "synced", "reconcile after restart");
+    await pause(1500);
+    NodeAssert.equal(t.read("private.tex"), undefined);
+    NodeAssert.ok(sync.status("paper").skipped.includes("private.tex"));
+  } finally {
+    await t.close(sync);
+  }
+});
+
+test("fresh project downloads pre-existing remote PDF alongside its TeX source", async () => {
+  const t = await setup((server) => {
+    server.addDoc("main.tex", "Main\n");
+    server.addFile("main.pdf", Buffer.from("%PDF-remote"));
+  });
+  const sync = t.sync().start();
+  try {
+    await until(() => sync.state === "synced", "initial fresh sync");
+    NodeAssert.equal(t.read("main.tex"), "Main\n");
+    NodeAssert.equal(t.read("main.pdf"), "%PDF-remote");
+    NodeAssert.deepEqual(sync.status("paper").skipped, []);
   } finally {
     await t.close(sync);
   }

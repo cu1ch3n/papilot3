@@ -172,6 +172,8 @@ export interface OverleafPersistence {
   authors(id: string): StoredAuthors | undefined;
   conflicts(id: string): StoredConflict[];
   saveConflicts(id: string, conflicts: StoredConflict[]): void;
+  excluded?(id: string): string[];
+  saveExcluded?(id: string, paths: string[]): void;
   backup(id: string, data: Buffer): string;
   readBackup(id: string, name: string): Buffer | null;
   removeBackup(id: string, name: string): void;
