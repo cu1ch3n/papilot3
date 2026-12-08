@@ -966,7 +966,13 @@ const layerServerExtensionHost = Layer.effect(
               title: project.title,
             })),
         ),
-        Effect.orElseSucceed(() => []),
+        Effect.mapError(
+          (cause) =>
+            new ServerExtensions.ServerExtensionHostError({
+              message: "Failed to load project inventory",
+              cause,
+            }),
+        ),
       ),
       authenticateHttpRequest: Effect.fn(
         "ServerExtensions.ServerExtensionHost.authenticateHttpRequest",

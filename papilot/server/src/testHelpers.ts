@@ -29,6 +29,7 @@ export interface TestWorkspace {
   readonly stateDir: string;
   readonly projects: Map<ProjectId, ServerExtensions.ServerExtensionProject>;
   readonly authScopes: { current: ReadonlyArray<AuthEnvironmentScope> | null };
+  readonly listProjectsError: { current: Error | null };
   readonly addProject: (
     id: string,
     workspaceRoot: string,
@@ -43,11 +44,13 @@ export function createTestWorkspace(prefix = "papilot-server-test-"): TestWorksp
   const authScopes: { current: ReadonlyArray<AuthEnvironmentScope> | null } = {
     current: [AuthOrchestrationReadScope],
   };
+  const listProjectsError: { current: Error | null } = { current: null };
 
   return {
     stateDir,
     projects,
     authScopes,
+    listProjectsError,
     addProject(id: string, workspaceRoot: string, title = id) {
       const project: ServerExtensions.ServerExtensionProject = {
         projectId: id as ProjectId,
@@ -71,7 +74,16 @@ export function makeTestHostLayer(workspace: TestWorkspace) {
       getProject: Effect.fn("TestHost.getProject")((projectId) =>
         Effect.succeed(Option.fromUndefinedOr(workspace.projects.get(projectId))),
       ),
-      listProjects: Effect.succeed([...workspace.projects.values()]),
+      listProjects: Effect.suspend(() =>
+        workspace.listProjectsError.current !== null
+          ? Effect.fail(
+              new ServerExtensions.ServerExtensionHostError({
+                message: workspace.listProjectsError.current.message,
+                cause: workspace.listProjectsError.current,
+              }),
+            )
+          : Effect.succeed([...workspace.projects.values()]),
+      ),
       authenticateHttpRequest: Effect.fn("TestHost.authenticateHttpRequest")(
         function* (requiredScope) {
           const scopes = workspace.authScopes.current;

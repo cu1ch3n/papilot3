@@ -12,14 +12,19 @@ export interface RawBuildProgress {
 const RUN = /^Run number (\d+) of rule '([^']+)'/;
 const WRITTEN = /^Output written on .*?\((\d+) pages?\b/;
 const PAGE = /\[-?\d+(?:\.-?\d+)*(?=[\]\s{<(])/g;
+export const MAX_PROGRESS_LINE_CHARS = 16 * 1024;
+const PARTIAL_TOKEN_TAIL_CHARS = 64;
 
 export function progressReader(
   report: (progress: RawBuildProgress) => void,
   total: number | null,
+  maxLineChars: number = MAX_PROGRESS_LINE_CHARS,
 ): (chunk: Buffer) => void {
+  const limit = Math.max(PARTIAL_TOKEN_TAIL_CHARS, maxLineChars);
   const state: RawBuildProgress = { step: "tex", pass: 0, pages: 0, total };
   let line = "";
   let scanned = 0;
+  let lineTruncated = false;
   const pages = (text: string, from: number) => {
     if (state.step !== "tex" || state.pass === 0) return text.length;
     PAGE.lastIndex = from;
@@ -31,29 +36,66 @@ export function progressReader(
     const open = text.lastIndexOf("[");
     return open >= end && /^\[-?[\d.]*$/.test(text.slice(open)) ? open : text.length;
   };
+  const trimUnterminatedLine = () => {
+    if (line.length <= limit) return;
+    // Keep any unscanned partial page token tail while discarding already-scanned prefix bytes.
+    const keepFrom = Math.min(
+      Math.max(scanned, line.length - PARTIAL_TOKEN_TAIL_CHARS),
+      line.length,
+    );
+    const tail = line.slice(keepFrom);
+    line = tail.length > limit ? tail.slice(-PARTIAL_TOKEN_TAIL_CHARS) : tail;
+    scanned = 0;
+    lineTruncated = true;
+  };
   report({ ...state });
   return (chunk: Buffer) => {
     const before = JSON.stringify(state);
-    const parts = (line + chunk.toString("latin1")).split("\n");
-    line = parts.pop()!;
-    for (const complete of parts) {
-      const run = RUN.exec(complete);
-      const written = WRITTEN.exec(complete);
-      if (run) {
-        const rule = run[2]!.split(" ")[0]!;
-        if (/^(?:pdf|xe|lua)?latex$/.test(rule)) {
-          Object.assign(state, { step: "tex" as const, pass: Number(run[1]!), pages: 0 });
-        } else {
-          state.step = /^(?:xdvipdfmx|dvipdfmx?|dvips|ps2pdf)$/.test(rule) ? "pdf" : "bibliography";
+    const text = chunk.toString("latin1");
+    let cursor = 0;
+    while (cursor < text.length) {
+      const nl = text.indexOf("\n", cursor);
+      if (nl === -1) {
+        const piece = text.slice(cursor);
+        // Feed large newline-free chunks in bounded slices so `line` never grows unboundedly.
+        for (let offset = 0; offset < piece.length; offset += limit) {
+          line += piece.slice(offset, offset + limit);
+          scanned = pages(line, scanned);
+          trimUnterminatedLine();
         }
-      } else if (written) {
-        state.total = state.pages = Number(written[1]!);
-      } else {
-        pages(complete, scanned);
+        break;
       }
+      const segment = text.slice(cursor, nl);
+      cursor = nl + 1;
+      if (!lineTruncated && line.length + segment.length <= limit) {
+        const complete = line + segment;
+        const run = RUN.exec(complete);
+        const written = WRITTEN.exec(complete);
+        if (run) {
+          const rule = run[2]!.split(" ")[0]!;
+          if (/^(?:pdf|xe|lua)?latex$/.test(rule)) {
+            Object.assign(state, { step: "tex" as const, pass: Number(run[1]!), pages: 0 });
+          } else {
+            state.step = /^(?:xdvipdfmx|dvipdfmx?|dvips|ps2pdf)$/.test(rule)
+              ? "pdf"
+              : "bibliography";
+          }
+        } else if (written) {
+          state.total = state.pages = Number(written[1]!);
+        } else {
+          pages(complete, scanned);
+        }
+      } else {
+        for (let offset = 0; offset < segment.length; offset += limit) {
+          line += segment.slice(offset, offset + limit);
+          scanned = pages(line, scanned);
+          trimUnterminatedLine();
+        }
+      }
+      line = "";
       scanned = 0;
+      lineTruncated = false;
     }
-    scanned = pages(line, scanned);
     if (JSON.stringify(state) !== before) report({ ...state });
   };
 }

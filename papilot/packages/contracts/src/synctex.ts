@@ -2,7 +2,22 @@ import { ProjectId } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 
 import { NormalizedRect } from "./compile.ts";
-import { LineSpan } from "./outline.ts";
+import {
+  LineSpan,
+  MAX_SYNCTEX_LINE,
+  MAX_SYNCTEX_LINE_SPAN,
+  MAX_SYNCTEX_PAGE,
+  NonNegativePageIndex,
+  PositiveLineNumber,
+} from "./outline.ts";
+
+export {
+  MAX_SYNCTEX_LINE,
+  MAX_SYNCTEX_LINE_SPAN,
+  MAX_SYNCTEX_PAGE,
+  NonNegativePageIndex,
+  PositiveLineNumber,
+};
 
 export const SourceAnchor = Schema.Struct({
   file: Schema.String,
@@ -28,17 +43,6 @@ export const SynctexBox = Schema.Struct({
   H: Schema.Number,
 });
 export type SynctexBox = typeof SynctexBox.Type;
-
-export const MAX_SYNCTEX_LINE = 1_000_000;
-export const MAX_SYNCTEX_LINE_SPAN = 40;
-export const MAX_SYNCTEX_PAGE = 100_000;
-
-export const PositiveLineNumber = Schema.Int.check(
-  Schema.isBetween({ minimum: 1, maximum: MAX_SYNCTEX_LINE }),
-);
-export const NonNegativePageIndex = Schema.Int.check(
-  Schema.isBetween({ minimum: 0, maximum: MAX_SYNCTEX_PAGE }),
-);
 
 export const SynctexForwardInput = Schema.Struct({
   projectId: ProjectId,
@@ -93,7 +97,7 @@ export type SynctexInverseResult = typeof SynctexInverseResult.Type;
 export const AnchorCaptureInput = Schema.Struct({
   projectId: ProjectId,
   buildKey: Schema.optionalKey(Schema.String),
-  page: Schema.Number,
+  page: NonNegativePageIndex,
   rect: NormalizedRect,
   quote: Schema.optionalKey(Schema.String),
 });
@@ -107,7 +111,7 @@ export type AnchorCaptureResult = typeof AnchorCaptureResult.Type;
 export const AnchorResolveRequest = Schema.Struct({
   id: Schema.String,
   source: SourceAnchor,
-  near: Schema.Number,
+  near: NonNegativePageIndex,
 });
 export type AnchorResolveRequest = typeof AnchorResolveRequest.Type;
 

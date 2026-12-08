@@ -3,6 +3,8 @@ import * as NodeCrypto from "node:crypto";
 
 import {
   canonicalGroup,
+  MAX_SYNCTEX_LINE,
+  MAX_SYNCTEX_PAGE,
   PapilotRpcError,
   type Annotation,
   type AnnotationBatchClearInput,
@@ -268,14 +270,36 @@ const makeAnnotationService = Effect.gen(function* () {
     return row;
   });
 
+  const validateSourceLines = (source: Annotation["source"] | undefined) => {
+    if (!source) return Effect.void;
+    const [start, end] = source.lines;
+    if (
+      !Number.isSafeInteger(start) ||
+      !Number.isSafeInteger(end) ||
+      start < 1 ||
+      end < 1 ||
+      start > MAX_SYNCTEX_LINE ||
+      end > MAX_SYNCTEX_LINE
+    ) {
+      return Effect.fail(
+        new PapilotRpcError({
+          code: "invalid_input",
+          message: `Annotation source line numbers must be integers between 1 and ${MAX_SYNCTEX_LINE}.`,
+        }),
+      );
+    }
+    return Effect.void;
+  };
+
   const create = Effect.fn("AnnotationService.create")(function* (input: AnnotationCreateInput) {
     yield* requireProject(input.projectId);
-    if (!Number.isInteger(input.page) || input.page < 0) {
+    if (!Number.isSafeInteger(input.page) || input.page < 0 || input.page > MAX_SYNCTEX_PAGE) {
       return yield* new PapilotRpcError({
         code: "invalid_input",
-        message: "Annotation page must be a non-negative integer.",
+        message: `Annotation page must be an integer between 0 and ${MAX_SYNCTEX_PAGE}.`,
       });
     }
+    yield* validateSourceLines(input.source);
     const now = yield* Clock.currentTimeMillis;
     const id = nextId();
     const normalizedGroup =
@@ -317,52 +341,65 @@ const makeAnnotationService = Effect.gen(function* () {
 
   const update = Effect.fn("AnnotationService.update")(function* (input: AnnotationUpdateInput) {
     yield* requireProject(input.projectId);
-    const existing = rowToAnnotation(yield* findRow(input.projectId, input.annotationId));
-    if (existing.deletedAt !== undefined) {
-      return yield* new PapilotRpcError({
-        code: "conflict",
-        message: "Cannot update a deleted annotation. Restore it first.",
-      });
-    }
-
+    yield* validateSourceLines(input.source);
     const now = yield* Clock.currentTimeMillis;
-    let next: Annotation = {
-      ...existing,
-      ...(input.comment !== undefined ? { comment: input.comment } : {}),
-      ...(input.rect !== undefined ? { rect: input.rect } : {}),
-      ...(input.rects !== undefined ? { rects: input.rects } : {}),
-      ...(input.quote !== undefined ? { quote: input.quote } : {}),
-      ...(input.source !== undefined ? { source: input.source } : {}),
-      updatedAt: now,
-    };
 
-    if (input.group !== undefined) {
-      const grouped = regroupAnnotation(next, input.group, input.groupInstruction ?? undefined);
-      next = { ...grouped, updatedAt: now };
-    } else if (input.groupInstruction !== undefined) {
-      if (input.groupInstruction === null) {
-        const { groupInstruction: _removed, ...rest } = next;
-        next = rest;
-      } else {
-        next = { ...next, groupInstruction: input.groupInstruction };
-      }
-    }
+    const next = yield* sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const existing = rowToAnnotation(yield* findRow(input.projectId, input.annotationId));
+          if (existing.deletedAt !== undefined) {
+            return yield* new PapilotRpcError({
+              code: "conflict",
+              message: "Cannot update a deleted annotation. Restore it first.",
+            });
+          }
 
-    if (input.stamp !== undefined) {
-      if (input.stamp === null) {
-        const { stamp: _removed, ...rest } = next;
-        next = rest;
-      } else {
-        next = { ...next, stamp: input.stamp };
-      }
-    }
+          let updated: Annotation = {
+            ...existing,
+            ...(input.comment !== undefined ? { comment: input.comment } : {}),
+            ...(input.rect !== undefined ? { rect: input.rect } : {}),
+            ...(input.rects !== undefined ? { rects: input.rects } : {}),
+            ...(input.quote !== undefined ? { quote: input.quote } : {}),
+            ...(input.source !== undefined ? { source: input.source } : {}),
+            updatedAt: now,
+          };
 
-    const data = serializeAnnotationData(next);
-    yield* sql`
-      UPDATE annotations
-      SET data = ${data}, updated_at = ${now}
-      WHERE id = ${input.annotationId} AND project_id = ${input.projectId}
-    `.pipe(Effect.mapError(mapSqlError("update annotation")));
+          if (input.group !== undefined) {
+            const grouped = regroupAnnotation(
+              updated,
+              input.group,
+              input.groupInstruction ?? undefined,
+            );
+            updated = { ...grouped, updatedAt: now };
+          } else if (input.groupInstruction !== undefined) {
+            if (input.groupInstruction === null) {
+              const { groupInstruction: _removed, ...rest } = updated;
+              updated = rest;
+            } else {
+              updated = { ...updated, groupInstruction: input.groupInstruction };
+            }
+          }
+
+          if (input.stamp !== undefined) {
+            if (input.stamp === null) {
+              const { stamp: _removed, ...rest } = updated;
+              updated = rest;
+            } else {
+              updated = { ...updated, stamp: input.stamp };
+            }
+          }
+
+          const data = serializeAnnotationData(updated);
+          yield* sql`
+            UPDATE annotations
+            SET data = ${data}, updated_at = ${now}
+            WHERE id = ${input.annotationId} AND project_id = ${input.projectId}
+          `;
+          return updated;
+        }),
+      )
+      .pipe(Effect.mapError(mapSqlError("update annotation")));
 
     yield* events.publish(input.projectId, {
       type: "annotation_upserted",
@@ -375,18 +412,26 @@ const makeAnnotationService = Effect.gen(function* () {
     input: AnnotationDeleteInput,
   ) {
     yield* requireProject(input.projectId);
-    const existing = rowToAnnotation(yield* findRow(input.projectId, input.annotationId));
     const now = yield* Clock.currentTimeMillis;
-    const deleted: Annotation = {
-      ...existing,
-      deletedAt: existing.deletedAt ?? now,
-      updatedAt: now,
-    };
-    yield* sql`
-      UPDATE annotations
-      SET deleted_at = ${deleted.deletedAt ?? now}, updated_at = ${now}
-      WHERE id = ${input.annotationId} AND project_id = ${input.projectId}
-    `.pipe(Effect.mapError(mapSqlError("delete annotation")));
+
+    const deleted = yield* sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const existing = rowToAnnotation(yield* findRow(input.projectId, input.annotationId));
+          const next: Annotation = {
+            ...existing,
+            deletedAt: existing.deletedAt ?? now,
+            updatedAt: now,
+          };
+          yield* sql`
+            UPDATE annotations
+            SET deleted_at = ${next.deletedAt ?? now}, updated_at = ${now}
+            WHERE id = ${input.annotationId} AND project_id = ${input.projectId}
+          `;
+          return next;
+        }),
+      )
+      .pipe(Effect.mapError(mapSqlError("delete annotation")));
 
     yield* events.publish(input.projectId, {
       type: "annotation_removed",
@@ -397,18 +442,26 @@ const makeAnnotationService = Effect.gen(function* () {
 
   const restore = Effect.fn("AnnotationService.restore")(function* (input: AnnotationRestoreInput) {
     yield* requireProject(input.projectId);
-    const existing = rowToAnnotation(yield* findRow(input.projectId, input.annotationId));
     const now = yield* Clock.currentTimeMillis;
-    const { deletedAt: _d, deletedBatch: _b, ...rest } = existing;
-    const restored: Annotation = {
-      ...rest,
-      updatedAt: now,
-    };
-    yield* sql`
-      UPDATE annotations
-      SET deleted_at = NULL, deleted_batch = NULL, updated_at = ${now}
-      WHERE id = ${input.annotationId} AND project_id = ${input.projectId}
-    `.pipe(Effect.mapError(mapSqlError("restore annotation")));
+
+    const restored = yield* sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const existing = rowToAnnotation(yield* findRow(input.projectId, input.annotationId));
+          const { deletedAt: _d, deletedBatch: _b, ...rest } = existing;
+          const next: Annotation = {
+            ...rest,
+            updatedAt: now,
+          };
+          yield* sql`
+            UPDATE annotations
+            SET deleted_at = NULL, deleted_batch = NULL, updated_at = ${now}
+            WHERE id = ${input.annotationId} AND project_id = ${input.projectId}
+          `;
+          return next;
+        }),
+      )
+      .pipe(Effect.mapError(mapSqlError("restore annotation")));
 
     yield* events.publish(input.projectId, {
       type: "annotation_upserted",

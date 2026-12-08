@@ -135,6 +135,14 @@ describe("@papilot/latex compiler", () => {
       ["bibliography", 1, 2, null],
       ["tex", 2, 2, null],
     ]);
+
+    // Item G: Unterminated lines in progressReader are capped while still recognizing split page tokens.
+    const hugeUpdates: RawBuildProgress[] = [];
+    const boundedFeed = progressReader((progress) => hugeUpdates.push(progress), null, 256);
+    boundedFeed(Buffer.from("Run number 1 of rule 'pdflatex'\n"));
+    boundedFeed(Buffer.from("x".repeat(100_000) + "[1]" + "y".repeat(100_000) + "["));
+    boundedFeed(Buffer.from("2]" + "z".repeat(100_000)));
+    expect(hugeUpdates.at(-1)?.pages).toBe(2);
   });
 
   it("refuses absolute or symlink-escaping latexmkrc and non-.tex root files, and blocks symlink escapes in relativeInside", () => {

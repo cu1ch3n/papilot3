@@ -2,7 +2,7 @@ import { ProjectId, ThreadId } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 
 import { NormalizedRect } from "./compile.ts";
-import { LineSpan } from "./outline.ts";
+import { LineSpan, NonNegativePageIndex } from "./outline.ts";
 
 export const NOTE_GROUPS = ["yellow", "green", "purple", "orange", "red"] as const;
 export const CanonicalNoteGroup = Schema.Literals(NOTE_GROUPS);
@@ -52,7 +52,7 @@ export const Annotation = Schema.Struct({
   key: Schema.String,
   document: Schema.optionalKey(Schema.String),
   kind: AnnotationKind,
-  page: Schema.Number,
+  page: NonNegativePageIndex,
   rect: NormalizedRect,
   rects: Schema.optionalKey(Schema.Array(NormalizedRect)),
   comment: Schema.String,
@@ -91,7 +91,7 @@ export type NoteSection = typeof NoteSection.Type;
 
 export const PageReadingLayout = Schema.Struct({
   gutter: Schema.Number,
-  spanning: Schema.Array(LineSpan),
+  spanning: Schema.Array(Schema.Tuple([Schema.Number, Schema.Number])),
 });
 export type PageReadingLayout = typeof PageReadingLayout.Type;
 
@@ -113,7 +113,7 @@ export const AnnotationCreateInput = Schema.Struct({
   key: Schema.String,
   document: Schema.optionalKey(Schema.String),
   kind: Schema.optionalKey(AnnotationKind),
-  page: Schema.Number,
+  page: NonNegativePageIndex,
   rect: NormalizedRect,
   rects: Schema.optionalKey(Schema.Array(NormalizedRect)),
   comment: Schema.String,

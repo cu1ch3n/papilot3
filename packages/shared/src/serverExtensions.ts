@@ -4,6 +4,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import type * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
+import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import type { HttpServerRequest, HttpServerResponse } from "effect/http";
 import type * as RpcGroup from "effect/rpc/RpcGroup";
@@ -101,6 +102,14 @@ export interface AuthenticatedHttpPrincipal {
   readonly scopes: ReadonlyArray<AuthEnvironmentScope>;
 }
 
+export class ServerExtensionHostError extends Schema.TaggedError<ServerExtensionHostError>()(
+  "ServerExtensionHostError",
+  {
+    message: Schema.String,
+    cause: Schema.optional(Schema.Defect()),
+  },
+) {}
+
 export class ServerExtensionHost extends Context.Service<
   ServerExtensionHost,
   {
@@ -108,7 +117,10 @@ export class ServerExtensionHost extends Context.Service<
     readonly getProject: (
       projectId: ProjectId,
     ) => Effect.Effect<Option.Option<ServerExtensionProject>>;
-    readonly listProjects: Effect.Effect<ReadonlyArray<ServerExtensionProject>>;
+    readonly listProjects: Effect.Effect<
+      ReadonlyArray<ServerExtensionProject>,
+      ServerExtensionHostError
+    >;
     readonly authenticateHttpRequest: (
       requiredScope: AuthEnvironmentScope,
     ) => Effect.Effect<

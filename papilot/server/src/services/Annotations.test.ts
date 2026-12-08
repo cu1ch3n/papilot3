@@ -1,13 +1,20 @@
+// @effect-diagnostics nodeBuiltinImport:off -- File-backed SQLite path for concurrent edit regression test.
+import * as NodePath from "node:path";
+
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import type { ProjectId } from "@t3tools/contracts";
+import * as ServerExtensions from "@t3tools/shared/serverExtensions";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as Layer from "effect/Layer";
 import * as Result from "effect/Result";
 import * as Stream from "effect/Stream";
 
-import { AnnotationService } from "./AnnotationService.ts";
-import { ManuscriptEvents } from "./ManuscriptEvents.ts";
-import { createTestWorkspace, makePapilotTestLayer } from "../testHelpers.ts";
+import * as PapilotSqlite from "../persistence/PapilotSqlite.ts";
+import { createTestWorkspace, makePapilotTestLayer, makeTestHostLayer } from "../testHelpers.ts";
+import { AnnotationService, layer as annotationServiceLayer } from "./AnnotationService.ts";
+import { ManuscriptEvents, layer as manuscriptEventsLayer } from "./ManuscriptEvents.ts";
 
 describe("AnnotationService", () => {
   it.effect(
@@ -224,6 +231,58 @@ describe("AnnotationService", () => {
         Effect.provide(makePapilotTestLayer(workspace)),
         Effect.ensuring(Effect.sync(() => workspace.cleanup())),
       );
+    },
+  );
+
+  it.live(
+    "preserves concurrent field edits on file-backed SQLite with production reader and writer workers",
+    () => {
+      const workspace = createTestWorkspace("papilot-annotations-disk-");
+      const project = workspace.addProject("proj-disk", workspace.stateDir, "Disk Paper");
+      const dbPath = NodePath.join(workspace.stateDir, "papilot.sqlite");
+      const diskLayer = annotationServiceLayer.pipe(
+        Layer.provideMerge(manuscriptEventsLayer),
+        Layer.provideMerge(makeTestHostLayer(workspace)),
+        Layer.provideMerge(ServerExtensions.layerProjectLifecycleHooks),
+        Layer.provideMerge(PapilotSqlite.layerFromPath(dbPath)),
+        Layer.provide(NodeServices.layer),
+      );
+
+      return Effect.gen(function* () {
+        const service = yield* AnnotationService;
+        const created = yield* service.create({
+          projectId: project.projectId,
+          key: "b1",
+          kind: "text",
+          page: 0,
+          rect: [0.1, 0.1, 0.2, 0.2],
+          comment: "Initial comment",
+          quote: "Initial quote",
+        });
+
+        // Item B: Repeat concurrent comment + quote updates on file-backed reader/writer workers.
+        for (let i = 1; i <= 5; i++) {
+          yield* Effect.all(
+            [
+              service.update({
+                projectId: project.projectId,
+                annotationId: created.id,
+                comment: `Comment ${i}`,
+              }),
+              service.update({
+                projectId: project.projectId,
+                annotationId: created.id,
+                quote: `Quote ${i}`,
+              }),
+            ],
+            { concurrency: "unbounded" },
+          );
+          const listed = yield* service.list({ projectId: project.projectId });
+          expect(listed.annotations).toHaveLength(1);
+          expect(listed.annotations[0]?.comment).toBe(`Comment ${i}`);
+          expect(listed.annotations[0]?.quote).toBe(`Quote ${i}`);
+        }
+      }).pipe(Effect.provide(diskLayer), Effect.ensuring(Effect.sync(() => workspace.cleanup())));
     },
   );
 });

@@ -147,6 +147,11 @@ const wasmRuntime = (globalThis as unknown as { readonly WebAssembly: WasmNamesp
 
 export const SYNCTEX_WASM_ASSET_NAME = "synctex.wasm";
 export const SYNCTEX_WASM_PATH = NodePath.resolve(import.meta.dirname, "./synctex.wasm");
+export const SYNCTEX_WASM_LICENSE_ASSET_NAME = "synctex.wasm.LICENSE";
+export const SYNCTEX_WASM_LICENSE_PATH = NodePath.resolve(
+  import.meta.dirname,
+  "./synctex.wasm.LICENSE",
+);
 
 export function loadSynctexWasmBytes(deps?: {
   readonly isSea?: () => boolean;

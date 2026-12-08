@@ -3,13 +3,17 @@ import * as NodePath from "node:path";
 
 import { describe, expect, it } from "@effect/vitest";
 import {
+  AnchorCaptureInput,
+  AnchorResolveRequest,
+  AnnotationCreateInput,
   MAX_SYNCTEX_LINE,
+  MAX_SYNCTEX_PAGE,
   PAPILOT_RPC_SCOPES,
   PAPILOT_WS_METHODS,
   PapilotRpcGroup,
   SynctexForwardInput,
 } from "@papilot/contracts";
-import { SYNCTEX_WASM_ASSET_NAME } from "@papilot/latex/synctex";
+import { SYNCTEX_WASM_ASSET_NAME, SYNCTEX_WASM_LICENSE_ASSET_NAME } from "@papilot/latex/synctex";
 import {
   AuthDiagnosticsReadScope,
   AuthFilesystemReadScope,
@@ -54,9 +58,9 @@ describe("PapilotRpcGroup & ServerExtension registration", () => {
           papilot: true,
           "papilot.manuscript": true,
         });
-        expect(ServerExtensions.getServerRuntimeAssets().map((a) => a.fileName)).toContain(
-          SYNCTEX_WASM_ASSET_NAME,
-        );
+        const assetNames = ServerExtensions.getServerRuntimeAssets().map((a) => a.fileName);
+        expect(assetNames).toContain(SYNCTEX_WASM_ASSET_NAME);
+        expect(assetNames).toContain(SYNCTEX_WASM_LICENSE_ASSET_NAME);
         // Item 5: manuscript.get, manuscript.subscribe, and outline.get require identical filesystem:read scope.
         expect(ServerExtensions.getExtensionRpcScope(PAPILOT_WS_METHODS.manuscriptGet)).toBe(
           AuthFilesystemReadScope,
@@ -107,6 +111,72 @@ describe("PapilotRpcGroup & ServerExtension registration", () => {
               projectId: project.projectId,
               file: "main.tex",
               line: 0,
+            }).pipe(Effect.result),
+          ),
+        ).toBe(true);
+
+        // Item D: Anchor capture, anchor spans, near page, and annotation creation enforce bounded integer schemas.
+        const decodeCapture = Schema.decodeUnknownEffect(AnchorCaptureInput);
+        expect(
+          Result.isFailure(
+            yield* decodeCapture({
+              projectId: project.projectId,
+              page: -1,
+              rect: [0.1, 0.1, 0.2, 0.2],
+            }).pipe(Effect.result),
+          ),
+        ).toBe(true);
+        expect(
+          Result.isFailure(
+            yield* decodeCapture({
+              projectId: project.projectId,
+              page: MAX_SYNCTEX_PAGE + 1,
+              rect: [0.1, 0.1, 0.2, 0.2],
+            }).pipe(Effect.result),
+          ),
+        ).toBe(true);
+
+        const decodeResolveReq = Schema.decodeUnknownEffect(AnchorResolveRequest);
+        expect(
+          Result.isFailure(
+            yield* decodeResolveReq({
+              id: "a1",
+              near: -1,
+              source: { file: "main.tex", revision: "r", lines: [1, 2] },
+            }).pipe(Effect.result),
+          ),
+        ).toBe(true);
+        expect(
+          Result.isFailure(
+            yield* decodeResolveReq({
+              id: "a1",
+              near: 0,
+              source: { file: "main.tex", revision: "r", lines: [1, MAX_SYNCTEX_LINE + 1] },
+            }).pipe(Effect.result),
+          ),
+        ).toBe(true);
+
+        const decodeAnnCreate = Schema.decodeUnknownEffect(AnnotationCreateInput);
+        expect(
+          Result.isFailure(
+            yield* decodeAnnCreate({
+              projectId: project.projectId,
+              key: "k1",
+              page: MAX_SYNCTEX_PAGE + 1,
+              rect: [0.1, 0.1, 0.2, 0.2],
+              comment: "bad page",
+            }).pipe(Effect.result),
+          ),
+        ).toBe(true);
+        expect(
+          Result.isFailure(
+            yield* decodeAnnCreate({
+              projectId: project.projectId,
+              key: "k1",
+              page: 0,
+              rect: [0.1, 0.1, 0.2, 0.2],
+              comment: "bad lines",
+              source: { file: "main.tex", lines: [0, 2] },
             }).pipe(Effect.result),
           ),
         ).toBe(true);

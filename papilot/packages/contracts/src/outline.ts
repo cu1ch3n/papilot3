@@ -1,7 +1,18 @@
 import { ProjectId } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 
-export const LineSpan = Schema.Tuple([Schema.Number, Schema.Number]);
+export const MAX_SYNCTEX_LINE = 1_000_000;
+export const MAX_SYNCTEX_LINE_SPAN = 40;
+export const MAX_SYNCTEX_PAGE = 100_000;
+
+export const PositiveLineNumber = Schema.Int.check(
+  Schema.isBetween({ minimum: 1, maximum: MAX_SYNCTEX_LINE }),
+);
+export const NonNegativePageIndex = Schema.Int.check(
+  Schema.isBetween({ minimum: 0, maximum: MAX_SYNCTEX_PAGE }),
+);
+
+export const LineSpan = Schema.Tuple([PositiveLineNumber, PositiveLineNumber]);
 export type LineSpan = typeof LineSpan.Type;
 
 export const OutlineHeadingKind = Schema.Literals([

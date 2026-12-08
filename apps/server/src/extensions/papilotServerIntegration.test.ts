@@ -6,6 +6,7 @@ import * as NodePath from "node:path";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
+import { cliAssets } from "../../../../scripts/lib/cli-assets.ts";
 import {
   layerPapilotRpcHandlers,
   layerPapilotServices,
@@ -14,6 +15,7 @@ import {
   PapilotSqlite,
   registerPapilotServer,
 } from "@papilot/server";
+import { registerPapilotServerRuntimeAssets } from "@papilot/server/assets";
 import {
   AuthFilesystemReadScope,
   AuthOrchestrationOperateScope,
@@ -263,4 +265,39 @@ describe("Papilot production RPC authorization & ProjectService lifecycle integr
         expect(deletedIds).toEqual([projectId, projectId]);
       }).pipe(Effect.scoped, Effect.provide(layerProjectServiceWithHooks)),
   );
+
+  it("registers, stages, and ships synctex.wasm.LICENSE in SEA cliAssets alongside .mjs and .wasm runtime assets", () => {
+    ServerExtensions.resetServerExtensionsForTests();
+    const unregisterAssets = registerPapilotServerRuntimeAssets();
+    const stageDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-cli-assets-"));
+    try {
+      const registered = ServerExtensions.getServerRuntimeAssets();
+      const licenseAsset = registered.find((asset) => asset.fileName === "synctex.wasm.LICENSE");
+      expect(licenseAsset).toBeDefined();
+      expect(NodeFS.existsSync(licenseAsset!.sourcePath)).toBe(true);
+
+      const notice = NodeFS.readFileSync(licenseAsset!.sourcePath, "utf8");
+      expect(notice).toContain("SyncTeX");
+      expect(notice).toContain("zlib");
+
+      // Mirror apps/server/vite.config.ts asset staging and verify SEA manifest selection.
+      NodeFS.writeFileSync(NodePath.join(stageDir, "bin.mjs"), "export {};\n");
+      for (const asset of registered) {
+        NodeFS.copyFileSync(asset.sourcePath, NodePath.join(stageDir, asset.fileName));
+      }
+      NodeFS.writeFileSync(NodePath.join(stageDir, "ignored.txt"), "skip");
+
+      const assets = cliAssets(stageDir);
+      expect(Object.keys(assets).sort()).toEqual([
+        "bin.mjs",
+        "synctex.wasm",
+        "synctex.wasm.LICENSE",
+      ]);
+      expect(assets["synctex.wasm.LICENSE"]).toBe(NodePath.join(stageDir, "synctex.wasm.LICENSE"));
+    } finally {
+      unregisterAssets();
+      ServerExtensions.resetServerExtensionsForTests();
+      NodeFS.rmSync(stageDir, { recursive: true, force: true });
+    }
+  });
 });

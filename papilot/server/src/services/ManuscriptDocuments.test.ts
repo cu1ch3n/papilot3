@@ -171,4 +171,77 @@ describe("ManuscriptService documents & project lifecycle hook", () => {
       );
     },
   );
+
+  it.effect(
+    "skips orphan deletion when project inventory fails, preserves explicit latexmkrc disablement, and surfaces directory delete errors",
+    () => {
+      const workspace = createTestWorkspace("papilot-docs-resilience-");
+      const paperDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "paper"), {
+        "main.tex": "\\documentclass{article}\n\\begin{document}\nHi.\n\\end{document}\n",
+        ".latexmkrc": "$pdf_mode = 1;\n",
+      });
+      const project = workspace.addProject("proj-keep", paperDir, "Keep Paper");
+      const buildSeg = NodeCrypto.createHash("sha256")
+        .update(project.projectId)
+        .digest("hex")
+        .slice(0, 24);
+      const liveBuildDir = NodePath.join(workspace.stateDir, "papilot", "builds", buildSeg);
+      NodeFS.mkdirSync(liveBuildDir, { recursive: true });
+      NodeFS.writeFileSync(NodePath.join(liveBuildDir, "keep.pdf"), "%PDF-1.4\n");
+
+      let failRemove = false;
+      let removeAttempts = 0;
+
+      return Effect.gen(function* () {
+        const manuscripts = yield* ManuscriptService;
+
+        // Auto-detects .latexmkrc initially.
+        const initial = yield* manuscripts.detectPaper(project.projectId);
+        expect(initial.paper?.latexmkrc).toBe(".latexmkrc");
+
+        // Item K: Explicitly disabling latexmkrc persists across unrelated config edits.
+        const disabled = yield* manuscripts.configurePaper({
+          projectId: project.projectId,
+          latexmkrc: null,
+        });
+        expect(disabled.latexmkrc).toBeNull();
+        const afterOtherEdit = yield* manuscripts.configurePaper({
+          projectId: project.projectId,
+          haltOnError: true,
+        });
+        expect(afterOtherEdit.haltOnError).toBe(true);
+        expect(afterOtherEdit.latexmkrc).toBeNull();
+
+        // Item A: Inventory failure must NOT delete any Papilot rows or build directories.
+        workspace.listProjectsError.current = new Error("project inventory snapshot failed");
+        const failedReconcile = yield* manuscripts.reconcileOrphanedProjects().pipe(Effect.result);
+        expect(Result.isFailure(failedReconcile)).toBe(true);
+        if (Result.isFailure(failedReconcile)) {
+          expect(failedReconcile.failure.code).toBe("unavailable");
+        }
+        expect(yield* manuscripts.getPaper(project.projectId)).not.toBeNull();
+        expect(NodeFS.existsSync(liveBuildDir)).toBe(true);
+        workspace.listProjectsError.current = null;
+
+        // Item I: Directory deletion errors are retried and surfaced rather than silently swallowed.
+        failRemove = true;
+        const deleteRes = yield* manuscripts
+          .deletePaperForProject(project.projectId)
+          .pipe(Effect.result);
+        expect(Result.isFailure(deleteRes)).toBe(true);
+        expect(removeAttempts).toBe(3);
+      }).pipe(
+        Effect.provide(
+          makePapilotTestLayer(workspace, {
+            removeDir: async (targetDir) => {
+              removeAttempts++;
+              if (failRemove) throw new Error("EACCES: permission denied");
+              await NodeFS.promises.rm(targetDir, { recursive: true, force: true });
+            },
+          }),
+        ),
+        Effect.ensuring(Effect.sync(() => workspace.cleanup())),
+      );
+    },
+  );
 });

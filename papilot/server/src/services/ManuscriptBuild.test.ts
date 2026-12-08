@@ -13,12 +13,22 @@ import { whichExecutable } from "@papilot/latex/installation";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as Layer from "effect/Layer";
 import * as Result from "effect/Result";
 import * as Stream from "effect/Stream";
 
-import { AnnotationService } from "./AnnotationService.ts";
-import { ManuscriptService } from "./ManuscriptService.ts";
-import { createTestWorkspace, makePapilotTestLayer, writeDisposablePaper } from "../testHelpers.ts";
+import * as ServerExtensions from "@t3tools/shared/serverExtensions";
+import { AnnotationService, layer as annotationServiceLayer } from "./AnnotationService.ts";
+import * as ManuscriptEvents from "./ManuscriptEvents.ts";
+import { ManuscriptService, makeLayer as makeManuscriptLayer } from "./ManuscriptService.ts";
+import { layer as papilotSettingsLayer } from "./PapilotSettingsService.ts";
+import * as PapilotSqlite from "../persistence/PapilotSqlite.ts";
+import {
+  createTestWorkspace,
+  makePapilotTestLayer,
+  makeTestHostLayer,
+  writeDisposablePaper,
+} from "../testHelpers.ts";
 
 const hasLatexmk = Boolean(whichExecutable("latexmk") && whichExecutable("pdflatex"));
 
@@ -415,6 +425,292 @@ describe("ManuscriptService build pipeline", () => {
         expect(remainingDirs.length).toBeLessThanOrEqual(2);
         expect(remainingDirs).toContain(latestKey);
       }).pipe(Effect.provide(testLayer), Effect.ensuring(Effect.sync(() => workspace.cleanup())));
+    },
+  );
+
+  it.live(
+    "detects mid-build source edits (never caching stale PDFs), emits terminal build_updated when a cached replacement supersedes a building run, prunes cancelled build dirs, and reports cancelled: false when idle",
+    () => {
+      const workspace = createTestWorkspace("papilot-build-regressions-");
+      const paperDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "paper"));
+      const project = workspace.addProject("proj-reg", paperDir, "Regression Paper");
+
+      let runnerCalls = 0;
+      let scenario: "mid-build-edit" | "cached-supersede" | "cancel-prune" = "mid-build-edit";
+      let cachedSupersedeStarted: (() => void) | null = null;
+      const cachedSupersedeStartedPromise = new Promise<void>((resolve) => {
+        cachedSupersedeStarted = resolve;
+      });
+      let releaseCachedSupersede: (() => void) | null = null;
+
+      let cancelPruneDir = "";
+      let cancelPruneStarted: (() => void) | null = null;
+      const cancelPruneStartedPromise = new Promise<void>((resolve) => {
+        cancelPruneStarted = resolve;
+      });
+
+      const writeStubArtifacts = (outDir: string): CompileResult => {
+        NodeFS.mkdirSync(outDir, { recursive: true });
+        const pdfPath = NodePath.join(outDir, "main.pdf");
+        const logPath = NodePath.join(outDir, "main.log");
+        NodeFS.writeFileSync(pdfPath, "%PDF-1.4\n%%EOF\n");
+        NodeFS.writeFileSync(logPath, "(./main.tex)\n");
+        return {
+          pdfPath,
+          synctexPath: null,
+          logPath,
+          outDir,
+          jobName: "main",
+          warnings: [],
+          errors: [],
+          transcript: "",
+          dependencies: ["main.tex"],
+          seconds: 0.01,
+        };
+      };
+
+      const compileRunner = async (opts: CompileOptions): Promise<CompileResult> => {
+        runnerCalls += 1;
+        if (scenario === "mid-build-edit") {
+          const result = writeStubArtifacts(opts.outDir);
+          if (runnerCalls === 1) {
+            // Simulate a source edit landing while TeX is running.
+            NodeFS.writeFileSync(
+              NodePath.join(paperDir, "main.tex"),
+              "\\documentclass{article}\n\\begin{document}\n\\section{Edited mid-build}\nUpdated.\n\\end{document}\n",
+            );
+          }
+          return result;
+        }
+
+        if (scenario === "cached-supersede") {
+          cachedSupersedeStarted?.();
+          await new Promise<void>((resolve) => {
+            releaseCachedSupersede = resolve;
+          });
+          throw new BuildCancelledError();
+        }
+
+        if (scenario === "cancel-prune") {
+          cancelPruneDir = opts.outDir;
+          NodeFS.mkdirSync(opts.outDir, { recursive: true });
+          NodeFS.writeFileSync(NodePath.join(opts.outDir, "partial.aux"), "partial\n");
+          cancelPruneStarted?.();
+          await new Promise<void>((resolve) => {
+            if (opts.signal?.aborted) {
+              resolve();
+              return;
+            }
+            opts.signal?.addEventListener("abort", () => resolve(), { once: true });
+          });
+          throw new BuildCancelledError();
+        }
+
+        return writeStubArtifacts(opts.outDir);
+      };
+
+      const testLayer = makePapilotTestLayer(workspace, {
+        compileRunner,
+        progressCoalesceMs: 0,
+      });
+
+      return Effect.gen(function* () {
+        const manuscripts = yield* ManuscriptService;
+
+        // Item L (idle before any build): cancelCompile reports { cancelled: false }.
+        const cancelBeforeBuild = yield* manuscripts.cancelCompile(project.projectId);
+        expect(cancelBeforeBuild).toEqual({ cancelled: false });
+
+        // Item C: mid-build edit marks build non-current and forces the next compile to rerun.
+        const staleBuild = yield* manuscripts.compile({ projectId: project.projectId });
+        expect(staleBuild.status).toBe("ready");
+        expect(staleBuild.current).toBe(false);
+        expect(runnerCalls).toBe(1);
+
+        const freshBuild = yield* manuscripts.compile({ projectId: project.projectId });
+        expect(freshBuild.status).toBe("ready");
+        expect(freshBuild.current).toBe(true);
+        expect(freshBuild.key).not.toBe(staleBuild.key);
+        expect(runnerCalls).toBe(2);
+
+        // Item L (idle after completed build): cancelCompile reports { cancelled: false }.
+        const cancelAfterBuild = yield* manuscripts.cancelCompile(project.projectId);
+        expect(cancelAfterBuild).toEqual({ cancelled: false });
+
+        // Item F: Build A publishes "building", is superseded by cached Build B; subscriber receives terminal ready event.
+        scenario = "cached-supersede";
+        const subFReady = yield* Deferred.make<void>();
+        let sawBuildingF = false;
+        const subF = yield* manuscripts.subscribe({ projectId: project.projectId }).pipe(
+          Stream.tap((event) =>
+            Effect.gen(function* () {
+              if (event.type === "snapshot") {
+                yield* Deferred.succeed(subFReady, undefined);
+              }
+              if (event.type === "build_updated" && event.build.status === "building") {
+                sawBuildingF = true;
+              }
+            }),
+          ),
+          Stream.takeUntil(
+            (event) =>
+              sawBuildingF && event.type === "build_updated" && event.build.status === "ready",
+          ),
+          Stream.runCollect,
+          Effect.forkChild,
+        );
+        yield* Deferred.await(subFReady);
+
+        const buildAFiber = yield* manuscripts
+          .compile({ projectId: project.projectId, force: true })
+          .pipe(Effect.forkChild);
+        yield* Effect.promise(() => cachedSupersedeStartedPromise);
+
+        const buildBFiber = yield* manuscripts
+          .compile({ projectId: project.projectId, force: false })
+          .pipe(Effect.forkChild);
+        yield* Effect.yieldNow;
+        releaseCachedSupersede!();
+
+        const resA = yield* Fiber.join(buildAFiber).pipe(Effect.result);
+        const resB = yield* Fiber.join(buildBFiber);
+        expect(Result.isFailure(resA)).toBe(true);
+        expect(resB.status).toBe("ready");
+        expect(resB.key).toBe(freshBuild.key);
+        const eventsF = [...(yield* Fiber.join(subF))];
+        const terminalF = eventsF.at(-1);
+        expect(terminalF?.type).toBe("build_updated");
+        if (terminalF?.type === "build_updated") {
+          expect(terminalF.build.status).toBe("ready");
+          expect(terminalF.build.key).toBe(freshBuild.key);
+        }
+
+        // Item H: cancelling a build removes its partial outDir from disk.
+        scenario = "cancel-prune";
+        const cancelPruneFiber = yield* manuscripts
+          .compile({ projectId: project.projectId, force: true })
+          .pipe(Effect.forkChild);
+        yield* Effect.promise(() => cancelPruneStartedPromise);
+        expect(NodeFS.existsSync(cancelPruneDir)).toBe(true);
+
+        const cancelRes = yield* manuscripts.cancelCompile(project.projectId);
+        expect(cancelRes).toEqual({ cancelled: true });
+        yield* Fiber.join(cancelPruneFiber).pipe(Effect.result);
+        expect(NodeFS.existsSync(cancelPruneDir)).toBe(false);
+      }).pipe(Effect.provide(testLayer), Effect.ensuring(Effect.sync(() => workspace.cleanup())));
+    },
+  );
+
+  it.live(
+    "closes the pre-spawn supersede/cancel race between sequence check and controller registration",
+    () => {
+      const workspace = createTestWorkspace("papilot-build-prespawn-");
+      const paperDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "paper"));
+      const project = workspace.addProject("proj-prespawn", paperDir, "Pre-Spawn Race Paper");
+
+      let runnerCalls = 0;
+      let cancelHook: (() => Effect.Effect<unknown>) | null = null;
+      let hookTriggered = false;
+
+      const interceptedEventsLayer = Layer.effect(
+        ManuscriptEvents.ManuscriptEvents,
+        Effect.gen(function* () {
+          const base = yield* ManuscriptEvents.ManuscriptEvents;
+          return ManuscriptEvents.ManuscriptEvents.of({
+            ...base,
+            publish: (projectId, payload) =>
+              Effect.gen(function* () {
+                const published = yield* base.publish(projectId, payload);
+                if (
+                  !hookTriggered &&
+                  payload.type === "build_updated" &&
+                  payload.build.status === "building" &&
+                  cancelHook
+                ) {
+                  hookTriggered = true;
+                  yield* cancelHook();
+                }
+                return published;
+              }),
+          });
+        }),
+      ).pipe(Layer.provide(ManuscriptEvents.layer));
+
+      const baseDeps = Layer.mergeAll(
+        makeTestHostLayer(workspace),
+        ServerExtensions.layerProjectLifecycleHooks,
+        PapilotSqlite.layerMemory,
+        interceptedEventsLayer,
+      );
+
+      const serviceLayer = makeManuscriptLayer({
+        compileRunner: async (opts) => {
+          runnerCalls += 1;
+          NodeFS.mkdirSync(opts.outDir, { recursive: true });
+          const pdfPath = NodePath.join(opts.outDir, "main.pdf");
+          const logPath = NodePath.join(opts.outDir, "main.log");
+          NodeFS.writeFileSync(pdfPath, "%PDF-1.4\n%%EOF\n");
+          NodeFS.writeFileSync(logPath, "(./main.tex)\n");
+          return {
+            pdfPath,
+            synctexPath: null,
+            logPath,
+            outDir: opts.outDir,
+            jobName: "main",
+            warnings: [],
+            errors: [],
+            transcript: "",
+            dependencies: ["main.tex"],
+            seconds: 0.01,
+          };
+        },
+        progressCoalesceMs: 0,
+      }).pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            baseDeps,
+            papilotSettingsLayer.pipe(Layer.provide(baseDeps)),
+            annotationServiceLayer.pipe(Layer.provide(baseDeps)),
+          ),
+        ),
+      );
+
+      return Effect.gen(function* () {
+        const manuscripts = yield* ManuscriptService;
+        cancelHook = () => manuscripts.cancelCompile(project.projectId).pipe(Effect.ignore);
+
+        const subReady = yield* Deferred.make<void>();
+        const subFiber = yield* manuscripts.subscribe({ projectId: project.projectId }).pipe(
+          Stream.tap((event) =>
+            event.type === "snapshot" ? Deferred.succeed(subReady, undefined) : Effect.void,
+          ),
+          Stream.takeUntil(
+            (event) => event.type === "build_updated" && event.build.status !== "building",
+          ),
+          Stream.runCollect,
+          Effect.forkChild,
+        );
+        yield* Deferred.await(subReady);
+
+        // Cancel fires synchronously inside events.publish("building") — strictly after the
+        // pre-publish sequence check and strictly before controller registration / runner spawn.
+        const preSpawnRes = yield* manuscripts
+          .compile({ projectId: project.projectId, force: true })
+          .pipe(Effect.result);
+        expect(hookTriggered).toBe(true);
+        expect(Result.isFailure(preSpawnRes)).toBe(true);
+        expect(runnerCalls).toBe(0);
+
+        const events = [...(yield* Fiber.join(subFiber))];
+        const terminal = events.at(-1);
+        expect(terminal?.type).toBe("build_updated");
+        if (terminal?.type === "build_updated") {
+          expect(terminal.build.status).not.toBe("building");
+        }
+      }).pipe(
+        Effect.provide(serviceLayer),
+        Effect.ensuring(Effect.sync(() => workspace.cleanup())),
+      );
     },
   );
 });
