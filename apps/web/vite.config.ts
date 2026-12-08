@@ -341,8 +341,27 @@ function dropUnreferencedAssetsPlugin(): Plugin {
   };
 }
 
-// Emit LGPL-licensed heic-to/csp as a separate, unminified, replaceable asset assembled directly
-// from the unmodified upstream package's src/ files (rather than its minified dist/csp bundle).
+const VLQ_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+function encodeVlqNumber(value: number): string {
+  let vlq = value < 0 ? (-value << 1) + 1 : value << 1;
+  let encoded = "";
+  do {
+    let digit = vlq & 31;
+    vlq >>>= 5;
+    if (vlq > 0) digit |= 32;
+    encoded += VLQ_CHARS[digit]!;
+  } while (vlq > 0);
+  return encoded;
+}
+
+function escapeTemplateLiteral(text: string): string {
+  return text.replace(/\\/g, "\\\\").replace(/`/g, "\\`").replace(/\$\{/g, "\\${");
+}
+
+// Emit LGPL-licensed heic-to/csp as a single, unminified, replaceable asset assembled directly
+// from the unmodified upstream package's src/ files (for both main and worker graphs) with a
+// faithful v3 source map covering index.js, libheif-without-unsafe-eval.js, and worker.js.
 function unminifiedHeicToAssetPlugin(sourcemap: boolean | "hidden"): Plugin {
   const virtualId = "\0t3code:heic-to-csp-url";
   const requireFromWeb = NodeModule.createRequire(import.meta.url);
@@ -378,27 +397,75 @@ function unminifiedHeicToAssetPlugin(sourcemap: boolean | "hidden"): Plugin {
       "utf8",
     );
 
-    const workerBody = workerSource.replace(
-      /^\s*import\s+buildLibheif\s+from\s+LIB_HEIF_PATH;?\s*/m,
-      "",
-    );
-    const libheifBody = libheifSource.replace(/\bexport\s+default\s+buildLibheif\s*;?\s*$/, "");
-    const cspWorkerSource = `${libheifBody}\n${workerBody}`;
-    const assembled = indexSource.replace("WORKER_FILE_CONTENT", () =>
-      JSON.stringify(cspWorkerSource),
-    );
+    const indexLines = indexSource.split("\n");
+    const libheifLines = libheifSource.split("\n");
+    const workerLines = workerSource.split("\n");
+
+    const outputLines: string[] = [];
+    const lineMappings: Array<{ readonly src: number; readonly line: number }> = [];
+
+    for (let i = 0; i < indexLines.length; i++) {
+      const line = indexLines[i]!;
+      const markerIdx = line.indexOf("WORKER_FILE_CONTENT");
+      if (markerIdx === -1) {
+        outputLines.push(line);
+        lineMappings.push({ src: 0, line: i });
+        continue;
+      }
+      const prefix = line.slice(0, markerIdx);
+      const suffix = line.slice(markerIdx + "WORKER_FILE_CONTENT".length);
+      outputLines.push(`${prefix}\``);
+      lineMappings.push({ src: 0, line: i });
+
+      for (let li = 0; li < libheifLines.length; li++) {
+        const rawLine = libheifLines[li]!;
+        if (/^\s*export\s+default\s+buildLibheif\s*;?\s*$/.test(rawLine)) continue;
+        outputLines.push(escapeTemplateLiteral(rawLine));
+        lineMappings.push({ src: 1, line: li });
+      }
+      for (let wi = 0; wi < workerLines.length; wi++) {
+        const rawLine = workerLines[wi]!;
+        if (/^\s*import\s+buildLibheif\s+from\s+LIB_HEIF_PATH;?\s*$/.test(rawLine)) continue;
+        outputLines.push(escapeTemplateLiteral(rawLine));
+        lineMappings.push({ src: 2, line: wi });
+      }
+
+      outputLines.push(`\`${suffix}`);
+      lineMappings.push({ src: 0, line: i });
+    }
+
+    const assembled = outputLines.join("\n");
     const withMapComment =
       sourcemap === true
         ? `${assembled}\n//# sourceMappingURL=${NodePath.basename(mapFileName)}\n`
         : `${assembled}\n`;
-    const lineCount = assembled.split("\n").length;
+
+    let prevSrc = 0;
+    let prevLine = 0;
+    const mappings = lineMappings
+      .map((entry) => {
+        const seg =
+          encodeVlqNumber(0) +
+          encodeVlqNumber(entry.src - prevSrc) +
+          encodeVlqNumber(entry.line - prevLine) +
+          encodeVlqNumber(0);
+        prevSrc = entry.src;
+        prevLine = entry.line;
+        return seg;
+      })
+      .join(";");
+
     const map = JSON.stringify({
       version: 3,
       file: NodePath.basename(fileName),
-      sources: [`heic-to@${version}/src/index.js`],
-      sourcesContent: [indexSource],
+      sources: [
+        `heic-to@${version}/src/index.js`,
+        `heic-to@${version}/src/lib/libheif-without-unsafe-eval.js`,
+        `heic-to@${version}/src/worker.js`,
+      ],
+      sourcesContent: [indexSource, libheifSource, workerSource],
       names: [],
-      mappings: Array.from({ length: lineCount }, (_, i) => (i === 0 ? "AAAA" : "AACA")).join(";"),
+      mappings,
     });
     cached = { fileName, mapFileName, source: withMapComment, map };
     return cached;
@@ -802,7 +869,10 @@ export default defineConfig(({ command, mode }) => {
         },
       },
     },
-    worker: { format: "es", plugins: () => [wholeCjkFontsOnlyPlugin()] },
+    worker: {
+      format: "es",
+      plugins: () => [unminifiedHeicToAssetPlugin(buildSourcemap), wholeCjkFontsOnlyPlugin()],
+    },
     test: {
       projects: [
         ...(namesUnitTest === false ? [] : [defineProject(unitTestProject)]),

@@ -7,11 +7,13 @@ import * as NodePath from "node:path";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 
 import {
+  auditShippedArtifactDir,
   auditShippedLicenses,
   classifySpdxLicenseExpression,
   generateThirdPartyLicenseManifest,
   isCopyleftLicenseExpression,
   readCopyleftAllowlist,
+  thirdPartyLicensesPlugin,
 } from "./third-party-licenses.js";
 import { isRuntimeExternalCliDependency } from "./cli-external-packages.js";
 
@@ -451,5 +453,251 @@ describe("third-party license generation", () => {
     expect(lamejs?.sourceUrl).not.toBe("https://github.com/shijinyu/lamejs#readme");
     expect(lamejs?.noticeText).toContain("GNU LESSER GENERAL PUBLIC LICENSE");
     expect(isRuntimeExternalCliDependency("@breezystack/lamejs")).toBe(true);
+  });
+
+  it("classifies MPL/EPL/CDDL/EUPL as copyleft, validates SPDX WITH exceptions, and enforces allowlist bundles (HIGH 6)", async () => {
+    for (const weakCopyleft of [
+      "MPL-2.0",
+      "MPL-1.1",
+      "EPL-2.0",
+      "CDDL-1.0",
+      "EUPL-1.2",
+      "CPL-1.0",
+    ]) {
+      expect(classifySpdxLicenseExpression(weakCopyleft).status, weakCopyleft).toBe("copyleft");
+      expect(isCopyleftLicenseExpression(weakCopyleft), weakCopyleft).toBe(true);
+    }
+    // Dual-licensed MPL OR Apache-2.0 stays permissive via the Apache-2.0 branch.
+    expect(classifySpdxLicenseExpression("(MPL-2.0 OR Apache-2.0)").status).toBe("permissive");
+
+    // WITH exceptions must be validated against the official SPDX exception list.
+    expect(classifySpdxLicenseExpression("MIT WITH nonexistent-exception").status).toBe("invalid");
+    expect(isCopyleftLicenseExpression("MIT WITH nonexistent-exception")).toBe(true);
+    expect(classifySpdxLicenseExpression("Apache-2.0 WITH LLVM-exception").status).toBe(
+      "permissive",
+    );
+    expect(classifySpdxLicenseExpression("GPL-3.0-or-later WITH GCC-exception-3.1").status).toBe(
+      "copyleft",
+    );
+
+    // Allowlist matcher must enforce declared bundles: heic-to is allowlisted ONLY for ["web"].
+    const repoRoot = NodePath.resolve(import.meta.dirname, "../..");
+    const fixture = await createFixture();
+    const heicRoot = NodePath.join(fixture.root, "node_modules", "heic-to");
+    const serverManifest = NodePath.join(fixture.root, "server-package.json");
+    await writeJson(serverManifest, {
+      name: "fixture-server",
+      dependencies: { "heic-to": "1.5.2" },
+    });
+    await writeJson(NodePath.join(heicRoot, "package.json"), {
+      name: "heic-to",
+      version: "1.5.2",
+      license: "LGPL-3.0",
+      main: "index.js",
+    });
+    await NodeFSP.writeFile(NodePath.join(heicRoot, "index.js"), "export {};\n", "utf8");
+    await NodeFSP.writeFile(
+      NodePath.join(heicRoot, "LICENSE"),
+      "GNU LESSER GENERAL PUBLIC LICENSE Version 3\n",
+      "utf8",
+    );
+    await expect(
+      generateThirdPartyLicenseManifest({
+        configFile: fixture.configFile,
+        copyleftAllowlistFile: NodePath.join(repoRoot, "third-party-copyleft-allowlist.json"),
+        bundleName: "server",
+        disallowCopyleftLicenses: true,
+        packageManifests: [{ bundle: "server", path: serverManifest }],
+      }),
+    ).rejects.toThrow(/Disallowed copyleft license.*heic-to/s);
+  });
+
+  it("rejects an unlisted copyleft WASM planted in web, server, SEA, CLI archive, and desktop artifact paths (HIGH 1)", async () => {
+    const repoRoot = NodePath.resolve(import.meta.dirname, "../..");
+
+    const makeValidWebDir = async (dir: string) => {
+      await NodeFSP.mkdir(NodePath.join(dir, "assets"), { recursive: true });
+      await writeJson(NodePath.join(dir, "third-party-licenses.json"), {
+        schemaVersion: 1,
+        entries: [
+          {
+            bundles: ["web"],
+            kind: "package",
+            license: "LGPL-3.0",
+            name: "heic-to",
+            noticeText: "GNU LESSER GENERAL PUBLIC LICENSE Version 3",
+            sourceUrl: "https://registry.npmjs.org/heic-to/-/heic-to-1.5.2.tgz",
+            version: "1.5.2",
+          },
+        ],
+      });
+      await NodeFSP.writeFile(
+        NodePath.join(dir, "assets/heic-to-1.5.2.js"),
+        `${"const isHeic = async () => false;\nconst heicTo = async () => null;\n"}${"// readable line\n".repeat(60)}`,
+        "utf8",
+      );
+      await writeJson(NodePath.join(dir, "assets/heic-to-1.5.2.js.map"), {
+        version: 3,
+        file: "heic-to-1.5.2.js",
+        sources: [
+          "heic-to@1.5.2/src/index.js",
+          "heic-to@1.5.2/src/lib/libheif-without-unsafe-eval.js",
+          "heic-to@1.5.2/src/worker.js",
+        ],
+        sourcesContent: ["a", "b", "c"],
+        names: [],
+        mappings: "AAAA",
+      });
+    };
+
+    const plantUnlistedCopyleftWasm = async (dir: string) => {
+      await NodeFSP.mkdir(dir, { recursive: true });
+      await NodeFSP.writeFile(
+        NodePath.join(dir, "unlisted.wasm"),
+        Uint8Array.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]),
+      );
+      await NodeFSP.writeFile(
+        NodePath.join(dir, "unlisted.wasm.LICENSE"),
+        "SPDX-License-Identifier: GPL-3.0-only\nGNU GENERAL PUBLIC LICENSE Version 3\n",
+        "utf8",
+      );
+    };
+
+    for (const bundle of ["web", "server", "sea", "cli-archive", "desktop"] as const) {
+      const root = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), `t3-audit-${bundle}-`));
+      tempDirectories.push(root);
+      if (bundle === "web") {
+        await makeValidWebDir(root);
+      } else if (bundle === "cli-archive") {
+        await makeValidWebDir(NodePath.join(root, "client"));
+      } else if (bundle === "desktop") {
+        await makeValidWebDir(NodePath.join(root, "apps/web/dist"));
+        await NodeFSP.mkdir(NodePath.join(root, "apps/server/dist"), { recursive: true });
+      }
+      // Baseline passes before planting the unlisted copyleft WASM.
+      await expect(
+        auditShippedArtifactDir({ artifactDir: root, bundle, repoRoot }),
+      ).resolves.toBeDefined();
+
+      const plantTarget =
+        bundle === "web"
+          ? NodePath.join(root, "assets")
+          : bundle === "desktop"
+            ? NodePath.join(root, "apps/server/dist")
+            : root;
+      await plantUnlistedCopyleftWasm(plantTarget);
+      await expect(
+        auditShippedArtifactDir({ artifactDir: root, bundle, repoRoot }),
+        `bundle=${bundle} must fail on unlisted copyleft WASM`,
+      ).rejects.toThrow(/copyleft|Unlisted WASM|no matching notice/i);
+    }
+
+    // Verify thirdPartyLicensesPlugin closeBundle runs the web artifact audit on production builds.
+    const pluginRoot = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-plugin-audit-"));
+    tempDirectories.push(pluginRoot);
+    const outDir = NodePath.join(pluginRoot, "dist");
+    await makeValidWebDir(outDir);
+    await plantUnlistedCopyleftWasm(NodePath.join(outDir, "assets"));
+    const plugin = thirdPartyLicensesPlugin({
+      bundleName: "web",
+      configFile: NodePath.join(repoRoot, "third-party-licenses.config.json"),
+      copyleftAllowlistFile: NodePath.join(repoRoot, "third-party-copyleft-allowlist.json"),
+      disallowCopyleftLicenses: true,
+      packageManifests: [],
+    });
+    const configResolved =
+      typeof plugin.configResolved === "function"
+        ? plugin.configResolved
+        : plugin.configResolved?.handler;
+    const closeBundle =
+      typeof plugin.closeBundle === "function" ? plugin.closeBundle : plugin.closeBundle?.handler;
+    expect(closeBundle).toBeDefined();
+    configResolved?.call(
+      {} as never,
+      {
+        command: "build",
+        root: pluginRoot,
+        build: { outDir: "dist" },
+      } as never,
+    );
+    await expect(closeBundle?.call({} as never)).rejects.toThrow(/copyleft|Unlisted WASM/i);
+
+    // Verify all production build scripts invoke auditShippedArtifactDir.
+    for (const relScript of [
+      "apps/server/vite.config.ts",
+      "apps/server/scripts/cli.ts",
+      "scripts/build-cli-archive.ts",
+      "scripts/build-desktop-artifact.ts",
+    ]) {
+      const source = await NodeFSP.readFile(NodePath.join(repoRoot, relScript), "utf8");
+      expect(source, relScript).toContain("auditShippedArtifactDir");
+    }
+  });
+
+  it("rejects duplicate minified heic-to worker copies and incomplete source maps (HIGH 5)", async () => {
+    const repoRoot = NodePath.resolve(import.meta.dirname, "../..");
+    const webDir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-heic-dup-"));
+    tempDirectories.push(webDir);
+    await NodeFSP.mkdir(NodePath.join(webDir, "assets"), { recursive: true });
+    await writeJson(NodePath.join(webDir, "third-party-licenses.json"), {
+      schemaVersion: 1,
+      entries: [
+        {
+          bundles: ["web"],
+          kind: "package",
+          license: "LGPL-3.0",
+          name: "heic-to",
+          noticeText: "GNU LESSER GENERAL PUBLIC LICENSE Version 3",
+          sourceUrl: "https://registry.npmjs.org/heic-to/-/heic-to-1.5.2.tgz",
+          version: "1.5.2",
+        },
+      ],
+    });
+    await NodeFSP.writeFile(
+      NodePath.join(webDir, "assets/heic-to-1.5.2.js"),
+      `${"const isHeic = async () => false;\nconst heicTo = async () => null;\n"}${"// line\n".repeat(60)}`,
+      "utf8",
+    );
+    // Incomplete map containing only src/index.js (missing libheif glue & worker.js) must fail.
+    await writeJson(NodePath.join(webDir, "assets/heic-to-1.5.2.js.map"), {
+      version: 3,
+      file: "heic-to-1.5.2.js",
+      sources: ["heic-to@1.5.2/src/index.js"],
+      sourcesContent: ["index"],
+      names: [],
+      mappings: "AAAA",
+    });
+    await expect(
+      auditShippedArtifactDir({ artifactDir: webDir, bundle: "web", repoRoot }),
+    ).rejects.toThrow(/libheif-without-unsafe-eval\.js/);
+
+    // Fix the source map, then add a duplicate minified worker copy -> must fail!
+    await writeJson(NodePath.join(webDir, "assets/heic-to-1.5.2.js.map"), {
+      version: 3,
+      file: "heic-to-1.5.2.js",
+      sources: [
+        "heic-to@1.5.2/src/index.js",
+        "heic-to@1.5.2/src/lib/libheif-without-unsafe-eval.js",
+        "heic-to@1.5.2/src/worker.js",
+      ],
+      sourcesContent: ["index", "libheif", "worker"],
+      names: [],
+      mappings: "AAAA",
+    });
+    await NodeFSP.writeFile(
+      NodePath.join(webDir, "assets/heic-to-deadbeef.js"),
+      "/* second minified copy */\n",
+      "utf8",
+    );
+    await expect(
+      auditShippedArtifactDir({ artifactDir: webDir, bundle: "web", repoRoot }),
+    ).rejects.toThrow(/Duplicate heic-to asset/);
+
+    // Verify apps/web/vite.config.ts includes unminifiedHeicToAssetPlugin in worker.plugins.
+    const webViteConfig = await NodeFSP.readFile(
+      NodePath.join(repoRoot, "apps/web/vite.config.ts"),
+      "utf8",
+    );
+    expect(webViteConfig).toMatch(/worker:\s*\{[\s\S]*unminifiedHeicToAssetPlugin/);
   });
 });

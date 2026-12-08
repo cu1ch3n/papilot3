@@ -212,6 +212,7 @@ export function renderPageSvg(
   right: number,
   ambiguousUnicodes: ReadonlySet<number> = new Set(),
   hasBlendModes = false,
+  allUnicodesAmbiguous = false,
 ): string {
   const viewWidth = Math.max(0, right - left);
   const viewHeight = Math.max(0, bottom - top);
@@ -221,10 +222,12 @@ export function renderPageSvg(
 
   const defs: string[] = [];
   const body: string[] = [];
+  const emittedRects: PdfRect[] = [];
   const glyphDefIds = new Map<string, string>();
   const clipDefIds = new Map<string, string>();
   let glyphSeq = 0;
   let clipSeq = 0;
+  let maskSeq = 0;
 
   const textCharsByObj = indexTextObjects(textPageHandle);
   const topLevelObjects: number[] = [];
@@ -232,6 +235,105 @@ export function renderPageSvg(
   for (let i = 0; i < topCount; i++) {
     topLevelObjects.push(pdfium.FPDFPage_GetObject(pageHandle, i));
   }
+
+  interface PendingFallback {
+    readonly mode: "isolated" | "backdrop";
+    readonly clipKey: string;
+    readonly clipIds: ReadonlyArray<string>;
+    readonly objHandles: Set<number>;
+    readonly topIndices: Set<number>;
+    lastTopObjIndex: number;
+    region: PdfRect;
+  }
+
+  let pendingFallback: PendingFallback | null = null;
+
+  const rectArea = (r: PdfRect): number => Math.max(0, r[2] - r[0]) * Math.max(0, r[3] - r[1]);
+
+  const canMergeFallbackRects = (a: PdfRect, b: PdfRect): boolean => {
+    const pad = 8;
+    const expanded: PdfRect = [a[0] - pad, a[1] - pad, a[2] + pad, a[3] + pad];
+    if (intersectsRect(expanded, b)) return true;
+    const merged = unionRect(a, b);
+    return rectArea(merged) <= (rectArea(a) + rectArea(b)) * 1.5 + 256;
+  };
+
+  const snapRegion = (r: PdfRect): PdfRect => [
+    Math.max(viewRect[0], Math.floor(r[0] * 2) / 2),
+    Math.max(viewRect[1], Math.floor(r[1] * 2) / 2),
+    Math.min(viewRect[2], Math.ceil(r[2] * 2) / 2),
+    Math.min(viewRect[3], Math.ceil(r[3] * 2) / 2),
+  ];
+
+  const flushPendingFallback = (): void => {
+    const pending = pendingFallback;
+    if (!pending) return;
+    pendingFallback = null;
+
+    const region =
+      pending.mode === "backdrop"
+        ? snapRegion(pending.region)
+        : intersectRect(pending.region, viewRect);
+    if (region[2] <= region[0] || region[3] <= region[1]) return;
+
+    if (pending.mode === "isolated") {
+      // Render only the target object(s) with backdrop removed so alpha is composited once.
+      const singleTop = pending.topIndices.size === 1 && pending.objHandles.size === 1;
+      const singleHandle = singleTop ? [...pending.objHandles][0]! : 0;
+      const render = () =>
+        renderPageRegion(pageHandle, region, { scale: 2, alpha: true, origin: true, flags: 0 });
+      const raster =
+        singleTop && topLevelObjects.includes(singleHandle)
+          ? isolatePageObject(pageHandle, singleHandle, render)
+          : withInactiveObjects(
+              topLevelObjects.filter((_, idx) => !pending.topIndices.has(idx)),
+              render,
+            );
+      if (raster.width <= 0 || raster.height <= 0 || !hasVisibleAlpha(raster.pixels)) return;
+      const href = encodeRasterDataUri(raster.pixels, raster.width, raster.height, 4);
+      const img = `<image href="${href}" x="${fmt(region[0] - left)}" y="${fmt(region[1] - top)}" width="${fmt(region[2] - region[0])}" height="${fmt(region[3] - region[1])}" preserveAspectRatio="none"/>`;
+      body.push(pending.clipIds.length > 0 ? wrapWithClips(pending.clipIds, img) : img);
+      emittedRects.push(region);
+      return;
+    }
+
+    // Backdrop-blended fallback: render 0..lastTopObjIndex over white page backdrop, and punch a
+    // mask hole in earlier SVG elements covering this region so the backdrop is never painted twice.
+    const raster = withInactiveObjects(topLevelObjects.slice(pending.lastTopObjIndex + 1), () =>
+      renderPageRegion(pageHandle, region, { scale: 2, alpha: false, origin: true, flags: 0 }),
+    );
+    if (raster.width <= 0 || raster.height <= 0) return;
+
+    if (body.length > 0 && emittedRects.some((r) => intersectsRect(r, region))) {
+      const maskId = `m${++maskSeq}`;
+      const holeRect = `<rect x="${fmt(region[0] - left)}" y="${fmt(region[1] - top)}" width="${fmt(region[2] - region[0])}" height="${fmt(region[3] - region[1])}" fill="black"/>`;
+      const hole = pending.clipIds.length > 0 ? wrapWithClips(pending.clipIds, holeRect) : holeRect;
+      defs.push(
+        `<mask id="${maskId}" maskUnits="userSpaceOnUse" x="0" y="0" width="${viewWidth}" height="${viewHeight}"><rect x="0" y="0" width="${viewWidth}" height="${viewHeight}" fill="white"/>${hole}</mask>`,
+      );
+      const previous = body.join("");
+      body.length = 0;
+      body.push(`<g mask="url(#${maskId})">${previous}</g>`);
+    }
+
+    const rgba = new Uint8Array(raster.width * raster.height * 4);
+    for (let src = 0, dst = 0; src < raster.pixels.length; src += 3, dst += 4) {
+      rgba[dst] = raster.pixels[src]!;
+      rgba[dst + 1] = raster.pixels[src + 1]!;
+      rgba[dst + 2] = raster.pixels[src + 2]!;
+      rgba[dst + 3] = 255;
+    }
+    const href = encodeRasterDataUri(rgba, raster.width, raster.height, 4);
+    const img = `<image href="${href}" x="${fmt(region[0] - left)}" y="${fmt(region[1] - top)}" width="${fmt(region[2] - region[0])}" height="${fmt(region[3] - region[1])}" preserveAspectRatio="none"/>`;
+    body.push(pending.clipIds.length > 0 ? wrapWithClips(pending.clipIds, img) : img);
+    emittedRects.push(region);
+  };
+
+  const pushVectorBody = (markup: string, rect: PdfRect): void => {
+    flushPendingFallback();
+    body.push(markup);
+    emittedRects.push(rect);
+  };
 
   const getOrCreateGlyphDef = (
     fontHandle: number,
@@ -286,16 +388,31 @@ export function renderPageSvg(
     const region = intersectRect(clipRect, viewRect);
     if (region[2] <= region[0] || region[3] <= region[1]) return;
 
-    const render = () =>
-      renderPageRegion(pageHandle, region, { scale: 2, alpha: true, origin: true, flags: 0 });
-    const raster = compositeOverBackdrop
-      ? withInactiveObjects(topLevelObjects.slice(topObjIndex + 1), render)
-      : isolatePageObject(pageHandle, targetObj, render);
+    const mode: "isolated" | "backdrop" = compositeOverBackdrop ? "backdrop" : "isolated";
+    const clipKey = clipIds.join(",");
+    if (
+      pendingFallback &&
+      pendingFallback.mode === mode &&
+      pendingFallback.clipKey === clipKey &&
+      canMergeFallbackRects(pendingFallback.region, region)
+    ) {
+      pendingFallback.objHandles.add(targetObj);
+      pendingFallback.topIndices.add(topObjIndex);
+      pendingFallback.lastTopObjIndex = Math.max(pendingFallback.lastTopObjIndex, topObjIndex);
+      pendingFallback.region = unionRect(pendingFallback.region, region);
+      return;
+    }
 
-    if (raster.width <= 0 || raster.height <= 0 || !hasVisibleAlpha(raster.pixels)) return;
-    const href = encodeRasterDataUri(raster.pixels, raster.width, raster.height, 4);
-    const img = `<image href="${href}" x="${fmt(region[0] - left)}" y="${fmt(region[1] - top)}" width="${fmt(region[2] - region[0])}" height="${fmt(region[3] - region[1])}" preserveAspectRatio="none"/>`;
-    body.push(clipIds.length > 0 ? wrapWithClips(clipIds, img) : img);
+    flushPendingFallback();
+    pendingFallback = {
+      mode,
+      clipKey,
+      clipIds,
+      objHandles: new Set([targetObj]),
+      topIndices: new Set([topObjIndex]),
+      lastTopObjIndex: topObjIndex,
+      region,
+    };
   };
 
   const emitStrokeAttrs = (objHandle: number, scaleFactor: number): string => {
@@ -355,12 +472,13 @@ export function renderPageSvg(
     parentMatrix: PdfMatrix,
     topObjIndex: number,
     topDownRect: PdfRect,
+    ancestorClipIds: ReadonlyArray<string>,
   ): void => {
     const renderMode = pdfium.FPDFTextObj_GetTextRenderMode(objHandle);
     if (renderMode === FPDF_TEXTRENDERMODE_INVISIBLE || renderMode === FPDF_TEXTRENDERMODE_CLIP) {
       return;
     }
-    const clipIds = getClipIds(objHandle, parentMatrix);
+    const clipIds = [...ancestorClipIds, ...getClipIds(objHandle, parentMatrix)];
     if (hasBlendModes && pdfium.FPDFPageObj_HasTransparency(objHandle)) {
       rasterFallbackForObject(objHandle, topObjIndex, topDownRect, clipIds, true);
       return;
@@ -412,6 +530,7 @@ export function renderPageSvg(
           linear,
           originPdf,
           ambiguousUnicodes,
+          allUnicodesAmbiguous,
         );
         const glyphId =
           trustedCommands && originPdf
@@ -488,7 +607,7 @@ export function renderPageSvg(
 
     if (elements.length > 0) {
       const content = elements.join("");
-      body.push(clipIds.length > 0 ? wrapWithClips(clipIds, content) : content);
+      pushVectorBody(clipIds.length > 0 ? wrapWithClips(clipIds, content) : content, topDownRect);
     }
   };
 
@@ -497,6 +616,7 @@ export function renderPageSvg(
     parentMatrix: PdfMatrix,
     topObjIndex: number,
     topDownRect: PdfRect,
+    ancestorClipIds: ReadonlyArray<string>,
   ): void => {
     let fillModePtr = 0;
     let strokePtr = 0;
@@ -515,7 +635,7 @@ export function renderPageSvg(
     }
     if (fillMode === FPDF_FILLMODE_NONE && !stroked) return;
 
-    const clipIds = getClipIds(objHandle, parentMatrix);
+    const clipIds = [...ancestorClipIds, ...getClipIds(objHandle, parentMatrix)];
     const fillRgba =
       fillMode !== FPDF_FILLMODE_NONE
         ? (readRgbaColor((r, g, b, a) =>
@@ -562,13 +682,14 @@ export function renderPageSvg(
       if (strokeAttr) attrs.push(strokeAttr);
     }
     const pathEl = `<path ${attrs.join(" ")}/>`;
-    body.push(clipIds.length > 0 ? wrapWithClips(clipIds, pathEl) : pathEl);
+    pushVectorBody(clipIds.length > 0 ? wrapWithClips(clipIds, pathEl) : pathEl, topDownRect);
   };
 
   const emitImageObject = (
     objHandle: number,
     parentMatrix: PdfMatrix,
     topObjIndex: number,
+    ancestorClipIds: ReadonlyArray<string>,
   ): void => {
     const pdfBounds = readPageObjectBoundsPdf(objHandle);
     if (!pdfBounds) return;
@@ -576,7 +697,7 @@ export function renderPageSvg(
     const rect = pdfRectToDisplay(box[0], box[1], box[2], box[3], displayTransform);
     if (!intersectsRect(rect, viewRect)) return;
 
-    const clipIds = getClipIds(objHandle, parentMatrix);
+    const clipIds = [...ancestorClipIds, ...getClipIds(objHandle, parentMatrix)];
     if (
       displayTransform.rotation !== 0 ||
       (hasBlendModes && pdfium.FPDFPageObj_HasTransparency(objHandle))
@@ -604,13 +725,18 @@ export function renderPageSvg(
       const opacityAttr =
         fillRgba && fillRgba[3] < 255 ? ` opacity="${fmt(fillRgba[3] / 255)}"` : "";
       const img = `<image href="${href}" x="${fmt(rect[0] - left)}" y="${fmt(rect[1] - top)}" width="${fmt(rect[2] - rect[0])}" height="${fmt(rect[3] - rect[1])}" preserveAspectRatio="none"${opacityAttr}/>`;
-      body.push(clipIds.length > 0 ? wrapWithClips(clipIds, img) : img);
+      pushVectorBody(clipIds.length > 0 ? wrapWithClips(clipIds, img) : img, rect);
     } finally {
       pdfium.FPDFBitmap_Destroy(bmp);
     }
   };
 
-  const walkObject = (objHandle: number, parentMatrix: PdfMatrix, topObjIndex: number): void => {
+  const walkObject = (
+    objHandle: number,
+    parentMatrix: PdfMatrix,
+    topObjIndex: number,
+    ancestorClipIds: ReadonlyArray<string>,
+  ): void => {
     const type = pdfium.FPDFPageObj_GetType(objHandle);
     const pdfBounds = readPageObjectBoundsPdf(objHandle);
     let topDownRect: PdfRect = viewRect;
@@ -621,16 +747,16 @@ export function renderPageSvg(
     }
 
     if (type === FPDF_PAGEOBJ_TEXT) {
-      emitTextObject(objHandle, parentMatrix, topObjIndex, topDownRect);
+      emitTextObject(objHandle, parentMatrix, topObjIndex, topDownRect, ancestorClipIds);
     } else if (type === FPDF_PAGEOBJ_PATH) {
-      emitPathObject(objHandle, parentMatrix, topObjIndex, topDownRect);
+      emitPathObject(objHandle, parentMatrix, topObjIndex, topDownRect, ancestorClipIds);
     } else if (type === FPDF_PAGEOBJ_IMAGE) {
-      emitImageObject(objHandle, parentMatrix, topObjIndex);
+      emitImageObject(objHandle, parentMatrix, topObjIndex, ancestorClipIds);
     } else if (type === FPDF_PAGEOBJ_SHADING) {
-      const clipIds = getClipIds(objHandle, parentMatrix);
+      const clipIds = [...ancestorClipIds, ...getClipIds(objHandle, parentMatrix)];
       rasterFallbackForObject(objHandle, topObjIndex, topDownRect, clipIds, hasBlendModes);
     } else if (type === FPDF_PAGEOBJ_FORM) {
-      const formClipIds = getClipIds(objHandle, parentMatrix);
+      const formClipIds = [...ancestorClipIds, ...getClipIds(objHandle, parentMatrix)];
       // Form XObjects with group opacity, transparency groups, soft masks, or blend modes
       // cannot be flattened child-by-child because children report their own local opaque colors.
       if (pdfium.FPDFPageObj_HasTransparency(objHandle)) {
@@ -638,18 +764,22 @@ export function renderPageSvg(
         return;
       }
       const formMatrix = concatMatrix(readPageObjectMatrix(objHandle), parentMatrix);
-      for (const id of formClipIds) body.push(`<g clip-path="url(#${id})">`);
       const count = pdfium.FPDFFormObj_CountObjects(objHandle);
       for (let i = 0; i < count; i++) {
-        walkObject(pdfium.FPDFFormObj_GetObject(objHandle, i), formMatrix, topObjIndex);
+        walkObject(
+          pdfium.FPDFFormObj_GetObject(objHandle, i),
+          formMatrix,
+          topObjIndex,
+          formClipIds,
+        );
       }
-      for (let i = 0; i < formClipIds.length; i++) body.push("</g>");
     }
   };
 
   for (let i = 0; i < topLevelObjects.length; i++) {
-    walkObject(topLevelObjects[i]!, IDENTITY, i);
+    walkObject(topLevelObjects[i]!, IDENTITY, i, []);
   }
+  flushPendingFallback();
 
   // Render visible annotations (including appearance streams and PDFium-generated appearances)
   // above page content while preserving every page object's active state.

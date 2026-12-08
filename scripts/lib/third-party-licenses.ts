@@ -1109,7 +1109,7 @@ function assertAllowedBundlePackages(
 }
 
 const COPYLEFT_LICENSE_ID_PATTERN =
-  /^(?:(?:A|L)?GPL(?:[-.][0-9]+(?:\.[0-9]+)?(?:-(?:only|or-later))?\+?)?|SSPL(?:-[0-9.]+)?|EUPL(?:-[0-9.]+)?|OSL(?:-[0-9.]+)?|CC-BY-SA(?:-[0-9.]+)?|CDDL(?:-[0-9.]+)?|EPL(?:-[0-9.]+)?|CPL(?:-[0-9.]+)?)$/i;
+  /^(?:(?:A|L)?GPL(?:[-.][0-9]+(?:\.[0-9]+)?(?:-(?:only|or-later))?\+?)?|GFDL(?:-[0-9.]+(?:-(?:only|or-later|invariants-only|invariants-or-later|no-invariants-only|no-invariants-or-later))?)?|MPL(?:-[0-9.]+(?:-no-copyleft-exception)?)?|EPL(?:-[0-9.]+)?|CDDL(?:-[0-9.]+)?|EUPL(?:-[0-9.]+)?|CPL(?:-[0-9.]+)?|CECILL(?:-[0-9.BC]+)?|LPPL(?:-[0-9.a-z]+)?|CPAL(?:-[0-9.]+)?|APSL(?:-[0-9.]+)?|RPL(?:-[0-9.]+)?|QPL(?:-[0-9.]+)?|SSPL(?:-[0-9.]+)?|OSL(?:-[0-9.]+)?|CC-BY-SA(?:-[0-9.]+)?)$/i;
 
 const PERMISSIVE_SPDX_LICENSE_IDS = new Set([
   "0bsd",
@@ -1143,7 +1143,6 @@ const PERMISSIVE_SPDX_LICENSE_IDS = new Set([
   "mit",
   "mit-0",
   "mit-modern-variant",
-  "mpl-2.0",
   "ncsa",
   "ofl-1.1",
   "openssl",
@@ -1162,12 +1161,86 @@ const PERMISSIVE_SPDX_LICENSE_IDS = new Set([
   "zlib",
 ]);
 
-const VALID_SPDX_EXCEPTION_PATTERN = /^[A-Za-z0-9][A-Za-z0-9.+-]*$/;
+// Official SPDX License Exception IDs (SPDX License List 3.28.0).
+const VALID_SPDX_EXCEPTION_IDS = new Set([
+  "389-exception",
+  "anonymous-agpl-exception",
+  "asterix-exception",
+  "autoconf-exception-2.0",
+  "autoconf-exception-3.0",
+  "autoconf-exception-generic",
+  "autoconf-exception-generic-3.0",
+  "autoconf-exception-macro",
+  "bison-exception-1.24",
+  "bison-exception-2.2",
+  "bootloader-exception",
+  "classpath-exception-2.0",
+  "clisp-exception-2.0",
+  "digirule-foss-exception",
+  "ecos-exception-2.0",
+  "epiphany-runtime-exception",
+  "fawkes-runtime-exception",
+  "fltk-exception",
+  "fmt-exception",
+  "font-exception-2.0",
+  "freertos-exception-2.0",
+  "gcc-exception-2.0",
+  "gcc-exception-2.0-note",
+  "gcc-exception-3.1",
+  "gnat-exception",
+  "gnome-examples-exception",
+  "gnu-compiler-exception",
+  "gnu-javamail-exception",
+  "gpl-3.0-interface-exception",
+  "gpl-3.0-linking-exception",
+  "gpl-3.0-linking-source-exception",
+  "gpl-cc-1.0",
+  "gstreamer-exception-2005",
+  "gstreamer-exception-2008",
+  "harbour-exception",
+  "i2p-gpl-java-exception",
+  "independent-module-exception",
+  "kicad-libraries-exception",
+  "lgpl-3.0-linking-exception",
+  "libpri-openid-exception",
+  "libtool-exception",
+  "linux-syscall-note",
+  "llvm-exception",
+  "lzma-exception",
+  "mif-exception",
+  "mpl-2.0-no-copyleft-exception",
+  "mysql-floss-exception",
+  "nokia-qt-exception-1.1",
+  "ocaml-lgpl-linking-exception",
+  "occt-exception-1.0",
+  "openjdk-assembly-exception-1.0",
+  "openssl-exception-gpl-3.0-plus",
+  "openvpn-openssl-exception",
+  "pcre2-exception",
+  "ps-or-pdf-font-exception-20170817",
+  "qt-gpl-exception-1.0",
+  "qt-lgpl-exception-1.1",
+  "qwt-exception-1.0",
+  "rrdtool-floss-exception-2.0",
+  "sane-exception",
+  "shl-2.0",
+  "shl-2.1",
+  "stunnel-exception",
+  "swift-exception",
+  "tex-exception",
+  "u-boot-exception-2.0",
+  "universal-foss-exception-1.0",
+  "wxwindows-exception-3.1",
+  "x11vnc-openssl-exception",
+  "zlib-acknowledgement",
+]);
 
 const STANDALONE_COPYLEFT_NOTICE_PATTERN =
-  /GNU\s+(?:AFFERO\s+|LESSER\s+|LIBRARY\s+)?GENERAL\s+PUBLIC\s+LICENSE\s+Version\s+[0-9]/i;
+  /GNU\s+(?:AFFERO\s+|LESSER\s+|LIBRARY\s+)?GENERAL\s+PUBLIC\s+LICENSE\s+Version\s+[0-9]|Mozilla\s+Public\s+License\s+Version\s+[0-9]|Eclipse\s+Public\s+License\s+(?:Version\s+)?[0-9]|Common\s+Development\s+and\s+Distribution\s+License|European\s+Union\s+Public\s+Licen[cs]e/i;
+const SHORT_COPYLEFT_DECLARATION_PATTERN =
+  /\b(?:(?:A|L)?GPL-[0-9.]+(?:-(?:only|or-later))?\+?|MPL-[0-9.]+|EPL-[0-9.]+|CDDL-[0-9.]+|EUPL-[0-9.]+|SSPL-[0-9.]+)\b/i;
 const PERMISSIVE_NOTICE_INDICATOR_PATTERN =
-  /MIT\s+License|Permission\s+is\s+hereby\s+granted|Apache\s+License|Redistribution\s+and\s+use\s+in\s+source|ISC\s+License|BSD\s+[23]-Clause|FreeType\s+License|Mozilla\s+Public\s+License|zlib\s+License|Public\s+Domain|Creative\s+Commons\s+Zero|Unlicense|Boost\s+Software\s+License|Unicode\s+License/i;
+  /MIT\s+License|Permission\s+is\s+hereby\s+granted|Apache\s+License|Redistribution\s+and\s+use\s+in\s+source|ISC\s+License|BSD\s+[23]-Clause|FreeType\s+License|zlib\s+License|Public\s+Domain|Creative\s+Commons\s+Zero|Unlicense|Boost\s+Software\s+License|Unicode\s+License/i;
 
 function tokenizeSpdx(expression: string): string[] {
   const tokens: string[] = [];
@@ -1272,11 +1345,11 @@ export function classifySpdxLicenseExpression(expression: string): SpdxLicenseCl
         exceptionToken === "(" ||
         exceptionToken === ")" ||
         /^(?:AND|OR|WITH)$/i.test(exceptionToken) ||
-        !VALID_SPDX_EXCEPTION_PATTERN.test(exceptionToken)
+        !VALID_SPDX_EXCEPTION_IDS.has(exceptionToken.toLowerCase())
       ) {
         return {
           status: "invalid",
-          reason: `Invalid exception identifier "${exceptionToken}" in "${trimmed}"`,
+          reason: `Unknown or invalid SPDX license exception "${exceptionToken}" in "${trimmed}"`,
         };
       }
       pos += 1;
@@ -1359,10 +1432,15 @@ function isAllowlistedCopyleftEntry(
   if (entry.kind === "package" && legacyAllowedPackages.has(entry.name)) {
     return true;
   }
+  if (entry.bundles.length === 0) return false;
   return allowlistEntries.some((allowed) => {
     if (allowed.kind !== entry.kind || allowed.id !== entry.name) return false;
     if (allowed.license.toLowerCase() !== entry.license.toLowerCase()) return false;
     if (entry.kind === "package" && entry.version !== null && allowed.version !== entry.version) {
+      return false;
+    }
+    const allowedBundles = new Set(allowed.bundles);
+    if (!entry.bundles.every((bundle) => allowedBundles.has(bundle))) {
       return false;
     }
     return true;
@@ -1657,6 +1735,511 @@ async function listFilesRecursive(dir: string): Promise<string[]> {
   return results;
 }
 
+export type ShippedArtifactBundle = "web" | "server" | "sea" | "cli-archive" | "desktop";
+
+export interface AuditShippedArtifactOptions {
+  readonly artifactDir: string;
+  readonly bundle: ShippedArtifactBundle;
+  readonly repoRoot: string;
+  readonly configFile?: string | URL;
+  readonly copyleftAllowlistFile?: string | URL;
+}
+
+const LICENSE_FILE_NAME_PATTERN =
+  /(?:^|\/)(?:[^/]+\.(?:license|lic)|license(?:\.[^/]+)?|copying(?:\.[^/]+)?|notice(?:\.[^/]+)?)$/i;
+
+function isCopyleftNoticeText(text: string): boolean {
+  for (const match of text.matchAll(/SPDX-License-Identifier:\s*([^\r\n*]+)/gi)) {
+    const expr = match[1]!.trim().replace(/\*\/$/, "").trim();
+    if (expr.length > 0 && classifySpdxLicenseExpression(expr).status !== "permissive") {
+      return true;
+    }
+  }
+  if (
+    STANDALONE_COPYLEFT_NOTICE_PATTERN.test(text) &&
+    !PERMISSIVE_NOTICE_INDICATOR_PATTERN.test(text)
+  ) {
+    return true;
+  }
+  if (
+    SHORT_COPYLEFT_DECLARATION_PATTERN.test(text) &&
+    !PERMISSIVE_NOTICE_INDICATOR_PATTERN.test(text)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isCustomNoticeAllowedForBundles(
+  notice: CustomNoticeConfigEntry,
+  allowlist: CopyleftAllowlist,
+  allowedBundles: ReadonlySet<string>,
+): boolean {
+  const classified = classifySpdxLicenseExpression(notice.license);
+  if (classified.status === "permissive") return true;
+  if (classified.status === "invalid") return false;
+  return allowlist.entries.some(
+    (allowed) =>
+      allowed.kind === "custom" &&
+      allowed.id === notice.name &&
+      allowed.license.toLowerCase() === notice.license.toLowerCase() &&
+      allowed.bundles.some((b) => allowedBundles.has(b)),
+  );
+}
+
+function isAllowlistedCustomNoticeFile(
+  filePath: string,
+  text: string,
+  allowlist: CopyleftAllowlist,
+  allowedBundles: ReadonlySet<string>,
+): boolean {
+  const lowerPath = filePath.replaceAll("\\", "/").toLowerCase();
+  const lowerText = text.toLowerCase();
+  return allowlist.entries.some((allowed) => {
+    if (allowed.kind !== "custom") return false;
+    if (!allowed.bundles.some((b) => allowedBundles.has(b))) return false;
+    const token = allowed.id.toLowerCase();
+    return lowerPath.includes(token) || lowerText.includes(token);
+  });
+}
+
+const KNOWN_WEB_PACKAGE_WASM_OWNERS: Readonly<Record<string, string>> = {
+  docx_edit_bg: "@betteroffice/docx",
+  docx_parse_bg: "@betteroffice/docx",
+  docx_query_bg: "@betteroffice/docx",
+  ooxml_opc_bg: "@betteroffice/docx",
+  fontpack: "@betteroffice/fonts",
+  pptx_wasm_bg: "@betteroffice/pptx",
+  xlsx_wasm_bg: "@betteroffice/xlsx",
+  xlsx_wasm_lean_bg: "@betteroffice/xlsx",
+  "sql-wasm": "sql.js",
+};
+
+function isKnownWebWasmAsset(
+  relPathPosix: string,
+  builtManifest: ThirdPartyLicenseManifest | null,
+  config: ThirdPartyLicensesConfig,
+  allowlist: CopyleftAllowlist,
+): boolean {
+  const webBundles = new Set(["web"]);
+  const base = NodePath.posix.basename(relPathPosix);
+  // Strip Vite's 8-character base64url content hash before `.wasm`.
+  const stem = base.replace(/\.wasm$/i, "").replace(/-[A-Za-z0-9_-]{8}$/, "");
+
+  // 1. PDF.js WASM decoders under `assets/pdfjs-<version>/` when pdfjs-dist is verified permissive.
+  const pdfjsMatch = /^assets\/pdfjs-([^/]+)\/[^/]+\.wasm$/i.exec(relPathPosix);
+  if (pdfjsMatch) {
+    const pdfjsEntry = builtManifest?.entries.find(
+      (e) => e.kind === "package" && e.name === "pdfjs-dist" && e.version === pdfjsMatch[1],
+    );
+    if (pdfjsEntry && classifySpdxLicenseExpression(pdfjsEntry.license).status === "permissive") {
+      return true;
+    }
+  }
+
+  // 2. Permissive npm packages whose WASM files are emitted into `assets/` by Vite.
+  const ownerPackage = KNOWN_WEB_PACKAGE_WASM_OWNERS[stem];
+  if (ownerPackage && relPathPosix.startsWith("assets/")) {
+    const pkgEntry = builtManifest?.entries.find(
+      (e) => e.kind === "package" && e.name === ownerPackage,
+    );
+    if (pkgEntry && classifySpdxLicenseExpression(pkgEntry.license).status === "permissive") {
+      return true;
+    }
+  }
+
+  // 3. First-party / vendored WASM covered by a permissive (or web-allowlisted) customNotice.
+  if (stem === "ghostty-vt" || stem === "ghostty-write-pty") {
+    const ghostty = config.customNotices.find((n) => n.name === "libghostty-vt");
+    if (ghostty && isCustomNoticeAllowedForBundles(ghostty, allowlist, webBundles)) {
+      return true;
+    }
+  }
+
+  return config.customNotices.some((notice) => {
+    if (!isCustomNoticeAllowedForBundles(notice, allowlist, webBundles)) return false;
+    if (notice.name.includes(base) || notice.name.includes(stem)) return true;
+    return (notice.noticeFiles ?? []).some((f) => f.includes(base) || f.includes(stem));
+  });
+}
+
+async function auditWebArtifactDir(
+  webDir: string,
+  config: ThirdPartyLicensesConfig,
+  allowlist: CopyleftAllowlist,
+): Promise<ReadonlyArray<string>> {
+  const builtManifestPath = NodePath.join(webDir, THIRD_PARTY_LICENSES_FILE_NAME);
+  if (!(await fileExists(builtManifestPath))) {
+    throw new Error(`Built web output "${webDir}" is missing ${THIRD_PARTY_LICENSES_FILE_NAME}.`);
+  }
+  const builtManifest = JSON.parse(
+    await NodeFSP.readFile(builtManifestPath, "utf8"),
+  ) as ThirdPartyLicenseManifest;
+  assertNoCopyleftLicenses(builtManifest.entries, true, allowlist.entries, undefined);
+
+  const heicEntry = builtManifest.entries.find((e) => e.kind === "package" && e.name === "heic-to");
+  if (!heicEntry?.version || !heicEntry.sourceUrl?.includes(heicEntry.version)) {
+    throw new Error(
+      `Built web third-party-licenses.json must link heic-to to its exact versioned source URL.`,
+    );
+  }
+
+  const expectedHeicRel = `assets/heic-to-${heicEntry.version}.js`;
+  const expectedHeicMapRel = `${expectedHeicRel}.map`;
+  const expectedHeicAsset = NodePath.join(webDir, expectedHeicRel);
+  if (!(await fileExists(expectedHeicAsset))) {
+    throw new Error(
+      `Built web output is missing separate replaceable LGPL asset "${expectedHeicAsset}".`,
+    );
+  }
+  const heicSource = await NodeFSP.readFile(expectedHeicAsset, "utf8");
+  const lines = heicSource.split("\n").length;
+  if (
+    lines < 50 ||
+    !heicSource.includes("const isHeic = async") ||
+    !heicSource.includes("const heicTo = async")
+  ) {
+    throw new Error(
+      `Built heic-to asset "${expectedHeicAsset}" must be unminified/readable for LGPL replaceability (found ${lines} lines).`,
+    );
+  }
+  const expectedHeicMapPath = NodePath.join(webDir, expectedHeicMapRel);
+  if (await fileExists(expectedHeicMapPath)) {
+    const parsedMap = JSON.parse(await NodeFSP.readFile(expectedHeicMapPath, "utf8")) as {
+      sources?: unknown;
+      sourcesContent?: unknown;
+    };
+    const sources = Array.isArray(parsedMap.sources) ? parsedMap.sources.map(String) : [];
+    const hasIndex = sources.some((s) => s.endsWith("/src/index.js"));
+    const hasLibheif = sources.some((s) => s.endsWith("/src/lib/libheif-without-unsafe-eval.js"));
+    const hasWorker = sources.some((s) => s.endsWith("/src/worker.js"));
+    if (!hasIndex || !hasLibheif || !hasWorker) {
+      throw new Error(
+        `Built heic-to source map "${expectedHeicMapPath}" must map index.js, libheif-without-unsafe-eval.js, and worker.js (found: ${sources.join(", ")}).`,
+      );
+    }
+  }
+
+  const files = await listFilesRecursive(webDir);
+  const wasmFiles: string[] = [];
+
+  for (const file of files) {
+    const rel = NodePath.relative(webDir, file).replaceAll("\\", "/");
+    const lowerRel = rel.toLowerCase();
+
+    // Ensure no duplicate/minified heic-to copy exists anywhere in web dist (including worker outputs).
+    if (rel !== expectedHeicRel && rel !== expectedHeicMapRel) {
+      if (lowerRel.includes("heic-to")) {
+        throw new Error(
+          `Duplicate heic-to asset "${rel}" found in web output; every import (including workers) must resolve to "${expectedHeicRel}".`,
+        );
+      }
+      if (/\.(?:m?js|cjs)$/i.test(file)) {
+        const stat = await NodeFSP.stat(file);
+        if (stat.size >= 500_000) {
+          const content = await NodeFSP.readFile(file, "utf8");
+          if (
+            content.includes("LIBDE265_VERSION") ||
+            (content.includes("buildLibheif") && content.includes("HeifDecoder"))
+          ) {
+            throw new Error(
+              `Duplicate bundled libheif/heic-to copy detected in "${rel}"; workers must resolve to "${expectedHeicRel}".`,
+            );
+          }
+        }
+      }
+    }
+
+    if (file.endsWith(".wasm")) {
+      wasmFiles.push(file);
+      for (const suffix of [".LICENSE", ".license"]) {
+        const sibling = `${file}${suffix}`;
+        if (await fileExists(sibling)) {
+          const text = await NodeFSP.readFile(sibling, "utf8");
+          if (isCopyleftNoticeText(text)) {
+            throw new Error(
+              `Shipped web WASM asset "${rel}" has disallowed copyleft sibling license "${NodePath.basename(sibling)}".`,
+            );
+          }
+        }
+      }
+      if (!isKnownWebWasmAsset(rel, builtManifest, config, allowlist)) {
+        throw new Error(
+          `Unlisted WASM asset "${rel}" in web output has no verified permissive license entry.`,
+        );
+      }
+    }
+
+    if (LICENSE_FILE_NAME_PATTERN.test(rel)) {
+      const text = await NodeFSP.readFile(file, "utf8");
+      if (isCopyleftNoticeText(text)) {
+        throw new Error(`Disallowed copyleft license notice "${rel}" found in shipped web output.`);
+      }
+    }
+  }
+
+  return wasmFiles;
+}
+
+async function auditStagedNodeModules(
+  nodeModulesDir: string,
+  allowedBundles: ReadonlySet<string>,
+  config: ThirdPartyLicensesConfig,
+  allowlist: CopyleftAllowlist,
+): Promise<void> {
+  if (!(await fileExists(nodeModulesDir))) return;
+  const visitedRoots = new Set<string>();
+  const packageDirs: string[] = [];
+
+  const scanContainer = async (containerDir: string): Promise<void> => {
+    const entries = await NodeFSP.readdir(containerDir, { withFileTypes: true }).catch(() => []);
+    for (const entry of entries) {
+      if (entry.name === ".bin" || entry.name === ".cache") continue;
+      const full = NodePath.join(containerDir, entry.name);
+      if (entry.name === ".pnpm") {
+        const pnpmEntries = await NodeFSP.readdir(full, { withFileTypes: true }).catch(() => []);
+        for (const pEntry of pnpmEntries) {
+          if (!pEntry.isDirectory()) continue;
+          const nestedNm = NodePath.join(full, pEntry.name, "node_modules");
+          if (await fileExists(nestedNm)) {
+            await scanContainer(nestedNm);
+          }
+        }
+        continue;
+      }
+      if (entry.name.startsWith("@")) {
+        const scoped = await NodeFSP.readdir(full, { withFileTypes: true }).catch(() => []);
+        for (const sEntry of scoped) {
+          const pkgDir = NodePath.join(full, sEntry.name);
+          if (await fileExists(NodePath.join(pkgDir, "package.json"))) {
+            packageDirs.push(pkgDir);
+          }
+        }
+        continue;
+      }
+      if (await fileExists(NodePath.join(full, "package.json"))) {
+        packageDirs.push(full);
+      }
+    }
+  };
+
+  await scanContainer(nodeModulesDir);
+
+  for (const pkgDir of packageDirs) {
+    let realRoot: string;
+    try {
+      realRoot = await NodeFSP.realpath(pkgDir);
+    } catch {
+      continue;
+    }
+    if (visitedRoots.has(realRoot)) continue;
+    visitedRoots.add(realRoot);
+
+    const pkgJson = await readPackageJson(NodePath.join(realRoot, "package.json"));
+    const name = typeof pkgJson.name === "string" ? pkgJson.name.trim() : null;
+    if (!name || name.startsWith("@t3tools/") || name.startsWith("@papilot/")) continue;
+    const version = typeof pkgJson.version === "string" ? pkgJson.version.trim() : null;
+
+    const override = findPackageOverride(
+      config.packageOverrides,
+      name,
+      version ?? "unknown",
+      pkgJson,
+    );
+    const license = override?.license ?? normalizeLicense(pkgJson);
+    if (!license) {
+      throw new Error(
+        `Staged production dependency "${name}${version ? `@${version}` : ""}" in "${nodeModulesDir}" has no declared license.`,
+      );
+    }
+
+    const classified = classifySpdxLicenseExpression(license);
+    if (classified.status === "invalid") {
+      throw new Error(
+        `Staged production dependency "${name}${version ? `@${version}` : ""}" has invalid license "${license}": ${classified.reason ?? "invalid SPDX expression"}.`,
+      );
+    }
+    if (classified.status === "copyleft") {
+      const allowed = allowlist.entries.some(
+        (entry) =>
+          entry.kind === "package" &&
+          entry.id === name &&
+          entry.license.toLowerCase() === license.toLowerCase() &&
+          (version === null || entry.version === version) &&
+          entry.bundles.some((b) => allowedBundles.has(b)),
+      );
+      if (!allowed) {
+        throw new Error(
+          `Disallowed copyleft production dependency "${name}${version ? `@${version}` : ""}" (${license}) staged in "${nodeModulesDir}" for bundle(s) [${[...allowedBundles].join(", ")}].`,
+        );
+      }
+    }
+
+    // Check any nested WASM + sibling license files inside staged package.
+    const pkgFiles = await listFilesRecursive(realRoot);
+    for (const file of pkgFiles) {
+      if (!file.endsWith(".wasm")) continue;
+      for (const suffix of [".LICENSE", ".license"]) {
+        const sibling = `${file}${suffix}`;
+        if (await fileExists(sibling)) {
+          const text = await NodeFSP.readFile(sibling, "utf8");
+          if (isCopyleftNoticeText(text)) {
+            throw new Error(
+              `Staged package "${name}" ships WASM asset "${NodePath.basename(file)}" with disallowed copyleft sibling notice.`,
+            );
+          }
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Audits a concrete built/staged artifact directory (web dist, server dist, SEA asset dir,
+ * CLI archive staging dir, or desktop staging dir after `vp install --prod`) and throws if
+ * any unlisted WASM asset, disallowed copyleft file/notice, disallowed dependency, or
+ * duplicate minified LGPL copy is present.
+ */
+export async function auditShippedArtifactDir(options: AuditShippedArtifactOptions): Promise<{
+  readonly wasmFiles: ReadonlyArray<string>;
+}> {
+  const configFile =
+    options.configFile ?? NodePath.join(options.repoRoot, "third-party-licenses.config.json");
+  const allowlistFile =
+    options.copyleftAllowlistFile ??
+    NodePath.join(options.repoRoot, "third-party-copyleft-allowlist.json");
+  const { config } = await readConfig(configFile);
+  const allowlist = await readCopyleftAllowlist(allowlistFile);
+
+  if (!(await fileExists(options.artifactDir))) {
+    throw new Error(`Artifact directory does not exist: ${options.artifactDir}`);
+  }
+
+  if (options.bundle === "web") {
+    const wasmFiles = await auditWebArtifactDir(options.artifactDir, config, allowlist);
+    return { wasmFiles };
+  }
+
+  const allowedBundles = new Set<string>(
+    options.bundle === "desktop" ? ["desktop", "server"] : ["server"],
+  );
+  const wasmFiles: string[] = [];
+  const skipPrefixes: string[] = [];
+
+  // 1. Audit embedded web client directories when present.
+  const webSubdirCandidates = [
+    NodePath.join(options.artifactDir, "client"),
+    NodePath.join(options.artifactDir, "apps/web/dist"),
+    NodePath.join(options.artifactDir, "apps/server/dist/client"),
+  ];
+  for (const candidate of webSubdirCandidates) {
+    if (await fileExists(NodePath.join(candidate, THIRD_PARTY_LICENSES_FILE_NAME))) {
+      wasmFiles.push(...(await auditWebArtifactDir(candidate, config, allowlist)));
+      skipPrefixes.push(`${NodePath.resolve(candidate)}${NodePath.sep}`);
+    }
+  }
+
+  // 2. Audit staged production node_modules (CLI archive / desktop staging after `vp install --prod`).
+  const nodeModulesDir = NodePath.join(options.artifactDir, "node_modules");
+  if (await fileExists(nodeModulesDir)) {
+    await auditStagedNodeModules(nodeModulesDir, allowedBundles, config, allowlist);
+    skipPrefixes.push(`${NodePath.resolve(nodeModulesDir)}${NodePath.sep}`);
+  }
+
+  // 3. Audit all remaining shipped files (WASM assets, notices, bundles, native libs).
+  const allFiles = await listFilesRecursive(options.artifactDir);
+  for (const file of allFiles) {
+    const resolved = NodePath.resolve(file);
+    if (skipPrefixes.some((prefix) => resolved.startsWith(prefix))) continue;
+    const rel = NodePath.relative(options.artifactDir, file).replaceAll("\\", "/");
+    const base = NodePath.basename(file);
+
+    if (file.endsWith(".wasm")) {
+      wasmFiles.push(file);
+      const siblingNotice = `${file}.LICENSE`;
+      if (!(await fileExists(siblingNotice))) {
+        throw new Error(
+          `Shipped ${options.bundle} WASM asset "${rel}" is missing sibling license notice "${NodePath.basename(siblingNotice)}".`,
+        );
+      }
+      const siblingText = await NodeFSP.readFile(siblingNotice, "utf8");
+      if (
+        isCopyleftNoticeText(siblingText) &&
+        !isAllowlistedCustomNoticeFile(rel, siblingText, allowlist, allowedBundles)
+      ) {
+        throw new Error(
+          `Shipped ${options.bundle} WASM asset "${rel}" has disallowed copyleft sibling license "${NodePath.basename(siblingNotice)}".`,
+        );
+      }
+      const matchingNotice = config.customNotices.find(
+        (notice) =>
+          notice.name.includes(base) ||
+          (notice.noticeFiles ?? []).some((n) => n.endsWith(base) || n.endsWith(`${base}.LICENSE`)),
+      );
+      if (!matchingNotice) {
+        throw new Error(
+          `Shipped ${options.bundle} WASM asset "${rel}" has no matching notice in third-party-licenses.config.json.`,
+        );
+      }
+      if (!isCustomNoticeAllowedForBundles(matchingNotice, allowlist, allowedBundles)) {
+        throw new Error(
+          `Shipped ${options.bundle} WASM asset "${rel}" has disallowed license "${matchingNotice.license}".`,
+        );
+      }
+    }
+
+    if (LICENSE_FILE_NAME_PATTERN.test(rel)) {
+      const text = await NodeFSP.readFile(file, "utf8");
+      if (
+        isCopyleftNoticeText(text) &&
+        !isAllowlistedCustomNoticeFile(rel, text, allowlist, allowedBundles)
+      ) {
+        throw new Error(
+          `Disallowed copyleft license notice "${rel}" found in shipped ${options.bundle} artifact.`,
+        );
+      }
+    }
+
+    if (/\.(?:m?js|cjs)$/i.test(file)) {
+      const code = await NodeFSP.readFile(file, "utf8");
+      if (/node_modules\/mupdf\/|from\s+["']mupdf["']|require\(["']mupdf["']\)/.test(code)) {
+        throw new Error(
+          `Built ${options.bundle} chunk "${rel}" references disallowed AGPL package "mupdf".`,
+        );
+      }
+    }
+
+    if (/libatomic\.so/i.test(base)) {
+      const allowed = allowlist.entries.some(
+        (e) =>
+          e.kind === "custom" &&
+          e.id === "libatomic" &&
+          e.bundles.some((b) => allowedBundles.has(b)),
+      );
+      if (!allowed) {
+        throw new Error(
+          `Bundled native library "${rel}" is not allowlisted for ${options.bundle} artifact.`,
+        );
+      }
+    }
+    if (/libffmpeg|ffmpeg\.dll/i.test(base)) {
+      const allowed = allowlist.entries.some(
+        (e) =>
+          e.kind === "custom" &&
+          e.id === "libffmpeg" &&
+          e.bundles.some((b) => allowedBundles.has(b)),
+      );
+      if (!allowed) {
+        throw new Error(
+          `Bundled native library "${rel}" is not allowlisted for ${options.bundle} artifact.`,
+        );
+      }
+    }
+  }
+
+  return { wasmFiles };
+}
+
 /**
  * End-to-end inventory guard across shipped bundles, packaged build-script native binaries,
  * staged WASM assets, notices, and LGPL compliance (separate replaceable files + exact versioned source).
@@ -1781,44 +2364,25 @@ export async function auditShippedLicenses(options: {
     }
   }
 
-  // 5. When webDistDir is provided, verify built third-party-licenses.json and separate unminified heic-to file.
+  // 5. When webDistDir is provided, run the full shipped web artifact audit.
   if (options.webDistDir) {
-    const builtManifestPath = NodePath.join(options.webDistDir, THIRD_PARTY_LICENSES_FILE_NAME);
-    const builtManifest = JSON.parse(
-      await NodeFSP.readFile(builtManifestPath, "utf8"),
-    ) as ThirdPartyLicenseManifest;
-    assertNoCopyleftLicenses(builtManifest.entries, true, allowlist.entries, undefined);
-
-    const heicEntry = builtManifest.entries.find(
-      (e) => e.kind === "package" && e.name === "heic-to",
-    );
-    if (!heicEntry?.version || !heicEntry.sourceUrl?.includes(heicEntry.version)) {
-      throw new Error(
-        `Built web third-party-licenses.json must link heic-to to its exact versioned source URL.`,
-      );
-    }
-
-    const expectedHeicAsset = NodePath.join(
-      options.webDistDir,
-      "assets",
-      `heic-to-${heicEntry.version}.js`,
-    );
-    if (!(await fileExists(expectedHeicAsset))) {
-      throw new Error(
-        `Built web output is missing separate replaceable LGPL asset "${expectedHeicAsset}".`,
-      );
-    }
-    const heicSource = await NodeFSP.readFile(expectedHeicAsset, "utf8");
-    const lines = heicSource.split("\n").length;
-    if (
-      lines < 50 ||
-      !heicSource.includes("const isHeic = async") ||
-      !heicSource.includes("const heicTo = async")
-    ) {
-      throw new Error(
-        `Built heic-to asset "${expectedHeicAsset}" must be unminified/readable for LGPL replaceability (found ${lines} lines).`,
-      );
-    }
+    const webAudit = await auditShippedArtifactDir({
+      artifactDir: options.webDistDir,
+      bundle: "web",
+      repoRoot: options.repoRoot,
+      configFile,
+      copyleftAllowlistFile: allowlistFile,
+    });
+    wasmFiles.push(...webAudit.wasmFiles);
+  }
+  if (options.serverDistDir) {
+    await auditShippedArtifactDir({
+      artifactDir: options.serverDistDir,
+      bundle: "server",
+      repoRoot: options.repoRoot,
+      configFile,
+      copyleftAllowlistFile: allowlistFile,
+    });
   }
 
   return { manifest, allowlist, wasmFiles };
@@ -1839,8 +2403,14 @@ function serializeManifest(manifest: ThirdPartyLicenseManifest): string {
 }
 
 export function thirdPartyLicensesPlugin(options: ThirdPartyLicensesPluginOptions): Plugin {
+  let resolvedOutDir = "";
+  let isBuild = false;
   return {
     name: "t3code:third-party-licenses",
+    configResolved(config) {
+      isBuild = config.command === "build";
+      resolvedOutDir = NodePath.resolve(config.root, config.build.outDir);
+    },
     configureServer(server) {
       let manifestPromise: Promise<ThirdPartyLicenseManifest> | null = null;
       server.middlewares.use((request, response, next) => {
@@ -1912,6 +2482,22 @@ export function thirdPartyLicensesPlugin(options: ThirdPartyLicensesPluginOption
         type: "asset",
         fileName: THIRD_PARTY_LICENSES_FILE_NAME,
         source: serializeManifest(manifest),
+      });
+    },
+    async closeBundle() {
+      if (!isBuild || !options.disallowCopyleftLicenses || !resolvedOutDir) return;
+      if (!(await fileExists(resolvedOutDir))) return;
+      const repoRoot = options.configFile
+        ? NodePath.dirname(asPath(options.configFile))
+        : NodePath.resolve(resolvedOutDir, "../..");
+      await auditShippedArtifactDir({
+        artifactDir: resolvedOutDir,
+        bundle: "web",
+        repoRoot,
+        ...(options.configFile !== undefined ? { configFile: options.configFile } : {}),
+        ...(options.copyleftAllowlistFile !== undefined
+          ? { copyleftAllowlistFile: options.copyleftAllowlistFile }
+          : {}),
       });
     },
   };

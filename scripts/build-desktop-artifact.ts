@@ -45,6 +45,7 @@ import { loadRepoEnv } from "./lib/public-config.ts";
 import { selectDesktopRuntimeExternalDependencies } from "./lib/desktop-external-packages.ts";
 import { resolveCatalogDependencies } from "./lib/resolve-catalog.ts";
 import { resolveTaggedSourceVersion } from "./lib/tagged-source-version.ts";
+import { auditShippedArtifactDir } from "./lib/third-party-licenses.ts";
 
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -3200,6 +3201,15 @@ export const packWindowsServerAsar = Effect.fn("packWindowsServerAsar")(function
   }
 });
 
+export class DesktopBuildLicenseAuditError extends Schema.TaggedError<DesktopBuildLicenseAuditError>()(
+  "DesktopBuildLicenseAuditError",
+  { artifactDir: Schema.String, cause: Schema.Defect() },
+) {
+  override get message(): string {
+    return `License audit failed for ${this.artifactDir}: ${String(this.cause)}`;
+  }
+}
+
 export const stageWindowsServerSidecar = Effect.fn("stageWindowsServerSidecar")(function* (input: {
   readonly stageRoot: string;
   readonly repoRoot: string;
@@ -3270,6 +3280,16 @@ export const stageWindowsServerSidecar = Effect.fn("stageWindowsServerSidecar")(
     }),
     { label: "vp install --prod (server sidecar)", verbose: input.verbose },
   );
+
+  yield* Effect.tryPromise({
+    try: () =>
+      auditShippedArtifactDir({
+        artifactDir: serverStageDir,
+        bundle: "server",
+        repoRoot: input.repoRoot,
+      }),
+    catch: (cause) => new DesktopBuildLicenseAuditError({ artifactDir: serverStageDir, cause }),
+  });
 
   yield* Effect.log("[desktop-artifact] Packing server.asar...");
   yield* fs.makeDirectory(path.dirname(input.asarPath), { recursive: true });
@@ -4234,6 +4254,17 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
       hashPath: path.join(stageAppDir, WSL_RUNTIME_ARCHIVE_HASH_EXTRA_RESOURCE.from),
     });
   }
+
+  yield* Effect.log("[desktop-artifact] Auditing staged desktop licenses and assets...");
+  yield* Effect.tryPromise({
+    try: () =>
+      auditShippedArtifactDir({
+        artifactDir: stageAppDir,
+        bundle: "desktop",
+        repoRoot,
+      }),
+    catch: (cause) => new DesktopBuildLicenseAuditError({ artifactDir: stageAppDir, cause }),
+  });
 
   // electron-builder treats empty signing variables as enabled; scrub them before spawning.
   const buildEnv: NodeJS.ProcessEnv = {

@@ -1,7 +1,7 @@
-// @effect-diagnostics nodeBuiltinImport:off -- Reads PDF files synchronously and inflates FlateDecode streams for CMap inspection.
+// @effect-diagnostics nodeBuiltinImport:off -- Reads PDF files synchronously via node:fs.
 import * as NodeFS from "node:fs";
-import * as NodeZlib from "node:zlib";
 import { characterAppearance } from "./glyphs.ts";
+import { PdfInspector, type PagePdfMetadata } from "./pdfInspect.ts";
 import { encodePng } from "./png.ts";
 import { renderPageSvg } from "./svg.ts";
 import type {
@@ -68,7 +68,6 @@ export type {
 } from "./pdfAdapter.ts";
 
 const IDENTITY: PdfMatrix = [1, 0, 0, 1, 0, 0];
-const NON_NORMAL_BLEND_RE = /\/BM\s*\/(?!Normal\b|Compatible\b)[A-Za-z]+/;
 
 export const union = (a: Rect, b: Rect): Rect => [
   Math.min(a[0], b[0]),
@@ -127,153 +126,12 @@ export interface Raster {
   pixels: Uint8Array;
 }
 
-function decodeHexToSingleCodePoint(hex: string): number | null {
-  const clean = hex.replace(/\s+/g, "");
-  if (clean.length === 0 || clean.length % 2 !== 0) return null;
-  if (clean.length <= 4) {
-    const u = Number.parseInt(clean, 16);
-    return Number.isFinite(u) && u > 0 ? u : null;
-  }
-  if (clean.length === 8) {
-    const hi = Number.parseInt(clean.slice(0, 4), 16);
-    const lo = Number.parseInt(clean.slice(4, 8), 16);
-    if (hi >= 0xd800 && hi <= 0xdbff && lo >= 0xdc00 && lo <= 0xdfff) {
-      return 0x10000 + ((hi - 0xd800) << 10) + (lo - 0xdc00);
-    }
-  }
-  return null;
-}
-
-function collectCMapCollisions(cmapText: string, ambiguous: Set<number>): void {
-  const seenUnicode = new Map<number, string>();
-  const record = (srcKey: string, cp: number | null) => {
-    if (cp === null) return;
-    const prev = seenUnicode.get(cp);
-    if (prev !== undefined && prev !== srcKey) {
-      ambiguous.add(cp);
-    } else {
-      seenUnicode.set(cp, srcKey);
-    }
-  };
-
-  for (const match of cmapText.matchAll(/beginbfchar([\s\S]*?)endbfchar/g)) {
-    const body = match[1] ?? "";
-    for (const pair of body.matchAll(/<([0-9A-Fa-f\s]+)>\s*<([0-9A-Fa-f\s]+)>/g)) {
-      const src = (pair[1] ?? "").replace(/\s+/g, "").toUpperCase();
-      const dst = pair[2] ?? "";
-      record(src, decodeHexToSingleCodePoint(dst));
-    }
-  }
-
-  for (const match of cmapText.matchAll(/beginbfrange([\s\S]*?)endbfrange/g)) {
-    const body = match[1] ?? "";
-    for (const entry of body.matchAll(
-      /<([0-9A-Fa-f\s]+)>\s*<([0-9A-Fa-f\s]+)>\s*(?:<([0-9A-Fa-f\s]+)>|\[([\s\S]*?)\])/g,
-    )) {
-      const loHex = (entry[1] ?? "").replace(/\s+/g, "");
-      const hiHex = (entry[2] ?? "").replace(/\s+/g, "");
-      const lo = Number.parseInt(loHex, 16);
-      const hi = Number.parseInt(hiHex, 16);
-      if (!Number.isFinite(lo) || !Number.isFinite(hi) || hi < lo || hi - lo > 0xffff) continue;
-      if (entry[3] !== undefined) {
-        const base = decodeHexToSingleCodePoint(entry[3]);
-        if (base === null) continue;
-        for (let code = lo; code <= hi; code++) {
-          record(code.toString(16).toUpperCase().padStart(loHex.length, "0"), base + (code - lo));
-        }
-      } else if (entry[4] !== undefined) {
-        const items = [...entry[4].matchAll(/<([0-9A-Fa-f\s]+)>/g)];
-        for (let k = 0; k < items.length && lo + k <= hi; k++) {
-          const code = lo + k;
-          record(
-            code.toString(16).toUpperCase().padStart(loHex.length, "0"),
-            decodeHexToSingleCodePoint(items[k]![1] ?? ""),
-          );
-        }
-      }
-    }
-  }
-}
-
-/**
- * Scans PDF streams (raw and Flate-compressed) for many-to-one `/ToUnicode` CMap collisions
- * and non-Normal blend modes, so `glyphs.ts` and `svg.ts` avoid reverse-CMap aliasing and
- * preserve exact blend compositing without an extra PDF parser dependency.
- */
-function inspectPdfMetadata(bytes: Uint8Array): {
-  readonly ambiguousUnicodes: Set<number>;
-  readonly hasBlendModes: boolean;
-} {
-  const ambiguousUnicodes = new Set<number>();
-  const latin1 = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("latin1");
-  let hasBlendModes = NON_NORMAL_BLEND_RE.test(latin1);
-
-  let pos = 0;
-  while (pos < latin1.length) {
-    const streamIdx = latin1.indexOf("stream", pos);
-    if (streamIdx === -1) break;
-    const prevCh = streamIdx > 0 ? latin1.charCodeAt(streamIdx - 1) : 0x20;
-    const afterIdx = streamIdx + 6;
-    const nextCh = afterIdx < latin1.length ? latin1.charCodeAt(afterIdx) : 0;
-    // Match the PDF keyword `stream` followed by LF or CRLF (not `endstream`).
-    if (
-      prevCh === 0x64 /* 'd' in endstream */ ||
-      (prevCh >= 0x41 && prevCh <= 0x7a) ||
-      (nextCh !== 0x0a && nextCh !== 0x0d)
-    ) {
-      pos = afterIdx;
-      continue;
-    }
-    let dataStart = afterIdx;
-    if (latin1.charCodeAt(dataStart) === 0x0d && latin1.charCodeAt(dataStart + 1) === 0x0a) {
-      dataStart += 2;
-    } else {
-      dataStart += 1;
-    }
-    const endIdx = latin1.indexOf("endstream", dataStart);
-    if (endIdx === -1) break;
-    pos = endIdx + 9;
-
-    let dataEnd = endIdx;
-    if (dataEnd > dataStart && bytes[dataEnd - 1] === 0x0a) dataEnd -= 1;
-    if (dataEnd > dataStart && bytes[dataEnd - 1] === 0x0d) dataEnd -= 1;
-    if (dataEnd <= dataStart) continue;
-
-    const rawSlice = latin1.slice(dataStart, dataEnd);
-    let inspectedText: string | null = null;
-    if (rawSlice.includes("begincmap")) {
-      inspectedText = rawSlice;
-    } else {
-      const headerContext = latin1.slice(Math.max(0, streamIdx - 256), streamIdx);
-      const maybeFlate =
-        headerContext.includes("FlateDecode") ||
-        (bytes[dataStart] === 0x78 &&
-          (bytes[dataStart + 1] === 0x9c ||
-            bytes[dataStart + 1] === 0x01 ||
-            bytes[dataStart + 1] === 0xda ||
-            bytes[dataStart + 1] === 0x5e));
-      if (maybeFlate) {
-        try {
-          const inflated = NodeZlib.inflateSync(bytes.subarray(dataStart, dataEnd));
-          inspectedText = inflated.toString("latin1");
-        } catch {
-          // Ignore non-zlib or predictor-encoded streams.
-        }
-      }
-    }
-
-    if (inspectedText) {
-      if (inspectedText.includes("begincmap")) {
-        collectCMapCollisions(inspectedText, ambiguousUnicodes);
-      }
-      if (!hasBlendModes && NON_NORMAL_BLEND_RE.test(inspectedText)) {
-        hasBlendModes = true;
-      }
-    }
-  }
-
-  return { ambiguousUnicodes, hasBlendModes };
-}
+const EMPTY_PAGE_METADATA: PagePdfMetadata = {
+  ambiguousUnicodes: new Set(),
+  allUnicodesAmbiguous: false,
+  hasBlendModes: false,
+  blendModesInvoked: new Set(),
+};
 
 function rgbaLuminance(rgba: readonly [number, number, number, number]): number {
   return (rgba[0] * 0.3 + rgba[1] * 0.59 + rgba[2] * 0.11) / 255;
@@ -469,16 +327,46 @@ interface LineGapCandidate {
  * across multiple rows (e.g. 10pt two-column prose with a 15pt gutter), without splitting
  * occasional wide inter-word spaces in single-column justified paragraphs.
  */
+function countWordsInItems(
+  items: ReadonlyArray<ExtractedChar>,
+  start: number,
+  end: number,
+): number {
+  let words = 0;
+  let inWord = false;
+  for (let i = start; i < end; i++) {
+    const isSpace = /^\s+$/u.test(items[i]!.char.text);
+    if (isSpace) {
+      inWord = false;
+    } else if (!inWord) {
+      words += 1;
+      inWord = true;
+    }
+  }
+  return words;
+}
+
+// Split merged two-column prose lines using column-scale evidence so single-column tables stay intact.
+// Three-column layouts are a pre-existing limitation matching `PdfPage.twoColumns`.
 function splitLinesByAlignedGutters(
   rawLines: RawExtractedLine[],
   pageWidth: number,
 ): RawExtractedLine[] {
-  if (rawLines.length < 3 || pageWidth <= 0) return rawLines;
+  const horizontalLines = rawLines.filter((l) => l.horizontal);
+  if (horizontalLines.length < 3 || pageWidth <= 0) return rawLines;
+
+  let textMinY = Infinity;
+  let textMaxY = -Infinity;
+  for (const line of horizontalLines) {
+    if (line.rect[1] < textMinY) textMinY = line.rect[1];
+    if (line.rect[3] > textMaxY) textMaxY = line.rect[3];
+  }
+  const textHeight = Math.max(1, textMaxY - textMinY);
 
   const candidates: LineGapCandidate[] = [];
   for (let lineIndex = 0; lineIndex < rawLines.length; lineIndex++) {
     const line = rawLines[lineIndex]!;
-    if (!line.horizontal || line.items.length < 6) continue;
+    if (!line.horizontal || line.items.length < 12) continue;
     const minGap = Math.max(line.fontSize * 0.9, 6);
     const yMid = (line.rect[1] + line.rect[3]) / 2;
 
@@ -486,7 +374,7 @@ function splitLinesByAlignedGutters(
     for (let i = 0; i < line.items.length; i++) {
       if (!/^\s+$/u.test(line.items[i]!.char.text)) nonSpaceIndices.push(i);
     }
-    if (nonSpaceIndices.length < 6) continue;
+    if (nonSpaceIndices.length < 12) continue;
 
     for (let k = 0; k < nonSpaceIndices.length - 1; k++) {
       const leftIdx = nonSpaceIndices[k]!;
@@ -498,16 +386,17 @@ function splitLinesByAlignedGutters(
       const gapWidth = gapEnd - gapStart;
       if (gapWidth < minGap) continue;
 
-      const leftCount = k + 1;
-      const rightCount = nonSpaceIndices.length - (k + 1);
-      if (leftCount < 3 || rightCount < 3) continue;
-
       const center = (gapStart + gapEnd) / 2;
-      if (center < pageWidth * 0.18 || center > pageWidth * 0.82) continue;
+      if (center < pageWidth * 0.3 || center > pageWidth * 0.7) continue;
 
+      // Both sides of a two-column gutter must be prose columns, not short table cells.
       const leftSpan = gapStart - line.rect[0];
       const rightSpan = line.rect[2] - gapEnd;
-      if (leftSpan < pageWidth * 0.12 || rightSpan < pageWidth * 0.12) continue;
+      if (leftSpan < pageWidth * 0.22 || rightSpan < pageWidth * 0.22) continue;
+
+      const leftWords = countWordsInItems(line.items, 0, leftIdx + 1);
+      const rightWords = countWordsInItems(line.items, rightIdx, line.items.length);
+      if (leftWords < 3 || rightWords < 3) continue;
 
       candidates.push({
         lineIndex,
@@ -525,22 +414,16 @@ function splitLinesByAlignedGutters(
 
   if (candidates.length < 3) return rawLines;
 
-  // Evaluate each candidate midpoint as a potential vertical gutter axis.
-  const scored: Array<{
-    readonly x: number;
-    readonly bandLeft: number;
-    readonly bandRight: number;
-    readonly rowCount: number;
-  }> = [];
+  let bestGutter: { readonly x: number; readonly rowCount: number } | null = null;
 
   for (const cand of candidates) {
     const x = (cand.gapStart + cand.gapEnd) / 2;
     const matching = candidates.filter((c) => c.gapStart <= x && c.gapEnd >= x);
     if (matching.length < 3) continue;
 
-    // Count distinct vertical rows sharing this gutter axis.
     const distinctRows = new Set(matching.map((c) => Math.round(c.yMid / 3)));
-    if (distinctRows.size < 3) continue;
+    const minRequiredRows = horizontalLines.length >= 10 ? 5 : 3;
+    if (distinctRows.size < minRequiredRows) continue;
 
     const widths = matching.map((c) => c.gapWidth).sort((a, b) => a - b);
     const sizes = matching.map((c) => c.fontSize).sort((a, b) => a - b);
@@ -556,32 +439,59 @@ function splitLinesByAlignedGutters(
     const leftMedian = leftEnds[Math.floor(leftEnds.length / 2)]!;
     const alignedRight = rightStarts.filter((v) => Math.abs(v - rightMedian) <= edgeTol).length;
     const alignedLeft = leftEnds.filter((v) => Math.abs(v - leftMedian) <= edgeTol).length;
-    if (Math.max(alignedRight, alignedLeft) < 3) continue;
+    if (Math.max(alignedRight, alignedLeft) < minRequiredRows) continue;
 
+    // Require the aligned gutter to span most of the text block and balance left/right counts.
     const bandLeft = Math.max(...matching.map((c) => c.gapStart));
     const bandRight = Math.min(...matching.map((c) => c.gapEnd));
-    scored.push({
-      x: (bandLeft + bandRight) / 2,
-      bandLeft,
-      bandRight,
-      rowCount: distinctRows.size,
-    });
-  }
+    const gx = (bandLeft + bandRight) / 2;
+    const matchingLineIndices = new Set(matching.map((c) => c.lineIndex));
+    let leftLines = matchingLineIndices.size;
+    let rightLines = matchingLineIndices.size;
+    let crossingLines = 0;
+    let colMinY = Infinity;
+    let colMaxY = -Infinity;
 
-  if (scored.length === 0) return rawLines;
+    for (let idx = 0; idx < rawLines.length; idx++) {
+      const line = rawLines[idx]!;
+      if (!line.horizontal) continue;
+      if (matchingLineIndices.has(idx)) {
+        if (line.rect[1] < colMinY) colMinY = line.rect[1];
+        if (line.rect[3] > colMaxY) colMaxY = line.rect[3];
+        continue;
+      }
+      if (line.rect[2] <= gx + 2) {
+        leftLines += 1;
+        if (line.rect[1] < colMinY) colMinY = line.rect[1];
+        if (line.rect[3] > colMaxY) colMaxY = line.rect[3];
+      } else if (line.rect[0] >= gx - 2) {
+        rightLines += 1;
+        if (line.rect[1] < colMinY) colMinY = line.rect[1];
+        if (line.rect[3] > colMaxY) colMaxY = line.rect[3];
+      } else {
+        crossingLines += 1;
+      }
+    }
 
-  // Greedily pick well-separated gutter axes (most aligned rows first, tie-break near center).
-  scored.sort(
-    (a, b) =>
-      b.rowCount - a.rowCount || Math.abs(a.x - pageWidth / 2) - Math.abs(b.x - pageWidth / 2),
-  );
-  const gutters: number[] = [];
-  for (const s of scored) {
-    if (gutters.every((gx) => Math.abs(gx - s.x) > pageWidth * 0.15)) {
-      gutters.push(s.x);
+    const colSpan = Math.max(0, colMaxY - colMinY);
+    if (colSpan < textHeight * 0.45) continue;
+    const maxSide = Math.max(leftLines, rightLines);
+    const minSide = Math.min(leftLines, rightLines);
+    if (minSide < Math.max(3, Math.floor(maxSide * 0.4))) continue;
+    if (leftLines + rightLines <= crossingLines * 2) continue;
+
+    if (
+      !bestGutter ||
+      distinctRows.size > bestGutter.rowCount ||
+      (distinctRows.size === bestGutter.rowCount &&
+        Math.abs(gx - pageWidth / 2) < Math.abs(bestGutter.x - pageWidth / 2))
+    ) {
+      bestGutter = { x: gx, rowCount: distinctRows.size };
     }
   }
-  gutters.sort((a, b) => a - b);
+
+  if (!bestGutter) return rawLines;
+  const gutters = [bestGutter.x];
 
   const result: RawExtractedLine[] = [];
   for (const line of rawLines) {
@@ -650,7 +560,7 @@ function extractTextLayout(
   pageHandle: number,
   textPageHandle: number,
   displayTransform: PageDisplayTransform,
-  ambiguousUnicodes: ReadonlySet<number>,
+  pageMeta: PagePdfMetadata,
   shapeCache: Map<string, string>,
 ): {
   readonly blocks: TextBlock[];
@@ -820,8 +730,9 @@ function extractTextLayout(
         i,
         charText,
         fontSize,
-        ambiguousUnicodes,
+        pageMeta.ambiguousUnicodes,
         shapeCache,
+        pageMeta.allUnicodesAmbiguous,
       );
       const charObj: Character = {
         text: charText,
@@ -1057,8 +968,7 @@ export class PdfPage implements PdfPageAdapter {
   private inkRects: Rect[];
   private rulerLines?: Set<Line>;
   private closed = false;
-  private readonly ambiguousUnicodes: ReadonlySet<number>;
-  private readonly hasBlendModes: boolean;
+  private readonly pageMeta: PagePdfMetadata;
   readonly docHandle: number;
   readonly pageHandle: number;
   readonly textPageHandle: number;
@@ -1077,14 +987,12 @@ export class PdfPage implements PdfPageAdapter {
     number: number,
     label: string,
     shapeCache = new Map<string, string>(),
-    ambiguousUnicodes: ReadonlySet<number> = new Set(),
-    hasBlendModes = false,
+    pageMeta: PagePdfMetadata = EMPTY_PAGE_METADATA,
   ) {
     this.docHandle = docHandle;
     this.number = number;
     this.label = label;
-    this.ambiguousUnicodes = ambiguousUnicodes;
-    this.hasBlendModes = hasBlendModes;
+    this.pageMeta = pageMeta;
 
     let pageHandle = 0;
     let textPageHandle = 0;
@@ -1107,7 +1015,7 @@ export class PdfPage implements PdfPageAdapter {
         pageHandle,
         textPageHandle,
         this.displayTransform,
-        ambiguousUnicodes,
+        pageMeta,
         shapeCache,
       );
       this.blocks = extracted.blocks;
@@ -1368,8 +1276,9 @@ export class PdfPage implements PdfPageAdapter {
       bottom,
       left,
       right,
-      this.ambiguousUnicodes,
-      this.hasBlendModes,
+      this.pageMeta.ambiguousUnicodes,
+      this.pageMeta.hasBlendModes,
+      this.pageMeta.allUnicodesAmbiguous,
     );
   }
 
@@ -1391,16 +1300,13 @@ export class PdfDocument implements PdfDocumentAdapter {
   private namedDestsByLoc = new Map<string, string[]>();
   private pageSizes = new Map<number, { width: number; height: number }>();
   private pageTransforms = new Map<number, PageDisplayTransform>();
-  private readonly ambiguousUnicodes: ReadonlySet<number>;
-  private readonly hasBlendModes: boolean;
+  private readonly inspector: PdfInspector;
   readonly hasPageLabels: boolean;
   outline: OutlineEntry[] = [];
 
   constructor(input: string | Uint8Array) {
     const bytes = typeof input === "string" ? NodeFS.readFileSync(input) : input;
-    const meta = inspectPdfMetadata(bytes);
-    this.ambiguousUnicodes = meta.ambiguousUnicodes;
-    this.hasBlendModes = meta.hasBlendModes;
+    this.inspector = new PdfInspector(bytes);
     this.docBufPtr = allocBytes(bytes);
     let docHandle = 0;
     try {
@@ -1610,8 +1516,7 @@ export class PdfDocument implements PdfDocumentAdapter {
         number,
         this.pageLabel(number),
         this.shapeCache,
-        this.ambiguousUnicodes,
-        this.hasBlendModes,
+        this.inspector.inspectPage(number),
       );
       this.pageTransforms.set(number, page.displayTransform);
       this.pages.set(number, page);

@@ -6,6 +6,11 @@ import * as NodeZlib from "node:zlib";
 import { PDFDocument, PDFName } from "@cantoo/pdf-lib";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import { PdfDocument } from "../src/render/pdf.ts";
+import {
+  MAX_METADATA_STREAM_DECODED_BYTES,
+  PdfInspector,
+  decodePdfStreamBytes,
+} from "../src/render/pdfInspect.ts";
 import { paintChanges } from "../src/render/paint.ts";
 import {
   anchorClipPad,
@@ -608,5 +613,345 @@ end`;
       const effects = paintChanges(a, b, anchors);
       expect(effects).toHaveLength(0);
     }
+  });
+
+  it("decodes /ToUnicode CMaps through ASCIIHexDecode, ASCII85, RunLength, LZW, Flate predictors, and filter arrays (HIGH 3)", () => {
+    const cmap = [
+      "/CIDInit /ProcSet findresource begin",
+      "12 dict begin",
+      "begincmap",
+      "/CIDSystemInfo << /Registry (Test) /Ordering (UCS) /Supplement 0 >> def",
+      "/CMapName /Test-UCS def",
+      "/CMapType 2 def",
+      "1 begincodespacerange",
+      "<00> <FF>",
+      "endcodespacerange",
+      "2 beginbfchar",
+      "<48> <0058>",
+      "<4E> <0058>",
+      "endbfchar",
+      "endcmap",
+      "CMapName currentdict /CMap defineresource pop",
+      "end",
+      "end",
+    ].join("\n");
+
+    // 1. ASCIIHexDecode-encoded /ToUnicode CMap on Helvetica H and N mapped to the same Unicode X.
+    const asciiHexCmap = `${Buffer.from(cmap, "latin1").toString("hex")}>\n`;
+    const content = "BT /F1 20 Tf 30 120 Td (H) Tj 60 0 Td (N) Tj ET\n";
+    const hexDoc = openPdf(
+      buildRawPdf([
+        `1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj`,
+        `2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj`,
+        `3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 240 200] /Resources << /Font << /F1 4 0 R >> >> /Contents 6 0 R >> endobj`,
+        `4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /ToUnicode 5 0 R >> endobj`,
+        `5 0 obj << /Filter /ASCIIHexDecode /Length ${asciiHexCmap.length} >>\nstream\n${asciiHexCmap}\nendstream\nendobj`,
+        `6 0 obj << /Length ${content.length} >>\nstream\n${content}\nendstream\nendobj`,
+      ]),
+    );
+
+    const page = hexDoc.page(0);
+    const nonSpaceChars = page.lines.flatMap((l) => l.chars).filter((c) => c.text.trim() !== "");
+    expect(nonSpaceChars).toHaveLength(2);
+    expect(nonSpaceChars[0]!.text).toBe("X");
+    expect(nonSpaceChars[1]!.text).toBe("X");
+    expect(nonSpaceChars[0]!.appearance).not.toBe(nonSpaceChars[1]!.appearance);
+    const svg = page.svg(0, 200, 0, 240);
+    // H and N must NOT share a single `<use href="#g1"/>` glyph definition.
+    expect([...svg.matchAll(/<use [^>]*href="#g1"/g)]).toHaveLength(0);
+
+    // 2. Chained filter array: [/ASCIIHexDecode /FlateDecode] on /ToUnicode.
+    const flateBytes = NodeZlib.deflateSync(Buffer.from(cmap, "latin1"));
+    const chainedHex = `${flateBytes.toString("hex")}>\n`;
+    const chainedDoc = openPdf(
+      buildRawPdf([
+        `1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj`,
+        `2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj`,
+        `3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 240 200] /Resources << /Font << /F1 4 0 R >> >> /Contents 6 0 R >> endobj`,
+        `4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /ToUnicode 5 0 R >> endobj`,
+        `5 0 obj << /Filter [/ASCIIHexDecode /FlateDecode] /Length ${chainedHex.length} >>\nstream\n${chainedHex}\nendstream\nendobj`,
+        `6 0 obj << /Length ${content.length} >>\nstream\n${content}\nendstream\nendobj`,
+      ]),
+    );
+    const chainedChars = chainedDoc
+      .page(0)
+      .lines.flatMap((l) => l.chars)
+      .filter((c) => c.text.trim() !== "");
+    expect(chainedChars).toHaveLength(2);
+    expect(chainedChars[0]!.appearance).not.toBe(chainedChars[1]!.appearance);
+
+    // 3. Direct filter checks: ASCII85Decode, RunLengthDecode, LZWDecode, FlateDecode + PNG Sub predictor.
+    // "Hello world!" in ASCII85: 87cURD]j7BEbo80~>
+    const a85 = Buffer.from("87cURD]j7BEbo80~>", "latin1");
+    expect(
+      Buffer.from(
+        decodePdfStreamBytes(a85, new Map([["Filter", "/ASCII85Decode"]]), 1024, {
+          remaining: 4096,
+        }).bytes!,
+      ).toString("latin1"),
+    ).toBe("Hello world!");
+
+    // RunLengthDecode: copy 3 bytes "ABC" (len=2), repeat 'Z' 4 times (257-4=253), EOD (128).
+    const rl = Uint8Array.from([2, 0x41, 0x42, 0x43, 253, 0x5a, 128]);
+    expect(
+      Buffer.from(
+        decodePdfStreamBytes(rl, new Map([["Filter", "/RunLengthDecode"]]), 1024, {
+          remaining: 4096,
+        }).bytes!,
+      ).toString("latin1"),
+    ).toBe("ABCZZZZ");
+
+    // LZWDecode (9-bit MSB-first): Clear(256), 'A'(65), 'B'(66), 'A'(65), 'B'(66)->code 258("AB"), EOD(257).
+    const lzwCodes = [256, 65, 66, 258, 257];
+    let bitBuf = 0;
+    let bitLen = 0;
+    const lzwOut: number[] = [];
+    for (const code of lzwCodes) {
+      bitBuf = (bitBuf << 9) | code;
+      bitLen += 9;
+      while (bitLen >= 8) {
+        bitLen -= 8;
+        lzwOut.push((bitBuf >> bitLen) & 0xff);
+      }
+    }
+    if (bitLen > 0) lzwOut.push((bitBuf << (8 - bitLen)) & 0xff);
+    expect(
+      Buffer.from(
+        decodePdfStreamBytes(Uint8Array.from(lzwOut), new Map([["Filter", "/LZWDecode"]]), 1024, {
+          remaining: 4096,
+        }).bytes!,
+      ).toString("latin1"),
+    ).toBe("ABAB");
+
+    // FlateDecode with PNG Sub predictor (Predictor 11, Columns 4): 1 row [1, 10, 5, 5, 5] -> [10, 15, 20, 25].
+    const predRaw = NodeZlib.deflateSync(Uint8Array.from([1, 10, 5, 5, 5]));
+    const predRes = decodePdfStreamBytes(
+      predRaw,
+      new Map([
+        ["Filter", "/FlateDecode"],
+        ["DecodeParms", "<< /Predictor 11 /Columns 4 >>"],
+      ]),
+      1024,
+      { remaining: 4096 },
+    );
+    expect(predRes.ok).toBe(true);
+    expect([...predRes.bytes!]).toEqual([10, 15, 20, 25]);
+  });
+
+  it("lazily inspects only used /ToUnicode streams and enforces decoded-size budgets (HIGH 2)", () => {
+    // Build a 60-page PDF with large Flate-compressed unrelated content streams; opening it must
+    // decode zero streams, and loading page 0 must NOT inflate pages 1..59.
+    const fillerLine = "q 0 0 0 rg 10 10 1 1 re f Q\n".repeat(400);
+    const compressedFiller = NodeZlib.deflateSync(Buffer.from(fillerLine, "latin1"));
+    const objects: string[] = [];
+    const pageObjNums: number[] = [];
+    // Reserve 1=Catalog, 2=Pages, 3=Font
+    objects.push(`1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj`);
+    objects.push(""); // placeholder for 2
+    objects.push(`3 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj`);
+    let nextObj = 4;
+    for (let p = 0; p < 60; p++) {
+      const pageNum = nextObj++;
+      const contentNum = nextObj++;
+      pageObjNums.push(pageNum);
+      objects.push(
+        `${pageNum} 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents ${contentNum} 0 R >> endobj`,
+      );
+      objects.push(
+        `${contentNum} 0 obj << /Filter /FlateDecode /Length ${compressedFiller.length} >>\nstream\n${compressedFiller.toString("latin1")}\nendstream\nendobj`,
+      );
+    }
+    objects[1] = `2 0 obj << /Type /Pages /Kids [${pageObjNums.map((n) => `${n} 0 R`).join(" ")}] /Count ${pageObjNums.length} >> endobj`;
+
+    const bytes = buildRawPdf(objects);
+    const inspector = new PdfInspector(bytes);
+    expect(inspector.decodedStreamCount).toBe(0);
+    const meta0 = inspector.inspectPage(0);
+    expect(meta0.allUnicodesAmbiguous).toBe(false);
+    expect(meta0.hasBlendModes).toBe(false);
+    // Classic xref + no /ToUnicode + no non-Normal /BM -> zero streams inflated across all 60 pages!
+    expect(inspector.decodedStreamCount).toBe(0);
+
+    // Decompression bomb in /ToUnicode (tiny Flate stream expanding beyond 256 KiB cap) must abort
+    // cleanly within budget and fail closed (allUnicodesAmbiguous = true).
+    const bombPlain = Buffer.alloc(MAX_METADATA_STREAM_DECODED_BYTES + 65536, 0x20);
+    const bombFlate = NodeZlib.deflateSync(bombPlain);
+    const simpleContent = "BT /F1 12 Tf 30 120 Td (A) Tj ET\n";
+    const bombPdf = buildRawPdf([
+      `1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj`,
+      `2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj`,
+      `3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /Font << /F1 4 0 R >> >> /Contents 6 0 R >> endobj`,
+      `4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /ToUnicode 5 0 R >> endobj`,
+      `5 0 obj << /Filter /FlateDecode /Length ${bombFlate.length} >>\nstream\n${bombFlate.toString("latin1")}\nendstream\nendobj`,
+      `6 0 obj << /Length ${simpleContent.length} >>\nstream\n${simpleContent}\nendstream\nendobj`,
+    ]);
+    const bombInspector = new PdfInspector(bombPdf);
+    const bombMeta = bombInspector.inspectPage(0);
+    expect(bombMeta.allUnicodesAmbiguous).toBe(true);
+  });
+
+  it("avoids double-painting backdrop on overlapping translucent shapes and merges adjacent SVG fallbacks (HIGH 4)", () => {
+    // 1. Two overlapping half-opacity rects on a page whose resources also contain an UNUSED
+    //    /BM /Multiply ExtGState (e.g. TikZ/PGF): must stay pure vector (0 PNGs) and never double-paint!
+    const overlapContent = [
+      "q /GSa gs 1 0 0 rg 20 20 100 100 re f Q",
+      "q /GSa gs 0 0 0.494 rg 60 60 100 100 re f Q",
+    ].join("\n");
+    const doc = openPdf(
+      buildRawPdf([
+        `1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj`,
+        `2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj`,
+        `3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /ExtGState << /GSa << /Type /ExtGState /ca 0.5 /CA 0.5 >> /UnusedMul << /Type /ExtGState /BM /Multiply >> >> >> /Contents 4 0 R >> endobj`,
+        `4 0 obj << /Length ${overlapContent.length} >>\nstream\n${overlapContent}\nendstream\nendobj`,
+      ]),
+    );
+    const svg = doc.page(0).svg(0, 200, 0, 200);
+    expect(svg).not.toContain("data:image/png;base64,");
+    const opacities = [...svg.matchAll(/fill-opacity="([0-9.]+)"/g)].map((m) => Number(m[1]));
+    expect(opacities).toHaveLength(2);
+    for (const op of opacities) {
+      expect(op).toBeGreaterThanOrEqual(0.49);
+      expect(op).toBeLessThanOrEqual(0.51);
+    }
+    expect(svg.length).toBeLessThan(1500);
+
+    // 2. When a non-Normal blend mode IS invoked over a half-opacity backdrop:
+    //    (a) two consecutive translucent+blended rects merge into ONE <image> (no vector backdrop
+    //        underneath, so zero double-painting!), and its overlap RGB matches the full PNG.
+    const blendedOverlapContent = [
+      "q /GSa gs 1 0 0 rg 20 20 100 100 re f Q",
+      "q /GSb gs 0 0 1 rg 60 60 100 100 re f Q",
+    ].join("\n");
+    const blendedDoc = openPdf(
+      buildRawPdf([
+        `1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj`,
+        `2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj`,
+        `3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /ExtGState << /GSa << /Type /ExtGState /ca 0.5 >> /GSb << /Type /ExtGState /ca 0.5 /BM /Multiply >> >> >> /Contents 4 0 R >> endobj`,
+        `4 0 obj << /Length ${blendedOverlapContent.length} >>\nstream\n${blendedOverlapContent}\nendstream\nendobj`,
+      ]),
+    );
+    const blendedSvg = blendedDoc.page(0).svg(0, 200, 0, 200);
+    expect([...blendedSvg.matchAll(/<image /g)]).toHaveLength(1);
+    expect(blendedSvg).not.toContain("<path ");
+    //    (b) when an opaque vector rect precedes a /BM /Multiply rect, SVG punches a <mask> hole
+    //        in the earlier vector content so the backdrop is never painted twice.
+    const maskedBlendContent = [
+      "q 1 0 0 rg 20 20 100 100 re f Q",
+      "q /GSb gs 0 0 1 rg 60 60 100 100 re f Q",
+    ].join("\n");
+    const maskedBlendDoc = openPdf(
+      buildRawPdf([
+        `1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj`,
+        `2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj`,
+        `3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /ExtGState << /GSb << /Type /ExtGState /ca 0.5 /BM /Multiply >> >> >> /Contents 4 0 R >> endobj`,
+        `4 0 obj << /Length ${maskedBlendContent.length} >>\nstream\n${maskedBlendContent}\nendstream\nendobj`,
+      ]),
+    );
+    const maskedBlendSvg = maskedBlendDoc.page(0).svg(0, 200, 0, 200);
+    expect(maskedBlendSvg).toContain('<mask id="m1"');
+    expect(maskedBlendSvg).toContain('mask="url(#m1)"');
+
+    // 3. 24-object page: 24 overlapping semi-transparent paths with an unused /BM /Multiply
+    //    must stay compact pure vector (0 PNGs), and 24 adjacent translucent Form XObjects must
+    //    merge into ONE <image> rather than emitting 24 embedded PNGs.
+    const paths24 = Array.from(
+      { length: 24 },
+      (_, i) => `q /GSa gs 0.2 0.4 0.8 rg ${10 + i * 5} ${10 + i * 5} 40 40 re f Q`,
+    ).join("\n");
+    const doc24Paths = openPdf(
+      buildRawPdf([
+        `1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj`,
+        `2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj`,
+        `3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 240 240] /Resources << /ExtGState << /GSa << /Type /ExtGState /ca 0.5 >> /UnusedMul << /Type /ExtGState /BM /Multiply >> >> >> /Contents 4 0 R >> endobj`,
+        `4 0 obj << /Length ${paths24.length} >>\nstream\n${paths24}\nendstream\nendobj`,
+      ]),
+    );
+    const svg24Paths = doc24Paths.page(0).svg(0, 240, 0, 240);
+    expect([...svg24Paths.matchAll(/<image /g)]).toHaveLength(0);
+    expect(svg24Paths.length).toBeLessThan(4096);
+
+    const formBody = "0.8 0.1 0.1 rg 0 0 30 30 re f\n";
+    const forms24 = Array.from(
+      { length: 24 },
+      (_, i) => `q /GSa gs 1 0 0 1 ${10 + i * 6} ${10 + i * 4} cm /Fm1 Do Q`,
+    ).join("\n");
+    const doc24Forms = openPdf(
+      buildRawPdf([
+        `1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj`,
+        `2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj`,
+        `3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 240 240] /Resources << /ExtGState << /GSa << /Type /ExtGState /ca 0.5 >> >> /XObject << /Fm1 4 0 R >> >> /Contents 5 0 R >> endobj`,
+        `4 0 obj << /Type /XObject /Subtype /Form /BBox [0 0 30 30] /Group << /S /Transparency /CS /DeviceRGB >> /Length ${formBody.length} >>\nstream\n${formBody}\nendstream\nendobj`,
+        `5 0 obj << /Length ${forms24.length} >>\nstream\n${forms24}\nendstream\nendobj`,
+      ]),
+    );
+    const svg24Forms = doc24Forms.page(0).svg(0, 240, 0, 240);
+    expect([...svg24Forms.matchAll(/<image /g)]).toHaveLength(1);
+  });
+
+  it("does not split an 8-row table on a single-column page into cell lines (MEDIUM 7)", () => {
+    // Use ~14pt inter-column gaps (below wideColumnJump=22pt, above the old gutter splitter's
+    // minGap=10pt) with 4 columns spanning ~450pt so 7da6197165 split all 8 rows into 33 lines.
+    const doc = buildPdfFixture((builder) => {
+      const font = builder.standardFont("Helvetica");
+      const ops: string[] = [
+        "BT /F1 11 Tf 72 720 Td (Experimental results across eight configurations are summarized below.) Tj ET",
+      ];
+      for (let row = 0; row < 8; row++) {
+        const y = 690 - row * 16;
+        // Each 10pt Courier cell is exactly 15 chars * 6pt = 90pt wide; 105pt advance = 15pt gap.
+        ops.push(
+          `BT /F2 10 Tf 72 ${y} Td (ConfigModel_00${row + 1}) Tj 105 0 Td (Accuracy_09${row}.5%) Tj 105 0 Td (Latency__01${row}.2m) Tj 105 0 Td (Status___Passed) Tj ET`,
+        );
+      }
+      const mono = builder.standardFont("Courier");
+      builder.addPage({
+        bounds: [0, 0, 612, 792],
+        resources: { Font: { F1: font, F2: mono } },
+        content: ops.join("\n"),
+      });
+    });
+    docs.push(doc);
+
+    const page = doc.page(0);
+    expect(page.twoColumns).toBe(false);
+    // 1 intro line + 8 table rows = 9 lines (must NOT be broken into 33 individual cell lines).
+    expect(page.lines.length).toBe(9);
+  });
+
+  it("detects annotation-only edits in paintChanges (MEDIUM 8)", async () => {
+    const makeDoc = async (
+      withSquare: boolean,
+      fillColor: [number, number, number] = [0, 0, 1],
+    ) => {
+      const pdf = await PDFDocument.create();
+      const page = pdf.addPage([200, 200]);
+      if (withSquare) {
+        const annot = pdf.context.obj({
+          Type: PDFName.of("Annot"),
+          Subtype: PDFName.of("Square"),
+          Rect: [30, 40, 130, 140],
+          C: [1, 0, 0],
+          IC: fillColor,
+          BS: { W: 2 },
+          F: 4,
+        });
+        page.node.set(PDFName.of("Annots"), pdf.context.obj([pdf.context.register(annot)]));
+      }
+      return openPdf(await pdf.save());
+    };
+
+    const blank = await makeDoc(false);
+    const withBlueSquare = await makeDoc(true, [0, 0, 1]);
+    const withBlueSquareCopy = await makeDoc(true, [0, 0, 1]);
+    const withGreenSquare = await makeDoc(true, [0, 1, 0]);
+
+    const addedEffects = paintChanges(blank, withBlueSquare);
+    expect(addedEffects.length).toBeGreaterThan(0);
+
+    const unchangedEffects = paintChanges(withBlueSquare, withBlueSquareCopy);
+    expect(unchangedEffects).toHaveLength(0);
+
+    const colorChangedEffects = paintChanges(withBlueSquare, withGreenSquare);
+    expect(colorChangedEffects.length).toBeGreaterThan(0);
   });
 });

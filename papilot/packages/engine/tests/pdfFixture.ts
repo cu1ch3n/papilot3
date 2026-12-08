@@ -35,7 +35,7 @@ export class PdfFixtureBuilder {
     this.pagesRef = this.context.nextRef();
   }
 
-  standardFont(baseFont: "Helvetica" | "ZapfDingbats" = "Helvetica"): PDFRef {
+  standardFont(baseFont: "Helvetica" | "Courier" | "ZapfDingbats" = "Helvetica"): PDFRef {
     const cached = this.fontRefs.get(baseFont);
     if (cached) return cached;
     const ref = this.context.register(

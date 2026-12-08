@@ -6,12 +6,14 @@ import * as FileSystem from "effect/FileSystem";
 import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
 import { Command, Flag } from "effect/cli";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import { DEVELOPMENT_ICON_OVERRIDES } from "../../../scripts/lib/brand-assets.ts";
 import { cliAssets } from "../../../scripts/lib/cli-assets.ts";
 import { findEsmImportsOfExternalPackages } from "../../../scripts/lib/cli-executable-imports.ts";
+import { auditShippedArtifactDir } from "../../../scripts/lib/third-party-licenses.ts";
 import rootPackageJson from "../../../package.json" with { type: "json" };
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import {
@@ -26,6 +28,15 @@ import {
 const RepoRoot = Effect.service(Path.Path).pipe(
   Effect.flatMap((path) => path.fromFileUrl(new URL("../../..", import.meta.url))),
 );
+
+class ServerCliLicenseAuditError extends Schema.TaggedError<ServerCliLicenseAuditError>()(
+  "ServerCliLicenseAuditError",
+  { artifactDir: Schema.String, cause: Schema.Defect() },
+) {
+  override get message(): string {
+    return `License audit failed for ${this.artifactDir}: ${String(this.cause)}`;
+  }
+}
 
 const runCommand = Effect.fn("runCommand")(function* (command: ChildProcess.StandardCommand) {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
@@ -98,6 +109,17 @@ const buildCmd = Command.make(
       } else {
         yield* Effect.logWarning("[cli] Web dist not found. Skipping client bundle.");
       }
+
+      const serverDistDir = path.join(serverDir, "dist");
+      yield* Effect.tryPromise({
+        try: () =>
+          auditShippedArtifactDir({
+            artifactDir: serverDistDir,
+            bundle: "server",
+            repoRoot,
+          }),
+        catch: (cause) => new ServerCliLicenseAuditError({ artifactDir: serverDistDir, cause }),
+      });
     }),
 ).pipe(Command.withDescription("Build the server package (tsdown + bundle web client)."));
 
@@ -140,6 +162,15 @@ const buildExeCmd = Command.make(
         );
 
       yield* pack("bundle");
+      yield* Effect.tryPromise({
+        try: () =>
+          auditShippedArtifactDir({
+            artifactDir: cliAssetDir,
+            bundle: "sea",
+            repoRoot,
+          }),
+        catch: (cause) => new ServerCliLicenseAuditError({ artifactDir: cliAssetDir, cause }),
+      });
       yield* pack("1");
 
       // Executables reject non-builtin imports even when bundling succeeds; inspect the emitted graph.

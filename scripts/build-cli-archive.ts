@@ -29,6 +29,7 @@ import {
 } from "./build-desktop-artifact.ts";
 import { assertLinuxArm64PageCompatibility } from "./lib/linux-arm64-sea.ts";
 import { selectCliRuntimeExternalDependencies } from "./lib/cli-external-packages.ts";
+import { auditShippedArtifactDir } from "./lib/third-party-licenses.ts";
 import { signWithJsign } from "./lib/windows-jsign.ts";
 import { windowsSystemTar } from "./lib/windows-tar.ts";
 import { resolveCatalogDependencies } from "./lib/resolve-catalog.ts";
@@ -87,6 +88,15 @@ export class CliArchiveInputMissingError extends Schema.TaggedError<CliArchiveIn
 ) {
   override get message(): string {
     return `Missing ${this.inputPath}. ${this.hint}`;
+  }
+}
+
+export class CliArchiveLicenseAuditError extends Schema.TaggedError<CliArchiveLicenseAuditError>()(
+  "CliArchiveLicenseAuditError",
+  { artifactDir: Schema.String, cause: Schema.Defect() },
+) {
+  override get message(): string {
+    return `License audit failed for ${this.artifactDir}: ${String(this.cause)}`;
   }
 }
 
@@ -648,6 +658,15 @@ const buildCliArchive = Effect.fn("buildCliArchive")(function* (input: {
   if (input.platform === "linux") {
     yield* bundleLinuxLibatomic({ repoRoot, contentDir, executablePath });
   }
+  yield* Effect.tryPromise({
+    try: () =>
+      auditShippedArtifactDir({
+        artifactDir: contentDir,
+        bundle: "cli-archive",
+        repoRoot,
+      }),
+    catch: (cause) => new CliArchiveLicenseAuditError({ artifactDir: contentDir, cause }),
+  });
   if (input.platform === "linux" && input.arch === "arm64") {
     const bytes = yield* fs.readFile(executablePath);
     yield* Effect.try({

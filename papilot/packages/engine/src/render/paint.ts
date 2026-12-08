@@ -4,6 +4,8 @@ import { intersect, union, type PdfDocument, type PdfPage, type Raster } from ".
 import type { PdfMatrix, PdfPathCommand } from "./pdfAdapter.ts";
 import {
   FPDF_ANNOT,
+  FPDF_ANNOT_FLAG_HIDDEN,
+  FPDF_ANNOT_FLAG_NOVIEW,
   FPDF_FILLMODE_NONE,
   FPDF_PAGEOBJ_FORM,
   FPDF_PAGEOBJ_IMAGE,
@@ -56,6 +58,7 @@ interface PagePaint {
   bounds: Rect;
   operations: Operation[];
   textHandles: number[];
+  topLevelHandles: number[];
 }
 
 const IDENTITY: PdfMatrix = [1, 0, 0, 1, 0, 0];
@@ -67,32 +70,55 @@ const rounded = (n: number) => Math.round(n * 1000) / 1000;
 
 const overlaps = (a: Rect, b: Rect) => a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3];
 
+function hasVisibleAlpha(pixels: Uint8Array): boolean {
+  for (let i = 3; i < pixels.length; i += 4) {
+    if (pixels[i]! > 0) return true;
+  }
+  return false;
+}
+
 function paintLayerRaster(layer: PagePaint, clip: Rect): Raster {
   return withInactiveObjects(layer.textHandles, () =>
     renderPageRegion(layer.page.pageHandle, clip, {
       scale: 2,
       alpha: true,
       origin: true,
-      flags: 0,
-    }),
-  );
-}
-
-function withoutRaster(layer: PagePaint, omitHandles: ReadonlySet<number>, clip: Rect): Raster {
-  return withInactiveObjects(omitHandles, () =>
-    renderPageRegion(layer.page.pageHandle, clip, {
-      scale: 2,
-      alpha: false,
-      origin: true,
       flags: FPDF_ANNOT,
     }),
   );
 }
 
+function withoutRaster(layer: PagePaint, omitHandles: ReadonlySet<number>, clip: Rect): Raster {
+  let omitAnnotations = false;
+  const pageHandles: number[] = [];
+  for (const handle of omitHandles) {
+    if (handle < 0) omitAnnotations = true;
+    else pageHandles.push(handle);
+  }
+  return withInactiveObjects(pageHandles, () =>
+    renderPageRegion(layer.page.pageHandle, clip, {
+      scale: 2,
+      alpha: false,
+      origin: true,
+      flags: omitAnnotations ? 0 : FPDF_ANNOT,
+    }),
+  );
+}
+
 function isolatedObjectRaster(layer: PagePaint, targetHandle: number, clip: Rect): Raster {
+  if (targetHandle < 0) {
+    return withInactiveObjects(layer.topLevelHandles, () =>
+      renderPageRegion(layer.page.pageHandle, clip, {
+        scale: 2,
+        alpha: true,
+        origin: true,
+        flags: FPDF_ANNOT,
+      }),
+    );
+  }
   const inactive: number[] = [...layer.textHandles];
   for (const op of layer.operations) {
-    if (op.handle !== targetHandle) inactive.push(op.handle);
+    if (op.handle > 0 && op.handle !== targetHandle) inactive.push(op.handle);
   }
   return withInactiveObjects(inactive, () =>
     renderPageRegion(layer.page.pageHandle, clip, {
@@ -436,19 +462,91 @@ function collect(document: PdfDocument, pageNumber: number): PagePaint {
     }
   };
 
+  const topLevelHandles: number[] = [];
   try {
     fillModePtr = malloc(4);
     strokePtr = malloc(4);
     const count = pdfium.FPDFPage_CountObjects(page.pageHandle);
     for (let i = 0; i < count; i++) {
-      walk(pdfium.FPDFPage_GetObject(page.pageHandle, i), IDENTITY, [], null, false);
+      const obj = pdfium.FPDFPage_GetObject(page.pageHandle, i);
+      topLevelHandles.push(obj);
+      walk(obj, IDENTITY, [], null, false);
     }
   } finally {
     if (fillModePtr) free(fillModePtr);
     if (strokePtr) free(strokePtr);
   }
 
-  const pagePaint: PagePaint = { page, bounds, operations, textHandles };
+  // Include visible annotation appearance streams so annotation-only edits appear in paintChanges.
+  const annotCount = pdfium.FPDFPage_GetAnnotCount(page.pageHandle);
+  if (annotCount > 0) {
+    let rectPtr = 0;
+    try {
+      rectPtr = malloc(16);
+      const visibleAnnots: Array<{
+        readonly index: number;
+        readonly subtype: number;
+        readonly rect: Rect;
+      }> = [];
+      for (let a = 0; a < annotCount; a++) {
+        const annot = pdfium.FPDFPage_GetAnnot(page.pageHandle, a);
+        if (!annot) continue;
+        try {
+          const flags = pdfium.FPDFAnnot_GetFlags(annot);
+          if ((flags & (FPDF_ANNOT_FLAG_HIDDEN | FPDF_ANNOT_FLAG_NOVIEW)) !== 0) continue;
+          if (!pdfium.FPDFAnnot_GetRect(annot, rectPtr)) continue;
+          const l = getFloat(rectPtr);
+          const t = getFloat(rectPtr + 4);
+          const r = getFloat(rectPtr + 8);
+          const b = getFloat(rectPtr + 12);
+          const displayRect = pdfRectToDisplay(l, b, r, t, displayTransform);
+          const clipped = intersect(displayRect, bounds);
+          if (clipped[2] <= clipped[0] || clipped[3] <= clipped[1]) continue;
+          const subtype = pdfium.FPDFAnnot_GetSubtype(annot);
+          visibleAnnots.push({ index: a, subtype, rect: clipped });
+        } finally {
+          pdfium.FPDFPage_CloseAnnot(annot);
+        }
+      }
+      if (visibleAnnots.length > 0) {
+        withInactiveObjects(topLevelHandles, () => {
+          for (const item of visibleAnnots) {
+            const raster = renderPageRegion(page.pageHandle, item.rect, {
+              scale: 2,
+              alpha: true,
+              origin: true,
+              flags: FPDF_ANNOT,
+            });
+            if (raster.width <= 0 || raster.height <= 0 || !hasVisibleAlpha(raster.pixels)) {
+              continue;
+            }
+            const rect = snapRect(item.rect);
+            operations.push({
+              page: pageNumber,
+              rect,
+              frame: rect,
+              key: hash(
+                JSON.stringify([
+                  "annot",
+                  item.subtype,
+                  raster.width,
+                  raster.height,
+                  hash(raster.pixels),
+                ]),
+              ),
+              order: sequence++,
+              handle: -(item.index + 1),
+              needsIsolatedKey: false,
+            });
+          }
+        });
+      }
+    } finally {
+      if (rectPtr) free(rectPtr);
+    }
+  }
+
+  const pagePaint: PagePaint = { page, bounds, operations, textHandles, topLevelHandles };
 
   // Shadings and transparent/soft-masked objects carry appearance beyond their vector
   // metadata (such as SMask luminosity coverage or gradient color stops). Refine their

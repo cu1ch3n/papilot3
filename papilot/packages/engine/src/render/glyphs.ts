@@ -112,9 +112,10 @@ export function resolveTrustedGlyphCommands(
   linear: readonly [number, number, number, number],
   originPdf: readonly [number, number] | null,
   ambiguousUnicodes: ReadonlySet<number>,
+  allUnicodesAmbiguous = false,
 ): PdfPathCommand[] | null {
   if (!fontHandle || codePoint <= 0) return null;
-  if (ambiguousUnicodes.has(codePoint)) return null;
+  if (allUnicodesAmbiguous || ambiguousUnicodes.has(codePoint)) return null;
   if (pdfium.FPDFText_HasUnicodeMapError(textPageHandle, charIndex) !== 0) return null;
 
   const glyphPath = pdfium.FPDFFont_GetGlyphPath(fontHandle, codePoint, 32);
@@ -194,9 +195,11 @@ export function glyphFingerprint(
   renderMode: number,
   ambiguousUnicodes: ReadonlySet<number>,
   cache: Map<string, string>,
+  allUnicodesAmbiguous = false,
 ): string {
   const canUseCache =
     fontHandle !== 0 &&
+    !allUnicodesAmbiguous &&
     !ambiguousUnicodes.has(codePoint) &&
     pdfium.FPDFText_HasUnicodeMapError(textPageHandle, charIndex) === 0;
   const cacheKey = `${fontHandle}:${codePoint}:${renderMode}`;
@@ -210,6 +213,7 @@ export function glyphFingerprint(
     linear,
     originPdf,
     ambiguousUnicodes,
+    allUnicodesAmbiguous,
   );
   if (commands) {
     if (canUseCache) {
@@ -276,6 +280,7 @@ export function characterAppearance(
   fontSize: number,
   ambiguousUnicodes: ReadonlySet<number>,
   cache: Map<string, string>,
+  allUnicodesAmbiguous = false,
 ): string {
   const textObj = pdfium.FPDFText_GetTextObject(textPageHandle, charIndex);
   const font = textObj ? pdfium.FPDFTextObj_GetFont(textObj) : 0;
@@ -334,6 +339,7 @@ export function characterAppearance(
     renderMode,
     ambiguousUnicodes,
     cache,
+    allUnicodesAmbiguous,
   );
 
   return JSON.stringify([
