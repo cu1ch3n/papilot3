@@ -480,7 +480,15 @@ function bootstrapTitlePlugin(): Plugin {
         development,
       });
       const title = formatAppDisplayName({ baseName: branding.baseName, stageLabel });
+      const escapeAttribute = (value: string) =>
+        value.replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;");
+      const bootBranding = [
+        `data-app-name="${escapeAttribute(branding.baseName)}"`,
+        `data-app-download-url="${escapeAttribute(branding.urls.desktopDownload)}"`,
+        `data-app-issue-url="${escapeAttribute(branding.urls.issueTracker)}"`,
+      ].join(" ");
       return html
+        .replace(/<html\b/, `<html ${bootBranding}`)
         .replace(/<title>[^<]*<\/title>/, `<title>${title}</title>`)
         .replace(
           'aria-label="T3 Code splash screen"',
