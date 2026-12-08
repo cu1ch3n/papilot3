@@ -111,4 +111,78 @@ describe("third-party license generation", () => {
       }),
     ).rejects.toThrow("does not include a license or notice file");
   });
+
+  it("rejects disallowed packages in the emitted web module graph while allowing them on the server", async () => {
+    const fixture = await createFixture();
+    const mupdfRoot = NodePath.join(fixture.root, "node_modules", "mupdf");
+    const serverManifest = NodePath.join(fixture.root, "server-package.json");
+    await writeJson(serverManifest, {
+      name: "fixture-server",
+      dependencies: { mupdf: "1.28.6" },
+    });
+    await writeJson(NodePath.join(mupdfRoot, "package.json"), {
+      name: "mupdf",
+      version: "1.28.6",
+      license: "AGPL-3.0-or-later",
+      main: "dist/mupdf.js",
+    });
+    await NodeFSP.mkdir(NodePath.join(mupdfRoot, "dist"), { recursive: true });
+    await NodeFSP.writeFile(NodePath.join(mupdfRoot, "dist/mupdf.js"), "export {};\n", "utf8");
+    await NodeFSP.writeFile(NodePath.join(mupdfRoot, "COPYING"), "AGPL-3.0 notice\n", "utf8");
+
+    const allowed = await generateThirdPartyLicenseManifest({
+      configFile: fixture.configFile,
+      bundleName: "web",
+      bundledModuleIds: [NodePath.join(fixture.dependencyRoot, "index.js")],
+      disallowedPackagesByBundle: { web: ["mupdf"] },
+      packageManifests: [
+        { bundle: "web", path: fixture.appManifest },
+        { bundle: "server", path: serverManifest },
+      ],
+    });
+    expect(allowed.entries.find((entry) => entry.name === "mupdf")?.bundles).toEqual(["server"]);
+
+    await expect(
+      generateThirdPartyLicenseManifest({
+        configFile: fixture.configFile,
+        bundleName: "web",
+        bundledModuleIds: [NodePath.join(mupdfRoot, "dist/mupdf.js")],
+        disallowedPackagesByBundle: { web: ["mupdf"] },
+        packageManifests: [
+          { bundle: "web", path: fixture.appManifest },
+          { bundle: "server", path: serverManifest },
+        ],
+      }),
+    ).rejects.toThrow(/Disallowed third-party package.*mupdf.*web/);
+  });
+
+  it("includes the SyncTeX and zlib custom notice in generated server notices", async () => {
+    const repoRoot = NodePath.resolve(import.meta.dirname, "../..");
+    const manifest = await generateThirdPartyLicenseManifest({
+      configFile: NodePath.join(repoRoot, "third-party-licenses.config.json"),
+      bundleName: "server",
+      disallowedPackagesByBundle: { web: ["mupdf"] },
+      packageManifests: [
+        { bundle: "server", path: NodePath.join(repoRoot, "papilot/server/package.json") },
+      ],
+    });
+
+    const synctex = manifest.entries.find(
+      (entry) => entry.name === "SyncTeX parser (synctex.wasm) and zlib",
+    );
+    expect(synctex).toBeDefined();
+    expect(synctex?.bundles).toEqual(["desktop", "server"]);
+    expect(synctex?.noticeText).toContain("jerome DOT laurens");
+    expect(synctex?.noticeText).toContain("Jean-loup Gailly and Mark Adler");
+
+    const engine = manifest.entries.find((entry) => entry.name === "@papilot/engine");
+    expect(engine?.noticeText).toContain("Copyright (c) 2026 Cui Chen");
+    expect(engine?.noticeText).toContain("Copyright (c) 2026 Papilot contributors");
+
+    const crossSpawnEntry = manifest.entries.find((entry) => entry.name === "cross-spawn");
+    expect(crossSpawnEntry?.bundles).toEqual(["server"]);
+
+    const mupdf = manifest.entries.find((entry) => entry.name === "mupdf");
+    expect(mupdf?.bundles).toEqual(["server"]);
+  });
 });

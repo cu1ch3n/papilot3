@@ -41,7 +41,6 @@
     "@effect/platform-node-shared": "catalog:",
     "@ff-labs/fff-node": "0.11.0",
     "@muse-code/sdk": "1.4.6",
-    "@papilot/engine": "workspace:*",
     "@papilot/server": "workspace:*",
     "@t3tools/issue-tracker-jira": "workspace:*",
     "@t3tools/issue-tracker-linear": "workspace:*",

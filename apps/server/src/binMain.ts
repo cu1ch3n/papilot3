@@ -1,3 +1,5 @@
+import "@papilot/server/workers";
+import { runRegisteredServerWorkerSubcommand } from "@t3tools/shared/serverWorkerSubcommands";
 import { enableCliCompileCache } from "./cliCompileCache.ts";
 
 // Packaged builds load this graph with require(esm): top-level await anywhere in it breaks them.
@@ -50,15 +52,9 @@ export async function runCliCommand() {
       import("@t3tools/provider-cursor/server/worker"),
     ]);
     await runCursorSdkWorker(NodeServices.layer);
+  } else if (await runRegisteredServerWorkerSubcommand(command, process.argv.slice(3))) {
+    return;
   } else {
-    if (command?.startsWith("__")) {
-      await import("@papilot/engine/probe/register");
-      const { runRegisteredServerWorkerSubcommand } =
-        await import("@t3tools/shared/serverWorkerSubcommands");
-      if (await runRegisteredServerWorkerSubcommand(command, process.argv.slice(3))) {
-        return;
-      }
-    }
     enableCliCompileCache();
     // Windows desktop launches without stdin; attach before reading, except on fast paths using pipes.
     const { attachConsoleStdin } = await import("./cli/consoleStdin.ts");

@@ -238,6 +238,13 @@
           ]
         }
       ]
+    },
+    {
+      "bundles": ["server", "desktop"],
+      "license": "MIT AND Zlib",
+      "name": "SyncTeX parser (synctex.wasm) and zlib",
+      "noticeFile": "papilot/packages/engine/src/render/synctex.wasm.LICENSE",
+      "sourceUrl": "https://github.com/jlaurens/synctex"
     }
   ],
   "packageOverrides": [

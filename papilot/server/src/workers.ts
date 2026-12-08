@@ -2,11 +2,11 @@ import { registerServerWorkerSubcommand } from "@t3tools/shared/serverWorkerSubc
 
 export const PAPILOT_PDF_PROBE_SUBCOMMAND = "__papilot-pdf-probe";
 
-export function registerPapilotPdfProbe(): () => void {
+export function registerPapilotServerWorkers(): () => void {
   return registerServerWorkerSubcommand(PAPILOT_PDF_PROBE_SUBCOMMAND, async () => {
-    const { runPdfProbeCli } = await import("./pdfProbeWorker.ts");
+    const { runPdfProbeCli } = await import("@papilot/engine/probe");
     return runPdfProbeCli;
   });
 }
 
-registerPapilotPdfProbe();
+registerPapilotServerWorkers();

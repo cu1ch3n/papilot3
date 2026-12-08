@@ -2,11 +2,24 @@
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodePerfHooks from "node:perf_hooks";
-import { mupdf, PdfDocument } from "../render/pdf.ts";
+import { mupdfPdfBackend } from "../render/pdf.ts";
+import type { PdfBackendAdapter } from "../render/pdfAdapter.ts";
 import { SynctexIndex } from "../render/synctex.ts";
 
-export interface PdfProbeOptions {
+export const PAPILOT_PDF_PROBE_SUBCOMMAND = "__papilot-pdf-probe";
+
+export interface PdfProbeExpectations {
+  readonly minPages?: number | undefined;
+  readonly minTextLength?: number | undefined;
+  readonly expectText?: string | undefined;
+  readonly minInverseMatches?: number | undefined;
+  readonly minForwardMatches?: number | undefined;
+  readonly expectInverseFile?: string | undefined;
+}
+
+export interface PdfProbeOptions extends PdfProbeExpectations {
   readonly pdfPath: string;
+  readonly backend?: PdfBackendAdapter | undefined;
   readonly texFile?: string | undefined;
   readonly texLine?: number | undefined;
   readonly cwd?: string | undefined;
@@ -77,17 +90,82 @@ function hasSynctexSidecar(pdfPath: string): boolean {
   return NodeFS.existsSync(`${stem}.synctex.gz`) || NodeFS.existsSync(`${stem}.synctex`);
 }
 
+export function assertPdfProbeResult(
+  result: Omit<PdfProbeResult, "ok">,
+  expectations: PdfProbeExpectations & { readonly fullText?: string | undefined },
+): void {
+  const failures: string[] = [];
+  const minPages = expectations.minPages ?? 1;
+  const minTextLength = expectations.minTextLength ?? 1;
+
+  if (result.pageCount < minPages) {
+    failures.push(`pageCount ${result.pageCount} < expected minimum ${minPages}`);
+  }
+  if (result.textLength < minTextLength) {
+    failures.push(`textLength ${result.textLength} < expected minimum ${minTextLength}`);
+  }
+  if (expectations.expectText !== undefined) {
+    const haystack = expectations.fullText ?? result.page1TextPreview;
+    if (!haystack.includes(expectations.expectText)) {
+      failures.push(
+        `extracted text did not contain expected substring "${expectations.expectText}"`,
+      );
+    }
+  }
+  if (
+    !result.pngSignatureValid ||
+    result.pngBytes <= 0 ||
+    result.pngWidth <= 0 ||
+    result.pngHeight <= 0
+  ) {
+    failures.push(
+      `invalid PNG output (signatureValid=${String(result.pngSignatureValid)}, bytes=${result.pngBytes}, ${result.pngWidth}x${result.pngHeight})`,
+    );
+  }
+  if (!result.synctex.skipped) {
+    const minInverse = expectations.minInverseMatches ?? 1;
+    const minForward = expectations.minForwardMatches ?? 1;
+    if (!result.synctex.available) {
+      failures.push(`missing SyncTeX sidecar next to ${result.pdfPath}`);
+    } else {
+      if (result.synctex.inverseMatches < minInverse) {
+        failures.push(
+          `SyncTeX inverse lookup returned ${result.synctex.inverseMatches} matches (< ${minInverse})`,
+        );
+      }
+      if (result.synctex.forwardMatches < minForward) {
+        failures.push(
+          `SyncTeX forward lookup returned ${result.synctex.forwardMatches} matches (< ${minForward})`,
+        );
+      }
+      if (expectations.expectInverseFile !== undefined) {
+        const normalizedInput = result.synctex.inverseFirst?.input.replaceAll("\\", "/") ?? "";
+        if (!normalizedInput.endsWith(expectations.expectInverseFile)) {
+          failures.push(
+            `SyncTeX inverse input "${normalizedInput}" did not end with "${expectations.expectInverseFile}"`,
+          );
+        }
+      }
+    }
+  }
+
+  if (failures.length > 0) {
+    throw new Error(`PDF probe assertion failed for ${result.pdfPath}: ${failures.join("; ")}`);
+  }
+}
+
 export function runPdfProbe(options: PdfProbeOptions): PdfProbeResult {
   const totalStart = NodePerfHooks.performance.now();
   const pdfPath = NodePath.resolve(options.pdfPath);
   const scale = options.scale ?? 2;
 
   const openStart = NodePerfHooks.performance.now();
-  const doc = new PdfDocument(pdfPath);
+  const doc = (options.backend ?? mupdfPdfBackend).open(pdfPath);
   const openPdfMs = NodePerfHooks.performance.now() - openStart;
 
   let pageCount = 0;
   let textLength = 0;
+  let fullText = "";
   let page1TextPreview = "";
   let page1LineCount = 0;
   let page1WordCount = 0;
@@ -126,24 +204,17 @@ export function runPdfProbe(options: PdfProbeOptions): PdfProbeResult {
         }
       }
     }
+    fullText = pageTexts.join("\n");
     textLength = pageTexts.reduce((sum, text) => sum + text.length, 0);
     extractTextMs = NodePerfHooks.performance.now() - extractStart;
 
     const renderStart = NodePerfHooks.performance.now();
-    const firstPage = doc.page(0);
-    const pixmap = firstPage.raw.toPixmap(
-      mupdf.Matrix.scale(scale, scale),
-      mupdf.ColorSpace.DeviceRGB,
-      false,
-    );
-    try {
-      const png = pixmap.asPNG();
-      pngBytes = png.byteLength;
-      pngWidth = pixmap.getWidth();
-      pngHeight = pixmap.getHeight();
-      pngSignatureValid = hasPngSignature(png);
-    } finally {
-      pixmap.destroy();
+    if (pageCount > 0) {
+      const rendered = doc.page(0).renderPng(scale);
+      pngBytes = rendered.bytes.byteLength;
+      pngWidth = rendered.width;
+      pngHeight = rendered.height;
+      pngSignatureValid = hasPngSignature(rendered.bytes);
     }
     renderPage1PngMs = NodePerfHooks.performance.now() - renderStart;
   } finally {
@@ -195,8 +266,7 @@ export function runPdfProbe(options: PdfProbeOptions): PdfProbeResult {
   const peakRssKiB = process.resourceUsage().maxRSS;
   const finalRssMiB = Math.round((process.memoryUsage().rss / (1024 * 1024)) * 100) / 100;
 
-  return {
-    ok: true,
+  const summary: Omit<PdfProbeResult, "ok"> = {
     pdfPath,
     pageCount,
     textLength,
@@ -236,6 +306,18 @@ export function runPdfProbe(options: PdfProbeOptions): PdfProbeResult {
       pid: process.pid,
     },
   };
+
+  assertPdfProbeResult(summary, {
+    minPages: options.minPages,
+    minTextLength: options.minTextLength,
+    expectText: options.expectText,
+    minInverseMatches: options.minInverseMatches,
+    minForwardMatches: options.minForwardMatches,
+    expectInverseFile: options.expectInverseFile,
+    fullText,
+  });
+
+  return { ok: true, ...summary };
 }
 
 export function parsePdfProbeArgs(args: ReadonlyArray<string>): PdfProbeOptions {
@@ -245,6 +327,12 @@ export function parsePdfProbeArgs(args: ReadonlyArray<string>): PdfProbeOptions 
   let cwd: string | undefined;
   let scale: number | undefined;
   let skipSynctex = false;
+  let minPages: number | undefined;
+  let minTextLength: number | undefined;
+  let expectText: string | undefined;
+  let minInverseMatches: number | undefined;
+  let minForwardMatches: number | undefined;
+  let expectInverseFile: string | undefined;
 
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!;
@@ -258,6 +346,18 @@ export function parsePdfProbeArgs(args: ReadonlyArray<string>): PdfProbeOptions 
       cwd = args[++i];
     } else if (arg === "--scale" && args[i + 1]) {
       scale = Number(args[++i]);
+    } else if (arg === "--min-pages" && args[i + 1]) {
+      minPages = Number(args[++i]);
+    } else if (arg === "--min-text" && args[i + 1]) {
+      minTextLength = Number(args[++i]);
+    } else if (arg === "--expect-text" && args[i + 1]) {
+      expectText = args[++i];
+    } else if (arg === "--min-inverse" && args[i + 1]) {
+      minInverseMatches = Number(args[++i]);
+    } else if (arg === "--min-forward" && args[i + 1]) {
+      minForwardMatches = Number(args[++i]);
+    } else if (arg === "--expect-inverse-file" && args[i + 1]) {
+      expectInverseFile = args[++i];
     } else if (arg === "--skip-synctex") {
       skipSynctex = true;
     } else if (!arg.startsWith("-") && !pdfPath) {
@@ -269,7 +369,20 @@ export function parsePdfProbeArgs(args: ReadonlyArray<string>): PdfProbeOptions 
     throw new Error("Expected a PDF path (--pdf <path> or positional argument).");
   }
 
-  return { pdfPath, texFile, texLine, cwd, scale, skipSynctex };
+  return {
+    pdfPath,
+    texFile,
+    texLine,
+    cwd,
+    scale,
+    skipSynctex,
+    minPages,
+    minTextLength,
+    expectText,
+    minInverseMatches,
+    minForwardMatches,
+    expectInverseFile,
+  };
 }
 
 export async function runPdfProbeCli(args: ReadonlyArray<string>): Promise<void> {

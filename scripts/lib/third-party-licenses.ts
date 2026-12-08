@@ -36,6 +36,7 @@ export interface ThirdPartyLicensesPluginOptions {
   readonly configFile?: string | URL;
   readonly packageManifests: ReadonlyArray<ThirdPartyLicensePackageManifest>;
   readonly bundleName: string;
+  readonly disallowedPackagesByBundle?: Readonly<Record<string, ReadonlyArray<string>>>;
 }
 
 interface GeneratedNoticeConfigEntry {
@@ -970,11 +971,55 @@ function assertUniqueEntries(entries: ReadonlyArray<ThirdPartyLicenseEntry>): vo
   }
 }
 
+function assertAllowedBundlePackages(
+  collection: PackageCollection,
+  bundledModuleIds: ReadonlyArray<string> | undefined,
+  bundleName: string | undefined,
+  disallowedPackagesByBundle: Readonly<Record<string, ReadonlyArray<string>>> | undefined,
+): void {
+  if (!disallowedPackagesByBundle) return;
+  const violations: string[] = [];
+
+  for (const collected of collection.byIdentity.values()) {
+    const name =
+      typeof collected.packageJson.name === "string"
+        ? collected.packageJson.name
+        : NodePath.basename(collected.packageRoot);
+    for (const bundle of collected.bundles) {
+      const disallowed = disallowedPackagesByBundle[bundle];
+      if (!disallowed) continue;
+      if (disallowed.some((pattern) => name === pattern || name.startsWith(`${pattern}/`))) {
+        violations.push(`${name} in "${bundle}"`);
+      }
+    }
+  }
+
+  if (bundledModuleIds && bundleName) {
+    const disallowed = disallowedPackagesByBundle[bundleName];
+    if (disallowed && disallowed.length > 0) {
+      for (const moduleId of bundledModuleIds) {
+        const normalized = moduleId.replaceAll("\\", "/");
+        for (const pattern of disallowed) {
+          if (normalized.includes(`/node_modules/${pattern}/`) || normalized === pattern) {
+            const label = `${pattern} in emitted "${bundleName}" module graph (${moduleId})`;
+            if (!violations.includes(label)) violations.push(label);
+          }
+        }
+      }
+    }
+  }
+
+  if (violations.length > 0) {
+    throw new Error(`Disallowed third-party package(s) detected: ${violations.sort().join(", ")}.`);
+  }
+}
+
 export async function generateThirdPartyLicenseManifest(input: {
   readonly configFile?: string | URL;
   readonly packageManifests: ReadonlyArray<ThirdPartyLicensePackageManifest>;
   readonly bundledModuleIds?: ReadonlyArray<string>;
   readonly bundleName?: string;
+  readonly disallowedPackagesByBundle?: Readonly<Record<string, ReadonlyArray<string>>>;
 }): Promise<ThirdPartyLicenseManifest> {
   const [{ config, directory }, collection] = await Promise.all([
     readConfig(input.configFile),
@@ -983,6 +1028,12 @@ export async function generateThirdPartyLicenseManifest(input: {
   if (input.bundledModuleIds && input.bundleName) {
     await addBundledModulePackages(collection, input.bundledModuleIds, input.bundleName);
   }
+  assertAllowedBundlePackages(
+    collection,
+    input.bundledModuleIds,
+    input.bundleName,
+    input.disallowedPackagesByBundle,
+  );
 
   const packageNotices = new Map<string, Promise<string | null>>();
   const repositoryNotices = await collectRepositoryNotices(collection, packageNotices);
@@ -1044,6 +1095,9 @@ export function thirdPartyLicensesPlugin(options: ThirdPartyLicensesPluginOption
           packageManifests: options.packageManifests,
           bundleName: options.bundleName,
           ...(options.configFile !== undefined ? { configFile: options.configFile } : {}),
+          ...(options.disallowedPackagesByBundle !== undefined
+            ? { disallowedPackagesByBundle: options.disallowedPackagesByBundle }
+            : {}),
         }).catch((error: unknown) => {
           manifestPromise = null;
           throw error;
@@ -1067,6 +1121,9 @@ export function thirdPartyLicensesPlugin(options: ThirdPartyLicensesPluginOption
         bundledModuleIds: moduleIdsFromBundle(bundle),
         bundleName: options.bundleName,
         ...(options.configFile !== undefined ? { configFile: options.configFile } : {}),
+        ...(options.disallowedPackagesByBundle !== undefined
+          ? { disallowedPackagesByBundle: options.disallowedPackagesByBundle }
+          : {}),
       });
       this.emitFile({
         type: "asset",

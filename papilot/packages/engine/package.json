@@ -8,6 +8,10 @@
       "types": "./src/render/pdf.ts",
       "default": "./src/render/pdf.ts"
     },
+    "./pdf-adapter": {
+      "types": "./src/render/pdfAdapter.ts",
+      "default": "./src/render/pdfAdapter.ts"
+    },
     "./synctex": {
       "types": "./src/render/synctex.ts",
       "default": "./src/render/synctex.ts"
@@ -17,16 +21,12 @@
       "default": "./src/core/diff.ts"
     },
     "./probe": {
-      "types": "./src/probe/pdfProbeWorker.ts",
+      "types": "./src/probe/pdfProbeWorker.d.ts",
       "default": "./src/probe/pdfProbeWorker.ts"
     },
-    "./probe/register": {
-      "types": "./src/probe/registerProbe.d.ts",
-      "default": "./src/probe/registerProbe.ts"
-    },
-    "./probe/assets": {
-      "types": "./src/probe/registerAssets.d.ts",
-      "default": "./src/probe/registerAssets.ts"
+    "./assets": {
+      "types": "./src/render/runtimeAssets.d.ts",
+      "default": "./src/render/runtimeAssets.ts"
     },
     "./probe/spawn": {
       "types": "./src/probe/spawnPdfProbe.ts",
@@ -39,6 +39,7 @@
   },
   "dependencies": {
     "@t3tools/shared": "workspace:*",
+    "cross-spawn": "7.0.6",
     "diff": "8.0.3",
     "mupdf": "1.28.6",
     "proper-lockfile": "4.1.2"

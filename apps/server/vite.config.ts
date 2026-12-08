@@ -3,7 +3,7 @@ import "vite-plus/test/config";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import { defineConfig, mergeConfig } from "vite-plus";
-import "@papilot/engine/probe/assets";
+import "@papilot/server/build-assets";
 import { getServerRuntimeAssets } from "@t3tools/shared/serverWorkerSubcommands";
 
 import baseConfig from "../../vite.config.ts";

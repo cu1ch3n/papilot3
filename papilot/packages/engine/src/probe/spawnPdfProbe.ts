@@ -2,8 +2,11 @@
 import * as NodeChildProcess from "node:child_process";
 import * as NodePerfHooks from "node:perf_hooks";
 import * as NodeSea from "node:sea";
-import type { PdfProbeOptions, PdfProbeResult } from "./pdfProbeWorker.ts";
-import { PAPILOT_PDF_PROBE_SUBCOMMAND } from "./registerProbe.ts";
+import {
+  PAPILOT_PDF_PROBE_SUBCOMMAND,
+  type PdfProbeOptions,
+  type PdfProbeResult,
+} from "./pdfProbeWorker.ts";
 
 export interface SpawnPdfProbeOptions extends PdfProbeOptions {
   /** Executable to spawn (defaults to process.execPath). */
@@ -35,6 +38,20 @@ export async function spawnPdfProbe(options: SpawnPdfProbeOptions): Promise<Spaw
   if (options.texLine !== undefined) subcommandArgs.push("--line", String(options.texLine));
   if (options.cwd !== undefined) subcommandArgs.push("--cwd", options.cwd);
   if (options.scale !== undefined) subcommandArgs.push("--scale", String(options.scale));
+  if (options.minPages !== undefined) subcommandArgs.push("--min-pages", String(options.minPages));
+  if (options.minTextLength !== undefined) {
+    subcommandArgs.push("--min-text", String(options.minTextLength));
+  }
+  if (options.expectText !== undefined) subcommandArgs.push("--expect-text", options.expectText);
+  if (options.minInverseMatches !== undefined) {
+    subcommandArgs.push("--min-inverse", String(options.minInverseMatches));
+  }
+  if (options.minForwardMatches !== undefined) {
+    subcommandArgs.push("--min-forward", String(options.minForwardMatches));
+  }
+  if (options.expectInverseFile !== undefined) {
+    subcommandArgs.push("--expect-inverse-file", options.expectInverseFile);
+  }
   if (options.skipSynctex) subcommandArgs.push("--skip-synctex");
 
   const args = [
@@ -94,6 +111,12 @@ if (import.meta.main) {
   let texFile: string | undefined;
   let texLine: number | undefined;
   let cwd: string | undefined;
+  let minPages: number | undefined;
+  let minTextLength: number | undefined;
+  let expectText: string | undefined;
+  let minInverseMatches: number | undefined;
+  let minForwardMatches: number | undefined;
+  let expectInverseFile: string | undefined;
   let skipSynctex = false;
 
   for (let i = 0; i < raw.length; i++) {
@@ -105,12 +128,18 @@ if (import.meta.main) {
     else if (arg === "--tex" && raw[i + 1]) texFile = raw[++i];
     else if (arg === "--line" && raw[i + 1]) texLine = Number(raw[++i]);
     else if (arg === "--cwd" && raw[i + 1]) cwd = raw[++i];
+    else if (arg === "--min-pages" && raw[i + 1]) minPages = Number(raw[++i]);
+    else if (arg === "--min-text" && raw[i + 1]) minTextLength = Number(raw[++i]);
+    else if (arg === "--expect-text" && raw[i + 1]) expectText = raw[++i];
+    else if (arg === "--min-inverse" && raw[i + 1]) minInverseMatches = Number(raw[++i]);
+    else if (arg === "--min-forward" && raw[i + 1]) minForwardMatches = Number(raw[++i]);
+    else if (arg === "--expect-inverse-file" && raw[i + 1]) expectInverseFile = raw[++i];
     else if (arg === "--skip-synctex") skipSynctex = true;
   }
 
   if (!pdfPath) {
     throw new Error(
-      "Usage: spawnPdfProbe.ts --pdf <path> [--exec <bin>] [--entry <bin.ts|bin.mjs>] [--sea] [--tex <file>] [--line <n>] [--cwd <dir>] [--skip-synctex]",
+      "Usage: spawnPdfProbe.ts --pdf <path> [--exec <bin>] [--entry <bin.ts|bin.mjs>] [--sea] [--tex <file>] [--line <n>] [--cwd <dir>] [--min-pages <n>] [--min-text <n>] [--expect-text <str>] [--min-inverse <n>] [--min-forward <n>] [--expect-inverse-file <suffix>] [--skip-synctex]",
     );
   }
 
@@ -122,6 +151,12 @@ if (import.meta.main) {
     texFile,
     texLine,
     cwd,
+    minPages,
+    minTextLength,
+    expectText,
+    minInverseMatches,
+    minForwardMatches,
+    expectInverseFile,
     skipSynctex,
   });
   process.stdout.write(`${JSON.stringify(response, null, 2)}\n`);

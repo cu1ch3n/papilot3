@@ -106,6 +106,48 @@ const RESTRICTED_PULL_REQUEST_GLYPH_IMPORTS = {
     "Pick a glyph by meaning from PullRequestGlyph in apps/web/src/components/pullRequest/pullRequestIcons.tsx so every surface draws the same pull request the same way.",
 };
 
+// Verbatim ported Papilot 0.15 engine files kept unchanged during the runtime spike.
+// New files under papilot/packages/engine (e.g. mupdfRuntime.ts, runtimeAssets.ts, probe/*, new tests) stay linted and formatted.
+const VERBATIM_PORTED_ENGINE_FILES = [
+  "papilot/packages/engine/src/types.ts",
+  "papilot/packages/engine/src/core/bib.ts",
+  "papilot/packages/engine/src/core/commands.d.mts",
+  "papilot/packages/engine/src/core/diff.ts",
+  "papilot/packages/engine/src/core/files.ts",
+  "papilot/packages/engine/src/core/git.ts",
+  "papilot/packages/engine/src/core/legacy-state.ts",
+  "papilot/packages/engine/src/core/outline.ts",
+  "papilot/packages/engine/src/core/platform.d.mts",
+  "papilot/packages/engine/src/core/platform.mjs",
+  "papilot/packages/engine/src/core/process.ts",
+  "papilot/packages/engine/src/core/rectangles.ts",
+  "papilot/packages/engine/src/core/sequence.ts",
+  "papilot/packages/engine/src/core/tex-source.ts",
+  "papilot/packages/engine/src/core/text-edits.ts",
+  "papilot/packages/engine/src/core/verify.ts",
+  "papilot/packages/engine/src/render/align.ts",
+  "papilot/packages/engine/src/render/effects.ts",
+  "papilot/packages/engine/src/render/glyphs.ts",
+  "papilot/packages/engine/src/render/inline.ts",
+  "papilot/packages/engine/src/render/locate.ts",
+  "papilot/packages/engine/src/render/paint.ts",
+  "papilot/packages/engine/src/render/pdf.ts",
+  "papilot/packages/engine/src/render/pdfdiff.ts",
+  "papilot/packages/engine/src/render/plan.ts",
+  "papilot/packages/engine/src/render/round.ts",
+  "papilot/packages/engine/src/render/segments.ts",
+  "papilot/packages/engine/src/render/source-spans.ts",
+  "papilot/packages/engine/src/render/synctex.ts",
+  "papilot/packages/engine/tests/align.test.ts",
+  "papilot/packages/engine/tests/files.test.ts",
+  "papilot/packages/engine/tests/paint.test.ts",
+  "papilot/packages/engine/tests/plan.test.ts",
+  "papilot/packages/engine/tests/reading-flow.test.ts",
+  "papilot/packages/engine/tests/render.test.ts",
+  "papilot/packages/engine/tests/sequence.test.ts",
+  "papilot/packages/engine/tests/tex-source.test.ts",
+];
+
 // Vite+ supports remote configuration before its published types include it.
 const cacheUrl = remoteCacheUrl(import.meta.dirname);
 const taskCacheConfig = {
@@ -213,11 +255,7 @@ export default defineConfig({
       "apps/mobile/modules/t3-highlights/nitrogen/generated/**",
       "apps/mobile-nitro/Modules/T3Highlights/lexer/Vendor/**",
       "apps/mobile-nitro/Modules/T3Highlights/lexer/generated/**",
-      // Verbatim ported Papilot 0.15 engine files kept unchanged during runtime spike.
-      "papilot/packages/engine/src/core/**",
-      "papilot/packages/engine/src/render/**",
-      "papilot/packages/engine/src/types.ts",
-      "papilot/packages/engine/tests/**",
+      ...VERBATIM_PORTED_ENGINE_FILES,
       "*.icon/**",
     ],
     sortPackageJson: {},
@@ -247,11 +285,7 @@ export default defineConfig({
       "apps/mobile/android/**",
       "apps/mobile/ios/**",
       "apps/mobile/uniwind-types.d.ts",
-      // Verbatim ported Papilot 0.15 engine files kept unchanged during runtime spike.
-      "papilot/packages/engine/src/core/**",
-      "papilot/packages/engine/src/render/**",
-      "papilot/packages/engine/src/types.ts",
-      "papilot/packages/engine/tests/**",
+      ...VERBATIM_PORTED_ENGINE_FILES,
     ],
     plugins: ["eslint", "oxc", "react", "unicorn", "typescript"],
     jsPlugins: ["./oxlint-plugin-t3code/index.ts", "@shadcn/lint"],

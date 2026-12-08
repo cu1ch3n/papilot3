@@ -1,8 +1,36 @@
 import fs from "node:fs";
 import * as mupdf from "./mupdfRuntime.ts";
 import { glyphShapes } from "./glyphs.ts";
+import type {
+  PdfBackendAdapter,
+  PdfDocumentAdapter,
+  PdfPageAdapter,
+  PdfPngImage,
+} from "./pdfAdapter.ts";
 import type { Rect, Span } from "../types.ts";
 export { mupdf };
+export type {
+  PdfBackendAdapter,
+  PdfCharBox,
+  PdfColor,
+  PdfColorSpace,
+  PdfDestination,
+  PdfDocumentAdapter,
+  PdfGlyphIdentity,
+  PdfMatrix,
+  PdfOutlineEntry,
+  PdfPageAdapter,
+  PdfPaintObject,
+  PdfPathCommand,
+  PdfPngImage,
+  PdfRaster,
+  PdfRect,
+  PdfStrokeStyle,
+  PdfTextBlock,
+  PdfTextGlyphRunItem,
+  PdfTextLine,
+  PdfWordBox,
+} from "./pdfAdapter.ts";
 export const union = (a: Rect, b: Rect): Rect => [
   Math.min(a[0], b[0]),
   Math.min(a[1], b[1]),
@@ -100,7 +128,7 @@ function luminance(color: ArrayLike<number>) {
   if (c.length === 3) return c[0] * 0.3 + c[1] * 0.59 + c[2] * 0.11;
   return c[0] ?? 0;
 }
-export class PdfPage {
+export class PdfPage implements PdfPageAdapter {
   private columns?: boolean;
   private bands?: Span[];
   private inkRects?: Rect[];
@@ -414,6 +442,22 @@ export class PdfPage {
     pixmap.destroy();
     return result;
   }
+  renderPng(scale = 2): PdfPngImage {
+    const pixmap = this.raw.toPixmap(
+      mupdf.Matrix.scale(scale, scale),
+      mupdf.ColorSpace.DeviceRGB,
+      false,
+    );
+    try {
+      return {
+        bytes: new Uint8Array(pixmap.asPNG()),
+        width: pixmap.getWidth(),
+        height: pixmap.getHeight(),
+      };
+    } finally {
+      pixmap.destroy();
+    }
+  }
   svg(top: number, bottom: number, left = 0, right = this.width) {
     const buffer = new mupdf.Buffer(),
       writer = new mupdf.DocumentWriter(buffer, "svg", "text=path"),
@@ -436,7 +480,7 @@ export class PdfPage {
     this.raw.destroy();
   }
 }
-export class PdfDocument {
+export class PdfDocument implements PdfDocumentAdapter {
   raw: mupdf.Document;
   private pages = new Map<number, PdfPage>();
   outline: OutlineEntry[] = [];
@@ -495,3 +539,8 @@ export class PdfDocument {
     this.raw.destroy();
   }
 }
+
+export const mupdfPdfBackend: PdfBackendAdapter = {
+  name: "mupdf",
+  open: (input) => new PdfDocument(input),
+};
