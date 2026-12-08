@@ -10,17 +10,55 @@ This repository is a private, unofficial fork of the MIT-licensed T3 Code source
   architecture: Effect services on the server, Effect/Schema contracts in `packages/contracts`,
   orchestration-v2 for thread and task state, Tailwind with `components/ui` primitives in the web
   app, and `gt-react` for translations. No sidecar running the old Fastify server.
-- **Stay close to upstream.** We merge `upstream/main` regularly. Keep the diff against upstream thin:
-  - Put Papilot code in new files and packages (`packages/papilot-*`, `apps/server/src/papilot/`,
-    `apps/web/src/papilot/`, new right-panel surfaces, new routes and settings pages).
-  - When an upstream file must change, make the smallest hook possible (a registry entry, a flag
-    check, an extra union member) and keep it easy to rebase.
-  - Hide upstream features instead of deleting them.
+- **Keep Papilot separate from the T3 core** so we can merge `upstream/main` regularly (see
+  "Separation from upstream" below).
 - **Product scope.** Keep terminals and worktrees. Pull requests and issues are hidden by default and
   can be turned back on in Settings.
 - **Platforms.** Web, desktop (Electron) and mobile (`apps/mobile`) all ship.
 - **Branding.** Follow `TRADEMARK.md`: nothing we distribute may use the T3 Code name, logos,
   icons or domains, and distributed builds say they are an unofficial fork of the T3 Code source.
+
+## Separation from upstream
+
+The T3 core is a dependency we update often, not code we own. Every rule below exists so that
+`git merge upstream/main` stays routine.
+
+1. **All Papilot code lives under the top-level `papilot/` directory**, which upstream never
+   touches:
+
+   | Path                                | Contents                                                                                                                                    |
+   | ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+   | `papilot/packages/*`                | Domain packages: `@papilot/contracts` (Effect/Schema types and our own RPC group), the ported review engine, LaTeX, PDF and other libraries |
+   | `papilot/server`                    | `@papilot/server`: Effect layers, RPC handlers, HTTP routes, MCP tools for agents, persistence                                              |
+   | `papilot/web`                       | `@papilot/web`: right-panel surfaces, routes, settings pages, commands, sidebar items, feature flags, translations                          |
+   | `papilot/mobile`, `papilot/desktop` | Mobile screens and Electron main-process additions                                                                                          |
+   | `papilot/branding`                  | Names, icons and other brand assets consumed by the apps                                                                                    |
+   | `papilot/scripts`                   | Our tooling, including the upstream-diff guard                                                                                              |
+
+   Nothing Papilot-specific goes into `apps/*` or `packages/*`, apart from the seams in rule 2.
+
+2. **Upstream files change only to add extension seams.** A seam is a small, generic registry or
+   hook in T3 code with an empty default, for example: extra Effect layers and RPC groups on the
+   server, extra HTTP routes, extra MCP tools, extra right-panel surface kinds, routes, settings
+   pages, command palette and sidebar entries, feature flags that hide upstream UI, and branding
+   values. Papilot registers into the seams from one entry module per app. Seams contain no Papilot
+   logic or names, so they could be proposed upstream as a plugin API.
+3. **Separate persistence.** Papilot keeps its own SQLite database and its own migration sequence,
+   and refers to T3 projects and threads by ID. Never add migrations to upstream's numbered
+   sequence or columns to upstream tables.
+4. **Separate contracts.** Papilot RPC methods and schemas live in `@papilot/contracts` and are
+   merged into the server and client through a seam, not added to `packages/contracts`.
+5. **Hide, never delete.** Unwanted upstream features are hidden through the feature-flag seam
+   (pull requests and issues are off by default and can be turned back on in Settings).
+6. **Every upstream change is recorded.** `papilot/UPSTREAM_PATCHES.md` lists each modified
+   upstream file with the seam it adds and why. `papilot/scripts/check-upstream-diff` compares the
+   branch with its merge base on `upstream/main` and fails when an upstream file changed that is not
+   in the ledger. CI runs it.
+7. **Internal identifiers stay.** Do not rename `@t3tools/*` packages, the `t3` package, `T3CODE_*`
+   variables, file names or contract names; only user-visible branding changes, through
+   `papilot/branding`.
+8. **Regular sync.** Upstream is merged (not rebased) on a regular cadence through a
+   `sync/upstream-YYYYMMDD` branch that must pass all checks, including the guard.
 
 ## Plan documents
 
