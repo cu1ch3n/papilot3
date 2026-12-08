@@ -4,6 +4,8 @@ export const PULL_REQUESTS_AND_ISSUES_FLAG_ID = "pull-requests-and-issues";
 
 export type FeatureFlagSettingsPlacement = "general" | "labs";
 
+export type FeatureFlagOverrides = Readonly<Record<string, boolean>>;
+
 export interface FeatureFlagDefinition {
   readonly id: string;
   readonly defaultEnabled: boolean;
@@ -13,20 +15,11 @@ export interface FeatureFlagDefinition {
   readonly searchTerms?: ReadonlyArray<string>;
 }
 
-export interface FeatureFlagStorageAdapter {
-  readonly read: (id: string) => boolean | null;
-  readonly write: (id: string, value: boolean | null) => void;
-  readonly subscribe?: (onChange: () => void) => () => void;
-}
-
 const registeredFlags = new Map<string, FeatureFlagDefinition>();
-const memoryOverrides = new Map<string, boolean>();
 const listeners = new Set<() => void>();
 
-let storageAdapter: FeatureFlagStorageAdapter | null = null;
-let unsubscribeStorage: (() => void) | null = null;
-
 // Cached snapshots per placement so React useSyncExternalStore receives stable references.
+let registryRevision = 0;
 let allFlagsSnapshot: ReadonlyArray<FeatureFlagDefinition> = [];
 const placementFlagsSnapshots = new Map<
   FeatureFlagSettingsPlacement,
@@ -34,6 +27,7 @@ const placementFlagsSnapshots = new Map<
 >();
 
 function rebuildSnapshots(): void {
+  registryRevision += 1;
   const all = Array.from(registeredFlags.values());
   allFlagsSnapshot = all;
   placementFlagsSnapshots.clear();
@@ -75,37 +69,45 @@ export function getRegisteredFeatureFlags(
   return placementFlagsSnapshots.get(placement) ?? [];
 }
 
-export function readFeatureFlagOverride(id: string): boolean | null {
-  if (storageAdapter !== null) {
-    return storageAdapter.read(id);
-  }
-  return memoryOverrides.get(id) ?? null;
+export function getFeatureFlagRegistryRevision(): number {
+  return registryRevision;
+}
+
+export function resolveFeatureFlagOverride(
+  id: string,
+  overrides?: FeatureFlagOverrides | null,
+): boolean | null {
+  if (overrides == null || !Object.hasOwn(overrides, id)) return null;
+  const value = overrides[id];
+  return typeof value === "boolean" ? value : null;
 }
 
 /** Unregistered flags default to enabled so upstream behavior stays unchanged without extensions. */
-export function isFeatureFlagEnabled(id: string): boolean {
+export function resolveFeatureFlagEnabled(
+  id: string,
+  overrides?: FeatureFlagOverrides | null,
+): boolean {
   const definition = registeredFlags.get(id);
   if (definition === undefined) return true;
-  const override = readFeatureFlagOverride(id);
+  const override = resolveFeatureFlagOverride(id, overrides);
   return override ?? definition.defaultEnabled;
 }
 
-export function setFeatureFlagEnabled(id: string, enabled: boolean): void {
-  if (storageAdapter !== null) {
-    storageAdapter.write(id, enabled);
-  } else {
-    memoryOverrides.set(id, enabled);
-  }
-  emitChange();
-}
-
-export function resetFeatureFlag(id: string): void {
-  if (storageAdapter !== null) {
-    storageAdapter.write(id, null);
-  } else {
-    memoryOverrides.delete(id);
-  }
-  emitChange();
+/**
+ * Resolves a flag across zero or more connected servers' settings.
+ * Unregistered flags always default to enabled; with no loaded servers, registered flags use their
+ * default; with one or more servers, a flag is enabled if any connected server enables it.
+ */
+export function resolveFeatureFlagAcrossSettings(
+  id: string,
+  settingsList: ReadonlyArray<{ readonly extensionFeatureFlags?: FeatureFlagOverrides }>,
+): boolean {
+  const definition = registeredFlags.get(id);
+  if (definition === undefined) return true;
+  if (settingsList.length === 0) return definition.defaultEnabled;
+  return settingsList.some((settings) =>
+    resolveFeatureFlagEnabled(id, settings.extensionFeatureFlags),
+  );
 }
 
 export function subscribeFeatureFlags(listener: () => void): () => void {
@@ -115,27 +117,8 @@ export function subscribeFeatureFlags(listener: () => void): () => void {
   };
 }
 
-export function configureFeatureFlagStorage(adapter: FeatureFlagStorageAdapter | null): () => void {
-  unsubscribeStorage?.();
-  unsubscribeStorage = null;
-  storageAdapter = adapter;
-  if (adapter?.subscribe) {
-    unsubscribeStorage = adapter.subscribe(emitChange);
-  }
-  emitChange();
-  return () => {
-    if (storageAdapter === adapter) {
-      unsubscribeStorage?.();
-      unsubscribeStorage = null;
-      storageAdapter = null;
-      emitChange();
-    }
-  };
-}
-
 export function resetFeatureFlagsForTests(): void {
   registeredFlags.clear();
-  memoryOverrides.clear();
   rebuildSnapshots();
   emitChange();
 }

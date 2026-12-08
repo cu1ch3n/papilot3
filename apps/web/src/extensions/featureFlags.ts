@@ -1,76 +1,63 @@
 import {
-  configureFeatureFlagStorage,
-  getFeatureFlagDefinition,
   getRegisteredFeatureFlags,
-  isFeatureFlagEnabled,
   PULL_REQUESTS_AND_ISSUES_FLAG_ID,
-  readFeatureFlagOverride,
-  registerFeatureFlag,
-  resetFeatureFlag,
   resetFeatureFlagsForTests,
-  setFeatureFlagEnabled,
-  subscribeFeatureFlags,
+  resolveFeatureFlagAcrossSettings,
+  resolveFeatureFlagEnabled,
+  resolveFeatureFlagOverride,
+  subscribeFeatureFlags as subscribeFeatureFlagRegistry,
   type FeatureFlagDefinition,
   type FeatureFlagSettingsPlacement,
 } from "@t3tools/client-runtime/feature-flags";
-import * as Schema from "effect/Schema";
+import type { ServerSettings } from "@t3tools/contracts";
+import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
+import { Atom } from "effect/reactivity";
 import { useSyncExternalStore } from "react";
 
-import {
-  readLocalStorageValue,
-  removeLocalStorageItem,
-  subscribeLocalStorageKey,
-  writeLocalStorageValue,
-} from "../hooks/useLocalStorage";
+import { pendingScopedWritesAtom } from "../components/settings/scopedSettings";
+import { appAtomRegistry, subscribeAtomChanges } from "../rpc/atomRegistry";
+import { environmentServerConfigsAtom } from "../state/server";
 
-export const EXTENSION_FEATURE_FLAGS_STORAGE_KEY = "t3code.extensionFeatureFlags";
+const EMPTY_SETTINGS_LIST: ReadonlyArray<ServerSettings> = [];
 
-const FeatureFlagOverridesSchema = Schema.Record(Schema.String, Schema.Boolean);
-const EMPTY_FEATURE_FLAG_OVERRIDES: Readonly<Record<string, boolean>> = {};
+/**
+ * Effective server settings across connected environments, including in-flight optimistic writes.
+ * Server settings are the single source of truth; T3's persisted ServerConfig cache provides
+ * first-paint values and live WebSocket updates always overwrite it.
+ */
+const effectiveServerSettingsListAtom = Atom.make((get): ReadonlyArray<ServerSettings> => {
+  const configs = get(environmentServerConfigsAtom);
+  const pendingWrites = get(pendingScopedWritesAtom);
+  if (configs.size === 0) return EMPTY_SETTINGS_LIST;
+  const list: Array<ServerSettings> = [];
+  for (const [environmentId, config] of configs) {
+    const settings =
+      pendingWrites.length === 0
+        ? config.settings
+        : pendingWrites.reduce(
+            (current, write) =>
+              write.environmentId === environmentId &&
+              (write.settledOver === undefined || write.settledOver === config.settings)
+                ? applyServerSettingsPatch(current, write.patch)
+                : current,
+            config.settings,
+          );
+    list.push(settings);
+  }
+  return list;
+}).pipe(Atom.withLabel("web-extension-feature-flags-settings"));
 
-function readStoredOverrides(): Readonly<Record<string, boolean>> {
-  return readLocalStorageValue(
-    EXTENSION_FEATURE_FLAGS_STORAGE_KEY,
-    EMPTY_FEATURE_FLAG_OVERRIDES,
-    FeatureFlagOverridesSchema,
-  );
+export function subscribeFeatureFlags(listener: () => void): () => void {
+  const unsubscribeRegistry = subscribeFeatureFlagRegistry(listener);
+  const unsubscribeSettings = subscribeAtomChanges(effectiveServerSettingsListAtom, listener);
+  return () => {
+    unsubscribeRegistry();
+    unsubscribeSettings();
+  };
 }
 
-function installWebFeatureFlagStorage(): void {
-  configureFeatureFlagStorage({
-    read(id) {
-      const value = readStoredOverrides()[id];
-      return typeof value === "boolean" ? value : null;
-    },
-    write(id, value) {
-      writeLocalStorageValue(
-        EXTENSION_FEATURE_FLAGS_STORAGE_KEY,
-        (current) => {
-          if (value === null) {
-            if (!(id in current)) return current;
-            const next = { ...current };
-            delete next[id];
-            return next;
-          }
-          if (current[id] === value) return current;
-          return { ...current, [id]: value };
-        },
-        EMPTY_FEATURE_FLAG_OVERRIDES,
-        FeatureFlagOverridesSchema,
-      );
-    },
-    subscribe(onChange) {
-      if (typeof window === "undefined") return () => undefined;
-      return subscribeLocalStorageKey(EXTENSION_FEATURE_FLAGS_STORAGE_KEY, onChange);
-    },
-  });
-}
-
-installWebFeatureFlagStorage();
-
-export function clearStoredFeatureFlagsForTests(): void {
-  removeLocalStorageItem(EXTENSION_FEATURE_FLAGS_STORAGE_KEY);
-  resetFeatureFlagsForTests();
+export function isFeatureFlagEnabled(id: string): boolean {
+  return resolveFeatureFlagAcrossSettings(id, appAtomRegistry.get(effectiveServerSettingsListAtom));
 }
 
 export function useFeatureFlag(id: string): boolean {
@@ -85,23 +72,18 @@ export function useRegisteredFeatureFlags(
   placement?: FeatureFlagSettingsPlacement,
 ): ReadonlyArray<FeatureFlagDefinition> {
   return useSyncExternalStore(
-    subscribeFeatureFlags,
+    subscribeFeatureFlagRegistry,
     () => getRegisteredFeatureFlags(placement),
     () => getRegisteredFeatureFlags(placement),
   );
 }
 
 export {
-  getFeatureFlagDefinition,
-  getRegisteredFeatureFlags,
-  isFeatureFlagEnabled,
   PULL_REQUESTS_AND_ISSUES_FLAG_ID,
-  readFeatureFlagOverride,
-  registerFeatureFlag,
-  resetFeatureFlag,
   resetFeatureFlagsForTests,
-  setFeatureFlagEnabled,
-  subscribeFeatureFlags,
+  resolveFeatureFlagAcrossSettings,
+  resolveFeatureFlagEnabled,
+  resolveFeatureFlagOverride,
   type FeatureFlagDefinition,
   type FeatureFlagSettingsPlacement,
 };

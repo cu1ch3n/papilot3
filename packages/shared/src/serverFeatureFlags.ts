@@ -6,7 +6,6 @@ export interface ServerFeatureFlagDefinition {
 }
 
 const registeredFlags = new Map<string, ServerFeatureFlagDefinition>();
-const overrides = new Map<string, boolean>();
 
 export function registerServerFeatureFlag(definition: ServerFeatureFlagDefinition): () => void {
   registeredFlags.set(definition.id, definition);
@@ -17,22 +16,19 @@ export function registerServerFeatureFlag(definition: ServerFeatureFlagDefinitio
   };
 }
 
-export function getRegisteredServerFeatureFlags(): ReadonlyArray<ServerFeatureFlagDefinition> {
-  return Array.from(registeredFlags.values());
-}
-
 /** Unregistered flags default to enabled so upstream behavior stays unchanged without extensions. */
-export function isServerFeatureFlagEnabled(id: string): boolean {
+export function isServerFeatureFlagEnabled(
+  id: string,
+  overrides?: Readonly<Record<string, boolean>>,
+): boolean {
   const definition = registeredFlags.get(id);
   if (definition === undefined) return true;
-  return overrides.get(id) ?? definition.defaultEnabled;
-}
-
-export function setServerFeatureFlagEnabled(id: string, enabled: boolean): void {
-  overrides.set(id, enabled);
+  if (overrides !== undefined && Object.hasOwn(overrides, id)) {
+    return overrides[id]!;
+  }
+  return definition.defaultEnabled;
 }
 
 export function resetServerFeatureFlagsForTests(): void {
   registeredFlags.clear();
-  overrides.clear();
 }

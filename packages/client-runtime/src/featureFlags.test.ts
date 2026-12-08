@@ -1,22 +1,31 @@
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import {
-  configureFeatureFlagStorage,
   getFeatureFlagDefinition,
+  getFeatureFlagRegistryRevision,
   getRegisteredFeatureFlags,
-  isFeatureFlagEnabled,
   PULL_REQUESTS_AND_ISSUES_FLAG_ID,
   registerFeatureFlag,
-  resetFeatureFlag,
   resetFeatureFlagsForTests,
-  setFeatureFlagEnabled,
+  resolveFeatureFlagAcrossSettings,
+  resolveFeatureFlagEnabled,
+  resolveFeatureFlagOverride,
   subscribeFeatureFlags,
 } from "./featureFlags.ts";
 
 describe("featureFlags registry", () => {
-  it("defaults unregistered flags to enabled and respects registered defaults and overrides", () => {
+  it("defaults unregistered flags to enabled and resolves registered flags from server overrides", () => {
     resetFeatureFlagsForTests();
-    expect(isFeatureFlagEnabled(PULL_REQUESTS_AND_ISSUES_FLAG_ID)).toBe(true);
+    expect(resolveFeatureFlagEnabled(PULL_REQUESTS_AND_ISSUES_FLAG_ID)).toBe(true);
+    expect(
+      resolveFeatureFlagEnabled(PULL_REQUESTS_AND_ISSUES_FLAG_ID, {
+        [PULL_REQUESTS_AND_ISSUES_FLAG_ID]: false,
+      }),
+    ).toBe(true);
+
+    const listener = vi.fn();
+    const unsubscribe = subscribeFeatureFlags(listener);
+    const initialRevision = getFeatureFlagRegistryRevision();
 
     const unregister = registerFeatureFlag({
       id: PULL_REQUESTS_AND_ISSUES_FLAG_ID,
@@ -25,23 +34,33 @@ describe("featureFlags registry", () => {
       settingsPlacement: "general",
     });
 
-    expect(isFeatureFlagEnabled(PULL_REQUESTS_AND_ISSUES_FLAG_ID)).toBe(false);
+    expect(listener).toHaveBeenCalledTimes(1);
+    expect(getFeatureFlagRegistryRevision()).toBeGreaterThan(initialRevision);
+    expect(resolveFeatureFlagEnabled(PULL_REQUESTS_AND_ISSUES_FLAG_ID)).toBe(false);
+    expect(resolveFeatureFlagOverride(PULL_REQUESTS_AND_ISSUES_FLAG_ID, {})).toBeNull();
     expect(getFeatureFlagDefinition(PULL_REQUESTS_AND_ISSUES_FLAG_ID)?.defaultEnabled).toBe(false);
 
-    const listener = vi.fn();
-    const unsubscribe = subscribeFeatureFlags(listener);
+    expect(
+      resolveFeatureFlagEnabled(PULL_REQUESTS_AND_ISSUES_FLAG_ID, {
+        [PULL_REQUESTS_AND_ISSUES_FLAG_ID]: true,
+      }),
+    ).toBe(true);
+    expect(
+      resolveFeatureFlagOverride(PULL_REQUESTS_AND_ISSUES_FLAG_ID, {
+        [PULL_REQUESTS_AND_ISSUES_FLAG_ID]: true,
+      }),
+    ).toBe(true);
 
-    setFeatureFlagEnabled(PULL_REQUESTS_AND_ISSUES_FLAG_ID, true);
-    expect(isFeatureFlagEnabled(PULL_REQUESTS_AND_ISSUES_FLAG_ID)).toBe(true);
-    expect(listener).toHaveBeenCalledTimes(1);
+    expect(
+      resolveFeatureFlagEnabled(PULL_REQUESTS_AND_ISSUES_FLAG_ID, {
+        [PULL_REQUESTS_AND_ISSUES_FLAG_ID]: false,
+      }),
+    ).toBe(false);
 
-    resetFeatureFlag(PULL_REQUESTS_AND_ISSUES_FLAG_ID);
-    expect(isFeatureFlagEnabled(PULL_REQUESTS_AND_ISSUES_FLAG_ID)).toBe(false);
-    expect(listener).toHaveBeenCalledTimes(2);
-
-    unsubscribe();
     unregister();
-    expect(isFeatureFlagEnabled(PULL_REQUESTS_AND_ISSUES_FLAG_ID)).toBe(true);
+    expect(listener).toHaveBeenCalledTimes(2);
+    expect(resolveFeatureFlagEnabled(PULL_REQUESTS_AND_ISSUES_FLAG_ID)).toBe(true);
+    unsubscribe();
   });
 
   it("filters registered flags by settings placement with stable snapshot references", () => {
@@ -73,50 +92,33 @@ describe("featureFlags registry", () => {
     unregisterLabs();
   });
 
-  it("delegates persistence and external change notifications to a configured storage adapter", () => {
+  it("resolves flags across multiple connected environments' server settings", () => {
     resetFeatureFlagsForTests();
-    const backing = new Map<string, boolean>();
-    const external: { notify: (() => void) | null } = { notify: null };
-
-    const detachStorage = configureFeatureFlagStorage({
-      read: (id) => backing.get(id) ?? null,
-      write: (id, value) => {
-        if (value === null) backing.delete(id);
-        else backing.set(id, value);
-      },
-      subscribe: (onChange) => {
-        external.notify = onChange;
-        return () => {
-          external.notify = null;
-        };
-      },
-    });
+    expect(resolveFeatureFlagAcrossSettings(PULL_REQUESTS_AND_ISSUES_FLAG_ID, [])).toBe(true);
 
     const unregister = registerFeatureFlag({
-      id: "persisted-flag",
+      id: PULL_REQUESTS_AND_ISSUES_FLAG_ID,
       defaultEnabled: false,
-      label: "Persisted flag",
+      label: "Show pull requests and issues",
       settingsPlacement: "general",
     });
 
-    const listener = vi.fn();
-    const unsubscribe = subscribeFeatureFlags(listener);
-
-    expect(isFeatureFlagEnabled("persisted-flag")).toBe(false);
-    setFeatureFlagEnabled("persisted-flag", true);
-    expect(backing.get("persisted-flag")).toBe(true);
-    expect(isFeatureFlagEnabled("persisted-flag")).toBe(true);
-
-    backing.set("persisted-flag", false);
-    external.notify?.();
-    expect(isFeatureFlagEnabled("persisted-flag")).toBe(false);
-    expect(listener.mock.calls.length).toBeGreaterThanOrEqual(2);
-
-    resetFeatureFlag("persisted-flag");
-    expect(backing.has("persisted-flag")).toBe(false);
-
-    unsubscribe();
-    unregister();
-    detachStorage();
+    try {
+      expect(resolveFeatureFlagAcrossSettings(PULL_REQUESTS_AND_ISSUES_FLAG_ID, [])).toBe(false);
+      expect(
+        resolveFeatureFlagAcrossSettings(PULL_REQUESTS_AND_ISSUES_FLAG_ID, [
+          { extensionFeatureFlags: {} },
+          { extensionFeatureFlags: { [PULL_REQUESTS_AND_ISSUES_FLAG_ID]: false } },
+        ]),
+      ).toBe(false);
+      expect(
+        resolveFeatureFlagAcrossSettings(PULL_REQUESTS_AND_ISSUES_FLAG_ID, [
+          { extensionFeatureFlags: {} },
+          { extensionFeatureFlags: { [PULL_REQUESTS_AND_ISSUES_FLAG_ID]: true } },
+        ]),
+      ).toBe(true);
+    } finally {
+      unregister();
+    }
   });
 });

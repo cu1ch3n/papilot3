@@ -10,8 +10,8 @@ import * as StorageCleanup from "./storageCleanup.ts";
 import * as PullRequestSyncReactor from "./orchestration-v2/PullRequestSyncReactor.ts";
 import * as PullRequestWatchReactor from "./orchestration-v2/PullRequestWatchReactor.ts";
 import {
-  isServerFeatureFlagEnabled,
   PULL_REQUESTS_AND_ISSUES_FLAG_ID,
+  runWhileServerFeatureFlagEnabled,
 } from "./extensions/featureFlags.ts";
 import * as DelegatedTaskQuestionReactor from "./orchestration-v2/DelegatedTaskQuestionReactor.ts";
 import * as MilestoneHub from "./milestones/MilestoneHub.ts";
@@ -712,10 +712,9 @@ const layerIdleCompactionWorker = Layer.effectDiscard(
 ).pipe(Layer.provide(ProjectionStoreV2.layer));
 
 const layerThreadPullRequestWorker = Layer.effectDiscard(
-  Effect.suspend(() =>
-    isServerFeatureFlagEnabled(PULL_REQUESTS_AND_ISSUES_FLAG_ID)
-      ? ThreadPullRequestService.make.pipe(Effect.flatMap((service) => service.start()))
-      : Effect.void,
+  runWhileServerFeatureFlagEnabled(
+    PULL_REQUESTS_AND_ISSUES_FLAG_ID,
+    ThreadPullRequestService.make.pipe(Effect.flatMap((service) => service.start())),
   ),
 ).pipe(Layer.provide(layerPullRequestService));
 
@@ -781,9 +780,8 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
   DelegatedTaskAnalytics.layer,
   Layer.effectDiscard(
     Effect.gen(function* () {
-      if (!isServerFeatureFlagEnabled(PULL_REQUESTS_AND_ISSUES_FLAG_ID)) return;
       const service = yield* PullRequestSyncReactor.PullRequestSyncReactor;
-      yield* service.start();
+      yield* runWhileServerFeatureFlagEnabled(PULL_REQUESTS_AND_ISSUES_FLAG_ID, service.start());
     }),
   ).pipe(
     Layer.provideMerge(PullRequestSyncReactor.layer),
@@ -792,9 +790,8 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
   ),
   Layer.effectDiscard(
     Effect.gen(function* () {
-      if (!isServerFeatureFlagEnabled(PULL_REQUESTS_AND_ISSUES_FLAG_ID)) return;
       const service = yield* PullRequestWatchReactor.PullRequestWatchReactor;
-      yield* service.start();
+      yield* runWhileServerFeatureFlagEnabled(PULL_REQUESTS_AND_ISSUES_FLAG_ID, service.start());
     }),
   ).pipe(
     Layer.provide(PullRequestWatchReactor.layer),
