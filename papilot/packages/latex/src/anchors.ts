@@ -1,0 +1,230 @@
+import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
+
+import type { SourceAnchor } from "@papilot/contracts";
+import { diffArrays } from "diff";
+
+export type LineOp = [
+  tag: "equal" | "insert" | "delete" | "replace",
+  a0: number,
+  a1: number,
+  b0: number,
+  b1: number,
+];
+
+export interface LineAnchor {
+  line: string;
+  at: number;
+}
+
+function toOpcodes<T>(parts: ReturnType<typeof diffArrays<T>>): LineOp[] {
+  const result: LineOp[] = [];
+  let i = 0;
+  let j = 0;
+  for (const part of parts) {
+    const n = part.value.length;
+    if (!part.added && !part.removed) {
+      result.push(["equal", i, i + n, j, j + n]);
+      i += n;
+      j += n;
+    } else {
+      const previous = result.at(-1);
+      const tag = part.added ? "insert" : "delete";
+      const endI = i + (part.removed ? n : 0);
+      const endJ = j + (part.added ? n : 0);
+      if (previous && previous[0] !== "equal") {
+        previous[0] = previous[1] < endI && previous[3] < endJ ? "replace" : tag;
+        previous[2] = endI;
+        previous[4] = endJ;
+      } else {
+        result.push([tag, i, endI, j, endJ]);
+      }
+      i = endI;
+      j = endJ;
+    }
+  }
+  return result;
+}
+
+export function opcodes<T>(a: T[], b: T[]): LineOp[] {
+  return toOpcodes(diffArrays(a, b));
+}
+
+export function opcodesWithin<T>(a: T[], b: T[], timeout: number): LineOp[] | null {
+  const parts = diffArrays(a, b, { timeout });
+  return parts ? toOpcodes(parts) : null;
+}
+
+export function linesOf(text: string): string[] {
+  return text
+    .replace(/^\uFEFF/, "")
+    .replace(/\r\n/g, "\n")
+    .split("\n");
+}
+
+export function computeRevision(data: string | Buffer): string {
+  return NodeCrypto.createHash("sha256").update(data).digest("hex");
+}
+
+export function followLines(
+  ops: readonly LineOp[],
+  [start, end]: readonly [number, number],
+): [number, number] | null {
+  const map = (at: number, right: boolean): number | null => {
+    const places: number[] = [];
+    for (const [kind, a, b, x, y] of ops) {
+      if (at < a || at > b) continue;
+      if (kind === "equal") places.push(x + at - a);
+      else if (a < at && at < b) return null;
+      else places.push(...(a === b ? [x, y] : [at === a ? x : y]));
+    }
+    return places.length ? (right ? Math.min(...places) : Math.max(...places)) : null;
+  };
+  const from = map(start - 1, false);
+  const to = map(end, true);
+  return from === null || to === null || to <= from ? null : [from + 1, to];
+}
+
+export function followAnchor(
+  before: readonly string[],
+  after: readonly string[],
+  lines: readonly [number, number],
+  ops: readonly LineOp[] | null,
+): [number, number] | null {
+  if (!ops) return null;
+  const needle = before.slice(lines[0] - 1, lines[1]);
+  if (!needle.length || !needle.some((line) => line.trim())) return null;
+  let originalCount = 0;
+  for (let at = 0; at <= before.length - needle.length; at++) {
+    if (needle.every((line, index) => before[at + index] === line)) originalCount++;
+  }
+  let match: number | undefined;
+  let count = 0;
+  for (let at = 0; at <= after.length - needle.length; at++) {
+    if (needle.every((line, index) => after[at + index] === line)) {
+      match = at;
+      count++;
+    }
+  }
+  if (originalCount === 1 && count === 1 && match !== undefined) {
+    return [match + 1, match + needle.length];
+  }
+  const followed = followLines(ops, lines);
+  if (
+    followed &&
+    count !== originalCount &&
+    needle.every((line, index) => after[followed[0] - 1 + index] === line)
+  ) {
+    return null;
+  }
+  return followed;
+}
+
+const letters = (text: string) =>
+  text
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, "");
+
+export function anchor(
+  chars: ReadonlyArray<{ text: string }>,
+  index: number,
+  end: boolean,
+): LineAnchor | null {
+  const line = letters(chars.map((c) => c.text).join(""));
+  if (!line) return null;
+  const at = end
+    ? letters(
+        chars
+          .slice(0, index + 1)
+          .map((c) => c.text)
+          .join(""),
+      ).length - 1
+    : letters(
+        chars
+          .slice(0, index)
+          .map((c) => c.text)
+          .join(""),
+      ).length;
+  return { line, at: Math.min(Math.max(at, 0), line.length - 1) };
+}
+
+export function settleLines(
+  source: readonly string[],
+  [start, end]: readonly [number, number],
+  first: LineAnchor | null,
+  last: LineAnchor | null,
+): [number, number] {
+  const low = Math.max(1, start - 4);
+  const high = Math.min(source.length, end + 4);
+  let text = "";
+  const owner: number[] = [];
+  for (let number = low; number <= high; number++) {
+    const raw = source[number - 1] ?? "";
+    const plain = letters(raw.replace(/(^|[^\\])%.*$/, "$1").replace(/\\[a-zA-Z@]+\*?/g, " "));
+    text += plain;
+    owner.push(...Array<number>(plain.length).fill(number));
+  }
+  const distance = (line: number) => Math.max(0, start - line, line - end);
+  const locate = (mark: LineAnchor | null): number | null => {
+    if (!mark) return null;
+    for (const reach of [Infinity, 24, 10]) {
+      const from = Math.max(0, mark.at - reach);
+      const needle = mark.line.slice(from, mark.at + reach + 1);
+      if (!needle) continue;
+      let best: number | null = null;
+      for (let index = text.indexOf(needle); index >= 0; index = text.indexOf(needle, index + 1)) {
+        const line = owner[index + mark.at - from];
+        if (line !== undefined && (best === null || distance(line) < distance(best))) best = line;
+      }
+      if (best !== null) return best;
+    }
+    return null;
+  };
+  const from = locate(first) ?? start;
+  const to = locate(last) ?? end;
+  return from <= to ? [from, to] : [start, end];
+}
+
+export function sourceExcerpt(
+  file: string,
+  [start, end]: readonly [number, number],
+  limit = 20,
+): string | undefined {
+  if (!NodeFS.existsSync(file)) return undefined;
+  const lines = NodeFS.readFileSync(file, "utf8")
+    .split("\n")
+    .slice(start - 1, end)
+    .map((line) => line.trimEnd());
+  return (lines.length > limit ? [...lines.slice(0, limit), "…"] : lines).join("\n");
+}
+
+export function sourceExcerptFromText(
+  text: string,
+  [start, end]: readonly [number, number],
+  limit = 20,
+): string {
+  const lines = linesOf(text)
+    .slice(start - 1, end)
+    .map((line) => line.trimEnd());
+  return (lines.length > limit ? [...lines.slice(0, limit), "…"] : lines).join("\n");
+}
+
+export function isSourceAnchor(value: unknown): value is SourceAnchor {
+  const source = value as Partial<SourceAnchor> | null;
+  return Boolean(
+    source &&
+    typeof source.file === "string" &&
+    source.file.length > 0 &&
+    source.file.length <= 1024 &&
+    !source.file.includes("\0") &&
+    typeof source.revision === "string" &&
+    /^[a-f0-9]{64}$/.test(source.revision) &&
+    Array.isArray(source.lines) &&
+    source.lines.length === 2 &&
+    source.lines.every((line) => Number.isSafeInteger(line) && line > 0) &&
+    source.lines[1] >= source.lines[0] &&
+    (source.quote === undefined ||
+      (typeof source.quote === "string" && source.quote.length <= 20_000)),
+  );
+}

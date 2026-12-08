@@ -1,0 +1,76 @@
+{
+  "name": "@papilot/latex",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "import": "./src/index.ts"
+    },
+    "./documents": {
+      "types": "./src/documents.ts",
+      "import": "./src/documents.ts"
+    },
+    "./texSource": {
+      "types": "./src/texSource.ts",
+      "import": "./src/texSource.ts"
+    },
+    "./outline": {
+      "types": "./src/outline.ts",
+      "import": "./src/outline.ts"
+    },
+    "./texLog": {
+      "types": "./src/texLog.ts",
+      "import": "./src/texLog.ts"
+    },
+    "./problems": {
+      "types": "./src/problems.ts",
+      "import": "./src/problems.ts"
+    },
+    "./progress": {
+      "types": "./src/progress.ts",
+      "import": "./src/progress.ts"
+    },
+    "./synctex": {
+      "types": "./src/synctex.ts",
+      "import": "./src/synctex.ts"
+    },
+    "./anchors": {
+      "types": "./src/anchors.ts",
+      "import": "./src/anchors.ts"
+    },
+    "./bib": {
+      "types": "./src/bib.ts",
+      "import": "./src/bib.ts"
+    },
+    "./compiler": {
+      "types": "./src/compiler.ts",
+      "import": "./src/compiler.ts"
+    },
+    "./installation": {
+      "types": "./src/installation.ts",
+      "import": "./src/installation.ts"
+    },
+    "./notes": {
+      "types": "./src/notes.ts",
+      "import": "./src/notes.ts"
+    },
+    "./pdfPages": {
+      "types": "./src/pdfPages.ts",
+      "import": "./src/pdfPages.ts"
+    }
+  },
+  "scripts": {
+    "typecheck": "effect-tsgo tsrs --noEmit",
+    "test": "vp test run --config ../../../vite.config.ts --dir ."
+  },
+  "dependencies": {
+    "@papilot/contracts": "workspace:*",
+    "diff": "8.0.3"
+  },
+  "devDependencies": {
+    "@types/node": "catalog:",
+    "vite-plus": "catalog:"
+  }
+}

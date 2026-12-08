@@ -1,0 +1,422 @@
+import * as NodeChildProcess from "node:child_process";
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+
+import type { BuildProgress, LatexCompiler, LatexEngine } from "@papilot/contracts";
+
+import { stripComments } from "./outline.ts";
+import { progressReader } from "./progress.ts";
+import { unwrapLog } from "./texLog.ts";
+import { sourceInputKey, sourceInputs, structuralSource } from "./texSource.ts";
+
+export class BuildError extends Error {
+  details: string[];
+  log?: string;
+
+  constructor(message: string, details: string[] = [], log?: string) {
+    super(message);
+    this.name = "BuildError";
+    this.details = details;
+    if (log !== undefined) this.log = log;
+  }
+}
+
+export class BuildCancelledError extends Error {
+  constructor(message = "Build cancelled.") {
+    super(message);
+    this.name = "BuildCancelledError";
+  }
+}
+
+export function buildDate(
+  now = new Date(),
+  env: NodeJS.ProcessEnv = process.env,
+): Record<string, string> {
+  return env.SOURCE_DATE_EPOCH
+    ? { SOURCE_DATE_EPOCH: env.SOURCE_DATE_EPOCH }
+    : {
+        SOURCE_DATE_EPOCH: String(
+          Date.UTC(now.getFullYear(), now.getMonth(), now.getDate(), 12) / 1000,
+        ),
+        FORCE_SOURCE_DATE: "1",
+      };
+}
+
+export function includes(text: string): string[] {
+  return [...stripComments(text).matchAll(/^\s*\\include\{([^}]+)\}/gm)]
+    .map((m) => m[1]?.trim() ?? "")
+    .filter(Boolean);
+}
+
+export function affectedTargets(
+  texts: Record<string, string>,
+  changed: readonly string[],
+  targets: readonly string[],
+): string[] {
+  const owners: Record<string, Set<string>> = {};
+  const read = (file: string) => texts[file];
+  function visit(
+    file: string,
+    target: string,
+    seen: Set<string>,
+    importDirs: readonly string[] = [],
+  ) {
+    const key = sourceInputKey(file, importDirs);
+    const text = read(file);
+    if (seen.has(key) || text == null) return;
+    seen.add(key);
+    (owners[file] ??= new Set()).add(target);
+    for (const input of sourceInputs(structuralSource(text), ".", read, importDirs)) {
+      visit(input.file, target, seen, input.importDirs);
+    }
+  }
+  for (const target of targets) {
+    visit(NodePath.posix.extname(target) ? target : `${target}.tex`, target, new Set());
+  }
+  const selected = new Set<string>();
+  for (const file of changed) {
+    const fileOwners = owners[file];
+    if (!fileOwners) return ["full"];
+    for (const owner of fileOwners) selected.add(owner);
+  }
+  return [...selected].sort();
+}
+
+export function auxiliaryDiagnostics(details: readonly string[] = []): boolean {
+  return details.some((line) => {
+    const file = /^([^\r\n]+?):\d+:/.exec(line)?.[1];
+    if (!file) return false;
+    const normalized = NodePath.posix.normalize(file.replaceAll("\\", "/"));
+    const absolute = NodePath.posix.isAbsolute(normalized) || /^[a-z]:\//i.test(normalized);
+    return normalized.startsWith("build/") || (absolute && normalized.includes("/build/"));
+  });
+}
+
+export function auxiliaryBuildError(error: unknown): error is BuildError {
+  return error instanceof BuildError && auxiliaryDiagnostics(error.details);
+}
+
+export function errors(text: string): string[] {
+  const lines = text.split(/\r?\n/);
+  const result: string[] = [];
+  const startsError = (line: string) =>
+    /^(\S[^\n]*):(\d+): (.+)$/.test(line) || line.startsWith("! ");
+  for (const [i, line] of lines.entries()) {
+    if (!startsError(line)) continue;
+    let message = line;
+    let last = line;
+    let end = i + 1;
+    for (; end < lines.length && end < i + 20; end++) {
+      const next = lines[end] ?? "";
+      if (
+        !next.trim() ||
+        startsError(next) ||
+        /^(?:See |Type |l\.\d+ |\s*\.\.\.|\s*<)/.test(next)
+      ) {
+        break;
+      }
+      message += (last.length >= 78 ? "" : " ") + next;
+      last = next;
+    }
+    const context = lines
+      .slice(end, end + 12)
+      .find((l) => /^l\.\d+ /.test(l))
+      ?.trim();
+    result.push(
+      message
+        .replace(/^! |^\.\//, "")
+        .replace(/\s+/g, " ")
+        .trim() + (context ? `  [${context}]` : ""),
+    );
+    if (result.length === 8) break;
+  }
+  return result;
+}
+
+export function compilerDiagnostics(log: string, transcript: string): string[] {
+  const details = [...errors(log), ...errors(transcript)];
+  for (const line of transcript.split(/\r?\n/)) {
+    if (/---line \d+ of file |\b(?:ERROR|FATAL) - /.test(line)) details.push(line.trim());
+  }
+  for (const traceback of transcript.split("Traceback (most recent call last):").slice(1)) {
+    const exception = traceback
+      .split(/\r?\n/)
+      .find((line) => /^[\w.]+(?:Error|Exception): /.test(line));
+    if (!exception) continue;
+    const minted = traceback.slice(0, traceback.indexOf(exception)).includes("latexminted");
+    details.push((minted ? "latexminted: " : "") + exception);
+    if (minted && exception.includes("unexpected keyword argument 'color'")) {
+      details.push(
+        "latexminted is incompatible with this Python version. Update latexminted or select a compatible Python on PATH, then restart the service and retry.",
+      );
+    }
+  }
+  return [...new Set(details)];
+}
+
+export function warnings(text: string): string[] {
+  const patterns: [RegExp, string][] = [
+    [/LaTeX Warning: Reference `([^']+)' on page/g, "Undefined reference: "],
+    [/Warning: Citation [`']([^']+)' on page/g, "Undefined citation: "],
+    [/LaTeX Warning: Label `([^']+)' multiply defined/g, "Label defined twice: "],
+    [/Missing character: There is no (\S+)/g, "Missing glyph: "],
+  ];
+  return [
+    ...new Set(
+      patterns.flatMap(([re, label]) => [...text.matchAll(re)].map((m) => label + (m[1] ?? ""))),
+    ),
+  ].sort();
+}
+
+export function fatalLog(log: Buffer | string): boolean {
+  return /^(?:!\s*|[^\r\n]+:\d+:\s*)?(?:Emergency stop\.|TeX capacity exceeded)|^\s*\*\*\* \(job aborted|^\s*!?\s*==> Fatal error occurred|^\(That makes 100 errors; please try again\.\)/m.test(
+    unwrapLog(log).join("\n"),
+  );
+}
+
+export function latexmkArgs(options: {
+  engine: LatexEngine;
+  jobName: string;
+  outDir: string;
+  haltOnError?: boolean;
+  latexmkrc?: string | null;
+  mainFile: string;
+}): string[] {
+  const engineFlag: Record<LatexEngine, string> = {
+    pdflatex: "-pdf",
+    xelatex: "-xelatex",
+    lualatex: "-lualatex",
+  };
+  return [
+    "-norc",
+    ...(options.latexmkrc ? ["-r", options.latexmkrc] : []),
+    engineFlag[options.engine],
+    `-outdir=${options.outDir}`,
+    `-jobname=${options.jobName}`,
+    "-synctex=1",
+    "-interaction=nonstopmode",
+    ...(options.haltOnError ? ["-halt-on-error"] : ["-f"]),
+    "-file-line-error",
+    options.mainFile,
+  ];
+}
+
+export interface CompileOptions {
+  /** Absolute directory TeX runs in (contains `mainFile`). */
+  cwd: string;
+  /** Relative filename of the root `.tex` file inside `cwd` (e.g. `main.tex`). */
+  mainFile: string;
+  /** Absolute directory where build artifacts (`.pdf`, `.synctex.gz`, `.log`, `.aux`) are written. */
+  outDir: string;
+  engine: LatexEngine;
+  compiler?: LatexCompiler;
+  haltOnError?: boolean;
+  latexmkrc?: string | null;
+  timeoutMs?: number;
+  env?: NodeJS.ProcessEnv;
+  signal?: AbortSignal;
+  onProgress?: (progress: BuildProgress) => void;
+}
+
+export interface CompileResult {
+  pdfPath: string;
+  synctexPath: string | null;
+  logPath: string;
+  outDir: string;
+  jobName: string;
+  warnings: string[];
+  errors: string[];
+  transcript: string;
+  seconds: number;
+}
+
+function killProcessTree(pid: number, signal: NodeJS.Signals): void {
+  try {
+    // oxlint-disable-next-line t3code/no-global-process-runtime -- Pure non-Effect subprocess killer.
+    if (process.platform !== "win32") {
+      process.kill(-pid, signal);
+    } else {
+      process.kill(pid, signal);
+    }
+  } catch {
+    // Process already exited.
+  }
+}
+
+export async function compileLatex(options: CompileOptions): Promise<CompileResult> {
+  const {
+    cwd,
+    mainFile,
+    outDir,
+    engine,
+    compiler = "latexmk",
+    haltOnError = false,
+    latexmkrc = null,
+    timeoutMs = 300_000,
+    signal,
+    onProgress,
+  } = options;
+
+  if (signal?.aborted) throw new BuildCancelledError();
+
+  await NodeFS.promises.mkdir(outDir, { recursive: true });
+  const jobName = NodePath.posix.basename(mainFile.replaceAll("\\", "/"), ".tex") || "main";
+  const pdfPath = NodePath.join(outDir, `${jobName}.pdf`);
+  const logPath = NodePath.join(outDir, `${jobName}.log`);
+  const synctexGzPath = NodePath.join(outDir, `${jobName}.synctex.gz`);
+  const synctexPlainPath = NodePath.join(outDir, `${jobName}.synctex`);
+
+  const previousPdfStat = await NodeFS.promises.stat(pdfPath).catch(() => null);
+  const startedAt = Date.now();
+
+  const relativeOutDir = NodePath.relative(cwd, outDir);
+  const outDirArg =
+    relativeOutDir && !relativeOutDir.startsWith("..") && !NodePath.isAbsolute(relativeOutDir)
+      ? relativeOutDir.split(NodePath.sep).join("/")
+      : outDir;
+
+  const command = compiler === "phitex" ? "phitex" : "latexmk";
+  const args =
+    compiler === "phitex"
+      ? [
+          "compile",
+          "--engine",
+          engine,
+          "--outdir",
+          outDirArg,
+          ...(haltOnError ? ["--halt-on-error"] : []),
+          mainFile,
+        ]
+      : latexmkArgs({
+          engine,
+          jobName,
+          outDir: outDirArg,
+          haltOnError,
+          latexmkrc,
+          mainFile,
+        });
+
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    ...buildDate(new Date(), options.env ?? process.env),
+    ...options.env,
+  };
+
+  const progress = progressReader((value) => {
+    onProgress?.({ ...value, startedAt });
+  }, null);
+
+  const chunks: Buffer[] = [];
+  let timedOut = false;
+
+  const exitCode = await new Promise<number | null>((resolve, reject) => {
+    const child = NodeChildProcess.spawn(command, args, {
+      cwd,
+      env,
+      // oxlint-disable-next-line t3code/no-global-process-runtime -- Pure non-Effect latexmk runner.
+      detached: process.platform !== "win32",
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    });
+
+    const onAbort = () => {
+      if (child.pid) killProcessTree(child.pid, "SIGTERM");
+      const forceKill = setTimeout(() => {
+        if (child.pid) killProcessTree(child.pid, "SIGKILL");
+      }, 2_000);
+      forceKill.unref();
+    };
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      onAbort();
+    }, timeoutMs);
+    timer.unref();
+
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    const onData = (chunk: Buffer) => {
+      chunks.push(chunk);
+      progress(chunk);
+    };
+    child.stdout?.on("data", onData);
+    child.stderr?.on("data", onData);
+
+    child.once("error", (error: NodeJS.ErrnoException) => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      if (error.code === "ENOENT") {
+        reject(
+          new BuildError(
+            compiler === "phitex"
+              ? "PhiTeX was not found. Install it from phitex.org, or choose latexmk in Settings."
+              : `${command} was not found. Install TeX Live (or MacTeX) with latexmk.`,
+          ),
+        );
+      } else {
+        reject(new BuildError(error.message));
+      }
+    });
+
+    child.once("close", (code) => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      resolve(code);
+    });
+  });
+
+  if (signal?.aborted) throw new BuildCancelledError();
+  if (timedOut) {
+    throw new BuildError(`LaTeX compilation timed out after ${Math.round(timeoutMs / 1000)}s.`);
+  }
+
+  const transcript = Buffer.concat(chunks).toString("latin1");
+  const logBuffer = await NodeFS.promises.readFile(logPath).catch(() => Buffer.alloc(0));
+  const logText = logBuffer.toString("latin1");
+  const diagnostics = compilerDiagnostics(logText, transcript);
+  const warningList = warnings(logText);
+
+  const nextPdfStat = await NodeFS.promises.stat(pdfPath).catch(() => null);
+  const producedPdf =
+    nextPdfStat !== null &&
+    nextPdfStat.isFile() &&
+    nextPdfStat.size > 0 &&
+    (previousPdfStat === null ||
+      nextPdfStat.mtimeMs !== previousPdfStat.mtimeMs ||
+      nextPdfStat.size !== previousPdfStat.size ||
+      exitCode === 0);
+
+  if (exitCode !== 0 && (haltOnError || !producedPdf || fatalLog(logBuffer))) {
+    throw new BuildError(
+      diagnostics[0] ?? `LaTeX compilation failed with exit code ${exitCode ?? "unknown"}.`,
+      diagnostics,
+      logText || transcript,
+    );
+  }
+
+  if (!producedPdf) {
+    throw new BuildError(
+      diagnostics[0] ?? "LaTeX finished without producing a PDF.",
+      diagnostics,
+      logText || transcript,
+    );
+  }
+
+  const synctexPath = NodeFS.existsSync(synctexGzPath)
+    ? synctexGzPath
+    : NodeFS.existsSync(synctexPlainPath)
+      ? synctexPlainPath
+      : null;
+
+  return {
+    pdfPath,
+    synctexPath,
+    logPath,
+    outDir,
+    jobName,
+    warnings: warningList,
+    errors: exitCode === 0 ? [] : diagnostics,
+    transcript,
+    seconds: Number(((Date.now() - startedAt) / 1000).toFixed(2)),
+  };
+}
