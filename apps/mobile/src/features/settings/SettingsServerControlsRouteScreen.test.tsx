@@ -61,6 +61,10 @@ vi.mock("../../state/session", () => ({
     ),
 }));
 vi.mock("../../state/server", () => ({ serverEnvironment: { updateSettings: {} } }));
+vi.mock("../../extensions/featureFlags", () => ({
+  PULL_REQUESTS_AND_ISSUES_FLAG_ID: "pull-requests-and-issues",
+  useFeatureFlag: () => true,
+}));
 vi.mock("../../state/environments", () => ({ useEnvironments: () => ({ environments: [] }) }));
 vi.mock("../../state/use-atom-command", () => ({
   useAtomCommand: () => mocks.updateSettings,
