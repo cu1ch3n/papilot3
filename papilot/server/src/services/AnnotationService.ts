@@ -193,12 +193,6 @@ const makeAnnotationService = Effect.gen(function* () {
     return result;
   });
 
-  // Notes saved before notes carried their document belong to the main document only.
-  const inDocument = (projectId: ProjectId, document: string) => sql`(document = ${document} OR (
-    document IS NULL
-    AND ${document} = (SELECT main FROM paper_projects WHERE project_id = ${projectId})
-  ))`;
-
   const listActiveForProject = Effect.fn("AnnotationService.listActiveForProject")(
     function* (projectId: ProjectId, document?: string) {
       const rows =
@@ -208,7 +202,7 @@ const makeAnnotationService = Effect.gen(function* () {
               FROM annotations
               WHERE project_id = ${projectId}
                 AND deleted_at IS NULL
-                AND ${inDocument(projectId, document)}
+                AND document = ${document}
               ORDER BY created_at ASC, rowid ASC
             `
           : yield* sql<AnnotationRow>`
@@ -232,7 +226,7 @@ const makeAnnotationService = Effect.gen(function* () {
               SELECT id, project_id, document, build_key, data, thread_id, created_at, updated_at, deleted_at, deleted_batch
               FROM annotations
               WHERE project_id = ${input.projectId}
-                AND ${inDocument(input.projectId, input.document)}
+                AND document = ${input.document}
               ORDER BY created_at ASC, rowid ASC
             `
             : sql<AnnotationRow>`
@@ -306,6 +300,17 @@ const makeAnnotationService = Effect.gen(function* () {
       });
     }
     yield* validateSourceLines(input.source);
+    const document =
+      input.document ??
+      (yield* sql<{ readonly main: string }>`
+        SELECT main FROM paper_projects WHERE project_id = ${input.projectId}
+      `.pipe(Effect.mapError(mapSqlError("load paper project"))))[0]?.main;
+    if (document === undefined) {
+      return yield* new PapilotRpcError({
+        code: "invalid_input",
+        message: "Notes need a paper: this project has no LaTeX root document yet.",
+      });
+    }
     const now = yield* Clock.currentTimeMillis;
     const id = nextId();
     const normalizedGroup =
@@ -314,7 +319,7 @@ const makeAnnotationService = Effect.gen(function* () {
       id,
       projectId: input.projectId,
       key: input.key,
-      ...(input.document !== undefined ? { document: input.document } : {}),
+      document,
       kind: input.kind ?? "text",
       page: input.page,
       rect: input.rect,
@@ -335,7 +340,7 @@ const makeAnnotationService = Effect.gen(function* () {
     const data = serializeAnnotationData(annotation);
     yield* sql`
       INSERT INTO annotations (id, project_id, document, build_key, data, thread_id, created_at, updated_at, deleted_at, deleted_batch)
-      VALUES (${id}, ${input.projectId}, ${input.document ?? null}, ${input.key}, ${data}, ${null}, ${now}, ${now}, ${null}, ${null})
+      VALUES (${id}, ${input.projectId}, ${document}, ${input.key}, ${data}, ${null}, ${now}, ${now}, ${null}, ${null})
     `.pipe(Effect.mapError(mapSqlError("create annotation")));
 
     yield* events.publish(input.projectId, {
@@ -573,7 +578,7 @@ const makeAnnotationService = Effect.gen(function* () {
                       WHERE id = ${id}
                         AND project_id = ${input.projectId}
                         AND deleted_at IS NULL
-                        AND (document = ${input.document} OR document IS NULL)
+                        AND document = ${input.document}
                       RETURNING id
                     `
                   : yield* sql<{ readonly id: string }>`
@@ -598,7 +603,7 @@ const makeAnnotationService = Effect.gen(function* () {
                     SET deleted_at = ${now}, deleted_batch = ${batch}, updated_at = ${now}
                     WHERE project_id = ${input.projectId}
                       AND deleted_at IS NULL
-                      AND (document = ${input.document} OR document IS NULL)
+                      AND document = ${input.document}
                     RETURNING id
                   `
                 : yield* sql<{ readonly id: string }>`

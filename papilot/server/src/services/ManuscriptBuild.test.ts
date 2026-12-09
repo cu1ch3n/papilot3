@@ -1923,8 +1923,9 @@ describe("ManuscriptService build pipeline", () => {
       const workspace = createTestWorkspace("papilot-worktree-");
       const doc = (words: string) =>
         `\\documentclass{article}\n\\begin{document}\n${words}\n\\end{document}\n`;
+      // The paper starts out only in the worktree.
       const rootDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "root"), {
-        "main.tex": doc("From the root."),
+        "README.md": "Notes\n",
       });
       const worktreeDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "worktree"), {
         "main.tex": doc("From the worktree."),
@@ -1947,11 +1948,13 @@ describe("ManuscriptService build pipeline", () => {
 
       return Effect.gen(function* () {
         const manuscripts = yield* ManuscriptService;
-        const fromRoot = yield* manuscripts.compile({ projectId });
         const fromWorktree = yield* manuscripts.compile({ projectId, threadId });
+        expect((yield* manuscripts.getPaper(projectId))?.main).toBe("main.tex");
+        NodeFS.writeFileSync(NodePath.join(rootDir, "main.tex"), doc("From the root."));
+        const fromRoot = yield* manuscripts.compile({ projectId });
         expect(runs.map((run) => run.cwd)).toEqual([
-          NodeFS.realpathSync(rootDir),
           NodeFS.realpathSync(worktreeDir),
+          NodeFS.realpathSync(rootDir),
         ]);
         expect(runs[0]!.outDir).not.toBe(runs[1]!.outDir);
         expect(fromWorktree.key).not.toBe(fromRoot.key);

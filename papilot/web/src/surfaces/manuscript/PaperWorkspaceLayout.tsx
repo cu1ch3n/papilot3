@@ -165,7 +165,6 @@ function PaperWorkspace(props: PaperWorkspaceLayoutProps & { readonly client: Ma
   } = props;
 
   const backgroundThread = use(BackgroundThreadContext);
-  useRecompileAfterRuns(client, projectId, target, !backgroundThread);
   const currentThreadKey = chatInstanceKey ?? resolveThreadKey(target);
   const currentChatTabId = chatTab(currentThreadKey);
 
@@ -250,6 +249,7 @@ function PaperWorkspace(props: PaperWorkspaceLayoutProps & { readonly client: Ma
     panels.layout.groups.some((entry) => entry.id === panels.filled);
   const pdfSurfaceVisible =
     !backgroundThread && mode === "pdf" && !pdfCovered && (!isPhone || mobileSurface === "pdf");
+  useRecompileAfterRuns(client, projectId, target, pdfSurfaceVisible);
   const knownTabIds = new Set<string>([
     NEW_TASK,
     currentChatTabId,
@@ -404,7 +404,9 @@ function PaperWorkspace(props: PaperWorkspaceLayoutProps & { readonly client: Ma
     return enqueueScoped(originClient, originProjectId, async () => {
       const updated = await originClient.updateAnnotation(originProjectId, id, { comment });
       if (updated !== null) {
-        putNoteInComposer(target, updated);
+        // The reply is the note as made; where it sits on this build comes from the stream.
+        const placed = originClient.listAnnotations(originProjectId).find((note) => note.id === id);
+        putNoteInComposer(target, placed ? { ...placed, comment: updated.comment } : updated);
         applyHistoryUpdate((current) =>
           updateScopedHistoryAnnotation(current, originClient, originProjectId, updated),
         );

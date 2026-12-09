@@ -7,6 +7,7 @@ import {
   followLines,
   isSourceAnchor,
   opcodes,
+  quoteSurvives,
   settleLines,
 } from "./anchors.ts";
 
@@ -80,5 +81,26 @@ describe("@papilot/latex anchors", () => {
     expect(findQuoteLines(source, "We report seven pelicans on the shore", [5, 5])).toEqual([5, 5]);
     expect(findQuoteLines(source, "pelicans", [1, 3])).toBeNull();
     expect(findQuoteLines(source, "No such sentence anywhere", [1, 3])).toBeNull();
+  });
+
+  it("tells a light edit of quoted text from a replacement, and ignores quotes the source never spelled out", () => {
+    const quote = "Erosion was highest during spring tides.";
+    const before = ["\\section{Results}", "Erosion was \\emph{highest} during spring tides."];
+    const survives = (line: string, q: string | undefined = quote) =>
+      quoteSurvives(before, [2, 2], ["\\section{Results}", line], [2, 2], q);
+    expect(survives("Erosion was greatest during spring tides at Beach B.")).toBe(true);
+    expect(survives("Sediment was sampled during neap tides.")).toBe(false);
+    expect(survives("Sediment cores show no seasonal trend.")).toBe(false);
+    expect(survives("Sediment cores show no seasonal trend.", "")).toBe(true);
+    // The title comes from \maketitle, so its quote never read in the marked line.
+    expect(
+      quoteSurvives(
+        ["\\maketitle"],
+        [1, 1],
+        ["\\maketitle"],
+        [1, 1],
+        "Tidal Effects on Coastal Erosion",
+      ),
+    ).toBe(true);
   });
 });

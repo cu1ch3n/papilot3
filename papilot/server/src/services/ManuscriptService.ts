@@ -51,6 +51,7 @@ import {
   followAnchor,
   linesOf,
   opcodesWithin,
+  quoteSurvives,
   sourceExcerptFromText,
   type LineOp,
 } from "@papilot/latex/anchors";
@@ -618,6 +619,7 @@ export class ManuscriptService extends Context.Service<
     ) => Effect.Effect<PaperProjectDetectResult, PapilotRpcError>;
     readonly ensurePaperForProject: (
       project: ServerExtensions.ServerExtensionProject,
+      root?: string,
     ) => Effect.Effect<PaperProject | null, PapilotRpcError>;
     readonly deletePaperForProject: (projectId: ProjectId) => Effect.Effect<void, PapilotRpcError>;
     readonly reconcileOrphanedProjects: () => Effect.Effect<number, PapilotRpcError>;
@@ -723,6 +725,8 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
     | {
         readonly _tag: "ensure_paper";
         readonly project: ServerExtensions.ServerExtensionProject;
+        /** The checkout to look for a root document in; the project root when absent. */
+        readonly root: string | undefined;
         readonly reply: OwnedReply<PaperProject | null>;
       }
     | {
@@ -935,7 +939,11 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
     return rows.map(rowToPaper);
   });
 
-  /** "" is the project root; a thread with its own worktree builds that checkout instead. */
+  /**
+   * "" is the project root; a thread with its own worktree builds that checkout instead. The path
+   * is trusted as stored: setting it and compiling both need orchestration:operate, which can
+   * already start a full-access agent (SECURITY.md), so building there grants nothing new.
+   */
   const resolveWorkspace = Effect.fn("ManuscriptService.resolveWorkspace")(function* (
     projectId: ProjectId,
     threadId: ThreadId | undefined,
@@ -1108,12 +1116,13 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
     );
 
     const actorPerformEnsurePaper = Effect.fn("ManuscriptService.actor.performEnsurePaper")(
-      function* (project: ServerExtensions.ServerExtensionProject) {
+      function* (project: ServerExtensions.ServerExtensionProject, root: string | undefined) {
         const liveProject = yield* host.getProject(project.projectId);
         if (Option.isNone(liveProject)) return { inserted: false, paper: null };
         const existingBefore = yield* getPaper(project.projectId);
         if (existingBefore) return { inserted: false, paper: existingBefore };
-        const inspectedRoot = liveProject.value.workspaceRoot;
+        const projectRoot = liveProject.value.workspaceRoot;
+        const inspectedRoot = root ?? projectRoot;
         const inspected = yield* Effect.sync(() => inspectPaperImpl(inspectedRoot));
         if (!inspected.main) return { inserted: false, paper: null };
         const now = yield* Clock.currentTimeMillis;
@@ -1123,7 +1132,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
               const liveInTx = yield* host.getProject(project.projectId);
               if (
                 Option.isNone(liveInTx) ||
-                liveInTx.value.workspaceRoot !== inspectedRoot ||
+                liveInTx.value.workspaceRoot !== projectRoot ||
                 resolveCanonicalFileInside(inspectedRoot, inspected.main!) === null
               ) {
                 return { inserted: false, paper: null };
@@ -1461,7 +1470,9 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
               yield* cmd.reply.succeed(null);
               return;
             }
-            const outcome = yield* actorPerformEnsurePaper(cmd.project).pipe(Effect.result);
+            const outcome = yield* actorPerformEnsurePaper(cmd.project, cmd.root).pipe(
+              Effect.result,
+            );
             if (Result.isFailure(outcome)) {
               yield* cmd.reply.fail(outcome.failure);
               return;
@@ -2256,12 +2267,14 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
 
   const ensurePaperForProject = Effect.fn("ManuscriptService.ensurePaperForProject")(function* (
     project: ServerExtensions.ServerExtensionProject,
+    root?: string,
   ) {
     return (
       (yield* getPaper(project.projectId)) ??
       (yield* dispatchActorRequest<PaperProject | null>(project.projectId, (reply) => ({
         _tag: "ensure_paper",
         project,
+        root,
         reply,
       })))
     );
@@ -2310,7 +2323,9 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
   const compile = Effect.fn("ManuscriptService.compile")(function* (input: ManuscriptCompileInput) {
     const project = yield* requireProject(input.projectId);
     const workspace = yield* resolveWorkspace(input.projectId, input.threadId);
-    let paper = (yield* getPaper(input.projectId)) ?? (yield* ensurePaperForProject(project));
+    let paper =
+      (yield* getPaper(input.projectId)) ??
+      (yield* ensurePaperForProject(project, workspace || project.workspaceRoot));
     if (input.document) {
       paper = yield* configurePaper({ projectId: input.projectId, main: input.document });
     }
@@ -2456,7 +2471,8 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
     const project = yield* requireProject(input.projectId);
     const root =
       (yield* resolveWorkspace(input.projectId, input.threadId)) || project.workspaceRoot;
-    const paper = (yield* getPaper(input.projectId)) ?? (yield* ensurePaperForProject(project));
+    const paper =
+      (yield* getPaper(input.projectId)) ?? (yield* ensurePaperForProject(project, root));
     const document = input.document ?? paper?.main;
     if (!document)
       return { document: "", nodes: [], warnings: [], signature: "" } satisfies OutlineResult;
@@ -2475,7 +2491,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
   ) {
     const project = yield* requireProject(input.projectId);
     const workspace = yield* resolveWorkspace(input.projectId, input.threadId);
-    yield* ensurePaperForProject(project);
+    yield* ensurePaperForProject(project, workspace || project.workspaceRoot);
 
     // Capture sequence BEFORE reading SQLite in a single transaction.
     // Because every mutator commits SQLite before publishing to ManuscriptEvents,
@@ -2555,7 +2571,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
           const document = input.document ?? main;
           const artifact = yield* placementBuild(input.projectId, workspace, document);
           if (event.type === "annotation_upserted") {
-            if (document !== undefined && (event.annotation.document ?? main) !== document) {
+            if (document !== undefined && event.annotation.document !== document) {
               return Option.none<ManuscriptStreamEvent>();
             }
             const [annotation] = yield* placeAnnotations(input.projectId, artifact, [
@@ -2994,8 +3010,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
   ) {
     yield* requireProject(input.projectId);
     const artifact = input.key ? yield* resolveBuildArtifact(input.projectId, input.key) : null;
-    const document =
-      input.document ?? artifact?.document ?? (yield* getPaper(input.projectId))?.main;
+    const document = input.document ?? artifact?.document;
     const validPage =
       Number.isSafeInteger(input.page) && input.page >= 0 && input.page <= MAX_SYNCTEX_PAGE;
     const under =
@@ -3085,9 +3100,14 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
         if (current) {
           const diffKey = toJsonString([source.file, source.revision]);
           if (!diffs.has(diffKey)) diffs.set(diffKey, opcodesWithin(before, current.lines, 1000));
-          lines =
-            (source.lines[1] <= before.length
+          const followed =
+            source.lines[1] <= before.length
               ? followAnchor(before, current.lines, source.lines, diffs.get(diffKey) ?? null)
+              : null;
+          // An in-place rewrite follows too; the quote decides whether it's still the same text.
+          lines =
+            (followed && quoteSurvives(before, source.lines, current.lines, followed, note.quote)
+              ? followed
               : null) ?? findQuoteLines(current.lines, note.quote, source.lines);
         }
         const place =

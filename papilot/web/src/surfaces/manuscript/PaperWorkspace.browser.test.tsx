@@ -618,6 +618,7 @@ describe("PaperWorkspaceLayout", () => {
     const storageKey = "papilot:test:panels:phone";
     window.localStorage.removeItem(storageKey);
     const client = createFixtureManuscriptClient({ compileDelayMs: 0 });
+    const compile = vi.spyOn(client, "compile");
     const container = document.createElement("div");
     container.style.width = "390px";
     container.style.height = "844px";
@@ -657,6 +658,7 @@ describe("PaperWorkspaceLayout", () => {
     expect(rail.getAttribute("data-collapsed")).toBe("true");
 
     // Switch to the Chat/panels surface and switch tabs freely between Chat and Source.
+    expect(compile).toHaveBeenCalledTimes(1);
     await userEvent.click(screen.getByRole("button", { name: "Chat" }));
     await expect.element(screen.getByTestId("docked-chat")).toBeVisible();
 
@@ -669,13 +671,16 @@ describe("PaperWorkspaceLayout", () => {
     await userEvent.click(chatTabBtn);
     await expect.element(chatTabBtn).toHaveAttribute("aria-selected", "true");
     await expect.element(screen.getByTestId("docked-chat")).toBeVisible();
+    expect(compile).toHaveBeenCalledTimes(1);
 
+    // Coming back to the PDF asks for a build, so edits made meanwhile show up.
     await userEvent.click(screen.getByRole("button", { name: "PDF" }).first());
     expect(
       screen.container
         .querySelector("[data-papilot-workspace]")
         ?.getAttribute("data-mobile-surface"),
     ).toBe("pdf");
+    expect(compile).toHaveBeenCalledTimes(2);
   });
 
   it("scopes viewer annotation drafts and edit state to client and project so open notes cannot cross projects", async () => {

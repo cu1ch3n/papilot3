@@ -25,6 +25,8 @@ import { layer as settingsServiceLayer } from "../services/PapilotSettingsServic
 import { createTestWorkspace, makeTestHostLayer } from "../testHelpers.ts";
 import Migration0001 from "./Migrations/001_InitialSchema.ts";
 import Migration0003 from "./Migrations/003_LatexmkrcDisabled.ts";
+import Migration0004 from "./Migrations/004_Annotations.ts";
+import Migration0005 from "./Migrations/005_BuildWorkspaces.ts";
 import { runPapilotMigrations } from "./PapilotMigrations.ts";
 import { layerFromPath, layerMemory, PapilotSqlite } from "./PapilotSqlite.ts";
 
@@ -120,6 +122,7 @@ describe("PapilotSqlite & PapilotMigrations", () => {
         rect: [0.1, 0.1, 0.2, 0.2],
         comment: "Still works",
       });
+      expect(note.document).toBe("main.tex");
       expect((yield* (yield* ManuscriptService).getSnapshot({ projectId })).annotations).toEqual([
         note,
       ]);
@@ -145,4 +148,39 @@ describe("PapilotSqlite & PapilotMigrations", () => {
       yield* upgraded;
     }).pipe(Effect.ensuring(Effect.sync(() => workspace.cleanup())));
   });
+
+  it.effect("gives notes saved without a document their paper's root", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* Migrator.make({})({
+        loader: Migrator.fromRecord({
+          "1_InitialSchema": Migration0001,
+          "3_LatexmkrcDisabled": Migration0003,
+          "4_Annotations": Migration0004,
+          "5_BuildWorkspaces": Migration0005,
+        }),
+      });
+      yield* sql`
+        INSERT INTO paper_projects (project_id, main, engine, created_at, updated_at)
+        VALUES ('with-paper', 'thesis.tex', 'pdflatex', 1, 1)
+      `;
+      for (const [id, projectId] of [
+        ["n1", "with-paper"],
+        ["n2", "no-paper"],
+      ]) {
+        yield* sql`
+          INSERT INTO annotations (id, project_id, document, build_key, data, created_at, updated_at)
+          VALUES (${id}, ${projectId}, NULL, 'b', '{}', 1, 1)
+        `;
+      }
+      yield* runPapilotMigrations();
+      const rows = yield* sql<{ readonly id: string; readonly document: string | null }>`
+        SELECT id, document FROM annotations ORDER BY id
+      `;
+      expect(rows).toEqual([
+        { id: "n1", document: "thesis.tex" },
+        { id: "n2", document: null },
+      ]);
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
 });

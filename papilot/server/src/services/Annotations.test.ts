@@ -142,6 +142,26 @@ describe("AnnotationService", () => {
         expect([...(undone.restoredIds ?? [])].sort()).toEqual([rectNote.id, deleteNote.id].sort());
         expect(undone.annotations).toHaveLength(4);
 
+        // Clearing a document leaves another document's notes alone.
+        const appendixNote = yield* service.create({
+          projectId,
+          key: "build-a",
+          document: "appendix.tex",
+          page: 0,
+          rect: [0.1, 0.1, 0.2, 0.2],
+          comment: "Elsewhere",
+        });
+        const clearedMain = yield* service.batchClear({ projectId, document: "main.tex" });
+        expect(clearedMain.changed).toHaveLength(4);
+        expect(clearedMain.annotations.map((item) => item.id)).toEqual([appendixNote.id]);
+        yield* service.batchUndoClear({ projectId, batch: clearedMain.batch! });
+
+        // With no document given and no paper to take its root from, a note has nowhere to go.
+        const homeless = yield* service
+          .create({ projectId, key: "build-a", page: 0, rect: [0.1, 0.1, 0.2, 0.2], comment: "?" })
+          .pipe(Effect.flip);
+        expect(homeless.code).toBe("invalid_input");
+
         yield* service.saveAnchorSource(projectId, "a".repeat(64), "line 1\nline 2");
         expect(yield* service.getAnchorSource(projectId, "a".repeat(64))).toBe("line 1\nline 2");
 
@@ -168,6 +188,7 @@ describe("AnnotationService", () => {
         const a1 = yield* service.create({
           projectId,
           key: "b1",
+          document: "main.tex",
           kind: "text",
           page: 0,
           rect: [0.1, 0.1, 0.2, 0.2],
@@ -176,6 +197,7 @@ describe("AnnotationService", () => {
         const a2 = yield* service.create({
           projectId,
           key: "b1",
+          document: "main.tex",
           kind: "text",
           page: 0,
           rect: [0.2, 0.2, 0.3, 0.3],
@@ -264,6 +286,7 @@ describe("AnnotationService", () => {
         const created = yield* service.create({
           projectId: project.projectId,
           key: "b1",
+          document: "main.tex",
           kind: "text",
           page: 0,
           rect: [0.1, 0.1, 0.2, 0.2],
@@ -298,7 +321,7 @@ describe("AnnotationService", () => {
   );
 
   it.live.skipIf(!hasLatexmk)(
-    "moves a PDF note with its text when lines are inserted above, through a recompile and a server restart, and detaches it once the text is gone",
+    "moves a PDF note with its text when lines are inserted above, through a recompile and a server restart, keeps it through a light edit, and detaches it once the text is replaced",
     () => {
       const workspace = createTestWorkspace("papilot-annotations-loop-");
       const intro = (...paragraphs: string[]) =>
@@ -386,12 +409,21 @@ describe("AnnotationService", () => {
         expect(moved[0]?.detached).toBeUndefined();
         expect(moved[0]!.rect[1]).toBeGreaterThan(note.rect[1]);
 
-        NodeFS.writeFileSync(introPath, intro());
-        const gone = yield* Effect.gen(function* () {
-          yield* compile;
-          return (yield* snapshot).annotations;
-        }).pipe(Effect.provide(serverLayer()));
-        expect(gone).toMatchObject([{ id: note.id, detached: true }]);
+        // A rewrite of the marked line follows in place; the quote tells a light edit from new text.
+        const rewrite = (marked: string) =>
+          Effect.gen(function* () {
+            NodeFS.writeFileSync(introPath, intro(marked));
+            yield* compile;
+            return (yield* snapshot).annotations;
+          }).pipe(Effect.provide(serverLayer()));
+        const edited = yield* rewrite("A unique paragraph about brown pelicans.");
+        expect(edited[0]).toMatchObject({
+          id: note.id,
+          source: { lines: [3, 3], excerpt: "A unique paragraph about brown pelicans." },
+        });
+        expect(edited[0]?.detached).toBeUndefined();
+        const replaced = yield* rewrite("Sediment cores show no seasonal trend at all.");
+        expect(replaced).toMatchObject([{ id: note.id, detached: true }]);
       }).pipe(Effect.ensuring(Effect.sync(() => workspace.cleanup())));
     },
   );

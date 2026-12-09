@@ -126,8 +126,46 @@ const letters = (text: string) =>
     .toLowerCase()
     .replace(/[^\p{L}\p{N}]+/gu, "");
 
-const plainSource = (line: string) =>
-  letters(line.replace(/(^|[^\\])%.*$/, "$1").replace(/\\[a-zA-Z@]+\*?/g, " "));
+const stripLatex = (line: string) =>
+  line.replace(/(^|[^\\])%.*$/, "$1").replace(/\\[a-zA-Z@]+\*?/g, " ");
+
+const plainSource = (line: string) => letters(stripLatex(line));
+
+const wordsOf = (text: string) =>
+  text
+    .normalize("NFKC")
+    .toLowerCase()
+    .split(/[^\p{L}\p{N}]+/u)
+    .filter(Boolean);
+
+/** Whether most of the quote's words appear in the given source lines, LaTeX commands dropped. */
+const quoteReadsIn = (
+  source: readonly string[],
+  [start, end]: readonly [number, number],
+  wanted: readonly string[],
+) => {
+  const present = new Set(
+    source.slice(start - 1, end).flatMap((line) => wordsOf(stripLatex(line))),
+  );
+  return wanted.filter((word) => present.has(word)).length * 2 > wanted.length;
+};
+
+/**
+ * Whether the text a note quotes survived following its lines from `before` to `after`. False only
+ * when the quote read in the original lines and no longer reads in the followed ones, so a quote
+ * the source never spelled out (a macro's output, say) can't detach a note.
+ */
+export function quoteSurvives(
+  before: readonly string[],
+  beforeLines: readonly [number, number],
+  after: readonly string[],
+  afterLines: readonly [number, number],
+  quote: string | undefined,
+): boolean {
+  const wanted = wordsOf(quote ?? "");
+  if (wanted.length === 0 || !quoteReadsIn(before, beforeLines, wanted)) return true;
+  return quoteReadsIn(after, afterLines, wanted);
+}
 
 export function anchor(
   chars: ReadonlyArray<{ text: string }>,
