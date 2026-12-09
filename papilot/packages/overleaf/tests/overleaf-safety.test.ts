@@ -9,11 +9,13 @@ import { PaperSync } from "../src/engine.ts";
 import {
   TEMP_FILE_WRITE_FLAGS,
   isCaseInsensitive,
-  move as moveSafe,
   moveNoClobber,
   write as writeSafe,
 } from "../src/files.ts";
+import { MutationAbortedError, OverleafHttp } from "../src/http.ts";
+import { OverleafStore } from "../src/store.ts";
 import {
+  JournalError,
   defaultPlatform,
   nodeFileSystem,
   systemClock,
@@ -636,6 +638,10 @@ test("case-only folder rename leaves symlink and directory untouched without rev
     await sync.quiesce();
     t.server.rename("chap", "Chap");
     await sync.quiesce(3);
+    NodeAssert.ok(
+      NodeFS.readdirSync(t.root).includes("chap"),
+      "exact directory-entry spelling 'chap' must remain intact when symlink is present",
+    );
     NodeAssert.equal(NodeFS.lstatSync(NodePath.join(t.root, "chap/ext")).isSymbolicLink(), true);
     NodeAssert.equal(
       NodeFS.readFileSync(NodePath.join(outside, "secret.txt"), "utf8"),
@@ -647,15 +653,22 @@ test("case-only folder rename leaves symlink and directory untouched without rev
     await until(() => sync.state === "synced", "reconcile after case-only folder rename");
     await sync.quiesce(2);
     NodeAssert.deepEqual(t.server.paths(), ["Chap/a.tex", "main.tex"]);
+    NodeAssert.ok(
+      NodeFS.readdirSync(t.root).includes("chap"),
+      "exact directory-entry spelling 'chap' stays untouched across restart",
+    );
 
-    // File-level helper also updates ancestor folder casing when only case differs.
+    // Hardlink-only moveNoClobber refuses case-only renames without falling back to renameSync.
     const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-case-move-"));
     try {
       NodeFS.mkdirSync(NodePath.join(dir, "sub"), { recursive: true });
       NodeFS.writeFileSync(NodePath.join(dir, "sub/only.tex"), "Only\n");
-      moveSafe(dir, "sub/only.tex", "Sub/only.tex");
-      NodeAssert.deepEqual(NodeFS.readdirSync(dir), ["Sub"]);
-      NodeAssert.equal(NodeFS.readFileSync(NodePath.join(dir, "Sub/only.tex"), "utf8"), "Only\n");
+      NodeAssert.throws(
+        () => moveNoClobber(dir, "sub/only.tex", "Sub/only.tex"),
+        (err: unknown) => err instanceof Error && err.name === "MoveUnsupportedError",
+      );
+      NodeAssert.deepEqual(NodeFS.readdirSync(dir), ["sub"]);
+      NodeAssert.equal(NodeFS.readFileSync(NodePath.join(dir, "sub/only.tex"), "utf8"), "Only\n");
     } finally {
       NodeFS.rmSync(dir, { recursive: true, force: true });
     }
@@ -745,17 +758,22 @@ test("live file rename into a git-ignored path is excluded, omitted from base, a
   }
 });
 
-test("fresh project downloads pre-existing remote PDF alongside its TeX source", async () => {
+test("fresh project skips local-only build PDF alongside its TeX source while downloading standalone figure PDF", async () => {
   const t = await setup((server) => {
     server.addDoc("main.tex", "Main\n");
     server.addFile("main.pdf", Buffer.from("%PDF-remote"));
+    server.addFile("figures/diagram.pdf", Buffer.from("%PDF-figure"));
   });
   const sync = t.sync().start();
   try {
     await until(() => sync.state === "synced", "initial fresh sync");
     NodeAssert.equal(t.read("main.tex"), "Main\n");
-    NodeAssert.equal(t.read("main.pdf"), "%PDF-remote");
-    NodeAssert.deepEqual(sync.status("paper").skipped, []);
+    NodeAssert.equal(
+      t.read("main.pdf"),
+      undefined,
+      "local-only main.pdf must not be downloaded before or during reconcile",
+    );
+    NodeAssert.equal(t.read("figures/diagram.pdf"), "%PDF-figure");
   } finally {
     await t.close(sync);
   }
@@ -789,7 +807,7 @@ test("moving a tracked doc into a skipped folder unbinds local path so edits or 
   }
 });
 
-test("rebuilding a pre-existing downloaded PDF never overwrites or deletes the remote PDF online or across restart", async () => {
+test("rebuilding a local PDF never overwrites or deletes the remote PDF online or across restart", async () => {
   const t = await setup((server) => {
     server.addDoc("main.tex", "Main\n");
     server.addFile("main.pdf", Buffer.from("%PDF-remote"));
@@ -797,13 +815,13 @@ test("rebuilding a pre-existing downloaded PDF never overwrites or deletes the r
   let sync = t.sync().start();
   try {
     await until(() => sync.state === "synced", "initial fresh sync");
-    NodeAssert.equal(t.read("main.pdf"), "%PDF-remote");
-    // Rebuilding main.pdf locally must never upload to Overleaf during live polling.
+    NodeAssert.equal(t.read("main.pdf"), undefined);
+    // Building main.pdf locally must never upload to Overleaf during live polling.
     t.write("main.pdf", Buffer.from("%PDF-rebuilt"));
     await pause(2500);
     NodeAssert.equal(t.server.text("main.pdf"), "%PDF-remote");
     NodeAssert.equal(t.read("main.pdf"), "%PDF-rebuilt");
-    // Restarting must also keep the remote PDF untouched and never upload local build bytes.
+    // Restarting must also keep both local and remote PDFs untouched.
     await sync.stop();
     sync = t.sync().start();
     await until(() => sync.state === "synced", "reconcile after local PDF rebuild");
@@ -1075,7 +1093,7 @@ test("rebuilding a local PDF whose TeX source is git-ignored remotely never uplo
   try {
     await until(() => sync.state === "synced", "initial sync");
     NodeAssert.equal(t.read("paper.tex"), undefined);
-    NodeAssert.equal(t.read("paper.pdf"), "%PDF-remote");
+    NodeAssert.equal(t.read("paper.pdf"), undefined);
     t.write("paper.pdf", Buffer.from("%PDF-rebuilt-locally"));
     await pause(2500);
     NodeAssert.equal(t.server.text("paper.pdf"), "%PDF-remote");
@@ -1097,12 +1115,13 @@ test("coauthor edit to a tracked text build output like main.bbl never flushes l
   const sync = t.sync().start();
   try {
     await until(() => sync.state === "synced", "initial sync");
-    NodeAssert.equal(t.read("main.bbl"), "remote-bbl-v0\n");
+    NodeAssert.equal(t.read("main.bbl"), undefined);
     t.write("main.bbl", "LOCAL-REBUILT-BBL\n");
     await pause(1500);
     t.server.edit("main.bbl", insert("remote-bbl-v0", " + coauthor"));
     await pause(1500);
     NodeAssert.equal(t.server.text("main.bbl"), "remote-bbl-v0 + coauthor\n");
+    NodeAssert.equal(t.read("main.bbl"), "LOCAL-REBUILT-BBL\n");
     NodeAssert.ok(
       !t.server.operations.some(
         (op) => (op.op === "ot" || op.op === "upload") && op.path === "main.bbl",
@@ -1338,6 +1357,10 @@ test("offline case-only rename updates local spelling in place on case-insensiti
     NodeAssert.equal(t.server.byId(idA)?.path, "A.tex");
     NodeAssert.equal(t.server.text("A.tex"), "Alpha body\n");
     NodeAssert.equal(t.read("a.tex"), "Alpha body\n");
+    NodeAssert.ok(
+      NodeFS.readdirSync(t.root).includes("a.tex"),
+      "exact directory-entry spelling 'a.tex' stays untouched without renameSync",
+    );
     NodeAssert.ok(
       !t.server.operations.some((op) => op.op === "delete" && op.id === idA),
       "case-only rename must never delete A.tex on Overleaf",
@@ -1647,8 +1670,7 @@ test("polling 2000 standalone PDFs scales linearly and ignoring 2000 files batch
   }
 });
 
-test("structural AST guard: all remote project mutations route exclusively through internal src/mutations.ts and no folder deletes exist", () => {
-  const srcDir = NodePath.resolve(import.meta.dirname, "../src");
+function auditOverleafSrcAst(srcDir: string, virtualFiles: Record<string, string> = {}): string[] {
   const collectTsFiles = (dir: string): string[] => {
     const out: string[] = [];
     for (const entry of NodeFS.readdirSync(dir, { withFileTypes: true })) {
@@ -1658,15 +1680,33 @@ test("structural AST guard: all remote project mutations route exclusively throu
     }
     return out;
   };
-  const files = collectTsFiles(srcDir);
-  const program = ts.createProgram(files, {
+  const virtualMap = new Map<string, string>();
+  for (const [relName, content] of Object.entries(virtualFiles)) {
+    virtualMap.set(NodePath.resolve(srcDir, relName), content);
+  }
+  const files = [...new Set([...collectTsFiles(srcDir), ...virtualMap.keys()])];
+  const compilerOptions: ts.CompilerOptions = {
     target: ts.ScriptTarget.ES2022,
     module: ts.ModuleKind.ESNext,
     moduleResolution: ts.ModuleResolutionKind.Bundler,
     strict: true,
     allowImportingTsExtensions: true,
     noEmit: true,
-  });
+  };
+  const baseHost = ts.createCompilerHost(compilerOptions);
+  const host: ts.CompilerHost = {
+    ...baseHost,
+    fileExists: (fileName) =>
+      virtualMap.has(NodePath.resolve(fileName)) || baseHost.fileExists(fileName),
+    readFile: (fileName) =>
+      virtualMap.get(NodePath.resolve(fileName)) ?? baseHost.readFile(fileName),
+    getSourceFile: (fileName, languageVersion, onError, shouldCreate) => {
+      const virt = virtualMap.get(NodePath.resolve(fileName));
+      if (virt !== undefined) return ts.createSourceFile(fileName, virt, languageVersion, true);
+      return baseHost.getSourceFile(fileName, languageVersion, onError, shouldCreate);
+    },
+  };
+  const program = ts.createProgram(files, compilerOptions, host);
   const checker = program.getTypeChecker();
   const violations: string[] = [];
 
@@ -1681,7 +1721,6 @@ test("structural AST guard: all remote project mutations route exclusively throu
     }
   }
 
-  // 2. Walk every CallExpression across ALL src/ files (nested included), resolving types/aliases via TypeChecker.
   const READONLY_SOCKET_EVENTS = new Set(["joinDoc", "clientTracking.getConnectedUsers"]);
   const COORDINATOR_LIFECYCLE_PATHS = [
     "/logout",
@@ -1691,6 +1730,7 @@ test("structural AST guard: all remote project mutations route exclusively throu
     "/grant",
   ];
   const SOCKET_EMIT_METHODS = new Set(["call", "emit", "send"]);
+  const HTTP_TRANSPORT_METHODS = new Set(["json", "request"]);
   const isOverleafType = (type: ts.Type, name: string): boolean => {
     if (type.getSymbol()?.getName() === name) return true;
     if (type.isUnion()) return type.types.some((part) => isOverleafType(part, name));
@@ -1703,14 +1743,14 @@ test("structural AST guard: all remote project mutations route exclusively throu
   ): boolean => {
     const sym = checker.getSymbolAtLocation(node);
     if (!sym || !allowedNames.has(sym.getName())) return false;
-    const decls = sym.getDeclarations() ?? [];
-    return decls.some((d) => NodePath.basename(d.getSourceFile().fileName) === baseName);
+    return (sym.getDeclarations() ?? []).some(
+      (d) => NodePath.basename(d.getSourceFile().fileName) === baseName,
+    );
   };
-  const staticStringValue = (expr: ts.Expression | undefined): string | null => {
-    if (!expr) return null;
-    if (ts.isStringLiteral(expr) || ts.isNoSubstitutionTemplateLiteral(expr)) return expr.text;
-    return null;
-  };
+  const staticStringValue = (expr: ts.Expression | undefined): string | null =>
+    expr && (ts.isStringLiteral(expr) || ts.isNoSubstitutionTemplateLiteral(expr))
+      ? expr.text
+      : null;
   const methodOptionValue = (optionsExpr: ts.Expression | undefined): string | "dynamic" | null => {
     if (!optionsExpr) return null;
     if (!ts.isObjectLiteralExpression(optionsExpr)) return "dynamic";
@@ -1726,79 +1766,193 @@ test("structural AST guard: all remote project mutations route exclusively throu
     }
     return null;
   };
+  const isDirectCallee = (node: ts.Node) =>
+    ts.isCallExpression(node.parent) && node.parent.expression === node;
 
   for (const sf of program.getSourceFiles()) {
     const abs = NodePath.resolve(sf.fileName);
     if (!abs.startsWith(srcDir + NodePath.sep)) continue;
     const rel = NodePath.relative(srcDir, abs).replaceAll("\\", "/");
     const visit = (node: ts.Node) => {
-      if (ts.isCallExpression(node)) {
-        const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
-        const callee = node.expression;
-        // Flag any folder DELETE anywhere in src/ (including mutations.ts).
-        if (rel === "mutations.ts") {
+      const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+      if (rel === "mutations.ts") {
+        if (ts.isCallExpression(node)) {
           const text = node.getText(sf);
           if (/\/folder\//.test(text) && /DELETE/.test(text)) {
             violations.push(`${rel}:${line}: automatic folder DELETE is forbidden`);
           }
-        } else if (rel !== "http.ts" && rel !== "socket.ts") {
-          // Resolve property/alias calls on OverleafSocket or OverleafHttp via TypeChecker.
-          const isSocketCall =
-            (ts.isPropertyAccessExpression(callee) &&
-              SOCKET_EMIT_METHODS.has(callee.name.text) &&
-              isOverleafType(checker.getTypeAtLocation(callee.expression), "OverleafSocket")) ||
-            isMethodDeclaredInFile(callee, "socket.ts", SOCKET_EMIT_METHODS);
-          if (isSocketCall) {
-            const eventName = staticStringValue(node.arguments[0]);
-            if (!eventName || !READONLY_SOCKET_EVENTS.has(eventName)) {
+        }
+        ts.forEachChild(node, visit);
+        return;
+      }
+      if (rel === "http.ts" || rel === "socket.ts") {
+        ts.forEachChild(node, visit);
+        return;
+      }
+
+      // Ban ANY direct, aliased, bound, or destructured reference to global fetch outside http.ts.
+      if (ts.isIdentifier(node) && node.text === "fetch") {
+        const isPropDeclName =
+          (ts.isPropertyAssignment(node.parent) && node.parent.name === node) ||
+          (ts.isPropertySignature(node.parent) && node.parent.name === node) ||
+          (ts.isMethodDeclaration(node.parent) && node.parent.name === node);
+        if (!isPropDeclName) {
+          violations.push(`${rel}:${line}: fetch reference/alias outside http.ts`);
+        }
+      }
+      if (
+        ts.isBindingElement(node) &&
+        ((node.propertyName &&
+          ts.isIdentifier(node.propertyName) &&
+          node.propertyName.text === "fetch") ||
+          (!node.propertyName && ts.isIdentifier(node.name) && node.name.text === "fetch"))
+      ) {
+        violations.push(`${rel}:${line}: destructured fetch alias outside http.ts`);
+      }
+
+      // Track extraction, .bind(), or helper passing of OverleafHttp.json/request & OverleafSocket.call/emit/send.
+      if (ts.isPropertyAccessExpression(node)) {
+        const objType = checker.getTypeAtLocation(node.expression);
+        if (HTTP_TRANSPORT_METHODS.has(node.name.text) && isOverleafType(objType, "OverleafHttp")) {
+          if (!isDirectCallee(node)) {
+            violations.push(
+              `${rel}:${line}: extracted/bound OverleafHttp.${node.name.text} capability outside mutations.ts`,
+            );
+          }
+        }
+        if (SOCKET_EMIT_METHODS.has(node.name.text) && isOverleafType(objType, "OverleafSocket")) {
+          if (!isDirectCallee(node)) {
+            violations.push(
+              `${rel}:${line}: extracted/bound OverleafSocket.${node.name.text} capability outside mutations.ts`,
+            );
+          }
+        }
+      }
+
+      // Track destructuring of OverleafHttp or OverleafSocket transport capabilities.
+      if (ts.isObjectBindingPattern(node)) {
+        const parent = node.parent;
+        const sourceExpr = ts.isVariableDeclaration(parent)
+          ? parent.initializer
+          : ts.isParameter(parent)
+            ? parent
+            : undefined;
+        if (sourceExpr) {
+          const srcType = checker.getTypeAtLocation(sourceExpr);
+          for (const elem of node.elements) {
+            const propName = elem.propertyName
+              ? ts.isIdentifier(elem.propertyName)
+                ? elem.propertyName.text
+                : ""
+              : ts.isIdentifier(elem.name)
+                ? elem.name.text
+                : "";
+            if (isOverleafType(srcType, "OverleafHttp") && HTTP_TRANSPORT_METHODS.has(propName)) {
               violations.push(
-                `${rel}:${line}: mutating or dynamic OverleafSocket call outside mutations.ts (${node.getText(sf).slice(0, 80)})`,
+                `${rel}:${line}: destructured OverleafHttp.${propName} outside mutations.ts`,
+              );
+            }
+            if (isOverleafType(srcType, "OverleafSocket") && SOCKET_EMIT_METHODS.has(propName)) {
+              violations.push(
+                `${rel}:${line}: destructured OverleafSocket.${propName} outside mutations.ts`,
               );
             }
           }
-          const isHttpJson =
-            (ts.isPropertyAccessExpression(callee) &&
-              callee.name.text === "json" &&
-              isOverleafType(checker.getTypeAtLocation(callee.expression), "OverleafHttp")) ||
-            isMethodDeclaredInFile(callee, "http.ts", new Set(["json"]));
-          if (isHttpJson) {
-            const method = methodOptionValue(node.arguments[1]);
-            if (method !== null && method !== "GET") {
-              const pathText = node.arguments[0]?.getText(sf) ?? "";
-              const isAllowedCoordinatorLifecycle =
-                rel === "coordinator.ts" &&
-                method === "POST" &&
-                COORDINATOR_LIFECYCLE_PATHS.some((seg) => pathText.includes(seg));
-              if (!isAllowedCoordinatorLifecycle) {
-                violations.push(
-                  `${rel}:${line}: mutating OverleafHttp call (${method}) outside mutations.ts`,
-                );
-              }
+        }
+      }
+
+      if (ts.isCallExpression(node)) {
+        const callee = node.expression;
+        const isSocketCall =
+          (ts.isPropertyAccessExpression(callee) &&
+            SOCKET_EMIT_METHODS.has(callee.name.text) &&
+            isOverleafType(checker.getTypeAtLocation(callee.expression), "OverleafSocket")) ||
+          isMethodDeclaredInFile(callee, "socket.ts", SOCKET_EMIT_METHODS);
+        if (isSocketCall) {
+          const eventName = staticStringValue(node.arguments[0]);
+          if (!eventName || !READONLY_SOCKET_EVENTS.has(eventName)) {
+            violations.push(
+              `${rel}:${line}: mutating or dynamic OverleafSocket call outside mutations.ts (${node.getText(sf).slice(0, 80)})`,
+            );
+          }
+        }
+        const isHttpJson =
+          (ts.isPropertyAccessExpression(callee) &&
+            callee.name.text === "json" &&
+            isOverleafType(checker.getTypeAtLocation(callee.expression), "OverleafHttp")) ||
+          isMethodDeclaredInFile(callee, "http.ts", new Set(["json"]));
+        if (isHttpJson) {
+          const method = methodOptionValue(node.arguments[1]);
+          if (method !== null && method !== "GET") {
+            const pathText = node.arguments[0]?.getText(sf) ?? "";
+            const isAllowedCoordinatorLifecycle =
+              rel === "coordinator.ts" &&
+              method === "POST" &&
+              COORDINATOR_LIFECYCLE_PATHS.some((seg) => pathText.includes(seg));
+            if (!isAllowedCoordinatorLifecycle) {
+              violations.push(
+                `${rel}:${line}: mutating OverleafHttp call (${method}) outside mutations.ts`,
+              );
             }
           }
-          // Flag direct global fetch or node:http(s).request outside http.ts.
-          if (ts.isIdentifier(callee) && callee.text === "fetch") {
-            violations.push(`${rel}:${line}: direct fetch() outside http.ts`);
-          }
-          if (
-            ts.isPropertyAccessExpression(callee) &&
-            callee.name.text === "request" &&
-            (callee.expression.getText(sf).includes("Http") ||
-              callee.expression.getText(sf).includes("http"))
-          ) {
-            violations.push(`${rel}:${line}: direct http.request() outside http.ts`);
-          }
+        }
+        if (
+          ts.isPropertyAccessExpression(callee) &&
+          callee.name.text === "request" &&
+          (isOverleafType(checker.getTypeAtLocation(callee.expression), "OverleafHttp") ||
+            callee.expression.getText(sf).includes("Http") ||
+            callee.expression.getText(sf).includes("http"))
+        ) {
+          violations.push(`${rel}:${line}: direct http.request() outside http.ts`);
         }
       }
       ts.forEachChild(node, visit);
     };
     visit(sf);
   }
+  return violations;
+}
+
+test("structural AST guard: all remote project mutations route exclusively through internal src/mutations.ts and blocks bound/destructured/helper aliases and fetch", () => {
+  const srcDir = NodePath.resolve(import.meta.dirname, "../src");
+  const violations = auditOverleafSrcAst(srcDir);
   NodeAssert.deepEqual(
     violations,
     [],
     `AST structural guard violations:\n${violations.join("\n")}`,
   );
+
+  // Negative fixtures: verify the AST guard catches bound aliases, destructuring, helpers, and aliased fetch.
+  const negativeFixtures: [string, string][] = [
+    [
+      "aliased fetch",
+      `export async function leak() { const f = globalThis.fetch; return f("https://www.overleaf.com/x", { method: "DELETE" }); }`,
+    ],
+    [
+      "destructured globalThis.fetch",
+      `export async function leak() { const { fetch: f } = globalThis; return f("https://www.overleaf.com/x"); }`,
+    ],
+    [
+      "bound OverleafHttp.json alias",
+      `import type { OverleafHttp } from "./http.ts"; export function leak(http: OverleafHttp) { const post = http.json.bind(http); return post("/project/1/doc/2", { method: "DELETE" }); }`,
+    ],
+    [
+      "destructured OverleafHttp.json alias",
+      `import type { OverleafHttp } from "./http.ts"; export function leak(http: OverleafHttp) { const { json: send } = http; return send("/project/1/doc/2", { method: "DELETE" }); }`,
+    ],
+    [
+      "nested helper passing OverleafHttp.json",
+      `import type { OverleafHttp } from "./http.ts"; function run(fn: OverleafHttp["json"]) { return fn("/project/1/doc/2", { method: "DELETE" }); } export function leak(http: OverleafHttp) { return run(http.json); }`,
+    ],
+    [
+      "bound OverleafSocket.call alias",
+      `import type { OverleafSocket } from "./socket.ts"; export function leak(socket: OverleafSocket) { const emit = socket.call.bind(socket); return emit("applyOtUpdate", "d1", {}); }`,
+    ],
+  ];
+  for (const [label, source] of negativeFixtures) {
+    const caught = auditOverleafSrcAst(srcDir, { "_negative_fixture.ts": source });
+    NodeAssert.ok(caught.length > 0, `AST guard must reject negative fixture: ${label}`);
+  }
 });
 
 test("deleting the last local child in a folder never deletes a concurrent coauthor doc", async () => {
@@ -2412,33 +2566,73 @@ test("leftover legacy excluded.json is ignored when valid sync-state.json exists
   }
 });
 
-test("interrupted hardlink move on startup resolves two names for the same inode as one entity without uploading duplicates", async () => {
+test("interrupted hardlink move on startup resolves ONLY with a journal intent; without intent leaves both names untouched and reports conflict", async () => {
+  // Part A: WITH journal intent (pendingMoves) -> recovers cleanly as one entity without uploading duplicate.
   const t = await setup((server) => {
     server.addDoc("main.tex", "Main\n");
     server.addDoc("a.tex", "Shared inode content\n");
   });
+  const idA = t.server.byPath("a.tex")!.entity.id;
   let sync = t.sync().start();
   try {
     await until(() => sync.state === "synced", "initial sync");
     await sync.stop();
-    // Simulate interrupted moveNoClobber: remote renamed a.tex -> b.tex, local linked a.tex -> b.tex,
-    // crashed before unlink, and the shared inode also received a local edit offline.
     t.server.rename("a.tex", "b.tex");
     NodeFS.linkSync(NodePath.join(t.root, "a.tex"), NodePath.join(t.root, "b.tex"));
     NodeFS.writeFileSync(NodePath.join(t.root, "a.tex"), "Shared inode edited offline\n");
-    sync = t.sync().start();
-    await until(() => sync.state === "synced", "restart with interrupted hardlink pair");
-    await sync.quiesce(2);
-    NodeAssert.deepEqual(
-      t.server.paths(),
-      ["b.tex", "main.tex"],
-      "interrupted hardlink move must resolve to one entity and never upload duplicate a.tex",
+    // Persist the journal intent { id, from, to } that moveWithJournalIntent writes before linkSync.
+    const prev = t.store.syncState(t.link.id);
+    t.store.saveSyncState(
+      t.link.id,
+      { ...prev, pendingMoves: [{ id: idA, from: "a.tex", to: "b.tex" }] },
+      new Map(),
     );
+    sync = t.sync().start();
+    await until(() => sync.state === "synced", "restart with journal intent");
+    await sync.quiesce(2);
+    NodeAssert.deepEqual(t.server.paths(), ["b.tex", "main.tex"]);
     NodeAssert.equal(t.read("b.tex"), "Shared inode edited offline\n");
     NodeAssert.equal(t.server.text("b.tex"), "Shared inode edited offline\n");
-    NodeAssert.equal(t.read("a.tex"), undefined, "stale duplicate hardlink must be cleaned up");
+    NodeAssert.equal(t.read("a.tex"), undefined, "intent-matched duplicate hardlink cleaned up");
   } finally {
     await t.close(sync);
+  }
+
+  // Part B: WITHOUT journal intent -> NEVER unlinks either hardlink; leaves both untouched and records conflict.
+  const tNoIntent = await setup((server) => {
+    server.addDoc("main.tex", "Main\n");
+    server.addDoc("a.tex", "User hardlink content\n");
+  });
+  let syncNoIntent = tNoIntent.sync().start();
+  try {
+    await until(() => syncNoIntent.state === "synced", "initial sync no-intent");
+    await syncNoIntent.stop();
+    tNoIntent.server.rename("a.tex", "b.tex");
+    NodeFS.linkSync(NodePath.join(tNoIntent.root, "a.tex"), NodePath.join(tNoIntent.root, "b.tex"));
+    syncNoIntent = tNoIntent.sync().start();
+    await until(() => syncNoIntent.state === "synced", "restart without journal intent");
+    await syncNoIntent.quiesce(2);
+    NodeAssert.equal(
+      tNoIntent.read("a.tex"),
+      "User hardlink content\n",
+      "without journal intent, hardlink a.tex must NEVER be unlinked",
+    );
+    NodeAssert.equal(
+      tNoIntent.read("b.tex"),
+      "User hardlink content\n",
+      "without journal intent, hardlink b.tex must stay untouched",
+    );
+    NodeAssert.deepEqual(
+      tNoIntent.server.paths(),
+      ["b.tex", "main.tex"],
+      "without journal intent, duplicate a.tex must not be uploaded",
+    );
+    NodeAssert.ok(
+      syncNoIntent.status("paper").conflicts.length > 0,
+      "unexplained hardlink pair must report a conflict",
+    );
+  } finally {
+    await tNoIntent.close(syncNoIntent);
   }
 });
 
@@ -2544,41 +2738,68 @@ test("late main.pdf after rootDoc switch stays permanently local-only while main
   }
 });
 
-test("cold remote delete of a newly ignored file keeps local untouched, and remote delete of a synced file moves it to conflict backup", async () => {
+test("remote delete (live and cold, unchanged and edited) never moves or removes local files and records sticky remoteDeleted until explicit user choice", async () => {
   const ignoredSet = new Set<string>();
   const t = await setup(
     (server) => {
       server.addDoc("main.tex", "Main\n");
       server.addDoc("newly-ignored.tex", "Unchanged base text\n");
-      server.addDoc("remote-deleted.tex", "Synced unedited text\n");
+      server.addDoc("cold-unchanged.tex", "Cold unedited text\n");
+      server.addDoc("cold-edited.tex", "Cold original text\n");
+      server.addDoc("live-deleted.tex", "Live original text\n");
     },
     { ignored: ignoredSet },
   );
+  const coldUnchangedId = t.server.byPath("cold-unchanged.tex")!.entity.id;
+  const coldEditedId = t.server.byPath("cold-edited.tex")!.entity.id;
+  const liveDeletedId = t.server.byPath("live-deleted.tex")!.entity.id;
   let sync = t.sync().start();
   try {
     await until(() => sync.state === "synced", "initial sync");
+    // Live remote delete leaves working file untouched and blocks re-upload.
+    t.write("live-deleted.tex", "Live locally edited text\n");
+    t.server.remove("live-deleted.tex");
+    await sync.quiesce(2);
+    NodeAssert.equal(t.read("live-deleted.tex"), "Live locally edited text\n");
+    NodeAssert.equal(
+      t.server.byPath("live-deleted.tex"),
+      null,
+      "sticky remote-deleted blocks upload",
+    );
+    NodeAssert.equal(t.store.excluded(t.link.id)[liveDeletedId]?.reason, "remote-deleted");
+    NodeAssert.equal(
+      t.store.excluded(t.link.id)["path:live-deleted.tex"]?.reason,
+      "remote-deleted",
+    );
+
     await sync.stop();
-    // Offline: add newly-ignored.tex to ignore rules (same bytes!), remote deletes both docs.
+    // Offline: add newly-ignored.tex to ignore rules, edit cold-edited.tex locally, remote deletes all three.
     ignoredSet.add("newly-ignored.tex");
+    t.write("cold-edited.tex", "Cold locally edited text\n");
     t.server.remove("newly-ignored.tex");
-    t.server.remove("remote-deleted.tex");
+    t.server.remove("cold-unchanged.tex");
+    t.server.remove("cold-edited.tex");
     sync = t.sync().start();
     await until(() => sync.state === "synced", "restart after cold remote deletes");
     await sync.quiesce(2);
-    NodeAssert.equal(
-      t.read("newly-ignored.tex"),
-      "Unchanged base text\n",
-      "cold remote delete of a newly ignored file must never unlink local disk",
-    );
+    NodeAssert.equal(t.read("newly-ignored.tex"), "Unchanged base text\n");
+    NodeAssert.equal(t.read("cold-unchanged.tex"), "Cold unedited text\n");
+    NodeAssert.equal(t.read("cold-edited.tex"), "Cold locally edited text\n");
     NodeAssert.equal(t.server.byPath("newly-ignored.tex"), null);
-    // Synced remote-deleted.tex must be moved into conflict backup area, never silently unlinked.
-    NodeAssert.equal(t.read("remote-deleted.tex"), undefined);
-    const conflict = t.store.conflicts(t.link.id).find((c) => c.path === "remote-deleted.tex");
-    NodeAssert.ok(conflict?.backup, "remote delete must always back up synced local file");
-    NodeAssert.equal(
-      t.store.readBackup(t.link.id, conflict.backup)?.toString("utf8"),
-      "Synced unedited text\n",
-    );
+    NodeAssert.equal(t.server.byPath("cold-unchanged.tex"), null);
+    NodeAssert.equal(t.server.byPath("cold-edited.tex"), null);
+    const persisted = t.store.excluded(t.link.id);
+    NodeAssert.equal(persisted[coldUnchangedId]?.reason, "remote-deleted");
+    NodeAssert.equal(persisted["path:cold-unchanged.tex"]?.reason, "remote-deleted");
+    NodeAssert.equal(persisted[coldEditedId]?.reason, "remote-deleted");
+    NodeAssert.equal(persisted["path:cold-edited.tex"]?.reason, "remote-deleted");
+
+    // Explicit user actions: Restore to Overleaf & Delete locally.
+    await sync.restoreRemoteDeleted("cold-edited.tex");
+    await sync.quiesce();
+    NodeAssert.equal(t.server.text("cold-edited.tex"), "Cold locally edited text\n");
+    await sync.deleteRemoteDeleted("cold-unchanged.tex");
+    NodeAssert.equal(t.read("cold-unchanged.tex"), undefined);
   } finally {
     await t.close(sync);
   }
@@ -2868,5 +3089,355 @@ test("journal durability requires file fsync and parent-directory fsync under si
     );
   } finally {
     await t.close(sync);
+  }
+});
+
+test("HTTP transport authorize() runs after token acquisition and CSRF 403 retry before hitting the wire", async () => {
+  // 1. Ignore rule flipped during initial GET /project CSRF token fetch.
+  let allowed = true;
+  const requests: string[] = [];
+  const http1 = new OverleafHttp(
+    "https://www.overleaf.com",
+    { overleaf_session2: "tok" },
+    () => {},
+    undefined,
+    {
+      transport: {
+        request: async (url, reqOptions) => {
+          requests.push(`${reqOptions.method} ${url.pathname}`);
+          if (url.pathname === "/project") {
+            allowed = false;
+            return {
+              status: 200,
+              headers: {},
+              data: Buffer.from('<meta name="ol-csrfToken" content="csrf-1">'),
+            };
+          }
+          return { status: 200, headers: {}, data: Buffer.from("{}") };
+        },
+      },
+    },
+  );
+  await NodeAssert.rejects(
+    () =>
+      http1.json("/project/507f1f77bcf86cd799439011/doc/1", {
+        method: "DELETE",
+        authorize: () => allowed,
+      }),
+    (err: unknown) => err instanceof MutationAbortedError,
+  );
+  NodeAssert.deepEqual(requests, ["GET /project"]);
+
+  // 2. Ignore rule flipped during CSRF 403 retry token refresh.
+  let retryAllowed = true;
+  let postAttempts = 0;
+  const retryRequests: string[] = [];
+  const http2 = new OverleafHttp(
+    "https://www.overleaf.com",
+    { overleaf_session2: "tok" },
+    () => {},
+    undefined,
+    {
+      transport: {
+        request: async (url, reqOptions) => {
+          retryRequests.push(`${reqOptions.method} ${url.pathname}`);
+          if (url.pathname === "/project") {
+            if (postAttempts > 0) retryAllowed = false;
+            return {
+              status: 200,
+              headers: {},
+              data: Buffer.from(`<meta name="ol-csrfToken" content="csrf-${postAttempts}">`),
+            };
+          }
+          postAttempts++;
+          return { status: 403, headers: {}, data: Buffer.from("invalid csrf token") };
+        },
+      },
+    },
+  );
+  await NodeAssert.rejects(
+    () =>
+      http2.json("/Project/507f1f77bcf86cd799439011/upload", {
+        method: "POST",
+        body: { json: { name: "retry-secret.tex" } },
+        authorize: () => retryAllowed,
+      }),
+    (err: unknown) => err instanceof MutationAbortedError,
+  );
+  NodeAssert.equal(postAttempts, 1, "CSRF retry POST must be aborted after refreshed token");
+  NodeAssert.deepEqual(retryRequests, [
+    "GET /project",
+    "POST /Project/507f1f77bcf86cd799439011/upload",
+    "GET /project",
+  ]);
+});
+
+test("local-only outputs: offline remote edit never modifies local main.bbl (uploadBbl off) and adding sub/FIG.TEX protects fig.pdf case-insensitively", async () => {
+  // Part A: With uploadBbl off, offline remote edit to main.bbl must NEVER overwrite local main.bbl.
+  const tBbl = await setup((server) => {
+    server.addDoc("main.tex", "Main\n");
+    server.addDoc("main.bbl", "remote-bbl-v1\n");
+  });
+  tBbl.write("main.bbl", "remote-bbl-v1\n");
+  let syncBbl = tBbl.sync().start();
+  try {
+    await until(() => syncBbl.state === "synced", "initial bbl sync");
+    await syncBbl.stop();
+    tBbl.server.edit("main.bbl", insert("remote-bbl-v1", " + offline remote"));
+    syncBbl = tBbl.sync().start();
+    await until(() => syncBbl.state === "synced", "restart after offline remote bbl edit");
+    await syncBbl.quiesce(2);
+    NodeAssert.equal(
+      tBbl.read("main.bbl"),
+      "remote-bbl-v1\n",
+      "with uploadBbl off, offline remote edit must never modify local main.bbl",
+    );
+    NodeAssert.ok(
+      syncBbl
+        .status("paper")
+        .skippedDetails.some((item) => item.path === "main.bbl" && item.reason === "local-output"),
+      "main.bbl must be skipped with reason local-output when uploadBbl is off",
+    );
+  } finally {
+    await tBbl.close(syncBbl);
+  }
+
+  // Part B: Adding local sub/FIG.TEX immediately before remote delete of fig.pdf classifies fig.pdf
+  // as local-output case-insensitively and leaves fig.pdf untouched.
+  const tFig = await setup((server) => {
+    server.addDoc("main.tex", "Main\n");
+    server.addFile("fig.pdf", Buffer.from("%PDF-fig-v1"));
+  });
+  const syncFig = tFig.sync().start();
+  try {
+    await until(() => syncFig.state === "synced", "initial fig sync");
+    NodeAssert.equal(tFig.read("fig.pdf"), "%PDF-fig-v1");
+    // Write local sub/FIG.TEX right before live remote delete arrives (before any poll).
+    tFig.write("sub/FIG.TEX", "\\documentclass{standalone}\n");
+    tFig.server.remove("fig.pdf");
+    await syncFig.quiesce(0);
+    NodeAssert.equal(
+      tFig.read("fig.pdf"),
+      "%PDF-fig-v1",
+      "fig.pdf must stay untouched when local sub/FIG.TEX exists before remote delete",
+    );
+    NodeAssert.ok(
+      syncFig
+        .status("paper")
+        .skippedDetails.some((item) => item.path === "fig.pdf" && item.reason === "local-output"),
+      "fig.pdf must be classified as local-output from current local sub/FIG.TEX stem",
+    );
+  } finally {
+    await tFig.close(syncFig);
+  }
+});
+
+test("journal EIO pauses reconciliation and surfaces error without falling back to legacy migration", async () => {
+  const t = await setup((server) => {
+    server.addDoc("main.tex", "Main\n");
+  });
+  const linkDir = NodePath.join(NodePath.dirname(t.root), "data", "links", t.link.id);
+  NodeFS.writeFileSync(NodePath.join(linkDir, "base.json"), JSON.stringify({}));
+  NodeFS.writeFileSync(NodePath.join(linkDir, "excluded.json"), JSON.stringify(["main.tex"]));
+  NodeFS.writeFileSync(
+    NodePath.join(linkDir, "sync-state.json"),
+    JSON.stringify({ version: 1, base: {}, excluded: {} }),
+  );
+  const eioFs: OverleafFileSystem = {
+    ...nodeFileSystem,
+    readTextFileSync: (filePath) => {
+      if (filePath.endsWith("sync-state.json")) {
+        throw Object.assign(new Error("EIO: disk read failed"), { code: "EIO" });
+      }
+      return nodeFileSystem.readTextFileSync(filePath);
+    },
+  };
+  const eioStore = new OverleafStore(NodePath.join(NodePath.dirname(t.root), "data"), {
+    fs: eioFs,
+  });
+  NodeAssert.throws(
+    () => eioStore.syncState(t.link.id),
+    (err: unknown) => err instanceof JournalError,
+  );
+  const sync = t
+    .sync(
+      new PaperSync(t.link, t.root, eioStore, {
+        changed: () => {},
+        busy: () => false,
+        ignored: async () => new Set(),
+        status: () => {},
+      }),
+    )
+    .start();
+  try {
+    await until(
+      () => sync.state === "paused" && Boolean(sync.message),
+      "journal EIO pauses sync and surfaces error",
+    );
+    NodeAssert.equal(
+      t.read("main.tex"),
+      undefined,
+      "reconciliation must not proceed after journal EIO",
+    );
+  } finally {
+    await t.close(sync);
+  }
+});
+
+test("sticky exclusion keeps BOTH entity ID and path records across remote delete and restart", async () => {
+  const ignoredSet = new Set(["secret.tex"]);
+  const t = await setup(
+    (server) => {
+      server.addDoc("main.tex", "Main\n");
+      server.addDoc("secret.tex", "Remote secret\n");
+    },
+    { ignored: ignoredSet },
+  );
+  const secretId = t.server.byPath("secret.tex")!.entity.id;
+  t.write("secret.tex", "LOCAL SECRET\n");
+  let sync = t.sync().start();
+  try {
+    await until(() => sync.state === "synced", "initial sync");
+    NodeAssert.ok(secretId in t.store.excluded(t.link.id));
+    t.server.remove("secret.tex");
+    await sync.quiesce();
+    const afterDelete = t.store.excluded(t.link.id);
+    NodeAssert.ok(
+      secretId in afterDelete,
+      "sticky exclusion entity ID must be preserved after live remote delete",
+    );
+    NodeAssert.ok(
+      "path:secret.tex" in afterDelete,
+      "sticky exclusion path must be preserved after live remote delete",
+    );
+    await sync.stop();
+    sync = t.sync().start();
+    await until(() => sync.state === "synced", "restart after excluded remote delete");
+    await sync.quiesce();
+    const afterRestart = t.store.excluded(t.link.id);
+    NodeAssert.ok(
+      secretId in afterRestart,
+      "sticky exclusion entity ID must survive restart after remote delete",
+    );
+    NodeAssert.ok(
+      "path:secret.tex" in afterRestart,
+      "sticky exclusion path must survive restart after remote delete",
+    );
+  } finally {
+    await t.close(sync);
+  }
+});
+
+test("case probe does not walk up past an unreadable mount and returns case-insensitive without caching", async () => {
+  const t = await setup((server) => {
+    server.addDoc("main.tex", "Main\n");
+  });
+  let rootProbes = 0;
+  const mountFs: OverleafFileSystem = {
+    ...nodeFileSystem,
+    lstatSync: (filePath) => {
+      if (filePath === NodePath.join(t.root, "unreadable-mount")) {
+        throw Object.assign(new Error("EACCES: unreadable mount"), { code: "EACCES" });
+      }
+      return nodeFileSystem.lstatSync(filePath);
+    },
+    statSync: (filePath) => {
+      if (filePath === t.root) {
+        return {
+          isFile: () => false,
+          isDirectory: () => true,
+          isSymbolicLink: () => false,
+          size: 0,
+          mtimeMs: 0,
+          mode: 0o755,
+          ino: 1,
+          dev: 777_001,
+        };
+      }
+      if (filePath.includes(".papilot-case-") && filePath.endsWith("-A")) {
+        throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+      }
+      return nodeFileSystem.statSync(filePath);
+    },
+    writeFileSync: (filePath, data, opts) => {
+      if (filePath.startsWith(t.root) && filePath.includes(".papilot-case-")) rootProbes++;
+      nodeFileSystem.writeFileSync(filePath, data, opts);
+    },
+  };
+  const sync = new PaperSync(
+    t.link,
+    t.root,
+    t.store,
+    {
+      changed: () => {},
+      busy: () => false,
+      ignored: async () => new Set(),
+      status: () => {},
+    },
+    { fs: mountFs },
+  );
+  try {
+    const internal = sync as unknown as { isCaseInsensitive(subDir?: string): boolean };
+    // Unreadable mount (EACCES) must NOT walk up to root (which is case-sensitive); must return true!
+    NodeAssert.equal(
+      internal.isCaseInsensitive("unreadable-mount"),
+      true,
+      "unreadable mount must return case-insensitive (true) without walking up to parent mount",
+    );
+    NodeAssert.equal(rootProbes, 0, "unreadable mount must not probe parent root directory");
+    // Confirmed missing directory (ENOENT) DOES walk up to parent root (case-sensitive -> false).
+    NodeAssert.equal(
+      internal.isCaseInsensitive("missing-subdir"),
+      false,
+      "confirmed ENOENT subdir should walk up to parent mount",
+    );
+    NodeAssert.equal(rootProbes, 1);
+  } finally {
+    await t.close();
+  }
+});
+
+test("store.backup uses O_CREAT|O_EXCL|O_NOFOLLOW with EEXIST collision retry and fsync", () => {
+  const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-backup-excl-"));
+  try {
+    let eexistInjected = false;
+    let usedExcl = false;
+    let usedFsync = false;
+    let dirFsynced = false;
+    const backupFs: OverleafFileSystem = {
+      ...nodeFileSystem,
+      writeFileSync: (filePath, data, options) => {
+        if (filePath.includes(`${NodePath.sep}backups${NodePath.sep}`)) {
+          usedExcl =
+            typeof options?.flag === "number" &&
+            (options.flag & TEMP_FILE_WRITE_FLAGS) === TEMP_FILE_WRITE_FLAGS;
+          usedFsync = Boolean(options?.fsync);
+          if (!eexistInjected) {
+            eexistInjected = true;
+            throw Object.assign(new Error("EEXIST"), { code: "EEXIST" });
+          }
+        }
+        nodeFileSystem.writeFileSync(filePath, data, options);
+      },
+      fsyncDirSync: (dirPath) => {
+        if (dirPath.endsWith(`${NodePath.sep}backups`)) dirFsynced = true;
+        nodeFileSystem.fsyncDirSync!(dirPath);
+      },
+    };
+    const store = new OverleafStore(dir, { fs: backupFs });
+    const link = store.createLink({
+      projectId: "p",
+      origin: "https://www.overleaf.com",
+      overleafId: "507f1f77bcf86cd799439011",
+      name: "Backup test",
+    });
+    const name = store.backup(link.id, Buffer.from("prior bytes"));
+    NodeAssert.equal(eexistInjected, true);
+    NodeAssert.equal(usedExcl, true, "backup must write with O_CREAT|O_EXCL|O_NOFOLLOW");
+    NodeAssert.equal(usedFsync, true, "backup must fsync file");
+    NodeAssert.equal(dirFsynced, true, "backup must fsync backups directory");
+    NodeAssert.equal(store.readBackup(link.id, name)?.toString("utf8"), "prior bytes");
+  } finally {
+    NodeFS.rmSync(dir, { recursive: true, force: true });
   }
 });

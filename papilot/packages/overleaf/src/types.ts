@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off globalDate:off globalTimers:off -- Pure dependency-injected library defaults wrap Node primitives.
+// @effect-diagnostics nodeBuiltinImport:off globalDate:off globalTimers:off extendsNativeError:off -- Pure dependency-injected library defaults wrap Node primitives.
 import * as NodeFS from "node:fs";
 import type * as NodeHttp from "node:http";
 
@@ -56,6 +56,7 @@ export type SkipReason =
   | "linked"
   | "local-output"
   | "local-collision"
+  | "remote-deleted"
   | "unsafe"
   | "legacy"
   | "error";
@@ -180,9 +181,23 @@ export const LEGACY_EXCLUDED_PREFIX = "legacy-path:";
 /** Sentinel key prefix used when an ID exclusion loses its remote entity and converts to a path exclusion. */
 export const PATH_EXCLUDED_PREFIX = "path:";
 
+export interface PendingMove {
+  id: string;
+  from: string;
+  to: string;
+}
+
 export interface SyncStateSnapshot {
   base: Base;
   excluded: ExcludedEntities;
+  pendingMoves?: PendingMove[] | undefined;
+}
+
+export class JournalError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "JournalError";
+  }
 }
 
 export interface StoredAuthors {

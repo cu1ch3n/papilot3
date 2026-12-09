@@ -394,14 +394,7 @@ export function write(
   }
 }
 
-export function remove(root: string, file: string, fs: OverleafFileSystem = nodeFileSystem) {
-  const target = inside(root, file, fs);
-  try {
-    if (!fs.lstatSync(target).isFile()) return;
-  } catch {
-    return;
-  }
-  fs.rmSync(target, { force: true });
+function pruneEmptyParents(root: string, file: string, fs: OverleafFileSystem) {
   for (
     let folder = NodePath.posix.dirname(file);
     folder !== ".";
@@ -413,6 +406,17 @@ export function remove(root: string, file: string, fs: OverleafFileSystem = node
       break;
     }
   }
+}
+
+export function remove(root: string, file: string, fs: OverleafFileSystem = nodeFileSystem) {
+  const target = inside(root, file, fs);
+  try {
+    if (!fs.lstatSync(target).isFile()) return;
+  } catch {
+    return;
+  }
+  fs.rmSync(target, { force: true });
+  pruneEmptyParents(root, file, fs);
 }
 
 export class DestinationExistsError extends Error {
@@ -466,78 +470,7 @@ export function moveNoClobber(
     throw error;
   }
   fs.rmSync(source, { force: true });
-  for (
-    let folder = NodePath.posix.dirname(from);
-    folder !== ".";
-    folder = NodePath.posix.dirname(folder)
-  ) {
-    try {
-      fs.rmdirSync(NodePath.join(root, folder));
-    } catch {
-      break;
-    }
-  }
-}
-
-export function move(
-  root: string,
-  from: string,
-  to: string,
-  fs: OverleafFileSystem = nodeFileSystem,
-) {
-  const source = inside(root, from, fs);
-  if (fs.lstatSync(source).isSymbolicLink()) throw new Error("Invalid file path.");
-  const target = inside(root, to, fs);
-  // Case-only renames go through a temporary name on case-insensitive disks.
-  if (from.toLowerCase() === to.toLowerCase()) {
-    const fromParts = from.split("/");
-    const toParts = to.split("/");
-    const diffIndex = fromParts.findIndex((part, index) => part !== toParts[index]);
-    if (diffIndex >= 0 && diffIndex < fromParts.length - 1) {
-      const commonRel = fromParts.slice(0, diffIndex).join("/");
-      const commonDir = commonRel ? inside(root, commonRel, fs) : root;
-      const step = NodePath.join(
-        commonDir,
-        `.${NodePath.basename(source)}.${NodeCrypto.randomUUID().slice(0, 8)}.papilot`,
-      );
-      fs.renameSync(source, step);
-      for (
-        let folder = NodePath.posix.dirname(from);
-        folder !== "." && folder !== commonRel;
-        folder = NodePath.posix.dirname(folder)
-      ) {
-        try {
-          fs.rmdirSync(NodePath.join(root, folder));
-        } catch {
-          break;
-        }
-      }
-      fs.mkdirSync(NodePath.dirname(target), { recursive: true });
-      verifyParentInside(root, to, fs);
-      fs.renameSync(step, target);
-      return;
-    }
-    fs.mkdirSync(NodePath.dirname(target), { recursive: true });
-    verifyParentInside(root, to, fs);
-    const step = `${source}.${NodeCrypto.randomUUID().slice(0, 8)}.papilot`;
-    fs.renameSync(source, step);
-    fs.renameSync(step, target);
-  } else {
-    fs.mkdirSync(NodePath.dirname(target), { recursive: true });
-    verifyParentInside(root, to, fs);
-    fs.renameSync(source, target);
-  }
-  for (
-    let folder = NodePath.posix.dirname(from);
-    folder !== ".";
-    folder = NodePath.posix.dirname(folder)
-  ) {
-    try {
-      fs.rmdirSync(NodePath.join(root, folder));
-    } catch {
-      break;
-    }
-  }
+  pruneEmptyParents(root, from, fs);
 }
 
 /** The line ending most of a text file uses, kept when Overleaf's edits are written. */

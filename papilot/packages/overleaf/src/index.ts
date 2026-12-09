@@ -7,6 +7,7 @@ export * from "./http.ts";
 export * from "./merge.ts";
 export { canMutateRemote, type RemoteMutationGateInput, type UploadResult } from "./mutations.ts";
 export * from "./ot.ts";
+export * from "./planner.ts";
 export * from "./socket.ts";
 export * from "./store.ts";
 export * from "./types.ts";

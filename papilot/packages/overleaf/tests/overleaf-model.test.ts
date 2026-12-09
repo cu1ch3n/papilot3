@@ -6,14 +6,18 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as fc from "fast-check";
 import { test } from "vite-plus/test";
-import { canMutateRemote, classifyEntity } from "../src/engine.ts";
+import { canMutateRemote, plan } from "../src/engine.ts";
 import { ignored, isCaseInsensitive, moveNoClobber, unsafeName } from "../src/files.ts";
+import { MutationAbortedError, OverleafHttp } from "../src/http.ts";
+import { isLocalOutputPath } from "../src/planner.ts";
 import { OverleafStore } from "../src/store.ts";
 import {
+  JournalError,
   nodeFileSystem,
   type EntitySyncMode,
   type OverleafFileSystem,
   type OverleafPersistence,
+  type SkipReason,
 } from "../src/types.ts";
 import type { FakeOperation } from "./fixtures/overleaf-server.ts";
 import { insert, setup, until } from "./fixtures/overleaf-sync-setup.ts";
@@ -121,11 +125,13 @@ function createCaseInsensitiveFs(root: string): OverleafFileSystem {
   };
 }
 
-test("classifyEntity and canMutateRemote satisfy pure stateless and safety-gate invariants", () => {
+test("plan() and canMutateRemote satisfy pure live/cold parity, local-output, remote-delete, and safety-gate invariants", () => {
   const pathArb = fc.constantFrom(
     "main.tex",
     "main.pdf",
     "main.bbl",
+    "FIG.PDF",
+    "figures/diagram.pdf",
     "draft.tex",
     "private.tex",
     "public.tex",
@@ -136,11 +142,16 @@ test("classifyEntity and canMutateRemote satisfy pure stateless and safety-gate 
     "sub/build.aux",
   );
   const kindArb = fc.constantFrom<"doc" | "file" | "folder">("doc", "file", "folder");
-  const persistedArb = fc.constantFrom<Exclude<EntitySyncMode, "sync"> | undefined>(
+  const persistedArb = fc.constantFrom<
+    { mode: Exclude<EntitySyncMode, "sync">; reason?: SkipReason; sticky?: boolean } | undefined
+  >(
     undefined,
-    "skip-local-owned",
-    "skip-remote-only",
+    { mode: "skip-local-owned", reason: "git-ignored" },
+    { mode: "skip-remote-only", reason: "git-ignored", sticky: true },
+    { mode: "skip-local-owned", reason: "remote-deleted", sticky: true },
+    { mode: "skip-local-owned", reason: "local-collision" },
   );
+  const stemsArb = fc.constantFrom(new Set(["main"]), new Set(["main", "fig"]), new Set(["other"]));
 
   const check = (seed: number) => {
     fc.assert(
@@ -156,67 +167,97 @@ test("classifyEntity and canMutateRemote satisfy pure stateless and safety-gate 
         fc.boolean(),
         fc.boolean(),
         fc.boolean(),
-        persistedArb,
         fc.boolean(),
+        fc.boolean(),
+        persistedArb,
+        stemsArb,
         (
           filePath,
           kind,
           windows,
           isLinked,
           gitIgnored,
-          isLocalOnly,
           localExists,
-          hasBase,
+          hasBaseAtPath,
           hasLinkChoice,
-          isRename,
+          remotePresent,
           localMatchesRemote,
-          persistedMode,
+          hardlinkDuplicate,
+          uploadBbl,
           caseCollision,
+          persisted,
+          texStemsLower,
         ) => {
-          const input = {
-            path: filePath,
-            kind,
-            windows,
+          const entity = { id: "ent-1", kind, path: filePath };
+          const local = {
+            exists: localExists,
             linked: isLinked,
-            gitIgnored,
-            localOnly: isLocalOnly,
-            localExists,
-            hasBase,
-            hasLinkChoice,
-            isRename,
-            localMatchesRemote,
-            persistedMode,
-            caseCollision,
+            matchesRemote: localMatchesRemote,
+            hardlinkDuplicate,
           };
-          const mode = classifyEntity(input);
+          const remote = { present: remotePresent, caseCollision };
+          const journal = {
+            hasBaseAtPath,
+            excluded: persisted ? { path: filePath, ...persisted } : undefined,
+            excludedSamePath: Boolean(persisted),
+            remoteDeleted: persisted?.reason === "remote-deleted",
+          };
+          const rules = { windows, gitIgnored, texStemsLower, uploadBbl, hasLinkChoice };
 
+          // Pure determinism & live/cold parity: identical state produces identical action.
+          const liveAction = plan(entity, local, remote, journal, rules);
+          const coldAction = plan(
+            { ...entity },
+            { ...local },
+            { ...remote },
+            { ...journal },
+            { ...rules },
+          );
+          NodeAssert.deepEqual(liveAction, coldAction);
+
+          if (
+            !remotePresent &&
+            !unsafeName(filePath, windows) &&
+            !ignored(filePath) &&
+            !caseCollision
+          ) {
+            NodeAssert.equal(liveAction.kind, "remote-deleted");
+          }
           if (unsafeName(filePath, windows) || ignored(filePath) || caseCollision || isLinked) {
-            NodeAssert.notEqual(mode, "sync");
+            NodeAssert.notEqual(liveAction.kind, "sync");
+          }
+          if (kind !== "folder" && isLocalOutputPath(filePath, { texStemsLower, uploadBbl })) {
+            NodeAssert.notEqual(liveAction.kind, "sync");
           }
           if (kind !== "folder" && gitIgnored) {
-            NodeAssert.notEqual(mode, "sync");
+            NodeAssert.notEqual(liveAction.kind, "sync");
+          }
+          if (kind !== "folder" && remotePresent && persisted?.reason === "remote-deleted") {
+            NodeAssert.notEqual(liveAction.kind, "sync");
           }
           if (
             kind !== "folder" &&
-            localExists &&
-            !hasBase &&
-            !hasLinkChoice &&
-            !localMatchesRemote
+            remotePresent &&
+            hardlinkDuplicate &&
+            liveAction.kind === "sync"
           ) {
-            NodeAssert.notEqual(mode, "sync");
+            NodeAssert.fail("hardlink duplicate without journal intent must never sync");
           }
-          if (kind !== "folder" && isRename && isLocalOnly) {
-            NodeAssert.notEqual(mode, "sync");
+          if (
+            kind !== "folder" &&
+            remotePresent &&
+            localExists &&
+            !hasBaseAtPath &&
+            !hasLinkChoice &&
+            !localMatchesRemote &&
+            liveAction.kind === "sync" &&
+            !liveAction.rebinding
+          ) {
+            NodeAssert.fail("local collision without base/choice/rebinding must never sync");
           }
-          const afterRestart = classifyEntity({
-            ...input,
-            isRename: false,
-            persistedMode: mode === "sync" ? undefined : mode,
-          });
-          NodeAssert.equal(afterRestart === "sync", mode === "sync");
         },
       ),
-      { seed, numRuns: 200 },
+      { seed, numRuns: 300 },
     );
 
     // Pure safety-gate checks: remote deletes and overwrites require positive evidence.
@@ -426,6 +467,7 @@ async function runModelSequence(seed: number, options: { caseInsensitive?: boole
     "main.pdf",
     "paper.pdf",
     "main.bbl",
+    "figures/plot.pdf",
     "scratch.aux",
     "secret.key",
   ]);
@@ -608,7 +650,12 @@ async function runModelSequence(seed: number, options: { caseInsensitive?: boole
     const status = sync.status("paper");
     for (const expected of modelRemote.values()) {
       if (expectedSkipped.has(expected.path)) continue;
-      if (rebuiltLocalOutputs.has(expected.path.toLowerCase())) continue;
+      if (
+        rebuiltLocalOutputs.has(expected.path.toLowerCase()) ||
+        rootOutputPaths.has(expected.path.toLowerCase())
+      ) {
+        continue;
+      }
       const actualLocal = readLocalBytes(expected.path);
       NodeAssert.ok(
         actualLocal && actualLocal.equals(expected.bytes),
@@ -857,10 +904,19 @@ async function runModelSequence(seed: number, options: { caseInsensitive?: boole
           assertModelAndOps(`rand-local-del-${stepCounter}`, { deletes: new Set([syncedDoc.id]) });
         } else {
           const picked = mutableDocs[Math.floor(rand() * mutableDocs.length)]!;
-          expectedSkipped.delete(picked.path);
+          const beforeLocal = readLocalBytes(picked.path);
+          expectedSkipped.add(picked.path);
           t.server.remove(picked.path);
           modelRemote.delete(picked.id);
           await sync.quiesce();
+          // Round 10 B: remote delete never moves or removes the local file.
+          if (beforeLocal) {
+            const afterLocal = readLocalBytes(picked.path);
+            NodeAssert.ok(
+              afterLocal && afterLocal.equals(beforeLocal),
+              `[seed=${seed} step=rand-remote-del-${stepCounter}] remote delete modified or removed local ${picked.path}`,
+            );
+          }
           assertModelAndOps(`rand-remote-del-${stepCounter}`);
         }
       } else {
@@ -1150,7 +1206,7 @@ test("legacy base.json and legacy array excluded.json model startup performs zer
 
     NodeFS.rmSync(NodePath.join(t.root, "a.tex"));
     NodeFS.rmSync(NodePath.join(t.root, "keep.tex"));
-    NodeFS.rmSync(NodePath.join(t.root, "main.pdf"));
+    NodeFS.rmSync(NodePath.join(t.root, "main.pdf"), { force: true });
     t.write("absent.tex", "UNMATCHED LEGACY DRAFT\n");
     t.server.remove("a.tex");
     t.server.rename("b.tex", "a.tex");
@@ -1308,6 +1364,10 @@ test("model invariants: relocate destination ignore, batched state writes, crash
       overleafId: "507f1f77bcf86cd799439011",
       name: "Durability",
     });
+    const linkDir = NodePath.join(crashRoot, "links", link.id);
+    // Drop legacy files so saveSyncState must also migrate and fsyncDirSync the migration renames.
+    NodeFS.writeFileSync(NodePath.join(linkDir, "base.json"), JSON.stringify({}));
+    NodeFS.writeFileSync(NodePath.join(linkDir, "excluded.json"), JSON.stringify(["old.tex"]));
     store.saveSyncState(
       link.id,
       {
@@ -1326,6 +1386,73 @@ test("model invariants: relocate destination ignore, batched state writes, crash
     NodeAssert.ok(
       "path:sec.tex" in survived.excluded,
       "excluded must survive crash (requires file+dir fsync)",
+    );
+    NodeAssert.ok(
+      NodeFS.existsSync(NodePath.join(linkDir, "base.json.migrated")),
+      "migrated legacy base.json.migrated must survive crash (requires final migration dir fsync)",
+    );
+    NodeAssert.ok(
+      NodeFS.existsSync(NodePath.join(linkDir, "excluded.json.migrated")),
+      "migrated legacy excluded.json.migrated must survive crash (requires final migration dir fsync)",
+    );
+
+    // 1d. Journal EIO must throw JournalError rather than falling back to legacy migration.
+    const eioStore = new OverleafStore(crashRoot, {
+      fs: {
+        ...nodeFileSystem,
+        readTextFileSync: (filePath) => {
+          if (filePath.endsWith("sync-state.json")) {
+            throw Object.assign(new Error("EIO"), { code: "EIO" });
+          }
+          return nodeFileSystem.readTextFileSync(filePath);
+        },
+      },
+    });
+    NodeAssert.throws(
+      () => eioStore.syncState(link.id),
+      (err: unknown) => err instanceof JournalError,
+      "EIO reading sync-state.json must throw JournalError and never fall back to legacy files",
+    );
+
+    // 1e. Transport authorize() runs AFTER token acquisition and on CSRF retry (kills moving check before await).
+    let allowSend = true;
+    const wireRequests: string[] = [];
+    const http = new OverleafHttp(
+      "https://www.overleaf.com",
+      { overleaf_session2: "tok" },
+      () => {},
+      undefined,
+      {
+        transport: {
+          request: async (url, reqOptions) => {
+            wireRequests.push(`${reqOptions.method} ${url.pathname}`);
+            if (url.pathname === "/project") {
+              allowSend = false;
+              return {
+                status: 200,
+                headers: {},
+                data: Buffer.from('<meta name="ol-csrfToken" content="fresh-csrf">'),
+              };
+            }
+            return { status: 200, headers: {}, data: Buffer.from("{}") };
+          },
+        },
+      },
+    );
+    await NodeAssert.rejects(
+      () =>
+        http.json("/project/507f1f77bcf86cd799439011/upload", {
+          method: "POST",
+          body: { json: { name: "secret.tex" } },
+          authorize: () => allowSend,
+        }),
+      (err: unknown) => err instanceof MutationAbortedError,
+      "authorize() must run after await this.token() and abort before sending POST",
+    );
+    NodeAssert.deepEqual(
+      wireRequests,
+      ["GET /project"],
+      "POST must never reach the wire when authorize() flips false during token fetch",
     );
   } finally {
     NodeFS.rmSync(crashRoot, { recursive: true, force: true });

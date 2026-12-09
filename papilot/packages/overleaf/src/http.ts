@@ -42,6 +42,14 @@ export class ConnectionError extends Error {
   }
 }
 
+/** Thrown when a synchronous send-time authorization check rejects a remote mutation. */
+export class MutationAbortedError extends Error {
+  constructor() {
+    super("Remote mutation aborted by send-time authorization check.");
+    this.name = "MutationAbortedError";
+  }
+}
+
 /** An entity that is no longer on Overleaf, unlike a project Papilot cannot open. */
 export class NotFoundError extends Error {
   constructor(message: string) {
@@ -331,6 +339,7 @@ export class OverleafHttp {
       limit?: number | undefined;
       headers?: Record<string, string> | undefined;
       signal?: AbortSignal | undefined;
+      authorize?: (() => boolean) | undefined;
     } = {},
   ): Promise<OverleafHttpResponse> {
     const url = new URL(path, this.origin);
@@ -379,6 +388,7 @@ export class OverleafHttp {
     const agent = this.agent(url);
     const signal = options.signal ?? this.signal;
     if (signal?.aborted) throw new ConnectionError("The connection to Overleaf closed.");
+    if (options.authorize && !options.authorize()) throw new MutationAbortedError();
     try {
       let absorbed = false;
       const response = await this.transport.request(url, {
@@ -477,16 +487,21 @@ export class OverleafHttp {
       body?: Body | undefined;
       limit?: number | undefined;
       entity?: boolean | undefined;
+      authorize?: (() => boolean) | undefined;
     } = {},
   ): Promise<T> {
-    const send = async () =>
-      this.request(path, {
+    const send = async () => {
+      const headers =
+        options.method && options.method !== "GET"
+          ? { "X-Csrf-Token": await this.token(), "X-Requested-With": "XMLHttpRequest" }
+          : undefined;
+      // Synchronously authorize after token acquisition on every send attempt (including CSRF retries).
+      if (options.authorize && !options.authorize()) throw new MutationAbortedError();
+      return this.request(path, {
         ...options,
-        headers:
-          options.method && options.method !== "GET"
-            ? { "X-Csrf-Token": await this.token(), "X-Requested-With": "XMLHttpRequest" }
-            : undefined,
+        headers,
       });
+    };
     let response = await send();
     // Retry once on an expired CSRF token.
     if (

@@ -1,8 +1,9 @@
 // @effect-diagnostics nodeBuiltinImport:off cryptoRandomUUID:off -- Default file-backed OverleafPersistence implementation with injected fs and clock.
 import * as NodeCrypto from "node:crypto";
 import * as NodePath from "node:path";
-import { blobHash } from "./files.ts";
+import { blobHash, TEMP_FILE_WRITE_FLAGS } from "./files.ts";
 import {
+  JournalError,
   LEGACY_EXCLUDED_PREFIX,
   nodeFileSystem,
   systemClock,
@@ -15,6 +16,7 @@ import {
   type OverleafClock,
   type OverleafFileSystem,
   type OverleafPersistence,
+  type PendingMove,
   type StoredAuthors,
   type StoredConflict,
   type SyncStateSnapshot,
@@ -167,28 +169,88 @@ export class OverleafStore implements OverleafPersistence {
     return raw as ExcludedEntities;
   }
 
+  private readJsonStrict<T>(file: string): { exists: true; value: T } | { exists: false } {
+    let raw: string;
+    try {
+      raw = this.fs.readTextFileSync(file);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return { exists: false };
+      throw new JournalError(
+        `Could not read sync journal (${NodePath.basename(file)}): ${(error as Error).message}`,
+      );
+    }
+    try {
+      return { exists: true, value: JSON.parse(raw) as T };
+    } catch (error) {
+      throw new JournalError(
+        `Sync journal (${NodePath.basename(file)}) is unreadable or corrupt: ${(error as Error).message}`,
+      );
+    }
+  }
+
+  private parsePendingMoves(raw: unknown): PendingMove[] | undefined {
+    if (!Array.isArray(raw)) return undefined;
+    const valid = raw.filter(
+      (item): item is PendingMove =>
+        Boolean(item) &&
+        typeof item === "object" &&
+        typeof (item as PendingMove).id === "string" &&
+        typeof (item as PendingMove).from === "string" &&
+        typeof (item as PendingMove).to === "string",
+    );
+    return valid.length ? valid : undefined;
+  }
+
   syncState(id: string): SyncStateSnapshot {
     const dir = this.dir(id);
-    const journal = this.readJson<{ version?: number; base?: Base; excluded?: unknown }>(
-      NodePath.join(dir, "sync-state.json"),
-    );
-    // Authoritative journal: if a valid sync-state.json exists, ignore legacy files entirely.
-    if (
-      journal &&
-      typeof journal === "object" &&
-      journal.base &&
-      typeof journal.base === "object"
-    ) {
+    const journalResult = this.readJsonStrict<{
+      version?: number;
+      base?: Base;
+      excluded?: unknown;
+      pendingMoves?: unknown;
+    }>(NodePath.join(dir, "sync-state.json"));
+    // Authoritative journal: enter legacy migration ONLY on a confirmed ENOENT.
+    if (journalResult.exists) {
+      const journal = journalResult.value;
+      if (
+        !journal ||
+        typeof journal !== "object" ||
+        !journal.base ||
+        typeof journal.base !== "object"
+      ) {
+        throw new JournalError("Sync journal (sync-state.json) failed validation.");
+      }
+      const pendingMoves = this.parsePendingMoves(journal.pendingMoves);
       return {
         base: journal.base,
         excluded: this.parseExcluded(journal.excluded),
+        ...(pendingMoves ? { pendingMoves } : {}),
       };
     }
-    const legacyBase = this.readJson<Base>(NodePath.join(dir, "base.json")) ?? {};
-    const legacyExcluded = this.parseExcluded(
-      this.readJson<unknown>(NodePath.join(dir, "excluded.json")),
-    );
-    return { base: legacyBase, excluded: legacyExcluded };
+    const legacyBase = this.readJsonStrict<Base>(NodePath.join(dir, "base.json"));
+    if (legacyBase.exists && (!legacyBase.value || typeof legacyBase.value !== "object")) {
+      throw new JournalError("Legacy base.json failed validation.");
+    }
+    const legacyExcluded = this.readJsonStrict<unknown>(NodePath.join(dir, "excluded.json"));
+    return {
+      base: legacyBase.exists ? legacyBase.value : {},
+      excluded: legacyExcluded.exists ? this.parseExcluded(legacyExcluded.value) : {},
+    };
+  }
+
+  private migrateLegacyFiles(dir: string) {
+    let migratedAny = false;
+    for (const legacyFile of ["base.json", "excluded.json"]) {
+      const full = NodePath.join(dir, legacyFile);
+      if (!this.fs.existsSync(full)) continue;
+      try {
+        this.fs.renameSync(full, `${full}.migrated`);
+        migratedAny = true;
+      } catch {
+        // Non-fatal migration rename.
+      }
+    }
+    if (migratedAny) this.fs.fsyncDirSync?.(dir);
   }
 
   saveSyncState(
@@ -204,9 +266,7 @@ export class OverleafStore implements OverleafPersistence {
     const keep = (hash: string, text: string | undefined) => {
       wanted.add(hash);
       const target = NodePath.join(objects, hash);
-      if (text !== undefined && !this.fs.existsSync(target)) {
-        this.writeAtomic(target, text);
-      }
+      if (text !== undefined && !this.fs.existsSync(target)) this.writeAtomic(target, text);
     };
     for (const [key, entry] of Object.entries(state.base)) {
       if (entry.kind === "doc") {
@@ -219,26 +279,13 @@ export class OverleafStore implements OverleafPersistence {
     } else {
       for (const entry of Object.values(this.authors(id)?.docs ?? {})) wanted.add(entry.hash);
     }
-    // Single atomic commit point for base + excluded (temp + file fsync + rename + dir fsync).
     this.writeJson(NodePath.join(dir, "sync-state.json"), {
       version: 1,
       base: state.base,
       excluded: state.excluded,
+      ...(state.pendingMoves?.length ? { pendingMoves: state.pendingMoves } : {}),
     });
-    // Migrate standalone legacy files once by renaming to *.migrated (never deleting).
-    let migratedAny = false;
-    for (const legacyFile of ["base.json", "excluded.json"]) {
-      const full = NodePath.join(dir, legacyFile);
-      if (this.fs.existsSync(full)) {
-        try {
-          this.fs.renameSync(full, `${full}.migrated`);
-          migratedAny = true;
-        } catch {
-          // Non-fatal migration rename.
-        }
-      }
-    }
-    if (migratedAny) this.fs.fsyncDirSync?.(dir);
+    this.migrateLegacyFiles(dir);
     for (const name of this.fs.readdirSync(objects)) {
       if (!wanted.has(name)) this.fs.rmSync(NodePath.join(objects, name), { force: true });
     }
@@ -262,8 +309,8 @@ export class OverleafStore implements OverleafPersistence {
     texts: Map<string, string>,
     authors?: { value: StoredAuthors; texts: Map<string, string> },
   ) {
-    const existingExcluded = this.excluded(id);
-    this.saveSyncState(id, { base, excluded: existingExcluded }, texts, authors);
+    const existing = this.syncState(id);
+    this.saveSyncState(id, { ...existing, base }, texts, authors);
   }
 
   authors(id: string) {
@@ -283,29 +330,30 @@ export class OverleafStore implements OverleafPersistence {
   }
 
   saveExcluded(id: string, excluded: ExcludedEntities) {
-    const existingBase = this.base(id);
-    this.writeJson(NodePath.join(this.dir(id), "sync-state.json"), {
-      version: 1,
-      base: existingBase,
-      excluded,
-    });
-    const legacyExcluded = NodePath.join(this.dir(id), "excluded.json");
-    if (this.fs.existsSync(legacyExcluded)) {
-      try {
-        this.fs.rmSync(legacyExcluded, { force: true });
-      } catch {
-        // Non-fatal cleanup.
-      }
-    }
+    const existing = this.syncState(id);
+    this.saveSyncState(id, { ...existing, excluded }, new Map());
   }
 
-  /** Stores a copy of a local file replaced by Overleaf's version. */
+  /** Stores a copy of a local file replaced by Overleaf's version using exclusive create + collision retry. */
   backup(id: string, data: Buffer) {
-    const name = NodeCrypto.randomUUID();
     const folder = NodePath.join(this.dir(id), "backups");
     this.fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
-    this.fs.writeFileSync(NodePath.join(folder, name), data, { mode: 0o600 });
-    return name;
+    for (let attempt = 0; attempt < 32; attempt++) {
+      const name = NodeCrypto.randomUUID();
+      try {
+        this.fs.writeFileSync(NodePath.join(folder, name), data, {
+          mode: 0o600,
+          flag: TEMP_FILE_WRITE_FLAGS,
+          fsync: true,
+        });
+        this.fs.fsyncDirSync?.(folder);
+        return name;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "EEXIST") continue;
+        throw error;
+      }
+    }
+    throw new Error("Could not allocate a unique backup file.");
   }
 
   readBackup(id: string, name: string) {

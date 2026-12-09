@@ -1,4 +1,4 @@
-import { NotFoundError, type OverleafHttp } from "./http.ts";
+import { MutationAbortedError, NotFoundError, type OverleafHttp } from "./http.ts";
 import type { OverleafSocket } from "./socket.ts";
 import type { EntitySyncMode } from "./types.ts";
 
@@ -111,7 +111,29 @@ export class RemoteMutator {
     return socket.call("applyOtUpdate", docId, update);
   }
 
-  async uploadFile(
+  private async guardedJson<T>(
+    gate: RemoteMutationGateInput,
+    paths: readonly string[],
+    authorize: () => boolean,
+    urlPath: string,
+    options: Omit<NonNullable<Parameters<OverleafHttp["json"]>[1]>, "authorize">,
+  ): Promise<T | null> {
+    if (!canMutateRemote(gate)) return null;
+    for (const p of paths) {
+      if (await this.checks.isPathIgnoredAsync(p)) return null;
+    }
+    if (!authorize()) return null;
+    const http = this.getHttp();
+    if (!http) return null;
+    try {
+      return await http.json<T>(urlPath, { ...options, authorize });
+    } catch (error) {
+      if (error instanceof MutationAbortedError) return null;
+      throw error;
+    }
+  }
+
+  uploadFile(
     folderId: string,
     filePath: string,
     name: string,
@@ -119,41 +141,58 @@ export class RemoteMutator {
     gate: Extract<RemoteMutationGateInput, { action: "create" | "overwrite" }>,
     entityId?: string,
   ): Promise<UploadResult | null> {
-    if (!canMutateRemote(gate)) return null;
-    if (await this.checks.isPathIgnoredAsync(filePath)) return null;
-    if (!this.checks.isPathAllowedSync(filePath, "file", entityId)) return null;
-    const http = this.getHttp();
-    if (!http) return null;
-    return http.json<UploadResult>(`/Project/${this.overleafId}/upload?folder_id=${folderId}`, {
-      method: "POST",
-      entity: true,
-      body: {
-        form: { name },
-        file: { field: "qqfile", name, data },
+    return this.guardedJson<UploadResult>(
+      gate,
+      [filePath],
+      () => this.checks.isPathAllowedSync(filePath, "file", entityId),
+      `/Project/${this.overleafId}/upload?folder_id=${folderId}`,
+      {
+        method: "POST",
+        entity: true,
+        body: { form: { name }, file: { field: "qqfile", name, data } },
+        limit: 1024 * 1024,
       },
-      limit: 1024 * 1024,
-    });
+    );
   }
 
-  async createFolder(
+  createFolder(
     parentFolderId: string,
     folderPath: string,
     name: string,
     gate: Extract<RemoteMutationGateInput, { action: "create-folder" }>,
   ): Promise<{ _id: string } | null> {
-    if (!canMutateRemote(gate)) return null;
-    if (await this.checks.isPathIgnoredAsync(folderPath)) return null;
-    if (!this.checks.isPathAllowedSync(folderPath, "folder")) return null;
-    const http = this.getHttp();
-    if (!http) return null;
-    return http.json<{ _id: string }>(`/project/${this.overleafId}/folder`, {
-      method: "POST",
-      entity: true,
-      body: { json: { name, parent_folder_id: parentFolderId } },
-    });
+    return this.guardedJson<{ _id: string }>(
+      gate,
+      [folderPath],
+      () => this.checks.isPathAllowedSync(folderPath, "folder"),
+      `/project/${this.overleafId}/folder`,
+      { method: "POST", entity: true, body: { json: { name, parent_folder_id: parentFolderId } } },
+    );
   }
 
-  async moveEntity(
+  private async relocateEntity(
+    kind: "doc" | "file",
+    id: string,
+    fromPath: string,
+    toPath: string,
+    op: "move" | "rename",
+    payload: Record<string, string>,
+    gate: Extract<RemoteMutationGateInput, { action: "move" }>,
+  ): Promise<boolean> {
+    return (
+      (await this.guardedJson(
+        gate,
+        [fromPath, toPath],
+        () =>
+          this.checks.isPathAllowedSync(fromPath, kind, id) &&
+          this.checks.isPathAllowedSync(toPath, kind, id),
+        `/project/${this.overleafId}/${kind}/${id}/${op}`,
+        { method: "POST", entity: true, body: { json: payload } },
+      )) !== null
+    );
+  }
+
+  moveEntity(
     kind: "doc" | "file",
     id: string,
     fromPath: string,
@@ -161,22 +200,10 @@ export class RemoteMutator {
     folderId: string,
     gate: Extract<RemoteMutationGateInput, { action: "move" }>,
   ): Promise<boolean> {
-    if (!canMutateRemote(gate)) return false;
-    if (await this.checks.isPathIgnoredAsync(fromPath)) return false;
-    if (await this.checks.isPathIgnoredAsync(toPath)) return false;
-    if (!this.checks.isPathAllowedSync(fromPath, kind, id)) return false;
-    if (!this.checks.isPathAllowedSync(toPath, kind, id)) return false;
-    const http = this.getHttp();
-    if (!http) return false;
-    await http.json(`/project/${this.overleafId}/${kind}/${id}/move`, {
-      method: "POST",
-      entity: true,
-      body: { json: { folder_id: folderId } },
-    });
-    return true;
+    return this.relocateEntity(kind, id, fromPath, toPath, "move", { folder_id: folderId }, gate);
   }
 
-  async renameEntity(
+  renameEntity(
     kind: "doc" | "file",
     id: string,
     fromPath: string,
@@ -184,19 +211,7 @@ export class RemoteMutator {
     name: string,
     gate: Extract<RemoteMutationGateInput, { action: "move" }>,
   ): Promise<boolean> {
-    if (!canMutateRemote(gate)) return false;
-    if (await this.checks.isPathIgnoredAsync(fromPath)) return false;
-    if (await this.checks.isPathIgnoredAsync(toPath)) return false;
-    if (!this.checks.isPathAllowedSync(fromPath, kind, id)) return false;
-    if (!this.checks.isPathAllowedSync(toPath, kind, id)) return false;
-    const http = this.getHttp();
-    if (!http) return false;
-    await http.json(`/project/${this.overleafId}/${kind}/${id}/rename`, {
-      method: "POST",
-      entity: true,
-      body: { json: { name } },
-    });
-    return true;
+    return this.relocateEntity(kind, id, fromPath, toPath, "rename", { name }, gate);
   }
 
   async deleteEntity(
@@ -205,19 +220,19 @@ export class RemoteMutator {
     sourcePath: string,
     gate: Extract<RemoteMutationGateInput, { action: "delete" }>,
   ): Promise<boolean> {
-    if (!canMutateRemote(gate)) return false;
-    if (await this.checks.isPathIgnoredAsync(sourcePath)) return false;
-    if (!this.checks.isPathAllowedSync(sourcePath, kind, id)) return false;
-    const http = this.getHttp();
-    if (!http) return false;
     try {
-      await http.json(`/project/${this.overleafId}/${kind}/${id}`, {
-        method: "DELETE",
-        entity: true,
-      });
+      return (
+        (await this.guardedJson(
+          gate,
+          [sourcePath],
+          () => this.checks.isPathAllowedSync(sourcePath, kind, id),
+          `/project/${this.overleafId}/${kind}/${id}`,
+          { method: "DELETE", entity: true },
+        )) !== null
+      );
     } catch (error) {
       if (!(error instanceof NotFoundError)) throw error;
+      return true;
     }
-    return true;
   }
 }

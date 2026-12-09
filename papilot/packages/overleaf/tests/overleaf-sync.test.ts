@@ -93,7 +93,25 @@ test("files and folders created, renamed, moved and deleted on either side follo
     "remote rename and move",
   );
   t.server.remove("img/a.bin");
-  await until(() => !NodeFS.existsSync(NodePath.join(t.root, "img")), "remote delete");
+  await until(
+    () =>
+      sync
+        .status("paper")
+        .skippedDetails.some(
+          (item) => item.path === "img/a.bin" && item.reason === "remote-deleted",
+        ),
+    "remote delete records sticky remote-deleted without removing local file",
+  );
+  NodeAssert.ok(
+    NodeFS.existsSync(NodePath.join(t.root, "img/a.bin")),
+    "remote delete leaves local working file untouched in place",
+  );
+  await sync.deleteRemoteDeleted("img/a.bin");
+  NodeAssert.equal(
+    NodeFS.existsSync(NodePath.join(t.root, "img")),
+    false,
+    "explicit delete removes local file",
+  );
   t.write("new.tex", "Brand new\n");
   t.write("figs/b.bin", Buffer.from([4, 5, 6, 0]));
   await until(
