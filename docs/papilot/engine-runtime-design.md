@@ -1,16 +1,15 @@
-# Engine runtime: design and plan (phase 1, revision 2)
+# Engine runtime: design and plan (phase 1, revision 3)
 
-This is a design document only; no fixes are implemented. Line references are to `5cb00cd755` unless they say `main`, which means origin/main at `aff49c9054`.
+This is a design document only; no fixes are implemented. Line references are to `5cb00cd755` unless they say `main` (origin/main at `aff49c9054`) or name a package version.
 
-Revision 2 answers the design review of `e753def218`. The review confirmed five elements, and they stay unchanged:
+Revision 3 narrows the design to a first slice, **Phase A**, as the review of `ecceb78222` asked. The review closed four items, and they stay as revision 2 wrote them:
 
-- inventories taken from the producing build tool;
-- a single `decide()` policy;
-- the 4-entry allowlist;
-- deletion of the mobile source-map forensics;
-- eager subtree `/Count` validation.
+- the LGPL contract (D4);
+- page identity (D7);
+- the findings dispositions (D10);
+- dropping line and suite-time quotas (D12).
 
-The rest is restructured around the review's guidance: **gate the final, assembled artifact of each target, with provenance carried from producer to output byte.**
+Everything outside Phase A is condensed into §6 with its known requirements, so nothing is lost.
 
 The following policy is decided and not reopened:
 
@@ -20,775 +19,699 @@ The following policy is decided and not reopened:
 - **MuPDF** stays out, and the PDF backend stays behind the engine's PDF adapter.
 - **The engine LICENSE** keeps "Copyright (c) 2026 Cui Chen" above "Copyright (c) 2026 Papilot contributors".
 
+**Policy decision pending (§3.4).** Preliminary evidence from the Electron 44.10.1 darwin-arm64 archive indicates that the desktop app ships copyleft code beyond libffmpeg: Blink's LGPL-2 files, which Electron's `LICENSES.chromium.html` lists under "WebKit". Milestone 1 proves or refutes this, together with the MPL-2.0 candidates. If it is confirmed, no Electron build can pass the 4-entry policy, and the maintainer must decide before the desktop part of Phase A is implemented. This revision doesn't design around it.
+
 ## 0. Summary
 
-1. **Targets, not stages.** Each shipped target defines its final tree, its required parts, and the hook that runs after the last write to it. Required parts are fixed by the target, not chosen by the caller. The targets are:
-   - the web dist;
-   - the server tree;
-   - the SEA executable;
-   - the CLI archive members;
-   - the packaged Electron app (ASAR, unpacked files, Electron runtime and helpers);
-   - the Windows server sidecar;
-   - mobile, in embedded and dev-client profiles.
-2. **Provenance ledger.** Every producer records `{path, owner, source, sha256}` for each output. Every later step that changes bytes records a typed transform, such as signing, fuses, patchelf or a branding overwrite. The final gate matches every member of the final tree by path and digest. So an unclaimed file, an untracked overwrite, a missing required part, or conflicting owners all fail.
-3. **Ownership comes from real package roots** in the pnpm graph, including `file:` and `link:` roots and external virtual stores, never from the nearest `package.json`. A file under an unreported `node_modules/` segment is unowned. Unknown virtual ids and symlinks that escape the tree fail.
-4. **Producers outside the inventories are now covered:**
-   - the mobile WebView Vite build (`generate-device-stream.mts`);
-   - Gradle runtime classpaths, including OkHttp;
-   - CocoaPods, read from `Podfile.lock` and the acknowledgements;
-   - vendored native compile inputs in first-party modules, such as `t3-highlights/Vendor`;
-   - Cargo helpers;
-   - the Electron dist;
-   - the Node runtime inside the SEA;
-   - libatomic, recorded from `dpkg-query`.
-5. **Binaries don't inherit a wrapper's license.** Every npm package that ships a native or WASM binary needs an exact-version `nativePackages` declaration of what the binary embeds, as R5.5c requires.
-6. **LGPL contract.**
-   - The original `.tgz` is acquired and checked against the lockfile SRI before extraction.
-   - Every file of the shipped LGPL package is pinned, including `lamejs.iife.js`.
-   - The exact emitted notice value, after the generator's `.trim()`, and the exact `sourceUrl` are pinned.
-   - Every notice representation is checked, and duplicate entries are rejected.
-   - On mobile the contract is _absence_: both LGPL packages must fail there.
-7. **Mobile.**
-   - The Metro guard runs at both resolution and serialization, caching successes only per build and policy.
-   - Native audits run in the build itself: a Gradle task, and an Xcode build phase installed by a config plugin, so a clean regeneration re-installs them.
-   - The EAS `post-install` hook adds the lockfile closure audit after prebuild and `pod install`.
-   - Release builds must rebundle; reused bundles are rejected.
-   - Mobile notices include the shipped native components.
-8. **Engine.**
-   - One column classifier, worked through the R8 table, short-right-column and in-column-table fixtures, with explicit gutters.
-   - The alignment test is mirror-symmetric, and column identity is carried as `{band, column}`.
-   - Three-column pages stay unsplit.
-   - Page identity uses `EPDFDoc_GetPageObjectNumberByIndex` before any trusted metadata is returned.
-   - A job-level, cancellable budget sits on top of per-page logical budgets, with byte-capped caches.
-   - The probe hashes the bytes it actually loads and converts every failure mode into `ok: false`.
-9. **Desktop pnpm failure.** It is a pre-existing packaging issue, tracked separately; reproduction is still unverified because pnpm was busy again. A clean desktop build is a branch acceptance criterion. Recommendation: derive a frozen stage lockfile from the reviewed root resolution.
-10. **No line-count or suite-time quotas.** Line counts are measured after one complete target works end to end. Release enforcement is proven by a single-fault matrix run through each target's real release entry.
+1. **Phase A** is web and server, as they ship inside the desktop app, plus macOS arm64 desktop. It consists of:
+   - one member verifier, with directory, ASAR, ZIP and DMG readers;
+   - small producer adapters;
+   - one mandatory publish check immediately before publication, which consumes the exact verified DMG and ZIP digests.
+2. **Every other target is release-blocked.** The publish check rejects SEA, the standalone CLI and its npm launcher, Windows, Linux, macOS x64, mobile native builds, mobile OTA updates, and the hosted web deploy, which Vercel builds from source. These features stay in the product until they're gated; the maintainer decides release timing.
+3. **The desktop gate is unconditional.** app-builder-lib 26.16.1 emits `afterSign` only when signing happened, so nothing relies on it. The packaging driver verifies the finished `.app`, the DMG and the ZIP after electron-builder exits, on both the signed and the unsigned path.
+4. **Transforms can't launder bytes.**
+   - Every transform verifies its input digests before it runs.
+   - Signing is accepted only after `codesign --verify --strict`, a check of the expected Team ID, and a Mach-O-aware proof that only the signature changed.
+   - Fuses may change only the fuse wire bytes.
+   - Branding sources must be reviewed first-party files, identified by real location; a `file:` or `link:` dependency never qualifies.
+   - Notarization and stapling move into the sign hook, so they are recorded at their actual position.
+5. **Ledgers travel with build outputs across release jobs.** The vite-manifest copy and restore, and the branding overwrite, are recorded transforms.
+6. **Milestone 1 is the Electron/Chromium component inventory**, keyed to the exact archive digest and backed by evidence of what is compiled in. It is reported to the maintainer before any implementation.
+7. **Engine.**
+   - A third-column rule, with the 240/150/45 pt fixture and its mirror.
+   - A job-level monotonic deadline, checked in the parser and inflate loops.
+   - The parent cancels a job by terminating its worker.
+   - Xref and page-tree allocations at open are charged to the budget.
+   - A real cancellation test.
+8. **pnpm.** One identical frozen, offline command is recorded for both trees, and §5 contains an issue draft. Branch acceptance requires a verified macOS result from the gate.
 
-## 1. License enforcement
+## 1. Phase A scope
 
-### 1.1 Why ten rounds did not converge (unchanged findings, condensed)
+### 1.1 Targets
 
-| Root cause                   | Evidence at `5cb00cd755`                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| ---------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Forensic reconstruction      | Source-map pairing (`third-party-licenses.ts:2486–2593`, `:2864–3196`); notice regexes (`:1883`, `:2282`); sniffing shipped code (`:3607`); grepping `build-cli-archive.ts` for `libatomic.so.1` (`:3912`).                                                                                                                                                                                                                                                                      |
-| Several sources of truth     | Manifest walk, filesystem walk, source maps, hardcoded web subdirectories, `KNOWN_WEB_PACKAGE_WASM_OWNERS` (`:1938`).                                                                                                                                                                                                                                                                                                                                                            |
-| Fail-open defaults           | Autolinking fallback walk (`:2726`); the guard returns early when it finds no package root (`:3495`); name exemptions for `@t3tools/` and `@papilot/`; a missing web manifest skips the audit.                                                                                                                                                                                                                                                                                   |
-| Non-independent oracles      | The HEIC notice is compared with the installed file it was generated from (`:2062`); the lamejs notice is checked by regex (`:2282`).                                                                                                                                                                                                                                                                                                                                            |
-| Gates on intermediate stages | The server gate runs in `writeBundle`, before `runServerBuild` copies `dist/client` and applies icon overrides (`apps/server/scripts/cli.ts:98`). The SEA gate runs before the bootstrap pack (`cli.ts:162`). The CLI gate runs after its own cleanup (`build-cli-archive.ts:218`). The desktop gate runs before electron-builder adds Electron, `extraResources`, unpacked natives and `afterPack` output (`build-desktop-artifact.ts:2873`). _This was revision 1's main gap._ |
-| Upstream rewrite             | About 3,100 lines added to `scripts/lib/third-party-licenses.ts`, plus TS6307 through `apps/desktop/tsconfig.json`.                                                                                                                                                                                                                                                                                                                                                              |
+| Target               | Final tree                                                                                                                          | Required parts                                               | Gate                                                                                |
+| -------------------- | ----------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------ | ----------------------------------------------------------------------------------- |
+| web-client (nested)  | `apps/web/dist` after every Vite hook, including the branding plugin's `closeBundle` overwrites (`apps/web/vite.config.ts:569`)     | `web-client`                                                 | A Vite `closeBundle` hook with `{order: "post", sequential: true}`, registered last |
+| server-tree (nested) | `apps/server/dist` after `runServerBuild` has copied `client/` and applied the icon overrides (`apps/server/scripts/cli.ts:98–118`) | `server-bundle`, `runtime-assets`, `web-client` at `client/` | End of `runServerBuild`; a missing web dist fails                                   |
+| desktop-mac-arm64    | The `.app` under `stageDistDir/mac-arm64/`, and the members of the DMG and the ZIP                                                  | §1.3                                                         | The driver, after electron-builder exits (§2.4)                                     |
 
-### 1.2 Principle
+Nested targets are verified where they are built, for fast feedback, and again as members of the desktop app. Only the desktop gate is authoritative.
 
-There is **one gate per target. It runs on the final tree, after the last write, and compares every member against a provenance ledger written by the producers and the assembly steps.**
+### 1.2 Publication set and the publish check
 
-The gate infers nothing from file contents. Producers declare provenance, and the gate checks that the declarations cover the tree _exactly_, byte for byte. Each producer gates its own output for fast feedback, but only the final-tree gate is authoritative.
+Phase A may publish exactly these files:
 
-### 1.3 Targets: final tree, required parts, gate hook
+- the arm64 DMG and ZIP (`<artifactNamePrefix>-<version>-arm64.dmg` and `.zip`);
+- their two `.blockmap` files;
+- the arm64 entries of `latest-mac.yml`, on non-preview channels.
 
-Required parts are fixed per target and platform, independent of the caller. A missing part fails with `missing-part`. The CLI's "Web dist not found. Skipping client bundle" path (`cli.ts:108`) therefore becomes a failure for every target that requires `web-client`.
+`papilot/scripts/licenses/publish-check.ts` is the last step before every publication step. Its inputs are the exact list of files that step will publish, and the verification records uploaded by gated jobs. It applies these rules:
 
-| Target                                                                                  | Final tree that is gated                                                                                                                                                                                                                                                                                                                              | Required parts, with location in the tree                                                                                                                                                                                                                                                                                                                                                                                                                                | Gate hook (after the last write)                                                                                                                                                                                                               |
-| --------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **web**                                                                                 | `apps/web/dist` after _all_ Vite hooks, including the branding plugin's `closeBundle` overwrites of `manifest.webmanifest` and the icons (`apps/web/vite.config.ts:569`)                                                                                                                                                                              | `web-client` at `.`                                                                                                                                                                                                                                                                                                                                                                                                                                                      | A `closeBundle` hook with `{order: "post", sequential: true}` in the Papilot plugin, registered last.                                                                                                                                          |
-| **server tree**                                                                         | `apps/server/dist` after `runServerBuild` has copied the web dist and applied the icon overrides                                                                                                                                                                                                                                                      | `server-bundle` at `.` (`bin.mjs` and `claude-history-worker` chunks); `runtime-assets` at `.` (`pdfium.wasm`, `synctex.wasm` and their `.LICENSE` files); `web-client` at `client/`                                                                                                                                                                                                                                                                                     | The end of `runServerBuild` (`cli.ts`). The `writeBundle` gate becomes producer-only.                                                                                                                                                          |
-| **SEA executable** (`dist-exe/t3[-<target>]`)                                           | The bootstrap module graph (pack `"1"`), plus the **actual embedded asset map**: exactly the `cliAssets(cliAssetDir)` object passed to `seaConfig.assets`, filtered to `.mjs`, `.wasm` and `.LICENSE` (`scripts/lib/cli-assets.ts:6`), plus the Node runtime                                                                                          | `sea-bootstrap` (Rolldown graph); `sea-embedded` (each map entry → the file in the pack `"bundle"` ledger, or a runtime asset); `node-runtime@<engines.node>`                                                                                                                                                                                                                                                                                                            | The end of `runServerBuildExe`, after pack `"1"`. The config computes the asset map once and records it, so the ledger names the same object the SEA config embeds. Files in `cliAssetDir` that aren't in the map don't ship and aren't gated. |
-| **CLI archive** (`.tar.gz` / `.zip`)                                                    | The **archive members**, after signing (mac codesign, win jsign) and patchelf                                                                                                                                                                                                                                                                         | `sea-executable` at `t3[.exe]`; `web-client` at `client/` (maps stripped); `resource-monitor` at `resource-monitor/` (Cargo producer); `server-runtime-deps` at `node_modules/` (stage graph captured before cleanup); `cli-native` at `lib/` (linux only: `libatomic.so.1` and `libatomic.so.1.LICENSE`)                                                                                                                                                                | After the archive is written: a single streaming pass over the archive computes a digest for each member and matches it against the assembly ledger.                                                                                           |
-| **desktop** (per platform: `.app`, `win-unpacked`, `linux-unpacked`)                    | The packaged app tree in electron-builder's `afterSign`, before installers are built. This covers `app.asar` (listed and read with `@electron/asar`), `app.asar.unpacked/`, the Electron runtime including helper apps and locales, every `extraResources` entry, and `afterPack` output (`prepare-server-compile-cache.cjs`, `linux-after-pack.ts`). | `desktop-shell` (all seven pack configs in `apps/desktop/vite.config.ts:90–194`); `server-tree` (nested); `server-runtime-deps`; `electron-runtime` (dist zip identity, with `libffmpeg` at its platform path); `resource-monitor`; mac: `apple-speech`; linux: `kde-capture`, `hyprland-capture`, `browser-secret`, `gnome-extension`; win: `windows-sidecar`, plus `wsl-runtime` (a nested CLI archive) when bundled; `cursor-sdk-platform` (relocated stage packages) | electron-builder `afterSign` with `appOutDir`. A failure aborts the run before any installer is built. The installer wrappers are Q4.                                                                                                          |
-| **windows-sidecar** (`resources/server.asar` + `.unpacked`)                             | The ASAR members and its unpacked natives                                                                                                                                                                                                                                                                                                             | `server-bundle`, `runtime-assets`, `server-runtime-deps` (hoisted stage)                                                                                                                                                                                                                                                                                                                                                                                                 | After `packWindowsServerAsar`. It is re-verified as a nested part of the desktop target.                                                                                                                                                       |
-| **mobile, embedded profiles** (`preview`, `production`, `testflight`)                   | The Metro graph that gets serialized into the embedded bundle, the WebView producer's outputs, the resolved native graphs, and vendored native inputs                                                                                                                                                                                                 | `mobile-js` (Metro); `mobile-webview` (device-stream Vite producer); `mobile-native-android` (Gradle `releaseRuntimeClasspath`); `mobile-native-ios` (`Podfile.lock` and the Pods acknowledgements); `mobile-vendored` (first-party native module directories); `mobile-lockfile` (closure of the `apps/mobile` importer)                                                                                                                                                | In build: the Metro guard; the Gradle task (a `preBuild` dependency, installed by a config plugin); the Xcode build phase that runs before _Compile Sources_. Plus the EAS `eas-build-post-install` hook for the lockfile closure.             |
-| **mobile, dev-client profiles** (`development`, `development-simulator`, `preview:dev`) | No embedded JS. Native graphs and vendored inputs only.                                                                                                                                                                                                                                                                                               | `mobile-native-*`, `mobile-vendored`, `mobile-lockfile`                                                                                                                                                                                                                                                                                                                                                                                                                  | The same in-build native checks and the same hook. JS is audited whenever Metro serves it, because the guard is in the config.                                                                                                                 |
+1. **Every file needs a record.** The file must be named in a verification record, and its sha256, recomputed at this point, must equal the recorded value. The ZIP is also re-verified member by member against the record's `.app` member list. The release job runs on Linux, which can read ZIP but not DMG, so the DMG is checked by digest only.
+2. **Blockmaps** must be byte-identical to the blockmaps recorded in the same verified run.
+3. **`latest-mac.yml`**, after the merge step, may name only verified artifacts: every `files[]` entry, and the top-level `path` and `sha512`, must match a verified artifact's sha512 and size.
+4. **The record itself must qualify:**
+   - its `policyDigest` equals the policy at the release commit;
+   - its `target` is in the gated set;
+   - its `signing.mode` is `developer-id`, with `notarized` and `stapled` both true.
 
-**Nested targets.** When a target contains another target, it records the nested target's ledger digest and its final digest: the WSL runtime inside the Windows desktop app is a CLI archive, and the server tree sits inside desktop. The outer gate re-verifies the nested target's members.
+   Unsigned builds are verified but never published.
 
-### 1.4 Provenance model
+5. **Anything else is rejected** with `ungated-target` and the file name.
+
+**Placement.**
+
+- **`release` job:** the check runs after "Resolve release asset list" (release.yml:925) and before "Publish release" and "Publish first release" (`:990`, `:1007`). The inherited asset list includes CLI archives, `SHA256SUMS`, Linux, Windows and x64 artifacts, and an optional APK, so every release fails until the workflow is scoped to gated targets (Q2).
+- **Every other publication step** runs the same check with no gated target, so each one is rejected:
+  - `update_feed`;
+  - `publish_cli` (the npm launcher fetches CLI archives);
+  - `publish_aur`;
+  - `build_web` and `deploy_web`: Vercel builds from source after `vp install --lockfile-only` re-resolves the lockfile (`:1240`, `:1268`), so no local final tree exists to gate;
+  - the Android APK mirror step;
+  - the mobile EAS build, submit and update workflows.
+
+### 1.3 Desktop parts (macOS arm64)
+
+| Part                     | Location in the `.app`                                                                                                                                                                                         | Producer                                                                                                                                                    |
+| ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `desktop-shell`          | `app.asar` → `apps/desktop/dist-electron/**`                                                                                                                                                                   | The seven Rolldown pack entries (`apps/desktop/vite.config.ts:90–194`)                                                                                      |
+| `server-tree`            | `app.asar` → `apps/server/dist/**`, plus the unpacked fonts and `.glb` files under `app.asar.unpacked/`                                                                                                        | Nested target                                                                                                                                               |
+| `server-runtime-deps`    | `app.asar` → `node_modules/**`, and `app.asar.unpacked/node_modules/**`                                                                                                                                        | The desktop stage's pnpm graph, captured before any cleanup                                                                                                 |
+| `cursor-sdk-platform`    | `Resources/node_modules/@cursor/**`                                                                                                                                                                            | Relocated stage packages (`build-desktop-artifact.ts:1461`)                                                                                                 |
+| `electron-runtime`       | Everything that comes from the Electron dist zip, after renames, the plist rewrite and locale pruning. This includes `libffmpeg.dylib`, the helper apps, and the Squirrel, Mantle and ReactiveObjC frameworks. | The verified Electron zip, plus the milestone 1 inventory                                                                                                   |
+| `resource-monitor`       | `Resources/resource-monitor/**`                                                                                                                                                                                | Cargo ledger                                                                                                                                                |
+| `apple-speech`           | The Swift helper under `Resources/`                                                                                                                                                                            | First-party source. Its dynamic dependencies must be on a pinned list of system libraries.                                                                  |
+| `compile-cache`          | What `generatePreparedServerCache` writes under `Resources/`                                                                                                                                                   | The afterPack hook. The output is generated; its inputs are the verified server chunks and the packaged Electron binary.                                    |
+| `app-metadata`           | `Info.plist` files, `icon.icns`, `PkgInfo`, `app-update.yml`                                                                                                                                                   | electron-builder transforms, from first-party configuration                                                                                                 |
+| `signature`              | `**/_CodeSignature/CodeResources`, `Contents/CodeResources` (the staple), `embedded.provisionprofile`                                                                                                          | The sign hook, or the ad hoc fuse reset on the unsigned path                                                                                                |
+| `dmg-wrapper` (DMG only) | `.background/*`, `.DS_Store`, `.VolumeIcon.icns`, and `Applications → /Applications`                                                                                                                           | A first-party background, rendered by `sips` from the staged SVG (`build-desktop-artifact.ts:2611`), placed by electron-builder's DMG layout (`:2987–3006`) |
+
+**Required members**:
+
+| Part                | Required members                                                                                                                                           |
+| ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| web-client          | `index.html`, `third-party-licenses.json`, `assets/heic-to-1.5.2.js`                                                                                       |
+| server-bundle       | the `bin` entry chunk, `third-party-licenses.json`                                                                                                         |
+| runtime-assets      | `pdfium.wasm`, `synctex.wasm`, and their `.LICENSE` files                                                                                                  |
+| server-runtime-deps | `@breezystack/lamejs`, `node-pty`, the darwin-arm64 fff package                                                                                            |
+| electron-runtime    | `libffmpeg.dylib` under `Electron Framework.framework/Versions/A/Libraries/`; notice entries for Electron and for every inventory component marked shipped |
+| compile-cache       | The hook reports `ran` (not `skipped`) on release builds                                                                                                   |
+| resource-monitor    | the binary and its crate notices                                                                                                                           |
+
+## 2. Verifier, ledgers and transforms
+
+### 2.1 Members and readers
+
+```ts
+type Member =
+  | {
+      readonly kind: "file";
+      readonly path: string;
+      readonly sha256: string;
+      readonly size: number;
+      readonly executable: boolean;
+    }
+  | { readonly kind: "symlink"; readonly path: string; readonly target: string }
+  | { readonly kind: "dir"; readonly path: string };
+
+interface MemberReader {
+  list(root: string): AsyncIterable<Member>;
+}
+```
+
+- **dir.** An `lstat` walk that never follows symlinks.
+- **asar.** Reads the `@electron/asar` header and reads each file by its offset.
+  - Entries flagged `unpacked` must exist under `app.asar.unpacked/` and are read from there.
+  - **Integrity:** the `ElectronAsarIntegrity` hash in `Contents/Info.plist` must equal the sha256 of the ASAR header. That ties the ASAR to the signed plist.
+- **zip.** Reads the central directory, with the Unix mode taken from the external attributes (symlinks and the executable bit), and computes each digest while streaming. Entries with `..`, absolute paths, duplicates or encryption are rejected.
+- **dmg** (macOS only). Mounts the image with `hdiutil attach -readonly -nobrowse -noautoopen -mountpoint <fresh temp dir>`, keeping hdiutil's checksum verification on. It then runs the dir reader and detaches with `hdiutil detach` in a `finally`.
+
+**Symlinks** must resolve inside their root. The one exception is the declared `Applications → /Applications` member of the DMG.
+
+**App identity.** `appTreeSha256` is a Merkle digest over the sorted members, covering path, kind, `sha256` or symlink target, and the executable bit. The DMG and the ZIP must each contain exactly one `.app` whose members equal the verified `.app`, plus the declared wrapper in the DMG.
+
+### 2.2 Ledgers
+
+The ledger model is revision 2's §1.4, restricted to the Phase A parts:
 
 ```ts
 type PartId =
   | "web-client"
   | "server-bundle"
   | "runtime-assets"
-  | "sea-bootstrap"
-  | "sea-embedded"
-  | "node-runtime"
   | "server-runtime-deps"
-  | "resource-monitor"
-  | "cli-native"
+  | "cursor-sdk-platform"
   | "desktop-shell"
   | "electron-runtime"
-  | "native-helper"
-  | "cursor-sdk-platform"
-  | "windows-sidecar"
-  | "mobile-js"
-  | "mobile-webview"
-  | "mobile-native-android"
-  | "mobile-native-ios"
-  | "mobile-vendored"
-  | "mobile-lockfile";
-
-type ComponentRef =
-  | { readonly kind: "npm"; readonly name: string; readonly version: string; readonly root: string } // real package root
-  | { readonly kind: "declared"; readonly id: string; readonly version: string } // customNotices entry, with the recorded version
-  | { readonly kind: "first-party"; readonly packageRoot: string } // workspace or file:/link: root inside the repo
-  | { readonly kind: "maven"; readonly coordinate: string } // group:artifact:version
-  | { readonly kind: "pod"; readonly name: string; readonly version: string }
-  | { readonly kind: "crate"; readonly name: string; readonly version: string };
-
-type Source =
-  | {
-      readonly kind: "module-graph";
-      readonly producer: string;
-      readonly moduleIds: ReadonlyArray<string>;
-    } // Rolldown or Metro
-  | { readonly kind: "file"; readonly path: string; readonly sha256: string } // repo or package file copied verbatim
-  | { readonly kind: "package-file"; readonly root: string; readonly path: string } // file inside a pnpm-reported package root
-  | {
-      readonly kind: "dist-archive";
-      readonly archive: string;
-      readonly entry: string;
-      readonly archiveSha256: string;
-    } // Electron dist zip
-  | {
-      readonly kind: "system";
-      readonly tool: "dpkg";
-      readonly pkg: string;
-      readonly version: string;
-      readonly sourcePackage: string;
-      readonly sourceVersion: string;
-    }
-  | { readonly kind: "generated"; readonly by: string; readonly inputs: ReadonlyArray<string> }; // e.g. V8 compile cache from server chunks
-
-type TransformKind =
-  | "copy"
-  | "relocate"
-  | "strip-sourcemap"
-  | "brand-overwrite"
-  | "codesign"
-  | "jsign"
-  | "patchelf-runpath"
-  | "electron-fuses"
-  | "electron-rename"
-  | "plist-rewrite"
-  | "asar-pack"
-  | "sea-inject"
-  | "remove";
+  | "resource-monitor"
+  | "apple-speech"
+  | "compile-cache"
+  | "app-metadata"
+  | "signature"
+  | "dmg-wrapper";
 
 interface LedgerRecord {
-  readonly path: string; // POSIX, relative to the ledger root
-  readonly owners: ReadonlyArray<ComponentRef>; // must be non-empty; >1 only for a chunk with several modules
-  readonly source: Source;
-  readonly sha256: string; // digest after the last transform
-  readonly transforms: ReadonlyArray<{
-    readonly kind: TransformKind;
-    readonly before: string;
-    readonly after: string;
-    readonly by: string;
-  }>;
-}
-
-interface Ledger {
-  readonly schema: 1;
-  readonly root: string;
-  readonly part: PartId | "assembly";
-  readonly policyDigest: string;
-  readonly records: ReadonlyArray<LedgerRecord>;
-  readonly mounts: ReadonlyArray<{
-    readonly at: string;
-    readonly ledger: string;
-    readonly ledgerSha256: string;
-  }>;
-  readonly removed: ReadonlyArray<{ readonly path: string; readonly reason: string }>;
-  readonly treeSha256: string; // Merkle digest of (path, sha256) over the ledger root at write time
+  readonly path: string;
+  readonly owners: ReadonlyArray<ComponentRef>; // non-empty
+  readonly source: Source; // module-graph | file | package-file | dist-archive | generated
+  readonly sha256: string; // after the last transform
+  readonly transforms: ReadonlyArray<TransformRecord>;
 }
 ```
 
-**Storage (Q1).** A ledger is written _next to_ its root, as `<root>.provenance.json`. Examples: `apps/web/dist.provenance.json`, the archive's `.provenance.json`, `release/<app>.provenance.json`. Ledgers never ship. When an assembler mounts a producer tree, it records `{at, ledger, ledgerSha256}`. A copy is an identity transform, so a mounted subtree matches by path and digest without per-file records.
-
-**Matching at the final gate:**
-
-1. Enumerate the final tree's members: a directory walk, the archive stream, `@electron/asar` listing and reads for ASAR, or the recorded SEA map.
-2. Every member must match exactly one record, by its path under a mount and its final `sha256`. Otherwise it fails with `unclaimed-file`, `digest-mismatch` or `conflicting-owner`. A digest mismatch is what happens when an already-claimed file is replaced without a transform record.
-3. Every required part and its required members (§1.10) must be present. Otherwise it fails with `missing-part` or `missing-member`.
-4. Each owner then goes through `decide(owner, part)` (§1.7). LGPL (§1.8) and notice (§1.9) checks run on the same records.
-
-**Transform contracts** limit what each transform may change, so signing and similar steps can't launder files:
-
-| Transform                      | Allowed change                                                                                                                                  |
-| ------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------- |
-| `codesign`                     | Only Mach-O files, which the gate detects by magic number, change bytes. Only `_CodeSignature/**` and `embedded.provisionprofile` may be added. |
-| `jsign`                        | Only PE files change.                                                                                                                           |
-| `patchelf-runpath`             | Only the named ELF file changes.                                                                                                                |
-| `electron-fuses`               | Only the Electron executable or framework binary changes.                                                                                       |
-| `electron-rename`              | Path changes only; the digest is identical.                                                                                                     |
-| `plist-rewrite`                | Only `Info.plist` files change.                                                                                                                 |
-| `strip-sourcemap` and `remove` | Delete files only. Removing a required member still fails, because requirements are checked separately.                                         |
-| `brand-overwrite`              | The new bytes must come from a recorded first-party branding source.                                                                            |
-
-**Rejected outright:**
-
-- a record with no owners;
-- the same path claimed by two ledgers with different owners or digests;
-- a symlink in a final tree or stage that resolves outside its root;
-- a Rolldown or Metro virtual module id, such as one starting with `\0` or containing no path, that isn't in the pinned map from virtual id to owning package. That map covers `vite/preload-helper`, `\0commonjsHelpers.js`, `__prelude__` and similar, and is pinned from real builds.
-
-### 1.5 Producers and their source of truth
-
-| Producer                                                                                                                                             | Source of truth                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | Ledger                                                                                                                                              |
-| ---------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Rolldown/Vite builds: web main **and** worker pipelines, server `pack` (dist), SEA `bundle` pack, SEA bootstrap pack, the seven desktop pack entries | `generateBundle` output: `chunk.moduleIds` (dynamic chunks included), `asset.originalFileNames` (covering `new URL()` assets and CSS-referenced fonts), queried module ids (`?url`, `?inline`, inline WASM via `?init`) mapped to their owners. Worker outputs reach the main bundle as assets with empty `originalFileNames`, and are claimed through the worker pipeline's ledger. `publicDir` files are recorded with source `file`.                                                                                              | `licenseInventoryPlugin(part)` is added to every pack or build config through one helper. C4 checks each resolved config and each `worker.plugins`. |
-| Branding writes (`apps/web/vite.config.ts:569`)                                                                                                      | Recorded through `provenance.write(path, bytes, {owner: first-party, source: file})` as a `brand-overwrite`. Alternatively the writes become emitted assets.                                                                                                                                                                                                                                                                                                                                                                         | Web ledger                                                                                                                                          |
-| Runtime-asset registry (`getServerRuntimeAssets()`)                                                                                                  | Each entry's `sourcePath`, bound through `policy.declaredFiles` to a declared component                                                                                                                                                                                                                                                                                                                                                                                                                                              | Server and SEA ledgers                                                                                                                              |
-| Stage installs (CLI archive, desktop, Windows sidecar)                                                                                               | The stage's pnpm graph, `pnpm list --prod --json --depth Infinity` plus lockfile integrities, **captured before cleanup** (`build-cli-archive.ts:218` deletes `pnpm-lock.yaml`, `.pnpm`, `.modules.yaml` and `.bin`). The cleanup itself (foreign `node-pty` prebuilds, nested `.bin`) is recorded as `remove`. Each retained file lies inside exactly one reported package root, with no unreported `node_modules/` segment between them.                                                                                           | Assembly ledger                                                                                                                                     |
-| Cargo helpers (`native/resource-monitor`, `kde-snap-shot`, `hyprland-snap-shot`)                                                                     | `cargo metadata --locked --format-version 1 --filter-platform <triple>`, restricted to normal, non-proc-macro dependencies, which are the crates linked into the binary. Build, dev and proc-macro crates are build-time-only by classification. The built binary's digest is recorded.                                                                                                                                                                                                                                              | `<binary>.provenance.json`, written by `papilot/scripts/licenses/cargo-ledger.ts` right after `cargo build`                                         |
-| C and Swift helpers (`native/browser-secret/main.c`, `native/apple-speech/*.swift`)                                                                  | First-party sources. The binary's dynamic dependencies, read with `otool -L` or `ldd` at gate time, must all be system libraries on a pinned list, so nothing non-system is bundled.                                                                                                                                                                                                                                                                                                                                                 | Helper ledger                                                                                                                                       |
-| Electron runtime                                                                                                                                     | The Electron dist zip that electron-builder uses (`electron-v<version>-<platform>-<arch>.zip`), verified against Electron's `SHASUMS256.txt`. Each packaged runtime file matches a zip entry by digest, or a recorded `electron-rename`, `plist-rewrite`, `electron-fuses` or `codesign` transform. Locale pruning (`electronLanguages`) is recorded as `remove`. `libffmpeg` owner: `declared:libffmpeg@<zip version>`.                                                                                                             | Desktop assembly ledger                                                                                                                             |
-| Node runtime in the SEA                                                                                                                              | `node-runtime@<engines.node>`. `apps/server/vite.config.ts:58` already enforces the host version, and cross targets pin `nodeVersion`.                                                                                                                                                                                                                                                                                                                                                                                               | SEA ledger                                                                                                                                          |
-| libatomic (`bundleLinuxLibatomic`, `build-cli-archive.ts:280–320`)                                                                                   | `Source.system` with the **actual** `dpkg-query` package, version, source package and source version. The emitted `libatomic.so.1.LICENSE` must equal the header rendered from those recorded values plus the pinned `libatomic.LICENSE` text.                                                                                                                                                                                                                                                                                       | Assembly ledger                                                                                                                                     |
-| Metro (`apps/mobile/metro.config.js`)                                                                                                                | The guard in `resolver.resolveRequest` (fail-fast on resolution) **and** in `serializer.processModuleFilter` (every serialized module, including the prelude and polyfills that bypass resolution). Both use one guard instance (§1.6).                                                                                                                                                                                                                                                                                              | In-build; receipt in §1.11                                                                                                                          |
-| Mobile WebView producer (`apps/mobile/scripts/generate-device-stream.mts`)                                                                           | Vite runs with `configFile: false` and `write: false`, producing a minified IIFE that is written as a string to `.generated/<stem>/index.js`. `licenseInventoryPlugin("mobile-webview")` is added to that `build()` call and writes `.generated/<stem>/index.js.provenance.json`. When Metro meets a module under a declared generated root, it requires a sidecar whose digest matches the file, and runs `decide()` on every owner the sidecar lists. A module without one fails with `no-provenance`.                             | Sidecar                                                                                                                                             |
-| Gradle (Android)                                                                                                                                     | The app's resolved `releaseRuntimeClasspath` (`debugRuntimeClasspath` for dev clients), with licenses from each artifact's POM. Candidate implementation: the `app.cash.licensee` Gradle plugin, which fails the build on licenses that aren't allowed. Its configuration is generated from `policy.ts`. A spike must confirm its AGP compatibility. This covers OkHttp (`t3-preview-tunnel/android/build.gradle:20`), Firebase, AndroidX, and anything a config plugin adds, because it audits the _resolved_ graph after prebuild. | `build/reports/licensee/<variant>/artifacts.json`, which feeds native notices                                                                       |
-| CocoaPods (iOS)                                                                                                                                      | `Podfile.lock` (resolved pods and versions, for every target including extensions added by config plugins), plus `Pods/Target Support Files/Pods-<target>/Pods-<target>-acknowledgements.plist`, whose `Type` is classified by `decide()` and whose text feeds notices. SPM packages from `Package.resolved` need declared entries.                                                                                                                                                                                                  | Xcode phase output                                                                                                                                  |
-| Vendored native inputs (first-party modules)                                                                                                         | A deliberately conservative superset: every file under each first-party native module root (`ios/`, `android/`, `cpp/`, `Vendor/`, and paths referenced by podspec `source_files` or `vendored_frameworks`, via `pod ipc spec`). Examples: `t3-highlights` compiles `Vendor/**/*.{c,h,inc}` (`T3HighlightsNative.podspec:15`), and `t3-terminal` vendors `ghostty-vt.xcframework`. The vendored-license and binary rules from §1.6 apply. A superset can only add failures.                                                          | Mobile ledger                                                                                                                                       |
-| Mobile lockfile closure                                                                                                                              | Papilot's own traversal of the frozen `pnpm-lock.yaml`, starting from `importers['apps/mobile']`. It follows `dependencies`, `optionalDependencies` (all of them, conservatively), and workspace and `file:` edges into their importers. Every node in the closure must have a verdict, and licenses come from `pnpm licenses list --json --prod --filter ./apps/mobile`. The pnpm report is a data source, not the definition of the closure.                                                                                       | Mobile ledger                                                                                                                                       |
-
-### 1.6 Ownership
-
-- **npm owner.** The deepest pnpm-reported package root containing the file's realpath. Reported roots come from the graph of the producer's importer or stage, so external virtual stores outside the repo work. If any path segment `node_modules/<name>` between that root and the file is not itself a reported root, the file is `unowned`. That kills the manifest-less nested package (R9.4), which nearest-`package.json` attribution would hand to the parent.
-- **First-party owner.** A workspace package root from `pnpm-workspace.yaml`, **or** the real root of a `file:` or `link:` dependency recorded in the lockfile. Example: `apps/mobile/modules/t3-highlights`, which the workspace globs don't match.
-- **Generated roots.** `policy.generatedRoots` lists them, for example `apps/mobile/.generated/**`. Any module under a directory named `.generated`, `dist`, `build`, `out` or `lib` inside a first-party root must sit under a declared generated root **and** carry a provenance sidecar. Otherwise it fails.
-- **Vendored-license rule.** A first-party directory that contains `LICENSE*`, `COPYING*` or `NOTICE*` (other than its package's own) must be the `noticeFile` directory of a declared component.
-- **Binary rule.** Files ending in `.wasm`, `.node`, `.so*`, `.dylib`, `.dll`, `.exe`, `.a`, `.jar`, `.aar` or `.xcframework/**` are handled as follows:
-  - inside an npm package root: the package must have a `nativePackages` entry (§1.7);
-  - elsewhere: the exact path must be in `policy.declaredFiles`.
-- **Copied third-party code in first-party sources (Q8).** First-party _source_ modules that a producer actually includes are scanned for `@license`, `@preserve`, `SPDX-License-Identifier:` and `Copyright` lines that don't belong to the project. A match must be a declared component. This is defence in depth; its only possible effect is to add failures.
-
-### 1.7 Policy
-
-`classify()` and `decide()` keep revision 1's semantics:
-
-- strict SPDX 2.3 parsing, against SPDX list v3.28.0, with exceptions validated;
-- deny by default;
-- `OR` is permissive if any branch is, and `AND` only if every branch is;
-- exact allowlist matching;
-- build-time-only packages fail everywhere except in the mobile lockfile closure.
-
-The revision changes four things:
-
-```ts
-interface AllowlistEntry {
-  readonly component: `npm:${string}` | `declared:${string}`;
-  readonly license: string; // exact SPDX expression
-  readonly parts: ReadonlyArray<PartId>;
-  readonly version:
-    | { readonly exact: string } // heic-to 1.5.2, lamejs 1.2.7
-    | {
-        readonly dpkg: {
-          readonly package: "libatomic1";
-          readonly sourcePackagePattern: "^gcc-[0-9]+$";
-        };
-      } // libatomic: version recorded, not pinned
-    | { readonly electronDist: true }; // libffmpeg: equals the verified Electron dist version and the stage electron devDependency
-  readonly reason: string;
-}
-
-interface NativePackageDeclaration {
-  // npm packages shipping binaries; the npm license field describes the JS wrapper only
-  readonly name: string;
-  readonly version: string; // exact; an upgrade forces review
-  readonly binaries: ReadonlyArray<string>; // package-relative globs that must cover every binary in the package
-  readonly embedded: string; // SPDX expression of what the binary embeds; passed through decide()
-  readonly noticeFile?: string; // when the embedded notices aren't in the package
-}
-```
-
-- **Parts.** heic-to is allowlisted for `web-client` only. lamejs is allowlisted for `server-runtime-deps` and `windows-sidecar`. **No LGPL entry names a mobile part**, so on mobile the contract is absence.
-- **R4.7, explicit.** `mupdf` must be absent from the lockfile closure of every importer and from every ledger. This is checked separately from the AGPL classification.
-
-### 1.8 LGPL contract
-
-**Acquisition.** The pnpm store holds content-addressed files, not original tarballs, so tarball SRI can't be re-checked from it. `pin-lgpl.ts` (maintainer-run, offline once the cache is populated):
-
-1. Fetches the original `.tgz` from the lockfile's `resolution.tarball`, or the registry URL for `name@version`, into `~/.cache/papilot/lgpl-tarballs/`.
-2. **Verifies its sha512 against the lockfile SRI before extracting it.**
-3. Extracts it into a fresh, empty directory.
-
-**Pins**, in `papilot/scripts/licenses/pins.json`:
-
-```ts
-interface LgplPin {
-  readonly component: `npm:${string}`;
-  readonly version: string;
-  readonly integrity: string; // lockfile SRI; checked against the root and every stage lockfile or captured graph
-  readonly shipped:
-    | { readonly kind: "package"; readonly files: Readonly<Record<string, string>> } // every file of the package as shipped; lamejs includes dist/lamejs.js AND dist/lamejs.iife.js (main), LICENSE, package.json, …
-    | { readonly kind: "asset"; readonly from: string; readonly sha256: string }; // heic-to: dist/csp/heic-to.js -> one emitted asset
-  readonly noticeText: { readonly sha256: string; readonly bytes: number }; // the exact emitted value, after the main generator's .trim() (main third-party-licenses.ts:868)
-  readonly sourceUrl: string; // exact string, not a pattern
-}
-```
-
-- **Exact `sourceUrl` values.**
-  - lamejs: `https://github.com/shijinyu/lamejs/tree/1fb0ef5fa177413107e2e107d054a9b994e3f79c/src/js`, the encoder source from R8.
-  - heic-to: `https://registry.npmjs.org/heic-to/-/heic-to-1.5.2.tgz`, whose tarball contains `src/`.
-
-  A pattern match would re-admit R8's tarball that has no source.
-
-- **Notice text (Q3, decided).** The text is: a header, then the tarball `LICENSE`, then the pinned SPDX LGPL-3.0-only text, then the pinned GPL-3.0-only text. It is generated into `papilot/licenses/notices/<name>@<version>.txt`.
-  - The pin is the value the **generator actually emits**. The pin test runs the real upstream generator and hashes `entry.noticeText`.
-  - The test also recomputes the notice from the SRI-verified tarball and compares it.
-- **Package contract.** For each shipped package, the file set must equal `files`, with each digest matching. Executable variants (`.js`, `.mjs`, `.cjs`, `.wasm`) can't hide, because every file is pinned.
-- **No bundled owners.** An LGPL component must own no module inside any chunk, Metro bundle or WebView sidecar.
-- **Every notice representation** in a target is checked:
-  - each `third-party-licenses.json`, including nested ones (web dist, `client/`, server, desktop): exactly **one** entry per `name@version`, with `noticeText` matching the pin and the exact `sourceUrl`;
-  - any adjacent `.LICENSE` asset;
-  - the package's own `LICENSE`, which is pinned through `files`.
-
-  A duplicate entry fails.
-
-- **Kept runtime tests.** These prove that the verbatim files actually load:
-  - the HEIC worker loads its separate asset offline in Chromium and through Electron's protocol;
-  - the server loads lamejs from disk, with the 32 synthesis tests.
-
-### 1.9 Notices
-
-- **Upstream generation stays.** It uses the production closure, `moduleIdsFromBundle` and `customNotices`.
-- **I2 per target.** Every component in the target's ledgers needs an entry in that target's notice manifest(s), and a superset is allowed. This now applies to `node-runtime`, `electron-runtime` (Electron `LICENSE` and `LICENSES.chromium.html`), the crates in the Cargo helpers, and `declared:libatomic` with its recorded version.
-  - The Node runtime has no `customNotices` entry today, so the CLI archive and SEA will fail I2 until one exists (Q7).
-- **Mobile (R8.5c, live).** Notices must list the shipped mobile components, _including native ones_. Filtering lightningcss out of the npm superset isn't enough.
-  - The in-build native checks emit a native notice manifest: Android from the Licensee report, as an app asset; iOS from the acknowledgements plist, as a bundle resource.
-  - The existing licenses screen (`apps/mobile/src/features/settings/SettingsOpenSourceLicensesRouteScreen.tsx`) shows both lists (Q3).
-  - The npm list still excludes build-time-only packages.
-- **Engine LICENSE order** keeps its two-line assertion.
-
-### 1.10 Fail-closed rules and per-part requirements
-
-| Condition                                                                                                                                     | Result                           |
-| --------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------- |
-| A required part has no ledger, or its ledger's `treeSha256` doesn't match its root at mount time (a stale ledger).                            | `missing-part` or `stale-ledger` |
-| A member is unclaimed, has a digest mismatch, conflicting owners, an escaping symlink, or an unknown virtual id.                              | Fail (§1.4)                      |
-| A captured stage graph or lockfile closure is empty, unparsable, or from a pnpm version different from `packageManager`.                      | Fail                             |
-| A node in the lockfile closure has no license verdict. This is tested by omitting a single _transitive_ entry while keeping every direct one. | `coverage`                       |
-| The autolinking resolver, Gradle task or pod audit exits non-zero, returns nothing, or lacks its sentinel.                                    | Fail; no fallback                |
-| **Required members, per part.** These replace "every part has an npm component".                                                              | Fail if any is missing           |
-
-The required members are:
-
-| Part                         | Required members                                                                  |
-| ---------------------------- | --------------------------------------------------------------------------------- |
-| web-client                   | `index.html`, `third-party-licenses.json`, `assets/heic-to-1.5.2.js`              |
-| server-bundle                | the `bin` entry chunk, `third-party-licenses.json`                                |
-| runtime-assets               | `pdfium.wasm`, `synctex.wasm`, and their `.LICENSE` files                         |
-| server-runtime-deps          | `@breezystack/lamejs`, `node-pty`, the fff platform package                       |
-| cli-native (linux)           | `lib/libatomic.so.1` and its `.LICENSE`, with recorded dpkg values                |
-| electron-runtime             | `libffmpeg` at its platform path; Electron `LICENSE` and `LICENSES.chromium.html` |
-| node-runtime                 | a notice entry                                                                    |
-| resource-monitor             | the binary and its crate notices                                                  |
-| mobile-native-ios / -android | at least one resolved artifact, and the `expo-modules-core` pod or Maven module   |
-
-### 1.11 Test strategy
-
-**(a) Unit checks.** These are fast, run on fixtures, and each fixture plants **exactly one fault**. Every check has a named mutation that it must kill.
-
-| Check                         | Single-fault fixtures                                                                                                                                                                                                                                                                | Mutation to kill                                                                    |
-| ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------- |
-| Policy (`classify`, `decide`) | Malformed SPDX (`GPL-3.0-only OR`, `MIT) AND GPL-3.0-only`); invalid `WITH`; MPL/EPL/CDDL/EUPL; unknown ids; a version mismatch; the wrong part; a 5th allowlist entry; a `nativePackages` entry missing for a `.node`; a declared embedded LGPL.                                    | `mpl-permissive`, `ignore-parts`, `ignore-version`, `binary-inherits-wrapper`       |
-| Ledger matching               | An unclaimed member; **an already-claimed file replaced**; **a whole part omitted** (the server tree without `client/`); conflicting owners; an empty owner list; an escaping symlink; an unknown virtual id; a stale ledger; a `codesign` transform that changes a non-Mach-O file. | `skip-unclaimed`, `trust-path-only`, `missing-part-as-empty`, `unchecked-transform` |
-| Rolldown producer             | Separate fixtures for a dynamic chunk, a worker-only import, `new URL()`, inline WASM, a CSS font, and a public copy, each from an MPL package.                                                                                                                                      | `main-plugins-only`, `ignore-originalFileNames`, `skip-publicDir`                   |
-| Ownership                     | A manifest-less nested package; an external virtual store (must pass); a `file:` module root; a generated module without a sidecar.                                                                                                                                                  | `nearest-package-json`, `workspace-globs-only`                                      |
-| Stage capture                 | Cleanup before capture; a target-specific removal that isn't recorded.                                                                                                                                                                                                               | `capture-after-cleanup`                                                             |
-| Lockfile closure              | One transitive entry omitted while all directs stay; a stale build-time-only entry.                                                                                                                                                                                                  | `direct-deps-only`                                                                  |
-| LGPL                          | heic stubbed; the notice shortened by one line; the notice emptied; a duplicate manifest entry; `lamejs.iife.js` modified (with `lamejs.js` intact); `sourceUrl` set to the tarball (lamejs); the asset bundled into a chunk; a tarball whose SRI doesn't match.                     | `truncated-notice`, `pin-one-variant`, `pattern-sourceUrl`                          |
-| Metro guard                   | **The same guard instance called twice after catching the first rejection** (the cache must not hold the rejected owner); a success cached for one policy digest must not apply under another.                                                                                       | `memoize-before-verdict`, `cache-across-policy`                                     |
-| Autolinking (dev audit)       | Mocked `win32`: spawn receives `[process.execPath, <autolinking JS entry>, …]`.                                                                                                                                                                                                      | `spawn-cmd-shim`                                                                    |
-
-**(b) Release-entry fault matrix.** This proves release enforcement. It lives in the `papilot-license-enforcement.yml` workflow, path-filtered to the license, build and mobile config code. For each target, one patch from `papilot/scripts/licenses/faults/` is applied to a scratch worktree, and the **real release entry** is run: the web build, `runServerBuild`, `build-exe`, `build-cli-archive`, the desktop artifact build, and for mobile `expo export:embed` (what the embedded profiles' Gradle and Xcode bundling runs), the Gradle task, and the Xcode phase script. Each run must fail with its named reason code. One fault per run, so one surviving check can't hide another check's removal.
-
-| Target                            | Faults (each in its own run)                                                                                                                                                                                                                                                         |
-| --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| web                               | MPL in main; MPL worker-only; MPL `new URL` asset; GPL `.wasm` in `public/`; a post-ledger overwrite; heic stubbed; heic notice truncated; heic bundled                                                                                                                              |
-| server tree / SEA                 | web dist missing; an extra `.mjs` in `cliAssetDir` that isn't in the map (must **pass**, because it isn't embedded); an embedded asset without a binding; the bootstrap imports MPL                                                                                                  |
-| CLI archive                       | an unclaimed file in `resource-monitor/`; MIT parent with an MPL child (local `file:` tarball); `lamejs.iife.js` modified; libatomic header version wrong                                                                                                                            |
-| desktop                           | an undeclared binary in `extraResources`; an `afterPack` write that isn't recorded; `libffmpeg` from a different Electron zip; `server-runtime-deps` missing; a claimed ASAR file replaced                                                                                           |
-| mobile embedded (`preview`)       | MPL import in app JS; MPL import via the WebView producer; **heic-to import (absence)**; **lamejs import (absence)**, both in app JS and in the WebView producer; an MPL transitive dependency with directs intact; a stale embedded bundle present before build (see receipt below) |
-| mobile dev client (`development`) | a GPL POM Gradle dependency; a GPL pod; an undeclared `LICENSE` directory under a first-party module's `Vendor/`; a config-plugin-added Gradle dependency with an unknown license                                                                                                    |
-
-**Bundle reuse.** Wrapping `customSerializer` would risk recursion through Expo's `unwrapOriginalSerializer`, so tying evidence to bundle bytes isn't available. The design **forces rebundling** instead:
-
-- the post-install hook fails if any embedded bundle output already exists in the working copy;
-- the config plugin sets the Gradle bundle task's `outputs.upToDateWhen { false }`;
-- the Xcode bundle phase has no declared outputs, so it always runs;
-- the guard writes a receipt `{buildId, policyDigest, modulesChecked}`, and the post-bundle step requires a receipt for this build ID with the current policy digest and `modulesChecked > 0`.
-
-**(c) Kept tests.** The HEIC offline replacement test, the lamejs server-loading and synthesis tests, the raster alpha assertion, and the existing engine regression tests, renamed by behaviour.
-
-There is no suite-time quota. The fault matrix is slow by nature and runs only when its paths change.
-
-## 2. Findings map
-
-**Legend:**
-
-- **Held:** fixed in an earlier round; its regression test stays.
-- **Moot:** the code is deleted.
-- **P:** a process item.
-- **Live:** still open; the design element named in the row addresses it.
-
-Rows that changed in revision 2 are marked **(r2)**.
-
-| Finding                                            | Disposition                                                                                                                                                     |
-| -------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| R1.1 `cross-spawn`                                 | Held.                                                                                                                                                           |
-| R1.2 LICENSE order; SyncTeX/zlib notice            | Held. The `runtime-assets` required members and the LICENSE assertion (§1.9, §1.10) enforce it.                                                                 |
-| R1.3 The probe can't fail                          | §3.4.                                                                                                                                                           |
-| R1.4 No AGPL check                                 | `decide()`, plus the explicit MuPDF absence check (§1.7) **(r2)**.                                                                                              |
-| R1.5 Upstream call sites import the probe          | Held (generic worker registry).                                                                                                                                 |
-| R1.6 Report accuracy                               | Held **(r2)**: keep the `positions.ts` note (0.15's review flow) and the note that the render worker is excluded; §3.4 reports wall and worker time separately. |
-| R1.7 fmt/lint exclusions                           | Held.                                                                                                                                                           |
-| R2, R3                                             | Held; P.                                                                                                                                                        |
-| R4.1–4.4                                           | Held.                                                                                                                                                           |
-| R4.5 CI copyleft guard                             | All of §1.                                                                                                                                                      |
-| R4.6                                               | P.                                                                                                                                                              |
-| R4.7 `pnpm why mupdf` empty                        | **Live (r2):** an explicit check of the lockfile closure and ledgers for `mupdf` (§1.7), plus the probe's artifact-rooted assets (§3.4).                        |
-| R5.1–R5.4, R5.8–R5.10                              | Held. E1 metamorphic tests extend R5.10.                                                                                                                        |
-| R5.5a Guard walks manifests only                   | Producers and targets (§1.3, §1.5).                                                                                                                             |
-| R5.5b Unresolved optional dependencies             | Captured stage graph and lockfile closure (§1.5).                                                                                                               |
-| R5.5c Declared expressions trusted                 | Strict SPDX, plus `nativePackages`: binaries no longer inherit the wrapper's license **(r2)**.                                                                  |
-| R5.5d Build-script files, natives, WASM            | Final-tree ledger matching, the binary rule, and the Cargo, C and Swift helper producers **(r2)**.                                                              |
-| R5.5e–h                                            | §1.7; declared components; the `pdfium.wasm` notice is held.                                                                                                    |
-| R5.6 heic readable and replaceable; source links   | §1.8.                                                                                                                                                           |
-| R5.7 Gutter constant                               | §3.1.                                                                                                                                                           |
-| R6 Exactly four entries                            | Policy test.                                                                                                                                                    |
-| R7.1 Builds never run the audit                    | **(r2)** Final-tree gates per target, and the release-entry fault matrix.                                                                                       |
-| R7.2 CMap cost and budget                          | Targeted parsing is held; **the budget part reopens (r2)** in §3.3.                                                                                             |
-| R7.3, R7.4, R7.8                                   | Held.                                                                                                                                                           |
-| R7.5 Worker uses the minified HEIC                 | Worker producer; no bundled owners; asset pin.                                                                                                                  |
-| R7.6 Classifier too permissive; MPL report         | §1.7. The MPL report is produced per target from the ledgers.                                                                                                   |
-| R7.7 Tables split                                  | §3.1.                                                                                                                                                           |
-| R8.1a–e                                            | Stage graph and ownership roots; required members; ledger matching; exact versions; fault matrix.                                                               |
-| R8.2a                                              | Held.                                                                                                                                                           |
-| R8.2b                                              | §3.2.                                                                                                                                                           |
-| R8.3 Budget, loop, deadline, fuzz                  | Fixes held; **budget reopens (r2)**, §3.3.                                                                                                                      |
-| R8.4                                               | Held.                                                                                                                                                           |
-| R8.5a Expo bypass                                  | §1.3 mobile targets.                                                                                                                                            |
-| R8.5b lightningcss build-time                      | `buildTimeOnly`, verified by the Metro guard and the native producers.                                                                                          |
-| R8.5c Notices only what ships                      | **Live (r2):** mobile notices must cover the shipped JS and native components (§1.9).                                                                           |
-| R8.5d Branding subpath                             | Fixed on main (`df8364cf65`).                                                                                                                                   |
-| R8.6 lamejs source pinned to a commit              | Exact `sourceUrl` pin (§1.8).                                                                                                                                   |
-| R8.7 Multi-word tables                             | §3.1, worked example A.                                                                                                                                         |
-| R9.1a EAS no audit                                 | In-build native checks, the post-install hook, and the fault matrix **(r2)**.                                                                                   |
-| R9.1b Direct dependencies only                     | Gradle and CocoaPods resolved graphs; lockfile closure **(r2)**.                                                                                                |
-| R9.1c Tests green after deletion                   | Fault matrix.                                                                                                                                                   |
-| R9.2a pnpm path false failures                     | **Live (r2) as ownership:** pnpm-graph roots handle repo and external stores.                                                                                   |
-| R9.2b Unpaired maps                                | Moot.                                                                                                                                                           |
-| R9.2c Guard caches before validating               | Success-only cache, scoped per build and policy; same-instance double-call test.                                                                                |
-| R9.3 TS6307                                        | Tests live in `papilot/scripts/licenses/`; `third-party-licenses.test.ts` reverts to main.                                                                      |
-| R9.4a Directory without a manifest                 | Unreported `node_modules` segments are unowned (§1.6).                                                                                                          |
-| R9.4b Wiring test built the plugin directly        | Fault matrix through the real entries.                                                                                                                          |
-| R9.5 In-column table; three columns                | §3.1, worked example C; three-column pages stay unsplit.                                                                                                        |
-| R9.6 Unresolved Kids                               | §3.2.                                                                                                                                                           |
-| R9.7 Wall clock untested                           | §3.3.                                                                                                                                                           |
-| R9.8 lamejs padded                                 | Package file contract.                                                                                                                                          |
-| R9.9 Raster alpha                                  | Held.                                                                                                                                                           |
-| R10.1 Map pairing spoofable                        | Moot.                                                                                                                                                           |
-| R10.2 heic stubbed                                 | §1.8; fault matrix.                                                                                                                                             |
-| R10.3 EAS profiles (`SOURCEMAP_FILE`)              | Map steps moot. **EAS-profile enforcement is live (r2):** the embedded and dev-client fault rows.                                                               |
-| R10.4 Similar widths                               | §3.1, worked example B.                                                                                                                                         |
-| R10.5 Kids order                                   | §3.2.                                                                                                                                                           |
-| R10.6a Relative `.pnpm` paths                      | **Live (r2) as ownership** (§1.6).                                                                                                                              |
-| R10.6b Windows `.cmd`                              | Unit check.                                                                                                                                                     |
-| R10.7a–c Surviving mutations                       | Fault matrix; resolver-only module fixture; clock test.                                                                                                         |
-| R10.8 Revert proof                                 | Single-fault matrix.                                                                                                                                            |
-| R11 Direction 1–5                                  | §1.3, §1.5; the Metro guard at resolution and serialization; native checks in build plus the post-install hook.                                                 |
-| R11 Line count                                     | Measured after the first complete target (§4).                                                                                                                  |
-| R11 Truncated notices                              | §1.8.                                                                                                                                                           |
-| R11 Short right column                             | §3.1, worked example B.                                                                                                                                         |
-| R11 `/Count` mismatch                              | §3.2.                                                                                                                                                           |
-| R11 `.cmd` survivor                                | Unit check.                                                                                                                                                     |
-| R11 Desktop pnpm                                   | §5.                                                                                                                                                             |
-| R11 Web wiring timeout                             | The test is deleted. Its job moves to the fault matrix, which has no time quota.                                                                                |
-| Outstanding: EAS approves a map without its bundle | Moot, confirmed: no step consumes maps.                                                                                                                         |
-| Outstanding: invalid mappings or missing sources   | Moot, confirmed.                                                                                                                                                |
-| Outstanding: external pnpm virtual store           | **Live (r2) as ownership** (§1.6); fixture must pass.                                                                                                           |
-| Outstanding: map-digest mutation                   | Moot.                                                                                                                                                           |
-| D1 Gates miss final artifacts                      | §1.3 targets and §1.4 matching; part-omission and claimed-file-replacement tests.                                                                               |
-| D2 Mobile producers outside inventories            | WebView producer, Gradle, CocoaPods, vendored inputs (§1.5); Q4 from revision 1 moves into this phase.                                                          |
-| D3 Wrong owner with equal file lists               | Provenance with digests through overwrites; real package roots; `nativePackages`; `file:` roots; virtual-id map.                                                |
-| D4 LGPL input and output contract                  | §1.8.                                                                                                                                                           |
-| D5 Silent stage and lockfile gaps                  | Capture before cleanup; closure traversal; per-part requirements; dpkg record; Electron dist identity.                                                          |
-| D6 Release enforcement                             | §1.11 (b); guard at resolution and serialization; in-build native checks; forced rebundling.                                                                    |
-| D7 Page identity                                   | §3.2.                                                                                                                                                           |
-| D8 Aggregate budgets                               | §3.3.                                                                                                                                                           |
-| D9 Classifier underspecified                       | §3.1 worked examples, symmetric alignment, `{band, column}`.                                                                                                    |
-| D10 Dispositions                                   | This table.                                                                                                                                                     |
-| D11 Desktop pnpm                                   | §5.                                                                                                                                                             |
-| D12 Quotas                                         | §4.                                                                                                                                                             |
-
-## 3. Engine correctness plan
-
-### 3.1 Reading order (E1)
-
-**Definitions.** All measures are in points. `em` is the median font size weighted by character count.
-
-- **Rows** cluster words by baseline: |Δbaseline| ≤ 0.3 em, with font sizes within 20%.
-- **Fragments** split a row at word gaps larger than `τ = max(0.6 em, 2 × row median word gap)`. With Courier 10, spaces are 6 pt, so τ = 12. With Times 10, τ ≈ 6.6. Word gaps below τ count as occupied, which removes monospace "rivers".
-- **Channels** are vertical intervals at least `gMin = 0.5 em` wide that stay free of fragments across consecutive rows. A row whose _word box_ intersects a channel _crosses_ it.
-- **Band edges.** `bandL` and `bandR` are the minimum and maximum word x within the band. A **side extent** runs from the channel edge to the band edge on that side. _It is never bounded by another channel._
-- **Prose side.** At least max(3, 0.3·|S|) support rows have an adjacent fragment with at least 3 words and a width of at least 0.6 × the side extent. _S_ is the set of support rows: rows with fragments on both sides of the channel.
-- **Alignment (mirror-symmetric).** Either the right side's left edges or the left side's right edges must be flush: at least 70% within ±0.25 em of their mode, with the rest within 3 em (indents).
-- **Accept a gutter** if and only if |S| ≥ 3, alignment holds, and both sides are prose.
-- **Bands** are cut only by rows that cross an _accepted_ gutter.
-- **Kind** is `two` when exactly one gutter is accepted in each column band. Pages with two or more accepted gutters in a band, or none, are `single` and stay **unsplit**. Three-column pages therefore report `twoColumns = false` until `locate`, `align` and `annotate` are verified end to end (Q6, decided).
-
-**Worked examples.** These are the real fixtures in `pdfium-regressions.test.ts`: Courier 10 pt, a 612×792 page, rows 16 pt apart.
-
-**A. R8 8×4 multi-word table** (`:1383`).
-
-- Cells start at x = 72, 177, 282 and 387. Each is 15 characters, or 90 pt, except the last at 84 pt. Cell gaps are 15 pt, which is at least τ = 12.
-- The intro row (Helvetica 11, from x = 72 to about 440) crosses every candidate channel, so the table band is its 8 rows. `bandL` = 72 and `bandR` = 471.
-- The channels are [162, 177], [267, 282] and [372, 387], each with support 8.
-
-| Channel    | Left side extent / fill | Right side extent / fill | Result   |
-| ---------- | ----------------------- | ------------------------ | -------- |
-| [162, 177] | 90 / 1.00 ✓             | 294 / 0.31 ✗             | rejected |
-| [267, 282] | 195 / 0.46 ✗            | 189 / 0.48 ✗             | rejected |
-| [372, 387] | 300 / 0.30 ✗            | 84 / 1.00 ✓              | rejected |
-
-No gutter is accepted, so the page is `single`, with **9 lines**. Measuring extents to the _next channel_ would accept [267, 282]; that is exactly the trap the review named, and the band-edge definition prevents it.
-
-**B. Short right column** (the R11 case; `:1489` with the right column at 144 pt).
-
-- Left prose rows run 50→296 (41 characters). Left table rows run 50→158, then 173→293.
-- Right lines run 313→457 (24 characters, 5 words). `bandL` = 50 and `bandR` = 457.
-- The channel is [296, 313] (17 pt) with support 12. No row crosses it.
-- Right side: extent 144, fill 1.00, 12 rows, 5 words ✓. Left side: extent 246; 4 prose rows at fill 1.00 (≥ max(3, 3.6)) ✓; the 8 table rows reach only 0.49, which is allowed.
-- Alignment: right-side left edges are all at 313 ✓.
-
-The gutter **[296, 313] is accepted**. The page is `two`, with **24 lines**. The old rule required each side to exceed 25% of the page width, and 144 ≤ 153, so it rejected this case.
-
-**C. In-column table** (`:1412`; right column 313→559).
-
-- The page gutter [296, 313] is accepted as in B, with right extent 246 and fill 1.00.
-- The internal channel [158, 173] covers only rows 2–9, because rows 0, 1, 10 and 11 cross it.
-  - Its left extent is 108, at fill 1.00 ✓.
-  - Its right extent runs to `bandR` = 559, so it is 386, and the "Score value…" fragment reaches only 0.31 ✗. It is rejected.
-
-The result is `two` with **24 lines**, and each table row stays joined within its column.
-
-**D. Three columns.**
-
-- With 26 pt gutters (columns 156 pt wide, starting at x = 36, 224 and 412), the channels [192, 224] and [380, 412] each fail on one side (fill 0.45 against the band-edge extent).
-- With 16 pt gutters, the same thing happens.
-
-Both pages are `single`, `twoColumns === false`, with **12 lines**.
-
-**API.**
-
-- Each line carries `columnRef: {band: number; column: 0 | 1}`.
-- `page.columnBounds(ref)` returns `[bandL, gutter.x0]` or `[gutter.x1, bandR]` for that band. A single-column page returns `{band: 0, column: 0}` → `[bandL, bandR]`.
-- `side(rect)` and `spanning(rect)` use the gutter of the band that contains the rect.
-- The consumer call sites move from `columnBounds(column)` to `columnBounds(ref)`:
-  - `align.ts:505`, `:563`
-  - `inline.ts:247`, `:879`
-  - `locate.ts:414`, `:738`, `:776`
-  - `round.ts:630`
-  - `effects.ts:1429`
-
-**Fixtures.**
-
-- The worked examples A–D, with explicit expected gutters asserted on `page.columnModel`.
-- The F-RO-1 parametric sweep:
-  - gutters ∈ {8, 10, 12, 15, 20, 30} pt;
-  - left widths ∈ {144, 162, 200, 240} pt;
-  - right widths ∈ {100, 144, 162, 240} pt, at least 3 words per line;
-  - 3, 6, 12 or 40 rows;
-  - short columns;
-  - both content-stream orders.
-- Spanning abstracts, `figure*` captions and `table*`.
-- Negative controls: underfull lines, display math, `lineno`, description lists, and the documented `p{}` table case.
-- Real pdfLaTeX output: `article` with `twocolumn`, `IEEEtran`, `acmart`.
-- Metamorphic properties: translation, scale, **mirror**, which holds now that alignment is symmetric, gutter widening, and permutation of stream order.
-
-The mutation to kill is `width-ratio-25pct`.
-
-### 3.2 Structural inspection and page identity (E2)
-
-- **Eager whole-tree validation** happens at `PdfDocument` open, before any metadata is returned. It checks:
-  - node `/Type`;
-  - that Kids are references that resolve;
-  - **generation numbers:** a reference `N G R` must match the xref entry's generation, or the kid is unresolved;
-  - cycles;
-  - duplicate leaves;
-  - that `/Count` equals the leaf count at **every** node;
-  - depth ≤ 64;
-  - that the leaf count equals `FPDF_GetPageCount`.
-- **Identity before trust.** At open, for every index _i_:
-  1. `EPDFDoc_GetPageObjectNumberByIndex(doc, i)` must equal `leaves[i].objNum`. This function is present in `@embedpdf/pdfium` 2.15.1.
-  2. Only then can any page return trusted metadata.
-
-  Boxes and rotation are still compared when each page loads, but **for geometry only** (`pdfiumRuntime.ts:183–199`). A mismatch there marks that page's geometry fail-closed; it doesn't retract identity.
-
-- **Failure.** Any structural or identity failure makes every page fail closed, before the first trusted result can escape.
-
-| Fixture    | Case                                                                                                                                                                                                        |
-| ---------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| F-PT-1     | `/Count 2` with one leaf.                                                                                                                                                                                   |
-| F-PT-2     | Count mismatch at depth 2.                                                                                                                                                                                  |
-| F-PT-3     | `/Kids [3 0 R 99 0 R]` and the reverse order.                                                                                                                                                               |
-| F-PT-4     | A non-reference kid.                                                                                                                                                                                        |
-| F-PT-5     | A cycle.                                                                                                                                                                                                    |
-| F-PT-6     | A duplicate leaf.                                                                                                                                                                                           |
-| F-PT-7     | Depth 65.                                                                                                                                                                                                   |
-| F-PT-8     | A wrong generation number.                                                                                                                                                                                  |
-| **F-PT-9** | **Two pages with identical boxes and rotation but different `/Resources`, so the leaf order is swapped against PDFium's index.** The test asserts that the _first page accessed_ (p1) already fails closed. |
-| F-PT-10    | Positive control: the 1,323-page manual returns `ok`.                                                                                                                                                       |
-
-The mutation to kill is `skip-count-compare`. A second mutation, `identity-after-first-trusted`, must also be killed.
-
-### 3.3 Budgets, memory and deadlines (E3)
-
-**Today.**
-
-- Budgets are per document. `objStmCache`, `cmapCache` and `pageCache` are unbounded Maps (`pdfInspect.ts:986–988`).
-- Dictionary token parsing (`:308`) runs without ticks.
-- A failed or partial decode is charged only partly (`:795–810`).
+- **Storage.** Ledgers sit next to their root as `<root>.provenance.json` and never ship. Mounts reference a ledger by its digest.
+- **Matching.**
+  - Every member matches exactly one record, by path and final digest.
+  - Every required part and required member is present.
+  - Every owner passes `decide(owner, part)`.
+- **Reason codes:** `unclaimed-file`, `digest-mismatch`, `conflicting-owner`, `missing-part`, `missing-member`, `stale-ledger`.
+
+### 2.3 Transforms
+
+**Rule.** Before a transform runs, it recomputes the digests of its inputs and compares them with the ledger, or with the previous transform's recorded outputs. Afterwards it records its outputs.
+
+Some transforms run inside electron-builder, where they can't be instrumented. Those are bracketed: the hook before them records the inputs, and the check after them enforces the output contract.
+
+| Transform                                                                                                 | Runs in                                                                                                                            | Input check before                                                                                                                                                                                                                            | Output contract after                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| --------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `transport`: the vite-manifest copy and restore                                                           | `build_bundle`, then the desktop job                                                                                               | The ledger is written after the copy is staged                                                                                                                                                                                                | After "Restore web asset manifest", the tree equals the ledger: `client/.vite/manifest.json` is present with its recorded digest, and `vite-manifest.release.json` is gone                                                                                                                                                                                                                                                                                                                                                                                |
+| `brand-overwrite`                                                                                         | `applyWebBrandAssets` (`build-desktop-artifact.ts:4100`), and release-desktop.yml's "Apply web client branding" step (`:324–330`)  | The target's current digest equals the ledger. The source's realpath lies inside `policy.brandingRoots`: repo-relative, first-party, under no pnpm-reported package root and no `file:` or `link:` root, with no symlink hop out of the root. | The new bytes equal the source bytes. Records `{source, before, after}`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `stage-assembly`                                                                                          | The driver                                                                                                                         | Producer ledgers are verified when mounted                                                                                                                                                                                                    | Writes the stage ledger. The stage gate runs before electron-builder starts.                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| electron-builder pack: ASAR pack, Electron copy, renames, plist rewrite, locale pruning, `extraResources` | electron-builder                                                                                                                   | The stage gate                                                                                                                                                                                                                                | Verified in the afterPack hook                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `compile-cache`                                                                                           | The afterPack hook                                                                                                                 | The pre-hook tree equals the stage ledgers plus the Electron zip, with electron-builder's recorded transforms. The hook executes the packaged binary, so this check runs first.                                                               | Outputs only under the declared cache directory, recorded as generated. The hook takes the **afterPack snapshot** last; nothing writes between the snapshot and the fuse step.                                                                                                                                                                                                                                                                                                                                                                            |
+| `electron-fuses`                                                                                          | app-builder-lib `doAddElectronFuses`                                                                                               | The afterPack snapshot                                                                                                                                                                                                                        | Only `Electron Framework` changes, and the changed bytes lie inside the fuse wire. The wire is the `dL7pKGdnNz796PbbjQWNKmHXBZaB9tsX` sentinel, then a version byte (unchanged), a length byte, and `length` fuse bytes, with one sentinel per slice. Every new byte is `0`, `1` or `r`, and a fuse already in state `r` (removed) stays unchanged. On the unsigned path, the ad hoc re-signature (`resetAdHocDarwinSignature`, which runs `codesign --sign - --force` on the `.app`) may also change signature regions, under the Mach-O contract below. |
+| `codesign`                                                                                                | The sign hook `scripts/sign-macos.ts`, which electron-builder calls only on the signed path                                        | The tree equals the afterPack snapshot plus the fuse delta                                                                                                                                                                                    | Non-Mach-O bytes are unchanged, and every Mach-O passes the signature-only proof. The only additions allowed are `_CodeSignature/CodeResources` at bundle roots, and an `embedded.provisionprofile` equal to the declared profile. Then `codesign --verify --deep --strict --verbose=2` must pass, and the identity must match: the leaf `TeamIdentifier` equals `policy.release.teamId`, with the chain Developer ID Application → Developer ID Certification Authority → Apple Root CA.                                                                 |
+| `notarize` and `staple`                                                                                   | The sign hook, after the codesign checks. `mac.notarize` is set to `false`, so electron-builder's `notarizeIfProvided` is skipped. | The tree equals the post-sign record                                                                                                                                                                                                          | `xcrun stapler validate` passes, and `spctl --assess --type execute` reports a notarized Developer ID. The staple adds only `Contents/CodeResources`. The submission ID is recorded.                                                                                                                                                                                                                                                                                                                                                                      |
+| `dmg` and `zip`                                                                                           | electron-builder targets                                                                                                           | n/a                                                                                                                                                                                                                                           | The driver gate: the members equal the verified `.app`, plus the wrapper for the DMG                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+
+**Signature-only proof**, applied to each Mach-O file and each fat slice:
+
+- The slice count and the CPU types are equal.
+- The bytes before the code-signature offset are equal, masking only:
+  - the fat header's slice sizes;
+  - `ncmds` and `sizeofcmds`, when an `LC_CODE_SIGNATURE` command was added;
+  - the `LC_CODE_SIGNATURE` command itself;
+  - the `__LINKEDIT` segment's `filesize` and `vmsize`.
+- If the file already had a signature before signing (arm64 binaries are always at least linker-signed), its signature offset is unchanged.
+- **Cross-check (tests only):** running `codesign --remove-signature` on copies of the file before and after signing gives equal digests.
+
+**Unsigned path.** The driver sets `CSC_IDENTITY_AUTO_DISCOVERY=false` (`build-desktop-artifact.ts:4333`), so `sign()` finds no identity and returns false. Neither the sign hook nor `afterSign` runs, and the driver checks the fuse and ad hoc contracts itself after electron-builder exits.
+
+### 2.4 The unconditional desktop gate
+
+1. **Producers** (web, server and the desktop packs) write their ledgers, and the nested gates run.
+2. **Transport across jobs** (§2.5) is verified at restore.
+3. **The branding overwrite** is recorded.
+4. **Stage assembly.** The stage's pnpm graph is captured before any cleanup, and the stage gate runs.
+5. **electron-builder**, run as a CLI subprocess (`build-desktop-artifact.ts:4383`), does the following in order:
+   1. packs the app;
+   2. runs the afterPack hook, which verifies the tree, writes the compile cache, and takes the snapshot;
+   3. flips the fuses;
+   4. on the signed path, runs the sign hook. The hook verifies its input, runs osx-sign, checks the signature, the identity and the signature-only proof, then notarizes, staples and records the result.
+   5. builds the DMG and the ZIP.
+6. **The driver gate** runs after the subprocess exits and before `copyDesktopBuildArtifacts` (`:4418`), on **both** paths:
+   1. The `.app` members are matched against the ledgers and transform records. The fuse and signature contracts are re-checked from the afterPack snapshot, so a signed build with no sign-hook record fails.
+   2. The signing mode is either `developer-id` or `adhoc`. For `developer-id`, the sign hook's record must exist, and the driver re-runs `codesign --verify --strict` and the identity check.
+   3. The DMG and ZIP members equal the `.app`, plus the wrapper in the DMG.
+   4. The driver writes `desktop-mac-arm64.verification.json`, containing:
+      - `target`, `commit` and `policyDigest`;
+      - `appTreeSha256` and the member list;
+      - `signing`: `{mode, teamId, notarized, stapled}`;
+      - `electron`: `{version, zipSha256, inventoryDigest}`;
+      - the ledger digests;
+      - `artifacts`: `{name, sha256, sha512, size}` for the DMG, the ZIP and both blockmaps.
+7. **Upload and publish.** The record is uploaded with the artifacts, and the release job's publish check (§1.2) consumes it.
+
+The existing `validateMacPackagedPayload` (`:4415`) stays. It checks the payload's shape and isn't a license check.
+
+### 2.5 Ledgers across release jobs
+
+- **`build_bundle`** (release.yml:605–623). After "Stage web asset manifest", it writes `apps/server/dist.provenance.json`, with the web ledger mounted at `client/`, and `apps/desktop/dist-electron.provenance.json`. Both are added to the `js-bundle` upload paths. The artifact root is `apps/`, so they restore in place.
+- **release-desktop.yml** (`:278–291`). After "Restore web asset manifest", `verify-tree` checks both trees against their ledgers before anything else reads them. The relocated manifest is a `transport` record.
+- **Branding.** release-desktop.yml's branding step (`:324–330`, run only for CLI archives today) and the driver's `applyWebBrandAssets` both record a `brand-overwrite`.
+- **Desktop to release job.** The desktop job uploads the verification record together with the DMG and ZIP, and `release` downloads `desktop-*` into `release-assets/`. The record is a `.json` file, so the publication globs (`*.dmg`, `*.zip`, `*.yml`, `*.blockmap`) don't include it, and the publish check also asserts that it isn't published.
+
+### 2.6 Producers in Phase A
+
+| Producer                                                                                          | Source of truth                                                                                                                                                                                                                                                          |
+| ------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Rolldown/Vite: web main and worker pipelines, the server pack, and the seven desktop pack entries | From `generateBundle`: `chunk.moduleIds`, `asset.originalFileNames`, and queried module ids (`?url`, `?inline`, `?init`); `publicDir` files are recorded as `file`. A single `licenseInventoryPlugin(part)` helper is added to every config, including `worker.plugins`. |
+| Runtime assets                                                                                    | Each registry entry's `sourcePath`, bound to a declared component                                                                                                                                                                                                        |
+| Desktop stage pnpm graph                                                                          | `pnpm list --prod --json --depth Infinity` plus the lockfile integrities, captured before cleanup. The stage lockfile is traversed from the stage importer, including optional and workspace edges.                                                                      |
+| Cargo (`resource-monitor`)                                                                        | `cargo metadata --locked --format-version 1 --filter-platform aarch64-apple-darwin`, restricted to normal, non-proc-macro dependencies                                                                                                                                   |
+| Swift (`apple-speech`)                                                                            | First-party source. `otool -L` must list only libraries on the pinned system list.                                                                                                                                                                                       |
+| Electron dist zip                                                                                 | The zip digest, verified against Electron's `SHASUMS256.txt`. Each runtime member matches a zip entry by digest, or a recorded transform. Components come from the milestone 1 inventory.                                                                                |
+| Compile cache                                                                                     | Generated by the afterPack hook (§2.3)                                                                                                                                                                                                                                   |
+| DMG background                                                                                    | Rendered with `sips` from the staged first-party SVG; generated                                                                                                                                                                                                          |
+
+### 2.7 Ownership and policy
+
+Revision 2's §1.6–1.7 rules apply unchanged, restricted to the Phase A parts:
+
+- **npm owner:** the deepest pnpm-reported package root. A file under an unreported `node_modules` segment is unowned.
+- **First-party owner:** a workspace root, or the real root of a `file:` or `link:` dependency in the lockfile. That counts for ownership only, never as a branding source.
+- **Binaries** need exact-version `nativePackages` declarations. The Phase A set:
+  - `node-pty`;
+  - the darwin-arm64 fff package;
+  - the `@transcribe-cpp` darwin dylibs;
+  - `@cursor/sdk` for darwin-arm64;
+  - the keyring and Clerk natives;
+  - `@embedpdf/pdfium`'s WASM.
+- **Policy:** `decide()` with strict SPDX parsing and exact allowlist matching, scoped by part:
+  - heic-to for `web-client`;
+  - lamejs for `server-runtime-deps`;
+  - libffmpeg for `electron-runtime`, with its version equal to the verified zip's.
+
+  libatomic has no Phase A part.
+
+- **MuPDF:** `mupdf` must be absent from the stage lockfile and from every ledger.
+- **Marker scan:** first-party sources that a producer includes are scanned for third-party license markers.
+
+### 2.8 LGPL (closed in revision 2)
+
+Revision 2's §1.8 applies unchanged to heic-to (in `web-client`) and to lamejs (in `server-runtime-deps`, inside the desktop app):
+
+- the tarball is acquired and verified against the lockfile SRI before extraction;
+- the full file manifest is pinned, including both lamejs dist variants;
+- the exact emitted notice (after the generator's `.trim()`) and the exact `sourceUrl` are pinned;
+- every notice manifest has exactly one entry per `name@version`;
+- no LGPL component owns bundled code;
+- the runtime loading tests stay.
+
+The mobile absence contract moves to §6.
+
+### 2.9 Notices
+
+Every component in a target's ledgers needs an entry in that target's notice manifest(s). For the desktop target, that covers:
+
+- Electron, and every component the inventory marks shipped;
+- the `resource-monitor` crates;
+- the components embedded in `nativePackages` binaries.
+
+### 2.10 Tests
+
+**(a) Unit checks.** Each fixture plants exactly one fault, and each check has a named mutation it must kill.
+
+| Check           | Single-fault fixtures                                                                                                                                                                                                                                                                                                         | Mutation to kill                                              |
+| --------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------- |
+| Ledger          | An unclaimed member; a claimed file replaced; a whole part omitted; conflicting owners; empty owners; an escaping symlink; an unknown virtual id; a stale ledger                                                                                                                                                              | `skip-unclaimed`, `trust-path-only`, `missing-part-as-empty`  |
+| Readers         | zip: an escaping symlink, a `..` entry, a duplicate entry. asar: an `unpacked` flag with no file, an integrity mismatch. dmg: an extra top-level file                                                                                                                                                                         | `zip-ignore-mode`, `asar-skip-unpacked`                       |
+| Transforms      | A fuse delta outside the wire; a fuse byte outside {`0`, `1`, `r`}; codesign changing a non-Mach-O file; Mach-O bytes changed outside the signature; an addition outside the allowed set; a branding source under a `file:` root; a branding source reached by a symlink out of `brandingRoots`; the manifest restore missing | `unchecked-transform`, `fuse-any-byte`, `branding-any-source` |
+| Publish check   | A file with no record; a digest mismatch; an unsigned record; a policy digest mismatch; a `latest-mac.yml` entry naming x64; a blockmap from another run; a CLI archive in the list                                                                                                                                           | `publish-by-name`, `allow-adhoc`                              |
+| Policy and LGPL | As in revision 2 (§1.11 there)                                                                                                                                                                                                                                                                                                | As in revision 2                                              |
+
+**(b) Real-entry fault runs.** Each run applies one fault patch in a scratch worktree and runs the real entry point. The desktop rows run on a macOS runner.
+
+| Entry                                                                                                                                           | Fault                                                                                                                                                                                                                         | Expected reason                                            |
+| ----------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------- |
+| Driver, unsigned                                                                                                                                | The afterPack hook rewrites one `app.asar` member with `@electron/asar`, without recording it                                                                                                                                 | `digest-mismatch`, and the ASAR integrity check also fails |
+| Driver, signed with an ephemeral self-signed identity in a temporary keychain (the policy identity for this test is that certificate's SHA-256) | The sign hook replaces a helper app's Mach-O with a different Mach-O, then signs                                                                                                                                              | `signature-only`                                           |
+| Driver, unsigned                                                                                                                                | A branding override whose source lies in a local `file:` dependency                                                                                                                                                           | `branding-source`                                          |
+| Driver, unsigned                                                                                                                                | An undeclared binary in `extraResources`                                                                                                                                                                                      | `unclaimed-file`                                           |
+| Driver, unsigned                                                                                                                                | `server-runtime-deps` missing                                                                                                                                                                                                 | `missing-part`                                             |
+| Driver, unsigned                                                                                                                                | An Electron zip whose digest doesn't match `SHASUMS256.txt`                                                                                                                                                                   | `electron-dist`                                            |
+| Web build                                                                                                                                       | Each in its own run: an MPL dependency imported from main, worker-only, or through `new URL`; a GPL `.wasm` in `public/`; an overwrite after the ledger was written; heic stubbed, its notice truncated, or the asset bundled | The named reason for each                                  |
+| Server build                                                                                                                                    | The web dist missing                                                                                                                                                                                                          | `missing-part`                                             |
+| Release job (Linux)                                                                                                                             | The publish check given a CLI archive, an x64 DMG, a modified ZIP, or an unsigned record                                                                                                                                      | `ungated-target`, `digest-mismatch`, `unsigned`            |
+
+Notarization isn't exercised in fault runs, because it needs Apple credentials. The publish check refuses records that aren't notarized and stapled, and the first real signed release run is part of acceptance.
+
+## 3. Milestone 1: Electron/Chromium component inventory
+
+### 3.1 Goal
+
+Produce a reviewed list of the components that ship in the exact Electron archive the build uses, with licenses and evidence, keyed to the archive digest. Then apply `decide()` to it and **report the result to the maintainer before any Phase A implementation.**
+
+### 3.2 Inputs
+
+- **The archive:** `electron-v44.10.1-darwin-arm64.zip`, verified against Electron's `SHASUMS256.txt` for v44.10.1. The copy cached on the development machine has sha256 `687f922034f1e991ab34ed7f47c4cb4e5c5e85e974b0ce155c22ce6d6f699aa3`, which still has to be verified against that file.
+- **Its license files:** `LICENSES.chromium.html` (779 entries) and `LICENSE`.
+- **Symbols:** the matching symbols archive from the same release, either Breakpad `-symbols.zip` or `-dsym.zip`, verified against the same `SHASUMS256.txt`.
+- **README.chromium files** for the candidate directories, fetched read-only from chromium.googlesource.com at the Chromium tag that Electron 44.10.1 is built on.
+
+### 3.3 Method
+
+1. **Members.** Every member of the zip must be attributed to Electron itself, to a credits entry, or to a declared entry. Preliminary finding: `Mantle.framework` and `ReactiveObjC.framework` ship, but no credits entry carries either name.
+2. **Entries to source directories.** Each credits entry is mapped to its Chromium directory through the README.chromium `Name:` and `License File:` fields, which are what the credits are generated from.
+3. **Compile evidence for native code.** The Breakpad `FILE` records of every Mach-O in the archive list the source files compiled into it. That covers `Electron Framework`, the helpers, `libffmpeg`, `libvk_swiftshader`, `chrome_crashpad_handler` and `app_shim_loader`. An entry is `compiled` when any record lies under its directory.
+4. **Resource evidence for JS and data.** Some components ship as data rather than code: the DevTools front end, Lighthouse, axe-core, hyphenation patterns and dictionaries. For these, `resources.pak` and `chrome_*_percent.pak` are decoded (their entries are gzip- or brotli-compressed), and the ICU and locale data are searched, for each candidate's license header and version string.
+5. **A status for each entry**:
+   - `compiled`;
+   - `resource`;
+   - `not-shipped`: no file records and no resource hits, supported by README.chromium `Shipped: no` or a platform-only directory;
+   - `unknown`, which fails closed.
+6. **A license for each shipped entry**, as a strict SPDX expression derived from its license text. Where an entry offers a choice, the inventory records the option taken; JSZip, for example, ships under MIT.
+7. **Output.** `decide()` runs against the allowlist. The result is written to `papilot/licenses/electron/44.10.1-darwin-arm64.json`, keyed to the zip digest, together with the report.
+
+### 3.4 Preliminary evidence (not the milestone deliverable)
+
+A read-only keyword scan of the cached archive's `LICENSES.chromium.html` found **68 of 779 entries** containing copyleft-family license text. These are candidates, not verdicts. Many are platform-only, such as the Android `play-services-*` entries, Windows `ISimpleDOM`, Linux `gtk`, `glibc` and `libsecret`, and NSS/NSPR. Others offer a permissive option, such as JSZip (MIT or GPL-3.0).
+
+| Candidate                                             | License text                                                            | Shipped on darwin-arm64?                                                                                                     |
+| ----------------------------------------------------- | ----------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| WebKit                                                | BSD, plus the GNU Library General Public License 2 (Blink's LGPL files) | **Almost certainly.** Blink is the renderer and is compiled into every Electron build; milestone 1 confirms it from symbols. |
+| ffmpeg                                                | LGPL-2.1 build                                                          | Yes; this is allowlisted as libffmpeg.                                                                                       |
+| AXE-CORE Accessibility Audit                          | MPL-2.0                                                                 | Unknown. Lighthouse and Devtools-Frontend are also listed.                                                                   |
+| Eigen                                                 | MPL-2.0                                                                 | Unknown (header-only; used for on-device ML)                                                                                 |
+| `symphonia-*` (8 crates)                              | MPL-2.0                                                                 | Unknown (Rust audio decoders)                                                                                                |
+| hunspell, hunspell dictionaries, hyphenation-patterns | MPL-1.1, GPL and LGPL tri-licence                                       | Unknown (macOS spellcheck uses the native checker)                                                                           |
+| url_parse                                             | MPL-1.1, GPL and LGPL tri-licence                                       | Unknown                                                                                                                      |
+| Braille Translation Library (liblouis)                | LGPL-3.0                                                                | Unknown                                                                                                                      |
+| EasyList                                              | GPL-3.0 or CC BY-SA 3.0                                                 | Unknown                                                                                                                      |
+
+**Consequence.** If Blink's LGPL code is confirmed, as expected, the desktop target fails the 4-entry policy for every Electron version. The maintainer's options, listed without a recommendation:
+
+- **(a)** add allowlist entries for each proven Electron-runtime LGPL component, version-bound to the verified archive;
+- **(b)** treat the verified Electron archive as one declared component, with its inventory reviewed for each Electron version;
+- **(c)** don't ship the desktop target.
+
+Implementation of the desktop part of Phase A waits for this decision. The web and server work and the verifier don't depend on it.
+
+## 4. Engine
+
+### 4.1 Reading order (E1)
+
+The definitions are revision 2's (§3.1 there), with one addition.
+
+**Third sustained column.** After a gutter is accepted, look inside each of its two sides for a channel that meets both conditions:
+
+- no row of that side within the band crosses it;
+- its support is at least max(3, 0.5·|S|), where _S_ is the accepted gutter's support.
+
+Measure that channel's two sub-sides to the side's own edges: the accepted gutter's edge and the band edge. If both sub-sides are prose and the alignment test holds, the band has three sustained columns, and the page is `single` with `twoColumns = false`.
+
+**Worked examples A–D** are revision 2's real fixtures with their results unchanged:
+
+- A, the R8 table: `single`, 9 lines;
+- B, the short right column: `two`, 24 lines;
+- C, the in-column table: `two`, 24 lines;
+- D, three equal columns: `single`, 12 lines.
+
+The new rule doesn't fire on any of them. In B and C, the left column's prose rows cross the table channel [158, 173]. A and D accept no gutter at all.
+
+**E. 240/150/45 pt with 16 pt gutters.** Courier 10 pt, 12 rows.
+
+- The columns are [36, 276], [292, 442] and [458, 500]. Column 3 holds 7-character lines such as "ab cd e": 3 words, 42 pt wide in a 45 pt column.
+- τ = 12, below the 16 pt gutters. `bandL` = 36 and `bandR` = 500.
+- Gutter [276, 292]: the left side has extent 240 and fill 1.00 ✓. The right side's extent is 208, and column 2's 150 pt fragments fill 0.72 with at least 3 words ✓. The right side's left edges are flush at 292 ✓. **Accepted.**
+- Gutter [442, 458]: the left side's extent is 406, and column 2 fills only 0.37 ✗. **Rejected.**
+
+Revision 2's rule would therefore return `two`, merging columns 2 and 3, which is wrong.
+
+The third-column check on the right side [292, 500] finds the channel [442, 458]:
+
+- no row crosses it, and its support of 12 is at least max(3, 6);
+- its sub-sides are 150 pt at fill 1.00 and 42 pt at fill 1.00, both with at least 3 words;
+- column 3's left edges are flush at 458.
+
+The result is **`single`, with 12 lines**.
+
+**E′. The mirror of E** (x′ = 612 − x).
+
+- The columns are [112, 154], [170, 320] and [336, 576].
+- Gutter [320, 336] is accepted: the right side is 240 at fill 1.00; the left side's extent is 208 at fill 0.72; and the left side's right edges are flush at 320.
+- Gutter [154, 170] is rejected: the right side's extent is 406, at fill 0.37.
+- The third-column check on the left side [112, 320] finds [154, 170].
+
+The result is **`single`, with 12 lines**.
+
+**Negative control (a documented limitation).** Take a two-column page whose left column is entirely a two-cell table, with cells of at least 3 words and no crossing rows. Geometry can't tell it from three columns, so it stays unsplit, and the fixture asserts that.
+
+**Unchanged from revision 2:**
+
+- the API: `columnRef: {band, column}`, `columnBounds(ref)`, and the consumer call sites (`align.ts:505`, `:563`; `inline.ts:247`, `:879`; `locate.ts:414`, `:738`, `:776`; `round.ts:630`; `effects.ts:1429`);
+- the F-RO-1 sweep;
+- the negative controls;
+- the pdfLaTeX corpora;
+- the metamorphic properties, including mirror.
+
+**Mutations to kill:** `width-ratio-25pct` and `no-third-column-check`.
+
+### 4.2 Structural inspection and page identity (E2, closed)
+
+These stay as revision 2 specified:
+
+- eager whole-tree validation at open, including xref generation numbers;
+- `EPDFDoc_GetPageObjectNumberByIndex` must match each leaf before any trusted metadata is returned;
+- box checks for geometry only;
+- fixtures F-PT-1 to F-PT-10.
+
+### 4.3 Budgets, deadline and cancellation (E3)
+
+**Today** (verified at `5cb00cd755`):
+
+- Each page gets its own guard, with `deadlineAt = now() + maxInspectMs` (`pdfInspect.ts:1494`), where `now` is `performance.now()` (`:1015`). The clock is checked on the first step and then every 16th step (`:67`).
+- `inflateSync` runs with a `maxOutputLength` (`:803`).
+- The caches are unbounded (`:986–988`).
+- Dictionary tokenizing (`:308`) and the work done at open don't tick.
+- The engine runs in the caller's thread, so nothing can stop an in-flight synchronous job.
+
+**Design.**
 
 ```ts
 interface InspectJob {
-  readonly signal: AbortSignal; // the compare job's cancellable deadline
-  readonly maxWorkSteps: number; // aggregate actual work across all pages and the tree
-  readonly maxDecodedBytes: number; // aggregate decoded bytes
-  readonly maxCacheBytes: number; // LRU cap across all caches
-  readonly now: () => number;
+  readonly deadlineAt: number; // performance.now() in the job's thread: monotonic
+  readonly maxWorkSteps: number; // aggregate across the open-time work and all pages
+  readonly maxDecodedBytes: number;
+  readonly maxCacheBytes: number;
 }
-interface PageBudget {
-  readonly logicalSteps: number;
-  readonly logicalBytes: number;
-} // per page, independent of the cache
 ```
 
-- **Two counters.**
-  - _Logical_ per-page cost decides each page's outcome. A cache hit charges the cached cost again, so cold and warm order give the same result.
-  - The _actual_ job-level work bounds the aggregate CPU and decoding. Once it is exhausted, or the signal aborts, the remaining pages fail closed. Budgets can only move results towards fail-closed.
-- **Memory.** One LRU with a byte cap covers object streams, CMaps and page metadata. Eviction changes only time.
-- **No context-dependent caching.** Failures caused by a budget or the deadline are never cached; only structural failures are.
-- **All work is charged.**
-  - The tokenizer ticks every 256 bytes it scans.
-  - Every decode stage is charged for its input bytes before it runs, and for its output, including failed stages.
-  - Synchronous `inflateSync` runs with `maxOutputLength` ≤ the remaining job bytes, so the byte budget bounds its time.
-  - The clock and the signal are checked at every tick, at the existing cadence of the first tick and then every 16th.
+- **One job guard everywhere.** A single job guard is threaded through:
+  - the xref parse and the eager page-tree validation at open;
+  - the tokenizer, which ticks once per 256 bytes scanned;
+  - every filter stage;
+  - CMap parsing.
 
-**Tests (injected clock and signal):**
+  The deadline is checked at the existing cadence, now in all of these loops. The per-page logical budgets from revision 2 stay.
 
-1. **Aggregate exhaustion:** with a small job budget, the later pages fail closed and the earlier results are unchanged.
-2. **Cold vs warm order:** pages 0..n and n..0 give identical results when the aggregate isn't exhausted.
-3. **Cancellation** mid-page.
-4. **No cached budget failures:** a page that failed on budget succeeds when retried with a fresh budget.
-5. **Cache cap:** eviction under the byte cap doesn't change results.
-6. **Clock:** the clock advances past the deadline after the first successful check. This kills `clock-first-tick-only`.
-7. **Fuzz** termination.
+- **Inflate.** `inflateSync` is a single native call that JavaScript can't interrupt.
+  - Its output is capped with `maxOutputLength = min(remaining page bytes, remaining job bytes, 16 MiB)`. A stream that exceeds the cap fails with `budget-exceeded`.
+  - Input bytes are charged before the call and output bytes after it. The deadline is checked before and after every call.
+  - So the worst-case overrun past the deadline is one capped call.
+- **Allocations at open.**
+  - Each xref entry and each page-tree node (the leaves array and the visited set) is charged to the job's steps and bytes.
+  - `maxObjects` is derived from the file length.
+  - Exceeding either limit makes the whole document fail closed, before any page result is produced.
+- **Cancellation.** A compare or render job runs in a dedicated `worker_threads` Worker started by `runCompareJob(input, {signal, timeoutMs})`.
+  - The parent arms a timer for `timeoutMs`.
+  - On abort or timeout, the parent calls `worker.terminate()`. That stops JavaScript at the next safe point: immediately inside a JS loop, or as soon as a native call returns. The job then resolves to `{ok: false, reason: "cancelled" | "deadline-exceeded"}`, with no partial result.
+  - Each job gets a fresh worker. PDFium's WASM state lives in the worker, so termination discards it.
+  - The in-worker deadline still yields a clean `deadline-exceeded` result for pages when the job finishes in time; termination is the backstop.
+- **Caches.** Each job has one byte-capped LRU. Failures caused by the budget or the deadline are never cached.
 
-### 3.4 Probe (E4)
+**Tests:**
 
-- **Result type:** `PdfProbeResult = {ok: true, report} | {ok: false, failures, report?}`.
-- **Golden fixture:** `papilot/packages/engine/probe-fixture/` holds the PDF, its `.synctex.gz` and `probe.expected.json`.
-- **Removed:** `skipSynctex` and the `min*` defaults.
-- **Loaded bytes are hashed.** In SEA mode both WASM loaders read through `NodeSea.getRawAsset` (`pdfiumRuntime.ts:43`, `synctex.ts:155`). Every loader therefore reports the sha256 of the _exact bytes_ it passes to WebAssembly. The probe compares those digests with the target ledger's records for `pdfium.wasm` and `synctex.wasm`.
-- **Artifact-rooted paths.** In non-SEA modes, resolved paths must also lie inside `--artifact-root`.
-- **The parent converts every failure into `ok: false`.** `spawnPdfProbe.ts:65` turns each of these into a failure instead of rejecting:
-  - timeout (`error.killed` or a signal);
-  - a crash (non-zero exit or a signal);
-  - stdout that isn't valid JSON or doesn't match the schema;
-  - empty output.
-- **Timing:** wall time and worker time are reported separately.
-- **Four modes:** source, packed CLI extracted outside the checkout, SEA, and Electron. All four reports must be equal, apart from paths and timings.
+1. **Aggregate exhaustion:** later pages fail closed, and earlier results are unchanged.
+2. **Cold vs warm order:** pages processed 0..n and n..0 give identical results.
+3. **No cached budget failures:** a page that failed on budget succeeds when retried with a fresh budget.
+4. **Cache cap:** eviction under the byte cap doesn't change results.
+5. **Injected clock:** the clock passes the deadline after the first successful check. This kills `clock-first-tick-only`.
+6. **Real cancellation.** `runCompareJob` runs on a slow but valid fixture (about 200k tiny objects in object streams, with raised budgets), and the test aborts after the worker posts `started`. Then:
+   - the promise settles as `cancelled` within 1 s;
+   - the worker's `exit` event fires;
+   - the next job on the same runner succeeds.
+7. **Real deadline:** the same fixture with `timeoutMs: 200` resolves to `deadline-exceeded`, with no partial result.
+8. **Caps at open:**
+   - an xref `/Size` of 10^8 in a small file fails closed without allocating;
+   - a page tree with 10^6 leaves is charged and fails on budget.
+9. **Fuzz** termination.
 
-## 4. Deletions and measurement (no quotas)
+### 4.4 Probe (E4)
 
-**Deleted:**
+The design is revision 2's §3.4. Phase A covers two modes:
 
-- the forensic block in `scripts/lib/third-party-licenses.ts`: `:1583–1714` and `:1809–4178`, which covers source-map pairing, Hermes and debug-ID handling, filesystem walkers, notice regexes, code sniffers, build-script grepping, the fallback autolinking walk and the early-return guard;
-- `apps/mobile/scripts/audit-mobile-export.mts`;
-- the map steps in `.github/actions/eas-local-build/action.yml`;
-- the `eas.json` `SOURCEMAP_FILE` change;
-- `scripts/build-license-wiring.test.ts`;
-- the branch's growth of `scripts/lib/third-party-licenses.test.ts`.
+- **source**;
+- **the packaged Electron `.app`**, with the bytes actually loaded hashed and compared with the ledger.
 
-**Moved:**
+The SEA and packed-CLI modes arrive with those targets. The parent still converts a timeout, a crash, or malformed output into `ok: false`.
 
-- The SPDX classifier (`:1197–1474`) moves to `papilot/scripts/licenses/policy.ts`.
-- The pins and the allowlist move to `papilot/scripts/licenses/`.
-- The notice inputs move to `papilot/licenses/`.
+## 5. Desktop staged install (pnpm)
 
-**Target state:**
+**Status.** The failure is pre-existing on main, and the reproduction is still unverified. During this revision, `pgrep -x pnpm` returned PID 20069, another install that this task didn't start.
 
-- `scripts/lib/third-party-licenses.ts` returns to main byte for byte.
-- Papilot's code lives in `papilot/scripts/licenses/`: policy, ownership, the provenance ledger, the producer plugins, stage capture, the Cargo ledger, the gate, LGPL, the mobile guard and native checks, the WebView producer hook, and the pin tool.
-- Seams appear in the upstream build entry points and configs that §1.3 names: the web, server and seven desktop pack configs, `cli.ts`, `build-cli-archive.ts`, `build-desktop-artifact.ts` (`afterSign` and stage capture), `metro.config.js`, `app.config.ts` (the config plugin), `generate-device-stream.mts`, and `apps/mobile/package.json`. All are ledgered in `papilot/UPSTREAM_PATCHES.md`.
+**The command, identical on both trees.** Run it from a clean checkout of each tree, with no other pnpm process running:
 
-**Measurement.** Production and test line counts, and seam sizes, are measured and reported _after the web target works end to end_, and again after each later target. They are not acceptance criteria.
+```sh
+pnpm_config_frozen_lockfile=true pnpm_config_offline=true \
+  node scripts/build-desktop-artifact.ts --platform mac --target dmg --arch arm64 --keep-stage --verbose
+```
 
-**Engine.** One classifier in `render/columns.ts` replaces `pdf.ts:358–638`. `ensurePageTree` gains identity and generation checks. `pdfInspect.ts` gains the job budget and the LRU. The regression tests are reorganized by behaviour, with no assertion dropped.
+For each tree, record:
 
-## 5. Desktop staged-install failure
+- the commit;
+- the pnpm and vp versions;
+- the exit status;
+- the first `ERR_PNPM_*` code;
+- the stage `package.json`'s `packageManager`;
+- whether the stage contains a `pnpm-lock.yaml`.
 
-**Status: pre-existing on main, reproduction unverified.**
+| Tree   | Commit       | Result                  |
+| ------ | ------------ | ----------------------- |
+| main   | `aff49c9054` | Not run yet (pnpm busy) |
+| branch | `5cb00cd755` | Not run yet (pnpm busy) |
 
-- **Blocked again.** `pgrep -x pnpm` returned PID 39872 during this revision: `pnpm install --frozen-lockfile --offline …`, in disk wait, not started by this task.
-- **The mechanism is on main.** It was traced statically in revision 1 and confirmed again here:
-  - the root `packageManager` is copied into the stage manifest (branch `:4245`, main `:4145`);
-  - no lockfile is copied into the stage;
-  - the stage runs `vp install --prod`;
-  - pnpm 12's env installer raises `ERR_PNPM_FROZEN_LOCKFILE_WITH_OUTDATED_LOCKFILE` for `packageManagerDependencies` whenever frozen mode reaches a stage with no lockfile.
-- **Tracked separately.** This is its own packaging issue, not part of the license work.
-- **Branch acceptance requires a clean desktop build:** the macOS arm64 staged production install through `afterSign` with the gate passing.
-- **Repro, once pnpm is idle (frozen and offline):** a minimal stage containing `packageManager` and no lockfile, running `pnpm install --prod --offline --frozen-lockfile`, on both trees. The full path is `pnpm_config_frozen_lockfile=true node scripts/build-desktop-artifact.ts --platform mac --arch arm64 --keep-stage`.
-- **Fix (Q5, revised).** Derive a **frozen stage lockfile from the reviewed root resolution**, instead of using `--no-frozen-lockfile`. The same mechanism covers the CLI archive stage, which has the same pattern (`build-cli-archive.ts:182`). The stage install then runs with `--frozen-lockfile --offline`, and pnpm itself rejects any inconsistent projection.
+**Branch acceptance:** the unconditional gate produces a verified `desktop-mac-arm64.verification.json` from a clean staged install.
 
-## 6. Open questions
+**Issue draft**, to be filed as a separate packaging issue:
 
-These are only the questions that change the design. Items the review decided are not repeated: the resolver plus serialization guard, the post-install placement, the full GPL and LGPL texts, and unsplit three-column pages.
+> **Desktop staged production install fails under frozen-lockfile mode**
+>
+> `build-desktop-artifact.ts` copies the root `packageManager` into the stage manifest but no lockfile, then runs `vp install --prod` (`STAGE_INSTALL_ARGS`, `:986`). When frozen mode reaches the stage (for example through `pnpm_config_frozen_lockfile=true`), pnpm 12's env installer raises `ERR_PNPM_FROZEN_LOCKFILE_WITH_OUTDATED_LOCKFILE` for `packageManagerDependencies`. The same pattern exists in the CLI archive stage (`build-cli-archive.ts:182`).
+>
+> Repro: the command above, on main and on the branch. Record the results in the table.
+>
+> Proposed fix: derive a frozen stage lockfile from the reviewed root resolution, either from a committed stage importer deployed with `pnpm deploy --prod` or by projecting the root lockfile's subgraph. Then install with `--frozen-lockfile --offline`. Don't use `--no-frozen-lockfile`.
+>
+> Acceptance: a clean macOS arm64 staged install, frozen and offline, on both trees.
 
-| #   | Question                                                                                                                                                                                                                                | Recommendation                                                                                                                                                                                                                                                                                                                                            |
-| --- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Q1  | Where do ledgers live? Sibling files next to their root, or inside the trees?                                                                                                                                                           | **Sibling files `<root>.provenance.json`, never shipped.** Mounts reference them by digest. In-tree ledgers would ship build metadata and complicate ASAR and SEA. CI jobs that split producers and assemblers upload the sibling ledgers alongside their trees.                                                                                          |
-| Q2  | `nativePackages`: exact-version declarations for every npm package that ships a binary (`node-pty`, the fff platform packages, `@transcribe-cpp/*`, `@cursor/sdk-*`, `@embedpdf/pdfium`'s WASM, …). Is the maintenance cost acceptable? | **Yes.** It is the only non-forensic way to satisfy R5.5c. An upgrade forces a review of what the binary embeds.                                                                                                                                                                                                                                          |
-| Q3  | Mobile native notices: ship them as a native resource, and show them in the existing licenses screen (this is mobile UI work; `apps/mobile-nitro` too if it ships, see Q6)?                                                             | **Yes.** R8.5c requires native components in the shipped notices.                                                                                                                                                                                                                                                                                         |
-| Q4  | Installer wrappers (the NSIS stub, the AppImage runtime pinned at 1.0.3, the deb control files, DMG): are they inside the desktop gate?                                                                                                 | **Declare them as components of an `installer` part with notices.** After the installers are built, verify that each installer contains exactly the gated app tree plus its declared wrapper. Phase 2 covers DMG and zip; NSIS and AppImage follow.                                                                                                       |
-| Q5  | How should the frozen stage lockfile be derived?                                                                                                                                                                                        | **Spike (a): a committed stage importer**, `papilot/desktop-stage/package.json`, generated from `selectCliRuntimeExternalDependencies` and the desktop runtime dependencies and kept in sync by a test, deployed with `pnpm deploy --prod`. **Fallback (b):** a projection of the root lockfile subgraph into the stage. Both install frozen and offline. |
-| Q6  | Is `apps/mobile-nitro` a shipped Papilot target?                                                                                                                                                                                        | **Confirm.** If it ships, it is a mobile target with its own producers. Its Modules, Gradle and Pods get the same native checks, and its JS bundler gets the guard. If it doesn't ship, exclude it explicitly in the target table.                                                                                                                        |
-| Q7  | The Node runtime inside the SEA and CLI archive has no notice today. This gap is pre-existing upstream.                                                                                                                                 | **Add `declared:node-runtime`** with Node's `LICENSE` for `engines.node`, pinned through the same acquisition and pin flow as LGPL. It becomes a required member, so I2 fails until it exists.                                                                                                                                                            |
-| Q8  | Copied third-party source in first-party directories: run the marker scan, or accept the risk?                                                                                                                                          | **Run the marker scan on producer-included first-party sources.** It can only add failures. The residual risk without markers stays documented.                                                                                                                                                                                                           |
+## 6. Later phases (release-blocked until gated)
 
-## 7. Phase 2 acceptance criteria
+These targets stay in the product, but the publish check rejects them. Each entry lists the requirements known so far; revision 2 (`ecceb78222`, §1) has the fuller drafts.
 
-1. **Final-tree gates pass on clean real builds:** web, server tree, SEA, the CLI archive (linux x64 and mac arm64), **a clean desktop build (macOS arm64)**, the Windows sidecar where CI has Windows, mobile `preview` (embedded) and `development` (dev client).
-2. **The release-entry fault matrix (§1.11 b)** fails every fault with its named reason, one fault per run.
-3. **Unit checks** kill every named mutation, and the replay table is included.
-4. **Engine:** the worked examples A–D, F-RO, F-PT (including F-PT-9) and the E3 tests are green; the 292 existing tests stay green; compare/render median stays at about 205 ms or better (measured, not a gate).
-5. **Line counts and seam sizes** are reported after the first complete target.
+- **SEA executable.**
+  - The gate covers the bootstrap graph plus the actual embedded asset map.
+  - **Embedded key-set verification:** the SEA blob (`NODE_SEA_BLOB`) is read back out of the built executable, and its keys and bytes are compared with the recorded `cliAssets` map.
+  - **Positive control:** a `.txt` file in `cliAssetDir` isn't embedded, because the filter keeps only `.mjs`, `.wasm` and `.LICENSE`, so it must pass. An extra `.mjs` _is_ embedded, so it must fail without a binding.
+  - **Node byte provenance:** the Node binary's digest equals the entry in nodejs.org's `SHASUMS256.txt` for `engines.node` and the platform.
+  - A notice for the Node runtime is needed.
+- **Standalone CLI archive and npm launcher.**
+  - Members are checked after signing.
+  - The stage graph is captured before the cleanup at `build-cli-archive.ts:218`.
+  - The `resource-monitor/` directory gets a Cargo ledger.
+  - **libatomic byte provenance:** the `.deb`'s digest is checked against the Ubuntu archive index, the extracted `libatomic.so.1` against the package's `md5sums`, and the dpkg version and source are recorded.
+  - `SHA256SUMS` is covered.
+  - The npm launcher publishes only once the archives it fetches are gated.
+- **Windows.**
+  - The NSIS installer wrapper;
+  - the `server.asar` sidecar;
+  - the `jsign` transform, with a proof that only the Authenticode signature changed;
+  - the nested WSL CLI archive.
+- **Linux.**
+  - The AppImage runtime (1.0.3) and the deb control files, as declared wrapper parts;
+  - `linux-after-pack.ts`;
+  - the Cargo capture helpers;
+  - `browser-secret` (C);
+  - the GNOME extension;
+  - patchelf.
+- **macOS x64.**
+  - The same checks as arm64, with an x64 Electron inventory.
+  - It's built on arm64 runners, so the compile cache is skipped, and the required-part rule for `compile-cache` has to account for that.
+- **Mobile native**, in both embedded and dev-client profiles.
+  - The Metro guard runs at both resolution and serialization, with a success-only cache scoped per build and policy.
+  - WebView producer sidecars.
+  - The resolved Gradle classpath (Licensee), including **AAR embedded components**: `jni/**/*.so`, `classes.jar` and `libs/*.jar` inside each AAR are inspected and declared.
+  - CocoaPods, from `Podfile.lock` and the acknowledgements, including **vendored binaries resolved through podspec inputs** (`vendored_frameworks`, `vendored_libraries` and `source_files`, via `pod ipc spec`).
+  - First-party vendored inputs, such as `t3-highlights/Vendor` and `ghostty-vt.xcframework`.
+  - The lockfile closure of the mobile importer.
+  - **Receipts per OS:** the Gradle task's receipt on Android and the Xcode phase's receipt on iOS, each tied to the build ID and the policy digest.
+  - Forced rebundling.
+  - Mobile notices that include native components (R8.5c).
+  - **LGPL absence:** importing heic-to or lamejs fails, both in app JS and through the WebView producer.
+  - The EAS `post-install` hook placement.
+- **Mobile OTA (EAS Update).** A Metro guard receipt from the export, plus a publish check on the exact digests of the update bundle.
+- **Hosted web.** Either build with `vercel build` and deploy with `vercel deploy --prebuilt` from the verified web dist, or keep it blocked (Q4).
+- **Installer wrappers beyond DMG** (revision 2's Q4).
 
-## Appendix A: Spikes and verified facts
+## 7. Findings map
 
-None of this is committed. The spike files are in the session scratchpad.
+**Review of revision 2:**
 
-**From revision 1:**
+| Finding                           | Where                                                                     |
+| --------------------------------- | ------------------------------------------------------------------------- |
+| S1 Scope                          | §1, §6                                                                    |
+| S2 Unconditional desktop gate     | §2.3–2.5; the unsigned changed-ASAR fault run in §2.10 (b)                |
+| S3 Transforms can't launder bytes | §2.3; the Mach-O replacement and `file:` branding fault runs in §2.10 (b) |
+| S4 Electron inventory             | §3; preliminary evidence in §3.4; decision Q1                             |
+| S5 Engine                         | §4.1 (E, E′), §4.3                                                        |
+| S6 pnpm                           | §5                                                                        |
 
-- **Vite/Rolldown:** `chunk.moduleIds` and `asset.originalFileNames` exist; worker pipelines are separate; small assets are inlined as data URIs.
-- **pnpm 12:** the mobile `pnpm licenses list` spike returned 681 packages; build-time-only packages are `lightningcss` and `lightningcss-darwin-arm64`; `node-forge` is `(BSD-3-Clause OR GPL-2.0)`; three first-party `file:` modules report `Unknown`.
-- **pnpm environment forwarding:** settings reach scripts as `pnpm_config_*`.
-- **Expo/Metro hook points:** as documented in revision 1.
+**Earlier findings.** Revision 2's map (`ecceb78222`, §2) still holds, with its dispositions closed as D10. Rows are assigned to phases as follows:
 
-**Verified for revision 2, at `5cb00cd755`:**
+- **Phase A:**
+  - R1.1–R1.7;
+  - R4.5 and R4.7;
+  - R5.5a, R5.5c–h, R5.6, R5.7;
+  - R6;
+  - R7.1 (web, server and desktop), R7.2's budget part, R7.5–R7.7;
+  - R8.1a–e (desktop stage), R8.2b, R8.3's budget part, R8.6, R8.7;
+  - R9.2a, R9.3, R9.4a–b, R9.5–R9.9;
+  - R10.2, R10.4, R10.5, R10.6a, R10.7a–c (web and desktop), R10.8;
+  - R11: truncated notices, short right column, `/Count`, desktop pnpm;
+  - D1 (web, server and desktop), D3, D4, D5 (desktop stage and Electron), D7, D8, D9, D12;
+  - R5.5b for the desktop stage.
+- **Later phases:**
+  - mobile: R8.5a–c, R9.1a–c, R9.2c, R10.3, R10.6b (Expo autolinking on Windows), R11 Direction 1–5, D2, and the mobile parts of D6;
+  - SEA and CLI: R5.5b for the CLI stage, the CLI parts of R8.1, the SEA and CLI parts of D1, D5's CLI stage and libatomic, and the `.txt` positive control;
+  - Windows and Linux: their parts of D1.
+- **Moot (unchanged):** the source-map items.
 
-- **Server build order.** `runServerBuild` copies `apps/web/dist` to `dist/client` and applies icon overrides _after_ the pack's `writeBundle` gate. With no web dist it only logs a warning (`cli.ts:98–118`).
-- **SEA.** `runServerBuildExe` runs pack `"bundle"`, then the gate, then pack `"1"`, which builds the bootstrap and embeds `cliAssets(cliAssetDir)`; that function keeps only `.mjs`, `.wasm` and `.LICENSE` (`cli.ts:160–166`, `apps/server/vite.config.ts:150–165`, `cli-assets.ts:6`).
-- **CLI archive.** The stage cleanup deletes the lockfile, manifest and pnpm metadata (`build-cli-archive.ts:218–233`). libatomic records its dpkg values (`:280–320`). Members are staged separately: executable, `client/`, `resource-monitor/` (`:646–650`). The gate runs before signing (`:657`).
-- **Desktop.** `afterPack` is `prepare-server-compile-cache.cjs`, or `linux-after-pack.ts` on linux. `extraResources` covers `cursor-sdk`, `resource-monitor`, the linux capture, gnome and browser-secret helpers, mac `apple-speech`, the Windows server sidecar and WSL runtime. `asarUnpack` rules vary per platform (`build-desktop-artifact.ts:1093–1133`, `:2873–2916`). There are seven pack entries in `apps/desktop/vite.config.ts`. The native helpers are Cargo (three, all with `Cargo.lock`), C (`browser-secret`) and Swift (`apple-speech`).
-- **Web branding.** `closeBundle` overwrites `manifest.webmanifest` and the icons in the outDir (`apps/web/vite.config.ts:569–579`).
-- **Mobile.**
-  - The `generate-device-stream.mts` `build()` call uses `configFile: false`, `write: false` and the `iife` format, and writes into `.generated/<stem>`.
-  - `t3-preview-tunnel` declares `com.squareup.okhttp3:okhttp:4.12.0`, and `t3-agent-notifications` declares Firebase and AndroidX.
-  - `T3HighlightsNative.podspec` compiles `Vendor/**/*.{c,h,inc}`, and `T3TerminalNative.podspec` vendors `ghostty-vt.xcframework`.
-  - EAS profiles: `development`, `development-simulator` and `preview:dev` are dev clients; `preview`, `production` and `testflight` embed a bundle.
-- **LGPL packages.** `@breezystack/lamejs@1.2.7` ships `dist/lamejs.js` (`module`/`import`) and `dist/lamejs.iife.js` (`main`/`require`). The main generator calls `.trim()` on `noticeFile` content (main `third-party-licenses.ts:868`). heic-to's `dist/csp/heic-to.js` is 2,995,463 bytes.
-- **PDFium.** `@embedpdf/pdfium@2.15.1` exports `EPDFDoc_GetPageObjectNumberByIndex`. The inspector caches are unbounded Maps (`pdfInspect.ts:986–988`).
-- **Probe.** `spawnPdfProbe` uses `execFile` with a 30 s timeout (`:65`). Both WASM loaders use `NodeSea.getRawAsset` in SEA mode.
-- **Notices.** No `customNotices` entry exists for the Node runtime.
+## 8. Open questions
+
+| #   | Question                                                                                                                                                          | Recommendation                                                                                                                                                                                                             |
+| --- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Q1  | If milestone 1 confirms that Blink's LGPL code, or any MPL entry, ships: which policy applies?                                                                    | **Maintainer decision** (options in §3.4). It blocks implementation of the desktop part of Phase A, but not the verifier or the web and server work.                                                                       |
+| Q2  | The inherited `release.yml` builds and publishes every platform, so the publish check fails every run. How should only gated targets be released?                 | **Add a Papilot release workflow** that calls `release-desktop.yml` for macOS arm64 only and runs the publish check before publishing. Leave upstream's `release.yml` untouched for merges. The maintainer decides timing. |
+| Q3  | How should the frozen stage lockfile be derived (revision 2's Q5)?                                                                                                | **Spike (a):** a committed stage importer deployed with `pnpm deploy --prod`. **Fallback (b):** a projection of the root lockfile.                                                                                         |
+| Q4  | Hosted web: gate it in Phase A by switching to `vercel deploy --prebuilt` from the verified dist, or leave it blocked?                                            | **Leave it blocked in Phase A**, since that's the smallest change. Revisit once the web target is gated.                                                                                                                   |
+| Q5  | Which Developer ID Team ID does `policy.release.teamId` pin? Is notarization meant to use the App Store Connect API key already wired into `release-desktop.yml`? | **Confirm both.**                                                                                                                                                                                                          |
+
+## 9. Milestones and acceptance (Phase A)
+
+**Order:**
+
+1. **M1:** the Electron inventory and its report (§3). Stop for the maintainer's decision.
+2. **M2:** the verifier (readers and ledger matching), the policy, the Rolldown producer, the web target end to end, and the publish check. Line counts and seam sizes are measured here.
+3. **M3:** the server tree, and ledger transport across jobs.
+4. **M4:** macOS arm64 desktop: stage capture (which needs §5 fixed), the afterPack and sign hooks, the driver gate, and the verification record.
+5. **E:** the engine work in §4, in parallel with M2–M4.
+
+**Acceptance:**
+
+1. The M1 report is delivered, and the maintainer's policy decision is recorded in the policy file.
+2. Desktop end to end:
+   - a clean macOS arm64 build through the real driver produces a verified record on the unsigned path;
+   - a release-CI run produces a signed, notarized and stapled record;
+   - the publish check accepts exactly the DMG, the ZIP, their blockmaps and the arm64 `latest-mac.yml` entries, and rejects every other asset.
+3. Every fault run in §2.10 (b) fails with its reason.
+4. The unit checks kill every named mutation.
+5. Engine:
+   - A–E′, F-RO, F-PT and the E3 tests, including real cancellation, are green;
+   - the 292 existing tests stay green;
+   - the compare/render median of about 205 ms is reported, not gated.
+
+## Appendix A: Facts verified for revision 3
+
+Revision 2's Appendix A still holds. In addition, at `5cb00cd755`:
+
+- **app-builder-lib 26.16.1** (pinned in `pnpm-workspace.yaml`; the local patch touches NSIS only):
+  - `doSignAfterPack` calls `emitAfterSign` only when `signApp` returned true; otherwise it warns that `afterSign` was skipped (`out/platformPackager.js:337–343`).
+  - The order inside `pack` is: copy the app files, compute ASAR integrity, `beforeCopyExtraFiles`, `extraResources` and `extraFiles`, `afterPack`, the sanity check, fuses ("MUST be flipped right before signing"), then signing (`:220–258`).
+  - On macOS, `sign()` returns false when it finds no identity, and after signing it notarizes unless `mac.notarize === false` (`out/macPackager.js:322–349`, `out/mac/MacTargetHelper.js:256–268`).
+- **@electron/fuses 1.8.0:**
+  - the sentinel is `dL7pKGdnNz796PbbjQWNKmHXBZaB9tsX`;
+  - the wire is a version byte and a length byte followed by the fuse bytes, whose states are 0x30, 0x31 and 0x72;
+  - `resetAdHocDarwinSignature` runs `codesign --sign - --force --preserve-metadata=…` on the `.app`.
+- **The desktop driver:**
+  - runs electron-builder as a CLI subprocess (`build-desktop-artifact.ts:4383`);
+  - on the unsigned path sets `CSC_IDENTITY_AUTO_DISCOVERY=false` and removes the signing and notarization credentials (`:4332–4338`);
+  - sets `mac.sign` to `scripts/sign-macos.ts`, which calls `@electron/osx-sign`, only when signing (`:2975`);
+  - sets `resetAdHocDarwinSignature` for unsigned mac builds (`:2883`);
+  - builds the mac targets `dmg` and `zip` (`:2938`), with an `/Applications` link among the DMG contents (`:2987–3006`);
+  - applies the web branding in place (`:4100`);
+  - copies the artifacts after `validateMacPackagedPayload` (`:4415–4418`).
+- **The afterPack hook** `prepare-server-compile-cache.cjs` runs the packaged executable as Node to write a prepared server compile cache under `Resources/`. It skips cross-arch targets, and also skips when `T3CODE_DESKTOP_UNTRUSTED_BUNDLE=true`.
+- **Release workflows:**
+  - `build_bundle` copies `.vite/manifest.json` to `vite-manifest.release.json`, and uploads `apps/server/dist` and `apps/desktop/dist-electron` as `js-bundle` (release.yml:605–623).
+  - `release-desktop.yml` downloads and restores that bundle (`:278–291`), and applies the web branding for the CLI archive (`:324–330`).
+  - The `release` job publishes the DMG, ZIP, AppImage, deb and exe files, the blockmaps and yml files, the CLI tarballs, an optional APK, and `SHA256SUMS` (`:925–945`).
+  - `build_web` re-resolves the lockfile (`:1240`), and Vercel builds the web app from source (`:1268`).
+- **The Electron 44.10.1 darwin-arm64 zip** (cached copy sha256 `687f9220…6f699aa3`) contains:
+  - `Electron Framework` (203,655,824 bytes);
+  - `libffmpeg.dylib` and `libvk_swiftshader.dylib`;
+  - `chrome_crashpad_handler` and `app_shim_loader`;
+  - four helper apps;
+  - the Squirrel, Mantle and ReactiveObjC frameworks;
+  - `resources.pak` and `default_app.asar`;
+  - `LICENSE` and `LICENSES.chromium.html` (779 entries).
+- **The engine** has no worker around compare jobs; the only child process in `src/` is the probe.
