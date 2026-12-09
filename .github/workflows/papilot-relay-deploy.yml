@@ -113,9 +113,11 @@ jobs:
         with:
           install-args: "--filter=t3code-relay..."
 
-      - name: Validate, guard single plan, and run Papilot relay ${{ inputs.operation }} (${{ inputs.stage }})
-        run: node papilot/scripts/relay-deploy.ts "${{ inputs.operation }}" --stage "${{ inputs.stage }}"
+      - name: Validate, guard single plan, and run Papilot relay
+        run: node papilot/scripts/relay-deploy.ts "$PAPILOT_RELAY_OPERATION" --stage "$PAPILOT_RELAY_STAGE"
         env:
+          PAPILOT_RELAY_OPERATION: ${{ inputs.operation }}
+          PAPILOT_RELAY_STAGE: ${{ inputs.stage }}
           # Redirect PublishClientConfig away from repo-root .env on the runner.
           T3CODE_RELAY_CLIENT_CONFIG_ENV: ${{ runner.temp }}/relay-client-config.env
           PAPILOT_RELAY_ALLOW_PLAN_MUTATIONS: ${{ inputs.allow_plan_mutations }}

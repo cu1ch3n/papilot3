@@ -52,7 +52,7 @@ export function parseRelayDeployArgs(
     return {
       ok: false,
       error:
-        "Refusing 'destroy' for managed Papilot relay stages (prod/staging). Follow the manual teardown procedure in docs/papilot/relay.md.",
+        "Refusing 'destroy' for managed Papilot relay stages (prod/staging). To preview changes, dispatch the Papilot Relay Deploy workflow on refs/heads/main with operation=plan; for teardown, follow the manual procedure in docs/papilot/relay.md.",
     };
   }
   if (rawMode !== "plan" && rawMode !== "deploy") {
@@ -311,7 +311,7 @@ async function runGuardedPreflight(options: {
     return {
       ok: false,
       errors: [
-        `Refusing 'destroy' for managed Papilot relay stage "${options.stage}". Follow the manual teardown procedure in docs/papilot/relay.md.`,
+        `Refusing 'destroy' for managed Papilot relay stage "${options.stage}". To preview changes, dispatch the Papilot Relay Deploy workflow on refs/heads/main with operation=plan; for teardown, follow the manual procedure in docs/papilot/relay.md.`,
       ],
     };
   }

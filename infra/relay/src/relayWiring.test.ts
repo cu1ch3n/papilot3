@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off unsafeEffectTypeAssertion:off anyUnknownInErrorContext:off - test suite checks real workflow/source wiring, Alchemy stack registration, real migrations directory, in-memory Alchemist deploys, and local PG17 integration.
+// @effect-diagnostics nodeBuiltinImport:off unsafeEffectTypeAssertion:off anyUnknownInErrorContext:off processEnvInEffect:off - test suite checks real workflow/source wiring, Alchemy stack registration, real migrations directory, in-memory Alchemist deploys, real Provisioning.deployMissing under CI, and local PG17 integration.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeModule from "node:module";
@@ -11,7 +11,8 @@ import * as Alchemy from "alchemy";
 import * as Alchemist from "alchemy/Alchemist";
 import * as Output from "alchemy/Output";
 import * as Provider from "alchemy/Provider";
-import { inMemoryState } from "alchemy/State";
+import { inMemoryState, State } from "alchemy/State";
+import * as Provisioning from "alchemy/State/Provisioning";
 import * as Test from "@alchemy.run/test/Vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { afterAll, beforeAll, describe, expect, it } from "@effect/vitest";
@@ -1472,8 +1473,17 @@ describe("Papilot relay workflow deploy guards, CI-only gate, resource-TYPE clas
             logError: () => {},
           });
           expect(destroyBlocked.ok).toBe(false);
+          expect(destroyBlocked.errors[0]).toMatch(/operation=plan/i);
+          expect(destroyBlocked.errors[0]).toMatch(/docs\/papilot\/relay\.md/);
           expect(destroyPlanCalls).toBe(0);
           expect(destroyApplyCalls).toBe(0);
+
+          const parsedDestroy = parseRelayDeployArgs(["destroy", "--stage", "prod"]);
+          expect(parsedDestroy.ok).toBe(false);
+          if (!parsedDestroy.ok) {
+            expect(parsedDestroy.error).toMatch(/operation=plan/i);
+            expect(parsedDestroy.error).toMatch(/docs\/papilot\/relay\.md/);
+          }
 
           // 2. Local runs outside CI (missing CI=true or GITHUB_ACTIONS=true) are refused for ALL
           //    modes (plan, deploy, destroy) and point to the CI plan job, with 0 plan/apply calls.
@@ -1513,8 +1523,9 @@ describe("Papilot relay workflow deploy guards, CI-only gate, resource-TYPE clas
               expect(localBlocked.applied).toBe(false);
               expect(localPlanCalls).toBe(0);
               expect(localApplyCalls).toBe(0);
-              if (mode !== "destroy") {
-                expect(localBlocked.errors[0]).toMatch(/operation=plan/i);
+              expect(localBlocked.errors[0]).toMatch(/operation=plan/i);
+              if (mode === "destroy") {
+                expect(localBlocked.errors[0]).toMatch(/docs\/papilot\/relay\.md/);
               }
             }
           }
@@ -1568,9 +1579,10 @@ describe("Papilot relay workflow deploy guards, CI-only gate, resource-TYPE clas
           }
 
           // 4. Real CI plan path (`mode: "plan"` on refs/heads/main): computes 1 guarded plan
-          //    snapshot and NEVER calls Alchemist.apply.
+          //    snapshot with `updateStateStore: false` and NEVER calls Alchemist.apply.
           let ciPlanCalls = 0;
           let ciPlanApplyCalls = 0;
+          let ciPlanUpdateStateStore: boolean | undefined;
           const ciPlanResult = yield* runAlchemistGuardedDeploy({
             fromPromise: Effect.promise,
             mode: "plan",
@@ -1585,6 +1597,7 @@ describe("Papilot relay workflow deploy guards, CI-only gate, resource-TYPE clas
             importStack: () => Effect.succeed(makeStack(true)),
             plan: (stack, opts) => {
               ciPlanCalls += 1;
+              ciPlanUpdateStateStore = opts.updateStateStore;
               return Alchemist.plan({
                 stack,
                 stage: opts.stage,
@@ -1602,12 +1615,90 @@ describe("Papilot relay workflow deploy guards, CI-only gate, resource-TYPE clas
           expect(ciPlanResult.ok).toBe(true);
           expect(ciPlanResult.applied).toBe(false);
           expect(ciPlanCalls).toBe(1);
+          expect(ciPlanUpdateStateStore).toBe(false);
           expect(ciPlanApplyCalls).toBe(0);
 
-          // 5. Real CI deploy path: Alchemist.plan called ONCE, assertValidNativePlanShape succeeds,
-          //    and Alchemist.apply receives the IDENTICAL snapshot object reference (`===`).
+          // 4b. Missing-store fixture for CI plan using the real pinned `Provisioning.deployMissing`:
+          //     passes `updateStateStore: false` and makes ZERO bootstrap calls when the store is
+          //     missing in CI (`CI="true"`).
+          let missingStoreBootstrapCalls = 0;
+          let missingStoreUpdateStateStore: boolean | undefined;
+          const missingStoreLayer = Layer.effect(
+            State,
+            Effect.gen(function* () {
+              const ctx = yield* Effect.context<never>();
+              const fallbackService = yield* Effect.flatten(State).pipe(Effect.provide(state));
+              return Provisioning.deployMissing(
+                {
+                  backend: "cloudflare",
+                  label: "Cloudflare State Store 'alchemy-state-store'",
+                  configured: false,
+                },
+                Effect.sync(() => {
+                  missingStoreBootstrapCalls += 1;
+                  return fallbackService;
+                }),
+              ).pipe(Effect.provideContext(ctx), Effect.orDie);
+            }),
+          );
+          const missingStoreStack = Alchemy.Stack(
+            "T3CodeRelayMissingStoreTest",
+            { providers: fakeWorkerProvider, state: missingStoreLayer },
+            Effect.gen(function* () {
+              const api = yield* FakeWorker("Api", { label: "v1" });
+              return { workerName: api.workerName };
+            }),
+          );
+          const prevCi = process.env.CI;
+          process.env.CI = "true";
+          let missingStoreExit: Exit.Exit<unknown, unknown>;
+          try {
+            missingStoreExit = yield* Effect.exit(
+              Effect.gen(() =>
+                runAlchemistGuardedDeploy({
+                  fromPromise: Effect.promise,
+                  mode: "plan",
+                  stage: "staging",
+                  env: validCiEnv("staging"),
+                  relayDir: tmpEmptyRelayDir,
+                  verifyLiveSku: async () => ({
+                    ok: true,
+                    observedClusterName: "PS_5_AWS_X86",
+                    errors: [],
+                  }),
+                  importStack: () => Effect.succeed(missingStoreStack),
+                  plan: (stack, opts) => {
+                    missingStoreUpdateStateStore = opts.updateStateStore;
+                    return Alchemist.plan({
+                      stack,
+                      stage: opts.stage,
+                      operation: "deploy",
+                      updateStateStore: opts.updateStateStore,
+                    });
+                  },
+                  apply: () => Effect.void,
+                  log: () => {},
+                  logError: () => {},
+                }),
+              ),
+            );
+          } finally {
+            if (prevCi === undefined) {
+              delete process.env.CI;
+            } else {
+              process.env.CI = prevCi;
+            }
+          }
+          expect(Exit.isFailure(missingStoreExit)).toBe(true);
+          expect(missingStoreUpdateStateStore).toBe(false);
+          expect(missingStoreBootstrapCalls).toBe(0);
+
+          // 5. Real CI deploy path: Alchemist.plan called ONCE with `updateStateStore: true`,
+          //    assertValidNativePlanShape succeeds, and Alchemist.apply receives the IDENTICAL
+          //    snapshot object reference (`===`).
           const plannedSnapshots: Array<unknown> = [];
           const appliedSnapshots: Array<unknown> = [];
+          let ciDeployUpdateStateStore: boolean | undefined;
 
           const deployResult = yield* runAlchemistGuardedDeploy({
             fromPromise: Effect.promise,
@@ -1621,8 +1712,9 @@ describe("Papilot relay workflow deploy guards, CI-only gate, resource-TYPE clas
               errors: [],
             }),
             importStack: () => Effect.succeed(makeStack(true)),
-            plan: (stack, opts) =>
-              Alchemist.plan({
+            plan: (stack, opts) => {
+              ciDeployUpdateStateStore = opts.updateStateStore;
+              return Alchemist.plan({
                 stack,
                 stage: opts.stage,
                 operation: "deploy",
@@ -1633,7 +1725,8 @@ describe("Papilot relay workflow deploy guards, CI-only gate, resource-TYPE clas
                     plannedSnapshots.push(snap);
                   }),
                 ),
-              ),
+              );
+            },
             apply: (snap) =>
               Effect.sync(() => {
                 appliedSnapshots.push(snap);
@@ -1645,6 +1738,7 @@ describe("Papilot relay workflow deploy guards, CI-only gate, resource-TYPE clas
           expect(deployResult.ok).toBe(true);
           expect(deployResult.applied).toBe(true);
           expect(deployResult.appliedOutput).toEqual({ workerName: "Api-v1" });
+          expect(ciDeployUpdateStateStore).toBe(true);
           expect(plannedSnapshots).toHaveLength(1);
           expect(appliedSnapshots).toHaveLength(1);
           expect(appliedSnapshots[0]).toBe(plannedSnapshots[0]);
@@ -1850,9 +1944,15 @@ describe("end-to-end workflow, stack, provider, and worker wiring invariants", (
       >;
     };
 
+    const normalizeExpr = (value: unknown): string =>
+      typeof value === "string" ? value.trim().replace(/\s+/g, " ") : "";
+
+    const SECRET_CONTEXT_RE = /\$\{\{[\s\S]*?\bsecrets\b[\s\S]*?\}\}|\bsecrets\s*(?:\.|\[)/;
+    const INPUT_INTERPOLATION_RE = /\$\{\{[\s\S]*?\b(?:inputs|github\.event\.inputs)\b[\s\S]*?\}\}/;
+
     const collectSecretRefs = (value: unknown, pathLabel: string): ReadonlyArray<string> => {
       if (typeof value === "string") {
-        return /\bsecrets\./.test(value) ? [`${pathLabel}: ${value}`] : [];
+        return SECRET_CONTEXT_RE.test(value) ? [`${pathLabel}: ${value}`] : [];
       }
       if (Array.isArray(value)) {
         return value.flatMap((entry, idx) => collectSecretRefs(entry, `${pathLabel}[${idx}]`));
@@ -1865,6 +1965,13 @@ describe("end-to-end workflow, stack, provider, and worker wiring invariants", (
       return [];
     };
 
+    // Sanity-check secret-reference matcher catches dotted, bracket-indexed, and toJSON(secrets).
+    expect(collectSecretRefs("${{ secrets.FOO }}", "test")).toHaveLength(1);
+    expect(collectSecretRefs("${{ secrets['X'] }}", "test")).toHaveLength(1);
+    expect(collectSecretRefs('${{ secrets["X"] }}', "test")).toHaveLength(1);
+    expect(collectSecretRefs("${{ toJSON(secrets) }}", "test")).toHaveLength(1);
+    expect(collectSecretRefs("Feature branches cannot receive cloud secrets;", "test")).toEqual([]);
+
     // 1. Trigger is strictly workflow_dispatch with operation (plan|deploy, default plan), stage, allow_plan_mutations, and no force.
     expect(Object.keys(doc.on ?? {})).toEqual(["workflow_dispatch"]);
     const dispatchInputs = (
@@ -1876,21 +1983,37 @@ describe("end-to-end workflow, stack, provider, and worker wiring invariants", (
     expect(dispatchInputs?.stage?.options).toEqual(["staging", "prod"]);
     expect(dispatchInputs?.allow_plan_mutations).toBeDefined();
 
-    // 2. Workflow-level env must NEVER reference secrets, and concurrency must NOT live at workflow level.
+    // 2. Workflow-level env must NEVER reference secrets (dotted or indexed), and concurrency must NOT live at workflow level.
     expect(collectSecretRefs(doc.env, "workflow.env")).toEqual([]);
     expect(doc.concurrency).toBeUndefined();
 
-    // 3. Every job reachable from a non-main ref must have NO environment, NO concurrency, and NO secret refs anywhere!
+    // 3. Exact normalized conditions on both jobs, and every job reachable from a non-main ref
+    //    must have NO environment, NO concurrency, and NO secret refs anywhere!
+    const EXPECTED_MAIN_ONLY_IF =
+      "github.repository == 'cu1ch3n/papilot3' && github.ref == 'refs/heads/main'";
+    const EXPECTED_NON_MAIN_REFUSE_IF =
+      "github.repository == 'cu1ch3n/papilot3' && github.ref != 'refs/heads/main'";
+
     const jobs = doc.jobs ?? {};
     expect(Object.keys(jobs).sort()).toEqual(["deploy_relay", "refuse_non_main_ref"]);
-    const isStrictlyMainGated = (condition: string | undefined): boolean =>
-      typeof condition === "string" &&
-      condition.includes("github.repository == 'cu1ch3n/papilot3'") &&
-      condition.includes("github.ref == 'refs/heads/main'") &&
-      !condition.includes("||");
+    expect(normalizeExpr(jobs.deploy_relay?.if)).toBe(EXPECTED_MAIN_ONLY_IF);
+    expect(normalizeExpr(jobs.refuse_non_main_ref?.if)).toBe(EXPECTED_NON_MAIN_REFUSE_IF);
+    expect(jobs.refuse_non_main_ref?.steps?.some((step) => step.run?.includes("exit 1"))).toBe(
+      true,
+    );
 
     for (const [jobId, job] of Object.entries(jobs)) {
-      if (!isStrictlyMainGated(job.if)) {
+      // Never interpolate dispatch inputs directly into any shell `run:` script.
+      for (const [idx, step] of (job.steps ?? []).entries()) {
+        if (typeof step.run === "string") {
+          expect(
+            INPUT_INTERPOLATION_RE.test(step.run),
+            `${jobId}.steps[${idx}].run must pass dispatch inputs via step env, not shell interpolation`,
+          ).toBe(false);
+        }
+      }
+
+      if (normalizeExpr(job.if) !== EXPECTED_MAIN_ONLY_IF) {
         expect(
           job.environment,
           `${jobId} reachable from non-main must not attach an environment`,
@@ -1903,20 +2026,14 @@ describe("end-to-end workflow, stack, provider, and worker wiring invariants", (
           job.secrets,
           `${jobId} reachable from non-main must not declare secrets`,
         ).toBeUndefined();
-        expect(collectSecretRefs(job.env, `${jobId}.env`)).toEqual([]);
-        expect(collectSecretRefs(job.with, `${jobId}.with`)).toEqual([]);
-        expect(collectSecretRefs(job.secrets, `${jobId}.secrets`)).toEqual([]);
-        for (const [idx, step] of (job.steps ?? []).entries()) {
-          expect(collectSecretRefs(step.env, `${jobId}.steps[${idx}].env`)).toEqual([]);
-          expect(collectSecretRefs(step.with, `${jobId}.steps[${idx}].with`)).toEqual([]);
-          expect(collectSecretRefs(step.run, `${jobId}.steps[${idx}].run`)).toEqual([]);
-        }
+        expect(collectSecretRefs(job, jobId)).toEqual([]);
       }
     }
 
-    // 4. deploy_relay is strictly main-gated, holds job-level concurrency, and invokes relay-deploy.ts with inputs.operation.
+    // 4. deploy_relay binds the exact stage environment expression, holds job-level concurrency,
+    //    and passes dispatch inputs to relay-deploy.ts via intermediate step env vars.
     const deployJob = jobs.deploy_relay!;
-    expect(isStrictlyMainGated(deployJob.if)).toBe(true);
+    expect(deployJob.environment).toEqual({ name: "relay-${{ inputs.stage }}" });
     expect(deployJob.concurrency).toEqual({
       group: "papilot-relay",
       "cancel-in-progress": false,
@@ -1925,7 +2042,13 @@ describe("end-to-end workflow, stack, provider, and worker wiring invariants", (
       step.run?.includes("papilot/scripts/relay-deploy.ts"),
     );
     expect(runStep?.run).toContain(
-      `node papilot/scripts/relay-deploy.ts "\${{ inputs.operation }}" --stage "\${{ inputs.stage }}"`,
+      'node papilot/scripts/relay-deploy.ts "$PAPILOT_RELAY_OPERATION" --stage "$PAPILOT_RELAY_STAGE"',
+    );
+    expect((runStep?.env as Record<string, unknown> | undefined)?.PAPILOT_RELAY_OPERATION).toBe(
+      "${{ inputs.operation }}",
+    );
+    expect((runStep?.env as Record<string, unknown> | undefined)?.PAPILOT_RELAY_STAGE).toBe(
+      "${{ inputs.stage }}",
     );
     expect(
       (runStep?.env as Record<string, unknown> | undefined)?.PAPILOT_RELAY_ALLOW_PLAN_MUTATIONS,
@@ -1942,6 +2065,11 @@ describe("end-to-end workflow, stack, provider, and worker wiring invariants", (
     expect(workflow).not.toContain("PAPILOT_RELAY_PLAN_ALLOWLIST");
     expect(workflow).not.toContain("alchemy deploy");
     expect(workflow).not.toContain("alchemy plan");
+
+    const relayReadme = NodeFS.readFileSync(NodePath.join(RELAY_DIR, "README.md"), "utf8");
+    expect(relayReadme).toContain("../../docs/papilot/relay.md");
+    expect(relayReadme).not.toContain("Copy [`infra/relay/.env.example`]");
+    expect(relayReadme).not.toContain("vp run --filter t3code-relay deploy");
 
     const rootPkg = JSON.parse(
       NodeFS.readFileSync(NodePath.join(REPO_ROOT, "package.json"), "utf8"),

@@ -171,7 +171,7 @@ visible to us in Axiom, so they stay unchanged.
 | Cloudflare  | Hyperdrive (`prod` & `staging`)               | `prod`: `t3coderelay-relayhyperdrive-prod-ukwlmvjdn5ip3me3` (`f913051bda984cec8f469504669abfee`, db `postgres`, `origin_connection_limit: 10`); `staging`: `t3coderelay-relayhyperdrive-staging-beo5quyav2wyra7m` (`fa4a2a00eea04f91aabcd6a4a975a472`, db `relay_staging`, `origin_connection_limit: 5`). Both target `aws-ap-northeast-1-2.pg.psdb.cloud:6432` (default local PgBouncer), `caching: { disabled: true }`                                                                                       |
 | Axiom       | Organization, shared datasets, tokens & views | Org `papilot-zskz` (`personal` free tier, `maxDatasets: 3`); 3 shared datasets owned by `prod` (`t3-code-relay-traces-prod` 28d, `t3-code-mobile-logs-prod` 30d, `t3-code-mobile-metrics-prod` 30d); per-stage scoped ingest tokens (4 `prod` + 2 `staging`, with staging direct client/mobile ingest tokens disabled) and per-stage `RelayRecentSpansView` (`t3-code-relay-recent-spans-prod` filtered to `prod`/`production`/untagged, `t3-code-relay-recent-spans-staging` filtered strictly to `staging`). |
 | PlanetScale | Database `t3coderelay` (org `papilot`)        | ID `otlq4ohxt49h` (`postgresql`, PostgreSQL `18.7`, `ready`), region `ap-northeast`; single branch `main` (`zn0h44igy2rw`, `PS_5_AWS_X86`, `replicas: 0`, `0` dedicated PgBouncers); logical DBs `postgres` (`prod`) and `relay_staging` (`staging`, 19 Drizzle migrations / 13 tables applied); runtime roles `ywx1q47hoqri` (`prod`) and `p2eq7z23l2yl` (`staging`), isolated via `REVOKE CONNECT FROM PUBLIC` and per-database `GRANT CONNECT`.                                                             |
-| GitHub      | Environments `relay-prod`, `relay-staging`    | `cu1ch3n/papilot3`: `relay-prod` (17 vars + 6 secrets) and `relay-staging` (18 vars + 6 secrets), with explicit sizing, `DEDICATED_PGBOUNCER=none`, `ISOLATE_LOGICAL_DATABASES=true` (`prod`), `AXIOM_SHARE_PROD_DATASETS=true`, `PAPILOT_RELAY_AXIOM_TOKEN` (PAT), and `PAPILOT_RELAY_CLERK_WEBHOOK_SIGNING_SECRET`.                                                                                                                                                                                          |
+| GitHub      | Environments `relay-prod`, `relay-staging`    | `cu1ch3n/papilot3`: `relay-prod` (17 vars + 6 secrets) and `relay-staging` (18 vars + 6 secrets), both restricted by GitHub custom deployment-branch policy to `main` only (no required reviewers / no manual approval step), with explicit sizing, `DEDICATED_PGBOUNCER=none`, `ISOLATE_LOGICAL_DATABASES=true` (`prod`), `AXIOM_SHARE_PROD_DATASETS=true`, `PAPILOT_RELAY_AXIOM_TOKEN` (PAT), and `PAPILOT_RELAY_CLERK_WEBHOOK_SIGNING_SECRET`.                                                              |
 
 Observed `PS_5` (`PS_5_AWS_X86`, `ap-northeast`) connection limits (verified 2026-12-08): `SHOW max_connections = 25`, `SHOW superuser_reserved_connections = 3` (22 usable non-superuser slots; combined Hyperdrive soft budget `prod 10 + staging 5 = 15`).
 
@@ -213,8 +213,9 @@ Clerk `user.deleted` webhook URLs:
       that these CI environment variable checks are **spoofable workflow guardrails** against
       accidental local runs, not a cryptographic security boundary — actual credential isolation
       relies on keeping deploy tokens scoped to GitHub Environments with `main`-only deployment
-      branch rules on **both** `relay-staging` and `relay-prod` (plus required reviewers on
-      `relay-prod`).
+      branch rules enforced by GitHub on **both** `relay-staging` and `relay-prod` (plus the
+      workflow's own `main`-ref checks; required reviewers are intentionally not enabled, so there
+      is no manual approval step).
   - **Local developer checks (offline only):** Run `pnpm --filter t3code-relay typecheck`,
     `pnpm --filter t3code-relay test`, and offline `relay-deploy-guards.ts` validation with fixture
     envs. To preview live cloud diffs, merge to `main` and dispatch `Papilot Relay Deploy` with
@@ -234,13 +235,12 @@ Clerk `user.deleted` webhook URLs:
     `operation: plan`, then dispatch `operation: deploy` with any explicit per-run
     `allow_plan_mutations` override) so every apply remains serialized under the job's shared
     concurrency group.
-  - **GitHub Environment protection (required on BOTH environments):** Configure GitHub Settings →
-    Environments on `cu1ch3n/papilot3` as defense in depth:
-    - **`relay-staging`:** restrict **deployment branches** to `main` only so feature branches can
-      never receive write-capable PlanetScale/Cloudflare secrets even if a workflow file is altered.
-    - **`relay-prod`:** add **required reviewers** and restrict **deployment branches** to `main`
-      only so `prod` dispatches and `allow_plan_mutations` overrides require human approval from
-      `main`.
+  - **GitHub Environment protection (configured on BOTH environments):** Both `relay-staging` and
+    `relay-prod` on `cu1ch3n/papilot3` enforce a GitHub custom deployment-branch policy restricted
+    to **`main` only**, paired with the workflow's own `main`-ref checks (`deploy_relay.if` and
+    `refuse_non_main_ref`), so feature branches can never receive write-capable
+    PlanetScale/Cloudflare secrets even if a workflow file is altered. Required reviewers are
+    intentionally **not** enabled on either environment (no manual approval step).
   - **PlanetScale service token scope:** The PlanetScale service token (`PAPILOT_RELAY_PLANETSCALE_API_TOKEN`)
     is necessarily write-capable because `apply` creates and deletes short-lived temporary admin
     roles (`PostgresLogicalDatabaseProvider`) and manages per-stage runtime roles.

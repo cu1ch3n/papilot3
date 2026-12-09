@@ -78,13 +78,13 @@ Tasks only the maintainer can do. Agents append to this list; the integrator kee
       branchless `relay_staging` migrations, tightened Hyperdrive budget (`prod 10 + staging 5 = 15`
       of 22 usable slots), restored exact merge-base upstream defaults when seams are unset, and
       added fail-closed workflow config + `alchemy plan` billed-resource guards.
-- [ ] GitHub `relay-staging` and `relay-prod` environment protection (`cu1ch3n/papilot3` → Settings →
-      Environments): restrict **deployment branches** to `main` only on **both** `relay-staging` and
-      `relay-prod` as defense in depth (both `operation: plan` and `operation: deploy` run exclusively
-      in CI from `main`; there is no local cloud plan), and add **required reviewers** on `relay-prod`
-      (currently `relay-prod` has `protection_rules: []` and `deployment_branch_policy: null`). Also
-      optionally set `PAPILOT_RELAY_PLANETSCALE_CROSS_STAGE_RUNTIME_ROLES=pscale_api_p2eq7z23l2yl` on
-      `relay-prod`.
+- [x] GitHub `relay-staging` and `relay-prod` environment protection (`cu1ch3n/papilot3` → Settings →
+      Environments, done 2026-12-09): **deployment branches** restricted to `main` only (custom
+      branch policy `main`) on **both** `relay-staging` and `relay-prod`, enforced by GitHub in
+      addition to the workflow's own `main`-ref checks. Required reviewers are intentionally **not**
+      enabled (no manual approval step). (Optional follow-up: set
+      `PAPILOT_RELAY_PLANETSCALE_CROSS_STAGE_RUNTIME_ROLES=pscale_api_p2eq7z23l2yl` on `relay-prod`
+      if explicit cross-stage revoke assertion on `postgres` is desired.)
 - [ ] APNs key from the Apple Developer account for `ai.papilot.app`, and a Firebase project with an
       FCM service account for Android (currently `APNS_ENABLED=false`, no FCM).
 
