@@ -126,36 +126,34 @@ const resolveExpr = <A>(input: unknown, bindings: Record<string, unknown>): A =>
 };
 
 describe("db.ts resource wiring", () => {
-  it.effect(
-    "preserves merge-base upstream PlanetScale and Hyperdrive properties when env is empty",
-    () =>
-      Effect.gen(function* () {
-        const prod = yield* evaluateStackResources("prod", {}, RelayDb.RelayHyperdrive);
-        expect(prod.resources.RelayPostgresDatabase?.Props).toMatchObject({
-          name: "t3coderelay",
-          region: { slug: "us-west" },
-          clusterSize: "PS_320",
-          replicas: 2,
-        });
-        expect(prod.resources.RelayPostgresLogicalDatabase).toBeUndefined();
-        expect(prod.resources.RelayHyperdrive?.Props.originConnectionLimit).toBe(200);
-        const prodOrigin = resolveExpr<{ user: string; database: string }>(
-          prod.resources.RelayHyperdrive?.Props.origin,
-          {
-            RelayPostgresRuntimeRole: {
-              pooledOrigin: { user: "pscale_api_prod.branch", database: "postgres", port: 6432 },
-            },
+  it.effect("preserves upstream PlanetScale and Hyperdrive properties when env is empty", () =>
+    Effect.gen(function* () {
+      const prod = yield* evaluateStackResources("prod", {}, RelayDb.RelayHyperdrive);
+      expect(prod.resources.RelayPostgresDatabase?.Props).toMatchObject({
+        name: "t3coderelay",
+        region: { slug: "us-west" },
+        clusterSize: "PS_320",
+        replicas: 2,
+      });
+      expect(prod.resources.RelayPostgresLogicalDatabase).toBeUndefined();
+      expect(prod.resources.RelayHyperdrive?.Props.originConnectionLimit).toBe(80);
+      const prodOrigin = resolveExpr<{ user: string; database: string; port: number }>(
+        prod.resources.RelayHyperdrive?.Props.origin,
+        {
+          RelayPostgresRuntimeRole: {
+            origin: { user: "pscale_api_prod.branch", database: "postgres", port: 5432 },
+            pooledOrigin: { user: "pscale_api_prod.branch", database: "postgres", port: 6432 },
           },
-        );
-        expect(prodOrigin.user).toBe("pscale_api_prod.branch|relay");
-        expect(prodOrigin.database).toBe("postgres");
+        },
+      );
+      expect(prodOrigin).toMatchObject({ user: "pscale_api_prod.branch", port: 5432 });
 
-        const staging = yield* evaluateStackResources("staging", {}, RelayDb.RelayHyperdrive);
-        expect(staging.resources.RelayPostgresDatabase).toBeUndefined();
-        expect(staging.resources.RelayPostgresBranch).toBeDefined();
-        expect(staging.resources.RelayPostgresLogicalDatabase).toBeUndefined();
-        expect(staging.resources.RelayHyperdrive?.Props.originConnectionLimit).toBe(200);
-      }),
+      const staging = yield* evaluateStackResources("staging", {}, RelayDb.RelayHyperdrive);
+      expect(staging.resources.RelayPostgresDatabase).toBeUndefined();
+      expect(staging.resources.RelayPostgresBranch).toBeDefined();
+      expect(staging.resources.RelayPostgresLogicalDatabase).toBeUndefined();
+      expect(staging.resources.RelayHyperdrive?.Props.originConnectionLimit).toBe(40);
+    }),
   );
 
   it.effect(

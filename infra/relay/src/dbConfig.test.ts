@@ -7,9 +7,7 @@ import * as Option from "effect/Option";
 
 import { managedEndpointCleanupConcurrencyConfig } from "./Config.ts";
 import {
-  DEFAULT_HYPERDRIVE_ORIGIN_CONNECTION_LIMIT,
   DEFAULT_PLANETSCALE_CLUSTER_SIZE,
-  DEFAULT_PLANETSCALE_DEDICATED_PGBOUNCER,
   DEFAULT_PLANETSCALE_REGION,
   DEFAULT_PLANETSCALE_REPLICAS,
   DEFAULT_WORKER_PLACEMENT_REGION,
@@ -24,36 +22,36 @@ const parseConfigWithEnv = <A>(config: Config.Config<A>, env: Record<string, str
   withEnv(config.parse(ConfigProvider.fromUnknown(env)), env);
 
 describe("relayDatabaseConfig", () => {
-  it.effect(
-    "preserves exact merge-base upstream defaults for prod and staging when env vars are unset",
-    () =>
-      Effect.gen(function* () {
-        expect(yield* withEnv(relayDatabaseConfig("prod"), {})).toEqual({
-          mode: "shared-database",
-          clusterSize: DEFAULT_PLANETSCALE_CLUSTER_SIZE,
-          replicas: DEFAULT_PLANETSCALE_REPLICAS,
-          region: DEFAULT_PLANETSCALE_REGION,
-          dedicatedPgbouncer: DEFAULT_PLANETSCALE_DEDICATED_PGBOUNCER,
-          originConnectionLimit: DEFAULT_HYPERDRIVE_ORIGIN_CONNECTION_LIMIT,
-          createStageBranch: true,
-          logicalDatabase: undefined,
-          isolateLogicalDatabases: false,
-          crossStageRuntimeRoles: [],
-        });
+  it.effect("preserves exact upstream defaults for prod and staging when env vars are unset", () =>
+    Effect.gen(function* () {
+      expect(yield* withEnv(relayDatabaseConfig("prod"), {})).toEqual({
+        mode: "shared-database",
+        clusterSize: DEFAULT_PLANETSCALE_CLUSTER_SIZE,
+        replicas: DEFAULT_PLANETSCALE_REPLICAS,
+        region: DEFAULT_PLANETSCALE_REGION,
+        pgbouncer: false,
+        dedicatedPgbouncer: undefined,
+        originConnectionLimit: 80,
+        createStageBranch: true,
+        logicalDatabase: undefined,
+        isolateLogicalDatabases: false,
+        crossStageRuntimeRoles: [],
+      });
 
-        expect(yield* withEnv(relayDatabaseConfig("staging"), {})).toEqual({
-          mode: "stage-branch",
-          clusterSize: DEFAULT_PLANETSCALE_CLUSTER_SIZE,
-          replicas: DEFAULT_PLANETSCALE_REPLICAS,
-          region: DEFAULT_PLANETSCALE_REGION,
-          dedicatedPgbouncer: undefined,
-          originConnectionLimit: DEFAULT_HYPERDRIVE_ORIGIN_CONNECTION_LIMIT,
-          createStageBranch: true,
-          logicalDatabase: undefined,
-          isolateLogicalDatabases: false,
-          crossStageRuntimeRoles: [],
-        });
-      }),
+      expect(yield* withEnv(relayDatabaseConfig("staging"), {})).toEqual({
+        mode: "stage-branch",
+        clusterSize: DEFAULT_PLANETSCALE_CLUSTER_SIZE,
+        replicas: DEFAULT_PLANETSCALE_REPLICAS,
+        region: DEFAULT_PLANETSCALE_REGION,
+        pgbouncer: false,
+        dedicatedPgbouncer: undefined,
+        originConnectionLimit: 40,
+        createStageBranch: true,
+        logicalDatabase: undefined,
+        isolateLogicalDatabases: false,
+        crossStageRuntimeRoles: [],
+      });
+    }),
   );
 
   it.effect("supports explicit Papilot PS_5 prod and branchless staging settings", () =>
@@ -73,6 +71,7 @@ describe("relayDatabaseConfig", () => {
         clusterSize: "PS_5",
         replicas: 0,
         region: "ap-northeast",
+        pgbouncer: true,
         dedicatedPgbouncer: undefined,
         originConnectionLimit: 10,
         createStageBranch: true,
@@ -93,6 +92,7 @@ describe("relayDatabaseConfig", () => {
         clusterSize: DEFAULT_PLANETSCALE_CLUSTER_SIZE,
         replicas: DEFAULT_PLANETSCALE_REPLICAS,
         region: DEFAULT_PLANETSCALE_REGION,
+        pgbouncer: true,
         dedicatedPgbouncer: undefined,
         originConnectionLimit: 5,
         createStageBranch: false,
@@ -159,8 +159,8 @@ describe("relayDatabaseConfig", () => {
       expect(config.clusterSize).toBe(DEFAULT_PLANETSCALE_CLUSTER_SIZE);
       expect(config.replicas).toBe(DEFAULT_PLANETSCALE_REPLICAS);
       expect(config.region).toBe(DEFAULT_PLANETSCALE_REGION);
-      expect(config.dedicatedPgbouncer).toBe(DEFAULT_PLANETSCALE_DEDICATED_PGBOUNCER);
-      expect(config.originConnectionLimit).toBe(DEFAULT_HYPERDRIVE_ORIGIN_CONNECTION_LIMIT);
+      expect(config.pgbouncer).toBe(false);
+      expect(config.originConnectionLimit).toBe(80);
       expect(config.createStageBranch).toBe(true);
       expect(config.isolateLogicalDatabases).toBe(false);
     }),

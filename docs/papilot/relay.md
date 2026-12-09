@@ -27,7 +27,8 @@ The relay is upstream's `infra/relay`: a Cloudflare Worker deployed with Alchemy
 To keep upstream merges routine, we deploy `infra/relay` with only a minimal, upstream-compatible
 environment-variable seam for sizing and cost control (recorded in `papilot/UPSTREAM_PATCHES.md`).
 All defaults match upstream's behavior (`PS_320`, `replicas: 2`, `us-west`, `aws:us-west-2`,
-`originConnectionLimit: 200`, reaper concurrency `8`, stage branch enabled).
+direct Hyperdrive origin with `originConnectionLimit` `80`/`40`, reaper concurrency `8`, stage branch
+enabled).
 
 The apps point at the relay through build-time public config:
 
@@ -46,9 +47,9 @@ Relay-side configuration (Alchemy stages `prod` and `staging`, mapped from `PAPI
 | `RELAY_API_ZONE_NAME`                                                                                                 | Cloudflare zone for the relay API hostname (`papilot.ai`) and email sending subdomain                                                                                                                                                          |
 | `RELAY_TUNNEL_ZONE_NAME`                                                                                              | Cloudflare zone for managed environment tunnel hostnames (`papilot.app`)                                                                                                                                                                       |
 | `RELAY_PLANETSCALE_CLUSTER_SIZE`, `RELAY_PLANETSCALE_REPLICAS`, `RELAY_PLANETSCALE_REGION`                            | PlanetScale Postgres sizing (`PS_5`, `0`, `ap-northeast`; unset preserves upstream `PS_320`, `2`, `us-west`)                                                                                                                                   |
-| `RELAY_PLANETSCALE_DEDICATED_PGBOUNCER`                                                                               | Dedicated PgBouncer suffix (unset preserves upstream `\|relay` on prod; set `none` for free built-in local PgBouncer on port 6432)                                                                                                             |
+| `RELAY_PLANETSCALE_DEDICATED_PGBOUNCER`                                                                               | Route Hyperdrive through PgBouncer on port 6432 (`none` = free built-in local bouncer, other values = dedicated `\|<name>` bouncer; unset preserves upstream's direct origin)                                                                  |
 | `RELAY_PLANETSCALE_STAGE_BRANCH`, `RELAY_PLANETSCALE_LOGICAL_DATABASE`, `RELAY_PLANETSCALE_ISOLATE_LOGICAL_DATABASES` | Set `false` + `relay_staging` on staging (rejects `postgres`/templates on non-prod) and `ISOLATE_LOGICAL_DATABASES=true` on prod to avoid a second billed branch while enforcing per-database `CONNECT` isolation and gated staging migrations |
-| `RELAY_HYPERDRIVE_ORIGIN_CONNECTION_LIMIT`                                                                            | Hyperdrive soft origin connection cap (`10` on `prod`, `5` on `staging` — Cloudflare minimum is `5`; unset preserves upstream `200`)                                                                                                           |
+| `RELAY_HYPERDRIVE_ORIGIN_CONNECTION_LIMIT`                                                                            | Hyperdrive soft origin connection cap (`10` on `prod`, `5` on `staging` — Cloudflare minimum is `5`; unset preserves upstream `80` on `prod`, `40` elsewhere)                                                                                  |
 | `RELAY_WORKER_PLACEMENT_REGION`                                                                                       | Cloudflare Worker targeted placement (`aws:ap-northeast-1`, co-located with `ap-northeast`; unset preserves `aws:us-west-2`)                                                                                                                   |
 | `RELAY_TUNNEL_CLEANUP_CONCURRENCY`                                                                                    | Tunnel reaper delete concurrency (`2` for `PS_5`; unset preserves upstream `8`)                                                                                                                                                                |
 | `RELAY_AXIOM_SHARE_PROD_DATASETS`                                                                                     | Set `true` on both `prod` and `staging` so `staging` reuses `prod`'s 3 Axiom datasets while both stages tag `deployment.environment` and filter their own views/monitors/dashboards (unset preserves upstream `false`)                         |
@@ -69,7 +70,7 @@ visible to us in Axiom, so they stay unchanged.
   ~$570/month). First upgrade path if HA is needed later: `PS_5` 3-node HA ($15/month).
 - **PgBouncer & Hyperdrive connection budget:** Use the built-in local PgBouncer on port 6432
   (`RELAY_PLANETSCALE_DEDICATED_PGBOUNCER=none`, **$0 extra**, avoiding a paid dedicated PgBouncer
-  add-on; leaving the var unset preserves upstream's `|relay` suffix). Observed `PS_5` limits on
+  add-on; leaving the var unset uses upstream's direct Postgres origin). Observed `PS_5` limits on
   `t3coderelay` are `max_connections = 25` with `superuser_reserved_connections = 3` (**22** usable
   non-superuser slots). Papilot budgets `prod` at `RELAY_HYPERDRIVE_ORIGIN_CONNECTION_LIMIT=10` and
   `staging` at `5` (Cloudflare Hyperdrive's API minimum is `5`), totaling **15** across both stages

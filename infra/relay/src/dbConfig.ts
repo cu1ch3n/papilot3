@@ -9,9 +9,7 @@ export type RelayDatabaseMode = "shared-database" | "stage-branch";
 export const DEFAULT_PLANETSCALE_CLUSTER_SIZE = "PS_320";
 export const DEFAULT_PLANETSCALE_REPLICAS = 2;
 export const DEFAULT_PLANETSCALE_REGION = "us-west";
-export const DEFAULT_PLANETSCALE_DEDICATED_PGBOUNCER = "relay";
 export const DEFAULT_WORKER_PLACEMENT_REGION = "aws:us-west-2";
-export const DEFAULT_HYPERDRIVE_ORIGIN_CONNECTION_LIMIT = 200;
 export const CLOUDFLARE_HYPERDRIVE_MIN_CONNECTION_LIMIT = 5;
 
 const POSTGRES_IDENTIFIER_PATTERN = /^[a-z_][a-z0-9_]{0,62}$/i;
@@ -19,6 +17,10 @@ const RESERVED_NON_PROD_DATABASES = new Set(["postgres", "template0", "template1
 
 export function relayDatabaseMode(stage: string): RelayDatabaseMode {
   return stage === "prod" ? "shared-database" : "stage-branch";
+}
+
+export function defaultHyperdriveOriginConnectionLimit(mode: RelayDatabaseMode): number {
+  return mode === "shared-database" ? 80 : 40;
 }
 
 export function assertValidLogicalDatabaseName(
@@ -102,6 +104,7 @@ export interface RelayDatabaseConfig {
   readonly clusterSize: string;
   readonly replicas: number;
   readonly region: string;
+  readonly pgbouncer: boolean;
   readonly dedicatedPgbouncer: string | undefined;
   readonly originConnectionLimit: number;
   readonly createStageBranch: boolean;
@@ -131,12 +134,11 @@ export const relayDatabaseConfig = Effect.fn("relayDatabaseConfig")(function* (
   const dedicatedPgbouncerRaw = yield* optionalTrimmedStringConfig(
     "RELAY_PLANETSCALE_DEDICATED_PGBOUNCER",
   );
-  // Unset preserves upstream's `|relay` dedicated bouncer on prod; `"none"` opts into the default local bouncer.
-  const dedicatedPgbouncer = Option.isNone(dedicatedPgbouncerRaw)
-    ? mode === "shared-database"
-      ? DEFAULT_PLANETSCALE_DEDICATED_PGBOUNCER
-      : undefined
-    : dedicatedPgbouncerRaw.value.toLowerCase() === "none"
+  // Unset keeps upstream's direct origin; `"none"` routes through PlanetScale's built-in local
+  // PgBouncer, and any other value through that dedicated bouncer (`user|<name>`).
+  const pgbouncer = Option.isSome(dedicatedPgbouncerRaw);
+  const dedicatedPgbouncer =
+    Option.isNone(dedicatedPgbouncerRaw) || dedicatedPgbouncerRaw.value.toLowerCase() === "none"
       ? undefined
       : dedicatedPgbouncerRaw.value;
   const originConnectionLimitRaw = yield* optionalTrimmedStringConfig(
@@ -146,7 +148,7 @@ export const relayDatabaseConfig = Effect.fn("relayDatabaseConfig")(function* (
     ? yield* decodeHyperdriveConnectionLimit(originConnectionLimitRaw.value).pipe(
         Effect.mapError((error) => new Config.ConfigError(error)),
       )
-    : DEFAULT_HYPERDRIVE_ORIGIN_CONNECTION_LIMIT;
+    : defaultHyperdriveOriginConnectionLimit(mode);
   const createStageBranch = yield* optionalBooleanConfig("RELAY_PLANETSCALE_STAGE_BRANCH", true);
   const isolateLogicalDatabasesFlag = yield* optionalBooleanConfig(
     "RELAY_PLANETSCALE_ISOLATE_LOGICAL_DATABASES",
@@ -187,6 +189,7 @@ export const relayDatabaseConfig = Effect.fn("relayDatabaseConfig")(function* (
     clusterSize,
     replicas,
     region,
+    pgbouncer,
     dedicatedPgbouncer,
     originConnectionLimit,
     createStageBranch,

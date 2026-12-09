@@ -121,34 +121,28 @@ export const RelayHyperdrive = Effect.gen(function* () {
   const { stage } = yield* Alchemy.Stack;
   const dbConfig = yield* relayDatabaseConfig(stage).pipe(Effect.orDie);
   const { runtimeRole, logicalDatabase } = yield* PlanetscaleDatabase;
-  const useDedicatedPgbouncer =
-    dbConfig.mode === "shared-database" && dbConfig.dedicatedPgbouncer !== undefined;
+  // Papilot: RELAY_PLANETSCALE_DEDICATED_PGBOUNCER routes through PgBouncer on port 6432 instead.
+  const origin = !dbConfig.pgbouncer
+    ? runtimeRole.origin
+    : dbConfig.dedicatedPgbouncer === undefined
+      ? runtimeRole.pooledOrigin
+      : Output.map(runtimeRole.pooledOrigin, (value) => ({
+          ...value,
+          user: `${value.user}|${dbConfig.dedicatedPgbouncer}`,
+        }));
   return yield* Cloudflare.Hyperdrive.Connection("RelayHyperdrive", {
-    // Through PgBouncer on port 6432: defaults to `user|relay` on prod (upstream behavior);
-    // set RELAY_PLANETSCALE_DEDICATED_PGBOUNCER=none to use the built-in local PgBouncer.
+    // Hyperdrive pools connections itself, so a PgBouncer in front of Postgres only adds work.
+    // Hyperdrive opens every connection the limit allows, and Postgres burns more CPU per query
+    // as backends grow: 150 cost ~10 points of CPU, while about 54 were busy at peak.
     origin:
       logicalDatabase !== undefined
-        ? Output.map(
-            Output.all(runtimeRole.pooledOrigin, logicalDatabase.databaseName),
-            ([origin, databaseName]) => ({
-              ...origin,
-              ...(useDedicatedPgbouncer
-                ? { user: `${origin.user}|${dbConfig.dedicatedPgbouncer}` }
-                : {}),
-              database: databaseName,
-            }),
-          )
-        : useDedicatedPgbouncer || dbConfig.logicalDatabase !== undefined
-          ? Output.map(runtimeRole.pooledOrigin, (origin) => ({
-              ...origin,
-              ...(useDedicatedPgbouncer
-                ? { user: `${origin.user}|${dbConfig.dedicatedPgbouncer}` }
-                : {}),
-              ...(dbConfig.logicalDatabase !== undefined
-                ? { database: dbConfig.logicalDatabase }
-                : {}),
-            }))
-          : runtimeRole.pooledOrigin,
+        ? Output.map(Output.all(origin, logicalDatabase.databaseName), ([value, database]) => ({
+            ...value,
+            database,
+          }))
+        : dbConfig.logicalDatabase !== undefined
+          ? Output.map(origin, (value) => ({ ...value, database: dbConfig.logicalDatabase! }))
+          : origin,
     caching: {
       disabled: true,
     },
