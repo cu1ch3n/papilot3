@@ -613,6 +613,108 @@
       "maxMatches": 28
     },
     {
+      "path": "papilot/branding/rewrite/replace.test.ts",
+      "token": "T3 Code",
+      "reason": "Upstream-sync tooling: build-time brand vocabulary and table naming the upstream tokens they replace",
+      "maxMatches": 5
+    },
+    {
+      "path": "papilot/branding/rewrite/replace.test.ts",
+      "token": "t3.codes",
+      "reason": "Upstream-sync tooling: build-time brand vocabulary and table naming the upstream tokens they replace",
+      "maxMatches": 1
+    },
+    {
+      "path": "papilot/branding/rewrite/replace.ts",
+      "token": "pingdotgg",
+      "reason": "Upstream-sync tooling: build-time brand vocabulary and table naming the upstream tokens they replace",
+      "maxMatches": 1
+    },
+    {
+      "path": "papilot/branding/rewrite/table.json",
+      "token": ".t3-home",
+      "reason": "Upstream-sync tooling: build-time brand vocabulary and table naming the upstream tokens they replace",
+      "maxMatches": 16
+    },
+    {
+      "path": "papilot/branding/rewrite/table.json",
+      "token": "T3 Code",
+      "reason": "Upstream-sync tooling: build-time brand vocabulary and table naming the upstream tokens they replace",
+      "maxMatches": 1
+    },
+    {
+      "path": "papilot/branding/rewrite/table.json",
+      "token": "T3Code",
+      "reason": "Upstream-sync tooling: build-time brand vocabulary and table naming the upstream tokens they replace",
+      "maxMatches": 11
+    },
+    {
+      "path": "papilot/branding/rewrite/table.json",
+      "token": "T3Tools",
+      "reason": "Upstream-sync tooling: build-time brand vocabulary and table naming the upstream tokens they replace",
+      "maxMatches": 2
+    },
+    {
+      "path": "papilot/branding/rewrite/table.json",
+      "token": "pingdotgg",
+      "reason": "Upstream-sync tooling: build-time brand vocabulary and table naming the upstream tokens they replace",
+      "maxMatches": 19
+    },
+    {
+      "path": "papilot/branding/rewrite/table.json",
+      "token": "run-t3",
+      "reason": "Upstream-sync tooling: build-time brand vocabulary and table naming the upstream tokens they replace",
+      "maxMatches": 5
+    },
+    {
+      "path": "papilot/branding/rewrite/table.json",
+      "token": "t3-scheme",
+      "reason": "Upstream-sync tooling: build-time brand vocabulary and table naming the upstream tokens they replace",
+      "maxMatches": 2
+    },
+    {
+      "path": "papilot/branding/rewrite/table.json",
+      "token": "t3.codes",
+      "reason": "Upstream-sync tooling: build-time brand vocabulary and table naming the upstream tokens they replace",
+      "maxMatches": 22
+    },
+    {
+      "path": "papilot/branding/rewrite/table.json",
+      "token": "t3code",
+      "reason": "Upstream-sync tooling: build-time brand vocabulary and table naming the upstream tokens they replace",
+      "maxMatches": 222
+    },
+    {
+      "path": "papilot/branding/rewrite/vocabulary.ts",
+      "token": "T3 Code",
+      "reason": "Upstream-sync tooling: build-time brand vocabulary and table naming the upstream tokens they replace",
+      "maxMatches": 1
+    },
+    {
+      "path": "papilot/branding/rewrite/vocabulary.ts",
+      "token": "T3Code",
+      "reason": "Upstream-sync tooling: build-time brand vocabulary and table naming the upstream tokens they replace",
+      "maxMatches": 5
+    },
+    {
+      "path": "papilot/branding/rewrite/vocabulary.ts",
+      "token": "T3Tools",
+      "reason": "Upstream-sync tooling: build-time brand vocabulary and table naming the upstream tokens they replace",
+      "maxMatches": 3
+    },
+    {
+      "path": "papilot/branding/rewrite/vocabulary.ts",
+      "token": "pingdotgg",
+      "reason": "Upstream-sync tooling: build-time brand vocabulary and table naming the upstream tokens they replace",
+      "maxMatches": 3
+    },
+    {
+      "path": "papilot/branding/rewrite/vocabulary.ts",
+      "token": "t3code",
+      "reason": "Upstream-sync tooling: build-time brand vocabulary and table naming the upstream tokens they replace",
+      "maxMatches": 5
+    },
+    {
       "path": "papilot/branding/src/index.ts",
       "token": "T3 Code",
       "reason": "License/attribution: explicit fork attribution or upstream trademark notice",

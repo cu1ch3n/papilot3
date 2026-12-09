@@ -411,3 +411,13 @@ against the merge base with `upstream/main`.
 | `infra/relay/src/logicalDatabaseProvider.ts`              | Node deploy-time provider for `PostgresLogicalDatabase`       | Run temporary-role PlanetScale Postgres migrations (for branchless staging) and idempotent `CONNECT` grant reconciliation before `RelayHyperdrive` and Worker updates                                  |
 | `infra/relay/src/relayWiring.test.ts`                     | End-to-end resource wiring & deploy-guard tests               | Verify `db.ts`, `observability.ts`, `monitoring.ts`, `mobileTelemetry/monitoring.ts`, `logicalDatabase.ts`, and `papilot/scripts/relay-deploy-guards.ts` resource properties and stage isolation       |
 | `infra/relay/src/mobileTelemetry/MobileTelemetry.test.ts` | Unit test for forwarded OTLP stage tagging & drop guard       | Verify `deployment.environment` is stamped onto forwarded mobile traces, logs, and metrics and untaggable payloads are dropped rather than forwarded untagged                                          |
+
+## Build-time brand plugin seam
+
+Papilot builds (`PAPILOT_BRAND=1`) brand upstream modules as the bundler emits them, with the exact table in `papilot/branding/rewrite/table.json`. Outside Papilot builds the plugins are empty.
+
+| File                          | Seam                                                | Why                                                                                 |
+| ----------------------------- | --------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| `apps/web/vite.config.ts`     | `...papilotBrandWeb()` in `plugins`                 | Replace upstream tokens in web modules, re-key catalogs, emit Papilot `.well-known` |
+| `apps/server/vite.config.ts`  | `...papilotBrandPack()` in `pack.plugins`           | Replace upstream tokens in the server and CLI bundles, re-key catalogs              |
+| `apps/desktop/vite.config.ts` | `withPapilotBrand([...])` around the `pack` entries | Same for every desktop entry: main, workers, boot, preloads                         |

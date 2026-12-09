@@ -11,6 +11,10 @@
     "./register": {
       "types": "./src/register.ts",
       "default": "./src/register.ts"
+    },
+    "./build": {
+      "types": "./rewrite/plugin.ts",
+      "default": "./rewrite/plugin.ts"
     }
   },
   "scripts": {

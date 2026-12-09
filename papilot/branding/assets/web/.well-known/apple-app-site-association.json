@@ -1,0 +1,10 @@
+{
+  "applinks": {
+    "details": [
+      {
+        "appIDs": ["ai.papilot.app", "ai.papilot.app.preview", "ai.papilot.app.dev"],
+        "components": [{ "/": "/threads/*" }]
+      }
+    ]
+  }
+}

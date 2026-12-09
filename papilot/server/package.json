@@ -7,6 +7,10 @@
     ".": {
       "types": "./src/index.ts",
       "default": "./src/index.ts"
+    },
+    "./brand-build": {
+      "types": "./src/brandBuild.ts",
+      "default": "./src/brandBuild.ts"
     }
   },
   "scripts": {
