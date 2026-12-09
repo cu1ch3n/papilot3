@@ -1,4 +1,6 @@
+import { PAPILOT_BRANDING } from "@papilot/branding";
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
+import { registerAppBranding } from "@t3tools/shared/branding";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 import { canMaintainEnvironment, findEnvironmentUpdate } from "./environment-maintenance";
@@ -63,27 +65,32 @@ describe("environment release checks", () => {
     );
 
   it("keeps nightly and preview hosts on their channel without using the anonymous API quota", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (url: string) =>
-        url === "https://github.com/cu1ch3n/papilot3/releases.atom"
-          ? feed(
-              "desktop-preview",
-              "v1.0.0-preview.20260924.3",
-              "v1.0.0-nightly.20260924.2",
-              "v1.0.0",
-              "v1.0.0-nightly.20260923.1",
-            )
-          : new Response(null, { status: 403 }),
-      ),
-    );
-    expect(await findEnvironmentUpdate("1.0.0-nightly.20260923.1", signal)).toBe(
-      "1.0.0-nightly.20260924.2",
-    );
-    expect(await findEnvironmentUpdate("1.0.0-nightly.20260924.2", signal)).toBeNull();
-    expect(await findEnvironmentUpdate("1.0.0-preview.20260923.1", signal)).toBe(
-      "1.0.0-preview.20260924.3",
-    );
-    expect(await findEnvironmentUpdate("1.0.0-preview.20260925.1", signal)).toBeNull();
+    const unregister = registerAppBranding(PAPILOT_BRANDING);
+    try {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string) =>
+          url === "https://github.com/cu1ch3n/papilot3/releases.atom"
+            ? feed(
+                "desktop-preview",
+                "v1.0.0-preview.20260924.3",
+                "v1.0.0-nightly.20260924.2",
+                "v1.0.0",
+                "v1.0.0-nightly.20260923.1",
+              )
+            : new Response(null, { status: 403 }),
+        ),
+      );
+      expect(await findEnvironmentUpdate("1.0.0-nightly.20260923.1", signal)).toBe(
+        "1.0.0-nightly.20260924.2",
+      );
+      expect(await findEnvironmentUpdate("1.0.0-nightly.20260924.2", signal)).toBeNull();
+      expect(await findEnvironmentUpdate("1.0.0-preview.20260923.1", signal)).toBe(
+        "1.0.0-preview.20260924.3",
+      );
+      expect(await findEnvironmentUpdate("1.0.0-preview.20260925.1", signal)).toBeNull();
+    } finally {
+      unregister();
+    }
   });
 });

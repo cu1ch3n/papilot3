@@ -1056,6 +1056,8 @@ const IDENTITY_REWRITE_SKIP_PATHS = new Set<string>([
   "apps/desktop/src/app/DesktopLinuxUrlHandler.test.ts",
   "apps/desktop/src/snapShot/DesktopSnapShot.test.ts",
   "apps/mobile/app.config.test.ts",
+  "apps/mobile/src/widgets/agentActivityWidgetTimeline.test.ts",
+  "infra/relay/src/accounts/AccountEmails.test.ts",
   "apps/mobile-nitro/src/navigation/appLinks.test.ts",
   "apps/mobile-nitro/src/cloud/config.test.ts",
   "scripts/build-desktop-artifact.test.ts",

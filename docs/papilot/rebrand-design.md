@@ -19,19 +19,19 @@ Branch `papilot/rebrand-v2`, based on `84e5240c28` (the previous head of `papilo
 - **The check points at release outputs.** It scans the staged outputs, filenames, public config and icons, and runs two end-to-end checks: the French lookup and the installed-launcher `--help`. The fake brand, the per-root attribution counts and the mandatory mutation replays are dropped.
 - **The footprint is recounted** on the new main, with a complete file list (§1.5): an estimated 16 upstream files and about 75 lines for what ships today, plus 21 files and about 70 lines if Nitro ships. These are estimates from the planned seams; step 10 recounts them from the real diff.
 
-**Implementation status (2026-12-09).** Revision 3 is implemented on this branch up to the release-output scan. The scan passes on the staged web client, the server, the desktop bundle, a macOS arm64 `.app` (dir target, ad hoc signed) and the macOS arm64 CLI archive. Mobile, Nitro and relay outputs were not built or scanned. The numbers below are measured from the real diff.
+**Implementation status (2026-12-09).** Revision 3 is implemented on this branch up to the release-output scan. Main `ea9b2b4dff` (the upstream sync, the latexmk backend and the PDFium engine) is merged in. The scan passes on the staged web client, the server, the desktop bundle, a macOS arm64 `.app` (dir target, ad hoc signed) and the macOS arm64 CLI archive. Mobile, Nitro and relay outputs were not built or scanned. Against main, `vp run check:changed` passes except two tests that fail on main as well (`invocation.test.ts` and `WorkflowRuntime.test.ts`, which compare a macOS `/var` path with its `/private/var` real path). The numbers below are measured from the real diff.
 
-- **Footprint.** Against upstream `db982ed7f4`, 761 files outside Papilot-owned paths differ: 578 are in the ledger and 183 are codemod-only. That is down from 1,721 after the merge of main. Of the 761, 727 are modified (+16,139/−11,275 lines), 6 are deleted and 28 are added.
-  - The build-branded areas (web, server, desktop, packages and scripts) account for 247 files (+6,065/−2,007). Most of them are seams that still read `packages/shared/src/branding.ts`.
-  - The rest are the codemod areas that steps 6–8 have not reached: mobile 151, Nitro 104, relay 69, marketing 39 and the docs site 5.
+- **Footprint.** Against upstream `db982ed7f4`, the upstream-diff guard counts 776 files outside Papilot-owned paths: 595 are in the ledger and 181 are codemod-only. That is down from 1,721 after the first merge of main; main's Papilot integration accounts for most of the growth from 761.
+  - The build-branded areas (web, server, desktop, packages and scripts) account for 280 changed paths. Most of them are seams that still read `packages/shared/src/branding.ts`.
+  - The codemod areas that steps 6–8 have not reached account for mobile 152, Nitro 111, relay 76, marketing 39 and the docs site 5.
   - The §1.5 estimate of 16 files is not reached yet. It assumes step 4 deletes `branding.ts` and its consumers.
-- **Allowlist: 101 entries,** down from the 164 counted in §4.1. Counts are now exact: the check fails when an entry pins more hits than the scan finds, so the 69 entries for paths the scan never reads were dropped. By category:
+- **Allowlist: 107 entries,** down from the 164 counted in §4.1. Counts are now exact: the check fails when an entry pins more hits than the scan finds, so the 69 entries for paths the scan never reads were dropped. By category:
   - Papilot tooling: 38;
-  - `docs/papilot`: 33;
+  - `docs/papilot`: 35;
   - Papilot workflows: 5;
   - `README.md` and `TRADEMARK.md`: 7;
-  - relay: 9, including the PlanetScale database name. Its rule is release-only, and no relay bundle is scanned yet, so that entry is not exercised;
-  - mobile and Nitro tests: 7;
+  - relay: 11, including the PlanetScale database name. Its rule is release-only, and no relay bundle is scanned yet, so that entry is not exercised;
+  - mobile and Nitro tests: 9;
   - the CI deps action: 2.
 - **Deviations from §5.**
   - The Metro, Nitro and Astro hooks landed together with the web, server and desktop hooks. Mobile, Nitro and marketing sources stay codemod-branded until their steps.

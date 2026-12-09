@@ -617,6 +617,30 @@
       "token": "t3code",
       "reason": "License/attribution: explicit fork attribution or upstream trademark notice",
       "maxMatches": 3
+    },
+    {
+      "path": "apps/mobile/src/widgets/agentActivityWidgetTimeline.test.ts",
+      "token": "t3-scheme",
+      "reason": "Pinned test fixture: explicitly asserts default-brand, legacy-service, or anti-leak behavior",
+      "maxMatches": 3
+    },
+    {
+      "path": "apps/mobile/src/widgets/agentActivityWidgetTimeline.test.ts",
+      "token": "t3code",
+      "reason": "Pinned test fixture: explicitly asserts default-brand, legacy-service, or anti-leak behavior",
+      "maxMatches": 3
+    },
+    {
+      "path": "infra/relay/src/accounts/AccountEmails.test.ts",
+      "token": "T3 Code",
+      "reason": "Pinned test fixture: explicitly asserts default-brand, legacy-service, or anti-leak behavior",
+      "maxMatches": 2
+    },
+    {
+      "path": "infra/relay/src/accounts/AccountEmails.test.ts",
+      "token": "t3.codes",
+      "reason": "Pinned test fixture: explicitly asserts default-brand, legacy-service, or anti-leak behavior",
+      "maxMatches": 1
     }
   ]
 }

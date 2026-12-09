@@ -10,19 +10,33 @@ import {
 } from "@t3tools/shared/branding";
 import { afterEach } from "vite-plus/test";
 
-import { buildTriageContext, buildTriageSeedPrompt, TRIAGE_PLAYBOOK } from "./triagePrompt.ts";
+import { registerPapilotServer } from "@papilot/server";
+
+import {
+  buildTriageContext,
+  buildTriagePlaybook,
+  buildTriageSeedPrompt,
+  TRIAGE_PLAYBOOK,
+} from "./triagePrompt.ts";
 
 afterEach(() => {
   resetAppBrandingForTests();
 });
 
 it("stays byte-identical to .github/triage/PLAYBOOK.md", () => {
-  // Older releases fetch the repository playbook.
+  // Older releases fetch the repository playbook, which carries Papilot's names.
   const canonicalPath = NodePath.join(
     import.meta.dirname,
     "../../../../.github/triage/PLAYBOOK.md",
   );
-  assert.equal(TRIAGE_PLAYBOOK, NodeFS.readFileSync(canonicalPath, "utf8"));
+  resetAppBrandingForTests();
+  assert.equal(buildTriagePlaybook(), TRIAGE_PLAYBOOK);
+  const unregister = registerPapilotServer();
+  try {
+    assert.equal(buildTriagePlaybook(), NodeFS.readFileSync(canonicalPath, "utf8"));
+  } finally {
+    unregister();
+  }
 });
 
 it("brands static triage text without rewriting paths containing 'T3 Code'", () => {

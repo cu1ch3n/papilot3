@@ -184,10 +184,8 @@ export const buildTriageLaunchPrompt = (promptFilePath: string) =>
 export const buildTriageAppPrompt = (promptFilePath: string) =>
   `Read ${serializeComposerFileLink(promptFilePath)} and follow it. `;
 
-export const buildTriageSeedPrompt = (input: {
-  readonly contextFilePath: string;
-  readonly entry: TriageEntry;
-}) => {
+/** TRIAGE_PLAYBOOK under the registered branding; Papilot's is .github/triage/PLAYBOOK.md. */
+export const buildTriagePlaybook = () => {
   const branding = getAppBranding();
   const repoUrl = branding.urls.repository;
   const repoSlug =
@@ -195,7 +193,7 @@ export const buildTriageSeedPrompt = (input: {
     repoUrl.replace(/^https?:\/\/github\.com\//, "").replace(/\/$/, "");
   const hostedWebsiteCopy = branding.urls.hostedAppHost
     ? `the website (${branding.urls.hostedAppHost})`
-    : "the web app";
+    : "a local or hosted web app";
   // Upstream literals: a Papilot build brands them here and in the playbook alike.
   let playbook =
     repoUrl === "https://github.com/pingdotgg/t3code"
@@ -214,12 +212,24 @@ export const buildTriageSeedPrompt = (input: {
   if (branding.urls.npmPackageName === null) {
     playbook = playbook
       .replaceAll("`npx t3 serve`", `\`${branding.cliCommand} serve\``)
+      .replaceAll(
+        "`npx t3 triage` runs whatever `t3` npm resolves",
+        `\`${branding.cliCommand} triage\` runs whichever CLI is on \`PATH\``,
+      )
       .replaceAll("`npx t3 triage`", `\`${branding.cliCommand} triage\``);
   } else if (branding.urls.npmPackageName !== "t3") {
     playbook = playbook
       .replaceAll("`npx t3 serve`", `\`npx ${branding.urls.npmPackageName} serve\``)
       .replaceAll("`npx t3 triage`", `\`npx ${branding.urls.npmPackageName} triage\``);
   }
+  return applyBrandProductNames(playbook, branding);
+};
+
+export const buildTriageSeedPrompt = (input: {
+  readonly contextFilePath: string;
+  readonly entry: TriageEntry;
+}) => {
+  const branding = getAppBranding();
   const brand = (text: string) => applyBrandProductNames(text, branding);
   const intro = brand(
     `A T3 Code user is having a problem with their install and started this \
@@ -239,7 +249,7 @@ ${instructions}
 
 ---
 
-${brand(playbook)}`;
+${buildTriagePlaybook()}`;
 };
 
 /** A clone the server made before the session started, or why it could not. */

@@ -5,6 +5,8 @@ import {
   EnvironmentId,
   ThreadId,
 } from "@t3tools/contracts";
+import { PAPILOT_BRANDING } from "@papilot/branding";
+import { registerAppBranding } from "@t3tools/shared/branding";
 import { encodeComposerContextFragment } from "@t3tools/shared/composerContextClipboard";
 import {
   collectComposerContextReferences,
@@ -254,32 +256,37 @@ describe("mobile context clipboard imports", () => {
   });
 
   it("pastes a thread link as a chip only where the destination's agent reads its machine", async () => {
-    const text = [
-      "https://app.papilot.ai/threads/destination/local-thread",
-      "<t3-thread://v2/source/foreign-thread>",
-    ].join(" ");
-    const result = await importComposerContextClipboard(
-      { text, fragment: "", html: "" },
-      0,
-      new AbortController().signal,
-      0,
-      EnvironmentId.make("destination"),
-    );
-    const [record] = result!.context.records;
-    expect(record).toMatchObject({
-      kind: "thread",
-      environmentId: "destination",
-      threadId: "local-thread",
-    });
-    expect(result!.text).toBe(
-      `[Thread](t3-context://v1/thread/${record!.contextId}) <t3-thread://v2/source/foreign-thread>`,
-    );
-    expect(
-      await importComposerContextClipboard(
-        { text: "plain text", fragment: "", html: "" },
+    const unregister = registerAppBranding(PAPILOT_BRANDING);
+    try {
+      const text = [
+        "https://app.papilot.ai/threads/destination/local-thread",
+        "<t3-thread://v2/source/foreign-thread>",
+      ].join(" ");
+      const result = await importComposerContextClipboard(
+        { text, fragment: "", html: "" },
         0,
         new AbortController().signal,
-      ),
-    ).toBeNull();
+        0,
+        EnvironmentId.make("destination"),
+      );
+      const [record] = result!.context.records;
+      expect(record).toMatchObject({
+        kind: "thread",
+        environmentId: "destination",
+        threadId: "local-thread",
+      });
+      expect(result!.text).toBe(
+        `[Thread](t3-context://v1/thread/${record!.contextId}) <t3-thread://v2/source/foreign-thread>`,
+      );
+      expect(
+        await importComposerContextClipboard(
+          { text: "plain text", fragment: "", html: "" },
+          0,
+          new AbortController().signal,
+        ),
+      ).toBeNull();
+    } finally {
+      unregister();
+    }
   });
 });

@@ -27,10 +27,10 @@ describe("AccountEmails.deletionNotice", () => {
       expect(body).toContain("https://github.com/cu1ch3n/papilot3/security/advisories/new");
       expect(body).toContain("Papilot");
       expect(body).not.toContain(".t3");
-      expect(body).not.toContain("Papilot");
+      expect(body).not.toContain("T3 Code");
       expect(body).not.toContain("T3 Connect");
       expect(body).not.toContain("T3 Tools");
-      expect(body).not.toContain("papilot.ai");
+      expect(body).not.toContain("t3.codes");
       expect(body).not.toContain("t3.tools");
       expect(body).not.toContain("Inc.");
     }
@@ -67,7 +67,7 @@ describe("AccountEmails.deletionNotice", () => {
         expect(body).toContain("https://quasar.example/security/new");
         expect(body).not.toContain(".t3");
         expect(body).not.toContain(".papilot3");
-        expect(body).not.toContain("Papilot");
+        expect(body).not.toContain("T3 Code");
         expect(body).not.toContain("Papilot");
       }
     } finally {

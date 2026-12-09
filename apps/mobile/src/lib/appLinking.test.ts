@@ -35,7 +35,12 @@ describe("getAppUrlScheme", () => {
 
 describe("shouldHandleAppLink", () => {
   it.each(["papilot://"])("ignores scheme-only URL %s", (url) => {
-    expect(shouldHandleAppLink(url, true)).toBe(false);
+    const unregister = registerAppBranding(PAPILOT_BRANDING);
+    try {
+      expect(shouldHandleAppLink(url, true)).toBe(false);
+    } finally {
+      unregister();
+    }
   });
 
   it.each(["papilot://threads/env-1/thread-1", "papilot://pair?pairingUrl=x"])(

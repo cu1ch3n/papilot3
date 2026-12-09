@@ -19,10 +19,10 @@ describe("prompt-link-model", () => {
         repo: "cu1ch3n/papilot3",
         extra: "ignored",
       }),
-    ).toBe("prompt=Review+this&repo=cu1ch3n%2Ft3code");
+    ).toBe("prompt=Review+this&repo=cu1ch3n%2Fpapilot3");
     expect(
       promptLinkSearchFromQuery(new URLSearchParams("prompt=Hi&pr=cu1ch3n/papilot3/12&foo=bar")),
-    ).toBe("prompt=Hi&pr=cu1ch3n%2Ft3code%2F12");
+    ).toBe("prompt=Hi&pr=cu1ch3n%2Fpapilot3%2F12");
     expect(withoutPromptLinkParams({ prompt: "Hi", repo: "a/b", keep: 1 })).toEqual({ keep: 1 });
   });
 

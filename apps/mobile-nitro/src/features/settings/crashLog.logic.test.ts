@@ -1,4 +1,6 @@
 import { describe, expect, it } from "@effect/vitest";
+import { PAPILOT_BRANDING } from "@papilot/branding";
+import { registerAppBranding } from "@t3tools/shared/branding";
 
 import {
   compactFrame,
@@ -33,19 +35,24 @@ describe("crashLog.logic", () => {
   });
 
   it("formats empty and populated crash reports", () => {
-    expect(formatStartupCrashReport([], { version: "1.0 (34)" })).toBe(
-      "Papilot 1.0 (34)\nNo startup crashes recorded.",
-    );
-    const record = createStartupCrashRecord(
-      new TypeError("cannot read x"),
-      "    at Screen (/app/Screen.tsx:10:2)",
-      Date.parse("2026-12-01T12:00:00Z"),
-    );
-    expect(record.frames).toContain("Screen (Screen.tsx:10:2)");
-    const report = formatStartupCrashReport([record], { version: "1.0 (34)" });
-    expect(report).toContain("Papilot 1.0 (34)");
-    expect(report).toContain("2026-12-01T12:00:00.000Z");
-    expect(report).toContain("TypeError: cannot read x");
+    const unregister = registerAppBranding(PAPILOT_BRANDING);
+    try {
+      expect(formatStartupCrashReport([], { version: "1.0 (34)" })).toBe(
+        "Papilot 1.0 (34)\nNo startup crashes recorded.",
+      );
+      const record = createStartupCrashRecord(
+        new TypeError("cannot read x"),
+        "    at Screen (/app/Screen.tsx:10:2)",
+        Date.parse("2026-12-01T12:00:00Z"),
+      );
+      expect(record.frames).toContain("Screen (Screen.tsx:10:2)");
+      const report = formatStartupCrashReport([record], { version: "1.0 (34)" });
+      expect(report).toContain("Papilot 1.0 (34)");
+      expect(report).toContain("2026-12-01T12:00:00.000Z");
+      expect(report).toContain("TypeError: cannot read x");
+    } finally {
+      unregister();
+    }
   });
 
   it("handles corrupt crash log JSON safely", () => {
