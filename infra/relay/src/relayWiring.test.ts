@@ -2215,16 +2215,43 @@ describe("end-to-end workflow, stack, provider, and worker wiring invariants", (
       cond === undefined ||
       cond === true ||
       /^(?:true|always\(\)|\$\{\{\s*(?:true|always\(\))\s*\}\})$/i.test(normalizeExpr(cond));
-    const refuseSteps = (refuseJob.steps ?? []).filter(
-      (step) => typeof step.run === "string" && /\bexit\s+1\b/.test(step.run),
+    const propagatingUnconditionalRunSteps = (refuseJob.steps ?? []).filter(
+      (
+        step,
+      ): step is {
+        readonly run: string;
+        readonly if?: unknown;
+        readonly "continue-on-error"?: unknown;
+      } =>
+        typeof step.run === "string" &&
+        isUnconditionalStepIf(step.if) &&
+        (step["continue-on-error"] ?? false) === false,
     );
-    expect(refuseSteps.length).toBeGreaterThanOrEqual(1);
     expect(
-      refuseSteps.some(
-        (step) => isUnconditionalStepIf(step.if) && (step["continue-on-error"] ?? false) === false,
+      propagatingUnconditionalRunSteps.length,
+      "refuse_non_main_ref must have an unconditional, failure-propagating shell step",
+    ).toBeGreaterThanOrEqual(1);
+    const refuseExecResults = propagatingUnconditionalRunSteps.map((step) =>
+      NodeChildProcess.spawnSync(
+        "bash",
+        ["--noprofile", "--norc", "-eo", "pipefail", "-c", step.run],
+        {
+          encoding: "utf8",
+          env: {
+            PATH: process.env.PATH ?? "",
+            GITHUB_REF: "refs/heads/feature",
+          },
+        },
       ),
-      "refuse_non_main_ref must have an unconditional exit-1 step whose failure propagates",
-    ).toBe(true);
+    );
+    const failingRefuseStep = refuseExecResults.find((res) => res.status === 1);
+    expect(
+      failingRefuseStep,
+      `refuse_non_main_ref unconditional step must exit 1 for non-main GITHUB_REF (got statuses: ${refuseExecResults.map((r) => r.status).join(", ")})`,
+    ).toBeDefined();
+    expect(`${failingRefuseStep?.stdout ?? ""}${failingRefuseStep?.stderr ?? ""}`).toContain(
+      "refs/heads/feature",
+    );
 
     for (const [jobId, job] of Object.entries(jobs)) {
       // Never interpolate dispatch inputs directly into any shell `run:` script.
