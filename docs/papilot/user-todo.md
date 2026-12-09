@@ -37,9 +37,10 @@ accounts above are prerequisites and are not repeated here.
 - [ ] Hosted app origin `app.papilot.ai` (`hosts.app`). Thread links and the HTTPS app
       associations use it.
 - [ ] `https://app.papilot.ai/.well-known/apple-app-site-association`, listing `TEAMID.bundleId`
-      for each Expo variant. Needs the Apple Team ID (`mobile.appleTeamId`).
+      for each Expo variant and the Nitro app. Needs the Apple Team ID (`mobile.appleTeamId`).
 - [ ] `https://app.papilot.ai/.well-known/assetlinks.json`, listing the SHA-256 fingerprint of
-      each Android signing certificate (`mobile.androidCertSha256`).
+      each Android signing certificate, Nitro included (`mobile.androidCertSha256`,
+      `nitro.androidCertSha256`).
 - [ ] App Store Connect app record. Its ID replaces upstream's `ascAppId` in
       `apps/mobile/eas.json` (`mobile.ascAppId`).
 - [ ] Once the EAS project above exists: its owner, project ID and update URL
@@ -69,8 +70,11 @@ accounts above are prerequisites and are not repeated here.
       second security contact, after `security@papilot.ai`.
 - [ ] Store listings for the App Store and Google Play: Papilot name, description, screenshots and
       the privacy policy URL.
-- [ ] Nitro only, if decision 14 changes: Nitro app IDs, App Store Connect record and signing
-      fingerprints (`nitro.*`).
+- [ ] Nitro app (`apps/mobile-nitro` ships, decision 14): app IDs for the app and its extensions,
+      the `group.ai.papilot.mobile.nitro` app group, an App Store Connect record (`nitro.ascAppId`)
+      and a Play Console record with its signing fingerprint (`nitro.*`).
+- [ ] Push for every mobile app: an APNs key, and a Firebase project with the `google-services`
+      files for each Android package. The relay's APNs and FCM queues send with them.
 
 The npm package name (Product decisions below) also gates the CLI launcher.
 
@@ -176,7 +180,7 @@ Decided by the maintainer:
 | 11  | Old data                                                                        | One-click, non-destructive importer; old task chats become archived threads                                                    |
 | 12  | VS Code extension                                                               | Port onto the new server after web, desktop and mobile reach parity                                                            |
 | 13  | Website, docs hub and `/demo` playground                                        | Keep them in the old repo until cutover, then move under `papilot/site`                                                        |
-| 14  | `apps/mobile-nitro`                                                             | Leave untouched; ship `apps/mobile` only                                                                                       |
+| 14  | `apps/mobile-nitro`                                                             | **Decided 2026-12-09 (rebrand review):** brand and ship it alongside `apps/mobile`; its store items are release gates above    |
 | 15  | Mobile v1 surfaces                                                              | Manuscript PDF with annotations, task review accept/reject/comment, AI review, library and citations, Overleaf status          |
 | 16  | Distribution channels and updater                                               | Take over Homebrew, Scoop, WinGet, APT, AUR, Nix and npm; use T3's Electron updater instead of Papilot's tarball layer updater |
 

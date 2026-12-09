@@ -17,7 +17,30 @@ Branch `papilot/rebrand-v2`, based on `84e5240c28` (the previous head of `papilo
   Replacement entries are exact and scoped to copy, env keys, owned URLs and names in config.
 
 - **The check points at release outputs.** It scans the staged outputs, filenames, public config and icons, and runs two end-to-end checks: the French lookup and the installed-launcher `--help`. The fake brand, the per-root attribution counts and the mandatory mutation replays are dropped.
-- **The footprint is recounted** on the new main, with a complete file list (§1.5): 16 upstream files and about 75 lines for what ships today, plus 21 files and about 70 lines if Nitro ships.
+- **The footprint is recounted** on the new main, with a complete file list (§1.5): an estimated 16 upstream files and about 75 lines for what ships today, plus 21 files and about 70 lines if Nitro ships. These are estimates from the planned seams; step 10 recounts them from the real diff.
+
+**Implementation status (2026-12-09).** Revision 3 is implemented on this branch up to the release-output scan. The scan passes on the staged web client, the server, the desktop bundle, a macOS arm64 `.app` (dir target, ad hoc signed) and the macOS arm64 CLI archive. Mobile, Nitro and relay outputs were not built or scanned. The numbers below are measured from the real diff.
+
+- **Footprint.** Against upstream `db982ed7f4`, 761 files outside Papilot-owned paths differ: 578 are in the ledger and 183 are codemod-only. That is down from 1,721 after the merge of main. Of the 761, 727 are modified (+16,139/−11,275 lines), 6 are deleted and 28 are added.
+  - The build-branded areas (web, server, desktop, packages and scripts) account for 247 files (+6,065/−2,007). Most of them are seams that still read `packages/shared/src/branding.ts`.
+  - The rest are the codemod areas that steps 6–8 have not reached: mobile 151, Nitro 104, relay 69, marketing 39 and the docs site 5.
+  - The §1.5 estimate of 16 files is not reached yet. It assumes step 4 deletes `branding.ts` and its consumers.
+- **Allowlist: 101 entries,** down from the 164 counted in §4.1. Counts are now exact: the check fails when an entry pins more hits than the scan finds, so the 69 entries for paths the scan never reads were dropped. By category:
+  - Papilot tooling: 38;
+  - `docs/papilot`: 33;
+  - Papilot workflows: 5;
+  - `README.md` and `TRADEMARK.md`: 7;
+  - relay: 9, including the PlanetScale database name. Its rule is release-only, and no relay bundle is scanned yet, so that entry is not exercised;
+  - mobile and Nitro tests: 7;
+  - the CI deps action: 2.
+- **Deviations from §5.**
+  - The Metro, Nitro and Astro hooks landed together with the web, server and desktop hooks. Mobile, Nitro and marketing sources stay codemod-branded until their steps.
+  - The relay worker hook is deferred.
+  - `branding.ts`, its consumers and the codemod are not deleted yet.
+  - `t3-thread` maps to `papilot-thread`, and both native composers match it.
+  - The plugins also rename `define` keys, brand emitted CSS and the sourcemaps' `sourcesContent` and `names`, and swap the upstream apple-touch icon.
+  - A release-stage hook, `papilot/branding/rewrite/stage.ts`, brands the staged desktop resources and the installed patched dependencies. It also drops the patch files, which are install inputs, from the app.
+  - The scan exempts a rule hit inside a kept table token, such as an upstream-hosted service that is a release gate.
 
 **Revision 2: minimal upstream diff.** The maintainer has since made it the priority to keep modifications to upstream files minimal. Upstream moved 313 commits past our base in one day. This revision changes the plan accordingly:
 
@@ -32,7 +55,7 @@ The inventory (§1.1–1.4), the history mapping (§3) and the defect audit (§4
 Companion files:
 
 - [`papilot/scripts/identity-inventory.ts`](../../papilot/scripts/identity-inventory.ts): the inventory script. It has no dependencies and runs before `pnpm install`.
-- [`docs/papilot/rebrand-inventory.md`](rebrand-inventory.md): the generated output at this commit. It holds the per-class file lists, the residue, the upstream-identical image blobs and the classification of all 142 allowlist entries. Regenerate it with `node papilot/scripts/identity-inventory.ts --write docs/papilot/rebrand-inventory.md`, then `vp fmt docs/papilot/rebrand-inventory.md`.
+- [`docs/papilot/rebrand-inventory.md`](rebrand-inventory.md): the generated output at this commit. It holds the per-class file lists, the residue, the upstream-identical image blobs and the classification of all 164 allowlist entries. Regenerate it with `node papilot/scripts/identity-inventory.ts --write docs/papilot/rebrand-inventory.md`, then `vp fmt docs/papilot/rebrand-inventory.md`.
 
 Maintainer rules in force:
 
@@ -593,9 +616,9 @@ Findings about codemod damage to upstream files close in §5 step 4, which resto
 
 ## 4. Audit of `84e5240c28`
 
-### 4.1 Allowlist: 142 entries
+### 4.1 Allowlist: 164 entries
 
-The full table, with path, token, ceiling, category, verdict and reason, is generated in [`rebrand-inventory.md`](rebrand-inventory.md#allowlist-audit-papilotidentity-allowlistjson). The categories agree with the reviewer's count. The table also lists the 22 entries this commit adds for its own three files (`identity-inventory.ts`, `rebrand-design.md`, `rebrand-inventory.md`). They are pinned at exact counts as upstream-sync tooling, so the existing guards stay green, and they go away when Phase 2 lands. The counts below cover the 142 entries at `84e5240c28`.
+The full table, with path, token, ceiling, category, verdict and reason, is generated in [`rebrand-inventory.md`](rebrand-inventory.md#allowlist-audit-papilotidentity-allowlistjson). The categories agree with the reviewer's count. The allowlist holds 164 entries: the 142 present at `84e5240c28`, plus 22 that the Phase 1 commit adds for its own three files (`identity-inventory.ts`, `rebrand-design.md`, `rebrand-inventory.md`). The 22 are pinned at exact counts as upstream-sync tooling, so the existing guards stay green, and they go away when Phase 2 lands. The category counts below cover the 142 entries at `84e5240c28`.
 
 | Category                                                                                                                                                                            | Entries | Verdict                                                                                                                                                                    |
 | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------: | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

@@ -241,7 +241,7 @@ struct T3MarkLogo: View {
   let color: Color
 
   var body: some View {
-    Image("T3Mark")
+    Image("PapilotMark")
       .renderingMode(.template)
       .resizable()
       .aspectRatio(contentMode: .fit)

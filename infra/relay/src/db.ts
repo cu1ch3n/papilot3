@@ -60,6 +60,7 @@ export const PlanetscaleDatabase = Effect.gen(function* () {
   const database =
     dbConfig.mode === "shared-database"
       ? yield* Planetscale.PostgresDatabase("RelayPostgresDatabase", {
+          // The live PlanetScale database keeps its upstream name: renaming it replaces the database.
           name: "t3coderelay",
           region: { slug: dbConfig.region },
           clusterSize: dbConfig.clusterSize,
