@@ -112,6 +112,8 @@ interface ProjectState {
   build: ManuscriptBuildState;
   /** The newest build's key, PDF or not; problems belong to it. */
   latestKey: string | null;
+  /** Why the last compile was refused while no build exists; an empty snapshot can't clear it. */
+  refusal: string | null;
   annotations: ReadonlyArray<ManuscriptAnnotation>;
   readonly buildListeners: Set<(state: ManuscriptBuildState) => void>;
   readonly annotationListeners: Set<(annotations: ReadonlyArray<ManuscriptAnnotation>) => void>;
@@ -156,6 +158,7 @@ export function createRpcManuscriptClient(
       state = {
         build: IDLE_STATE,
         latestKey: null,
+        refusal: null,
         annotations: [],
         buildListeners: new Set(),
         annotationListeners: new Set(),
@@ -193,13 +196,15 @@ export function createRpcManuscriptClient(
     const latestKey = build.key ?? null;
     const sameBuild = latestKey === state.latestKey;
     state.latestKey = latestKey;
+    if (latestKey !== null) state.refusal = null;
+    const refusal = build.status === "idle" ? state.refusal : null;
     publishBuild(state, {
-      status: build.status,
+      status: refusal !== null ? "failed" : build.status,
       // A failed first build has a key but no PDF; only a build with a PDF can be opened.
       buildKey: build.pdfUrl !== undefined ? latestKey : null,
       progress: toProgress(build.progress),
       problems: sameBuild ? state.build.problems : [],
-      error: build.error ?? null,
+      error: refusal ?? build.error ?? null,
       updatedAt: toIso(build.builtAt),
     });
     if (build.status === "ready" || build.status === "failed") refreshProblems(projectId, state);
@@ -306,6 +311,7 @@ export function createRpcManuscriptClient(
         // to show. A refusal beside an existing build (a cancel) leaves that build in view.
         if (state.latestKey === null) {
           const error = cause instanceof Error ? cause.message : String(cause);
+          state.refusal = error;
           publishBuild(state, { ...state.build, status: "failed", progress: null, error });
         }
       }
