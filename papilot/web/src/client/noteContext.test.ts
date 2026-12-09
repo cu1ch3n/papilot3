@@ -58,8 +58,10 @@ describe("noteToReviewComment", () => {
   });
 
   it("warns the agent when the note's text is gone from the latest build", () => {
-    expect(noteToReviewComment(note({ detached: true })).text).toBe(
+    const detached = noteToReviewComment(note({ detached: true }));
+    expect(detached.text).toBe(
       'Say which result.\nPDF text on page 2: "an initial result"\nThis text was not found in the latest build; it may have been rewritten or removed.',
     );
+    expect(detached.rangeLabel).toBe("text not found");
   });
 });

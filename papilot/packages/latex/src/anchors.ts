@@ -131,10 +131,12 @@ const stripLatex = (line: string) =>
 
 const plainSource = (line: string) => letters(stripLatex(line));
 
+// Scripts written without spaces count each character as a word.
 const wordsOf = (text: string) =>
   text
     .normalize("NFKC")
     .toLowerCase()
+    .replace(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/gu, " $& ")
     .split(/[^\p{L}\p{N}]+/u)
     .filter(Boolean);
 

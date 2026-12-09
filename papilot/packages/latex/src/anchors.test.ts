@@ -92,6 +92,10 @@ describe("@papilot/latex anchors", () => {
     expect(survives("Sediment was sampled during neap tides.")).toBe(false);
     expect(survives("Sediment cores show no seasonal trend.")).toBe(false);
     expect(survives("Sediment cores show no seasonal trend.", "")).toBe(true);
+    const chinese = (line: string) =>
+      quoteSurvives(["我们研究海岸侵蚀现象。"], [1, 1], [line], [1, 1], "海岸侵蚀");
+    expect(chinese("我们研究海岸侵蚀的成因。")).toBe(true);
+    expect(chinese("该实验使用红外传感器。")).toBe(false);
     // The title comes from \maketitle, so its quote never read in the marked line.
     expect(
       quoteSurvives(

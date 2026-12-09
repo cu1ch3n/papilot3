@@ -1,11 +1,22 @@
+import { msg } from "gt-react";
+
+import { m } from "~/i18n/messages";
 import type { ReviewCommentContext } from "~/reviewCommentContext";
 
 import type { ManuscriptAnnotation } from "./manuscriptClient";
 
 // A PDF note reaches the agent as a review comment on the LaTeX lines SyncTeX mapped it to, so
 // it rides the composer's existing context chips and is sent with the message. The wording
-// follows the old Papilot note format; it is read by the agent, so it stays English.
+// follows the old Papilot note format; it is read by the agent, so it stays English. Only the
+// chip's place label is in the UI language.
 const NOTE_SECTION_TITLE = "PDF note";
+
+const textGone = () =>
+  m(
+    msg({
+      context: "where a note sits, after its file name, once its text is gone",
+    })`text not found`,
+  );
 
 export const noteCommentId = (noteId: string) => `papilot-note:${noteId}`;
 
@@ -38,6 +49,7 @@ export function noteToReviewComment(note: ManuscriptAnnotation): ReviewCommentCo
     ? "\nThis text was not found in the latest build; it may have been rewritten or removed."
     : "";
   const [start, end] = note.source?.lines ?? [1, 1];
+  const lines = start === end ? `L${start}` : `L${start} to L${end}`;
   return {
     id: noteCommentId(note.id),
     sectionId: note.source ? `file:${note.source.file}` : "papilot:pdf",
@@ -45,7 +57,7 @@ export function noteToReviewComment(note: ManuscriptAnnotation): ReviewCommentCo
     filePath: note.source?.file ?? "(compiled PDF)",
     startIndex: start - 1,
     endIndex: end - 1,
-    rangeLabel: note.source ? (start === end ? `L${start}` : `L${start} to L${end}`) : page,
+    rangeLabel: note.detached ? textGone() : note.source ? lines : page,
     text: `${noteInstruction(note)}\n${marked}${detached}`,
     diff: note.source?.excerpt ?? "",
     fenceLanguage: "tex",

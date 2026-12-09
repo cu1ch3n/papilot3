@@ -161,6 +161,18 @@ describe("AnnotationService", () => {
           .create({ projectId, key: "build-a", page: 0, rect: [0.1, 0.1, 0.2, 0.2], comment: "?" })
           .pipe(Effect.flip);
         expect(homeless.code).toBe("invalid_input");
+        // Nor can it name a document its checkout doesn't have.
+        const nowhere = yield* (yield* ManuscriptService)
+          .createAnnotation({
+            projectId,
+            key: "build-a",
+            document: "else.tex",
+            page: 0,
+            rect: [0.1, 0.1, 0.2, 0.2],
+            comment: "?",
+          })
+          .pipe(Effect.flip);
+        expect(nowhere.code).toBe("invalid_input");
 
         yield* service.saveAnchorSource(projectId, "a".repeat(64), "line 1\nline 2");
         expect(yield* service.getAnchorSource(projectId, "a".repeat(64))).toBe("line 1\nline 2");

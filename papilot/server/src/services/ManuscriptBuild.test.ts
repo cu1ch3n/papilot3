@@ -1923,12 +1923,12 @@ describe("ManuscriptService build pipeline", () => {
       const workspace = createTestWorkspace("papilot-worktree-");
       const doc = (words: string) =>
         `\\documentclass{article}\n\\begin{document}\n${words}\n\\end{document}\n`;
-      // The paper starts out only in the worktree.
+      // The worktree's branch renamed the paper, so its root document isn't the project's.
       const rootDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "root"), {
-        "README.md": "Notes\n",
+        "main.tex": doc("From the root."),
       });
       const worktreeDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "worktree"), {
-        "main.tex": doc("From the worktree."),
+        "draft.tex": doc("From the worktree."),
       });
       const project = workspace.addProject("proj-worktree", rootDir, "Worktree Paper");
       const projectId = project.projectId;
@@ -1939,6 +1939,14 @@ describe("ManuscriptService build pipeline", () => {
         projectId: ProjectId.make("proj-other"),
         worktreePath: null,
       });
+      // A project whose paper exists only in a worktree, compiled by naming its document.
+      const onlyInWorktree = workspace.addProject(
+        "proj-branch-only",
+        writeDisposablePaper(NodePath.join(workspace.stateDir, "bare"), { "README.md": "Notes\n" }),
+        "Branch Paper",
+      ).projectId;
+      const branchThread = ThreadId.make("thread-branch-only");
+      workspace.threads.set(branchThread, { projectId: onlyInWorktree, worktreePath: worktreeDir });
       const runs: Array<{ readonly cwd: string; readonly outDir: string }> = [];
       const compileRunner = async (opts: CompileOptions): Promise<CompileResult> => {
         runs.push({ cwd: NodeFS.realpathSync(opts.cwd), outDir: opts.outDir });
@@ -1948,16 +1956,26 @@ describe("ManuscriptService build pipeline", () => {
 
       return Effect.gen(function* () {
         const manuscripts = yield* ManuscriptService;
+        expect((yield* manuscripts.getSnapshot({ projectId, threadId })).paper?.main).toBe(
+          "draft.tex",
+        );
         const fromWorktree = yield* manuscripts.compile({ projectId, threadId });
         expect((yield* manuscripts.getPaper(projectId))?.main).toBe("main.tex");
-        NodeFS.writeFileSync(NodePath.join(rootDir, "main.tex"), doc("From the root."));
         const fromRoot = yield* manuscripts.compile({ projectId });
+        expect(fromRoot.status).toBe("ready");
         expect(runs.map((run) => run.cwd)).toEqual([
           NodeFS.realpathSync(worktreeDir),
           NodeFS.realpathSync(rootDir),
         ]);
         expect(runs[0]!.outDir).not.toBe(runs[1]!.outDir);
         expect(fromWorktree.key).not.toBe(fromRoot.key);
+
+        const named = yield* manuscripts.compile({
+          projectId: onlyInWorktree,
+          threadId: branchThread,
+          document: "draft.tex",
+        });
+        expect(named.status).toBe("ready");
 
         // Each checkout keeps its own latest build, and serves its own PDF.
         expect((yield* manuscripts.getSnapshot({ projectId })).build.key).toBe(fromRoot.key);
