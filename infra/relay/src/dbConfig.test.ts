@@ -24,12 +24,11 @@ const parseConfigWithEnv = <A>(config: Config.Config<A>, env: Record<string, str
 describe("relayDatabaseConfig", () => {
   it.effect("preserves exact upstream defaults for prod and staging when env vars are unset", () =>
     Effect.gen(function* () {
-      expect(yield* withEnv(relayDatabaseConfig("prod"), {})).toEqual({
+      expect(yield* withEnv(relayDatabaseConfig("prod"), {})).toStrictEqual({
         mode: "shared-database",
         clusterSize: DEFAULT_PLANETSCALE_CLUSTER_SIZE,
         replicas: DEFAULT_PLANETSCALE_REPLICAS,
         region: DEFAULT_PLANETSCALE_REGION,
-        dedicatedPgbouncer: undefined,
         originConnectionLimit: 80,
         createStageBranch: true,
         logicalDatabase: undefined,
@@ -37,12 +36,11 @@ describe("relayDatabaseConfig", () => {
         crossStageRuntimeRoles: [],
       });
 
-      expect(yield* withEnv(relayDatabaseConfig("staging"), {})).toEqual({
+      expect(yield* withEnv(relayDatabaseConfig("staging"), {})).toStrictEqual({
         mode: "stage-branch",
         clusterSize: DEFAULT_PLANETSCALE_CLUSTER_SIZE,
         replicas: DEFAULT_PLANETSCALE_REPLICAS,
         region: DEFAULT_PLANETSCALE_REGION,
-        dedicatedPgbouncer: undefined,
         originConnectionLimit: 40,
         createStageBranch: true,
         logicalDatabase: undefined,
@@ -63,12 +61,11 @@ describe("relayDatabaseConfig", () => {
           RELAY_PLANETSCALE_ISOLATE_LOGICAL_DATABASES: "true",
           RELAY_PLANETSCALE_CROSS_STAGE_RUNTIME_ROLES: "pscale_api_stg, pscale_api_dev ",
         }),
-      ).toEqual({
+      ).toStrictEqual({
         mode: "shared-database",
         clusterSize: "PS_5",
         replicas: 0,
         region: "ap-northeast",
-        dedicatedPgbouncer: undefined,
         originConnectionLimit: 10,
         createStageBranch: true,
         logicalDatabase: undefined,
@@ -82,12 +79,11 @@ describe("relayDatabaseConfig", () => {
           RELAY_PLANETSCALE_LOGICAL_DATABASE: "relay_staging",
           RELAY_HYPERDRIVE_ORIGIN_CONNECTION_LIMIT: "5",
         }),
-      ).toEqual({
+      ).toStrictEqual({
         mode: "stage-branch",
         clusterSize: DEFAULT_PLANETSCALE_CLUSTER_SIZE,
         replicas: DEFAULT_PLANETSCALE_REPLICAS,
         region: DEFAULT_PLANETSCALE_REGION,
-        dedicatedPgbouncer: undefined,
         originConnectionLimit: 5,
         createStageBranch: false,
         logicalDatabase: "relay_staging",

@@ -2315,6 +2315,12 @@ describe("end-to-end workflow, stack, provider, and worker wiring invariants", (
     expect(workflow).not.toContain("alchemy deploy");
     expect(workflow).not.toContain("alchemy plan");
 
+    const relayReadme = NodeFS.readFileSync(NodePath.join(RELAY_DIR, "README.md"), "utf8");
+    const deploymentSection = relayReadme.slice(relayReadme.indexOf("## Deployment"));
+    expect(deploymentSection.split("\n").slice(0, 8).join("\n")).toContain(
+      "[Papilot relay runbook](../../docs/papilot/relay.md)",
+    );
+
     const rootPkg = JSON.parse(
       NodeFS.readFileSync(NodePath.join(REPO_ROOT, "package.json"), "utf8"),
     ) as { readonly scripts?: Readonly<Record<string, string>> };
