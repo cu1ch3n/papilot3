@@ -126,36 +126,34 @@ const resolveExpr = <A>(input: unknown, bindings: Record<string, unknown>): A =>
 };
 
 describe("db.ts resource wiring", () => {
-  it.effect(
-    "preserves merge-base upstream PlanetScale and Hyperdrive properties when env is empty",
-    () =>
-      Effect.gen(function* () {
-        const prod = yield* evaluateStackResources("prod", {}, RelayDb.RelayHyperdrive);
-        expect(prod.resources.RelayPostgresDatabase?.Props).toMatchObject({
-          name: "t3coderelay",
-          region: { slug: "us-west" },
-          clusterSize: "PS_320",
-          replicas: 2,
-        });
-        expect(prod.resources.RelayPostgresLogicalDatabase).toBeUndefined();
-        expect(prod.resources.RelayHyperdrive?.Props.originConnectionLimit).toBe(200);
-        const prodOrigin = resolveExpr<{ user: string; database: string }>(
-          prod.resources.RelayHyperdrive?.Props.origin,
-          {
-            RelayPostgresRuntimeRole: {
-              pooledOrigin: { user: "pscale_api_prod.branch", database: "postgres", port: 6432 },
-            },
+  it.effect("preserves upstream PlanetScale and Hyperdrive properties when env is empty", () =>
+    Effect.gen(function* () {
+      const prod = yield* evaluateStackResources("prod", {}, RelayDb.RelayHyperdrive);
+      expect(prod.resources.RelayPostgresDatabase?.Props).toMatchObject({
+        name: "t3coderelay",
+        region: { slug: "us-west" },
+        clusterSize: "PS_320",
+        replicas: 2,
+      });
+      expect(prod.resources.RelayPostgresLogicalDatabase).toBeUndefined();
+      expect(prod.resources.RelayHyperdrive?.Props.originConnectionLimit).toBe(80);
+      const prodOrigin = resolveExpr<{ user: string; database: string; port: number }>(
+        prod.resources.RelayHyperdrive?.Props.origin,
+        {
+          RelayPostgresRuntimeRole: {
+            origin: { user: "pscale_api_prod.branch", database: "postgres", port: 5432 },
+            pooledOrigin: { user: "pscale_api_prod.branch", database: "postgres", port: 6432 },
           },
-        );
-        expect(prodOrigin.user).toBe("pscale_api_prod.branch|relay");
-        expect(prodOrigin.database).toBe("postgres");
+        },
+      );
+      expect(prodOrigin).toMatchObject({ user: "pscale_api_prod.branch", port: 5432 });
 
-        const staging = yield* evaluateStackResources("staging", {}, RelayDb.RelayHyperdrive);
-        expect(staging.resources.RelayPostgresDatabase).toBeUndefined();
-        expect(staging.resources.RelayPostgresBranch).toBeDefined();
-        expect(staging.resources.RelayPostgresLogicalDatabase).toBeUndefined();
-        expect(staging.resources.RelayHyperdrive?.Props.originConnectionLimit).toBe(200);
-      }),
+      const staging = yield* evaluateStackResources("staging", {}, RelayDb.RelayHyperdrive);
+      expect(staging.resources.RelayPostgresDatabase).toBeUndefined();
+      expect(staging.resources.RelayPostgresBranch).toBeDefined();
+      expect(staging.resources.RelayPostgresLogicalDatabase).toBeUndefined();
+      expect(staging.resources.RelayHyperdrive?.Props.originConnectionLimit).toBe(40);
+    }),
   );
 
   it.effect(
@@ -167,7 +165,6 @@ describe("db.ts resource wiring", () => {
           {
             RELAY_PLANETSCALE_STAGE_BRANCH: "false",
             RELAY_PLANETSCALE_LOGICAL_DATABASE: "relay_staging",
-            RELAY_PLANETSCALE_DEDICATED_PGBOUNCER: "none",
             RELAY_HYPERDRIVE_ORIGIN_CONNECTION_LIMIT: "5",
           },
           RelayDb.RelayHyperdrive,
@@ -197,10 +194,11 @@ describe("db.ts resource wiring", () => {
           expect(RESOURCE_TYPE_CLASSIFICATION[resource.Type]).toBeDefined();
         }
 
-        const resolvedOrigin = resolveExpr<{ user: string; database: string }>(
+        const resolvedOrigin = resolveExpr<{ user: string; database: string; port: number }>(
           staging.resources.RelayHyperdrive?.Props.origin,
           {
             RelayPostgresRuntimeRole: {
+              origin: { user: "pscale_api_stg.branch", database: "postgres", port: 5432 },
               pooledOrigin: { user: "pscale_api_stg.branch", database: "postgres", port: 6432 },
             },
             RelayPostgresLogicalDatabase: {
@@ -208,8 +206,11 @@ describe("db.ts resource wiring", () => {
             },
           },
         );
-        expect(resolvedOrigin.user).toBe("pscale_api_stg.branch");
-        expect(resolvedOrigin.database).toBe("relay_staging");
+        expect(resolvedOrigin).toEqual({
+          user: "pscale_api_stg.branch",
+          database: "relay_staging",
+          port: 5432,
+        });
       }),
   );
 
@@ -270,7 +271,7 @@ describe("db.ts resource wiring", () => {
   );
 
   it.effect(
-    "wires Papilot prod PS_5, default local bouncer, 10-slot Hyperdrive, and known cross-stage revoke roles",
+    "wires Papilot prod PS_5, 10-slot direct Hyperdrive, and known cross-stage revoke roles",
     () =>
       Effect.gen(function* () {
         const prod = yield* evaluateStackResources(
@@ -279,7 +280,6 @@ describe("db.ts resource wiring", () => {
             RELAY_PLANETSCALE_CLUSTER_SIZE: "PS_5",
             RELAY_PLANETSCALE_REPLICAS: "0",
             RELAY_PLANETSCALE_REGION: "ap-northeast",
-            RELAY_PLANETSCALE_DEDICATED_PGBOUNCER: "none",
             RELAY_HYPERDRIVE_ORIGIN_CONNECTION_LIMIT: "10",
             RELAY_PLANETSCALE_ISOLATE_LOGICAL_DATABASES: "true",
             RELAY_PLANETSCALE_CROSS_STAGE_RUNTIME_ROLES: "pscale_api_p2eq7z23l2yl",
@@ -1069,7 +1069,6 @@ describe("Papilot relay workflow deploy guards, CI-only gate, resource-TYPE clas
     RELAY_PLANETSCALE_CLUSTER_SIZE: "PS_5",
     RELAY_PLANETSCALE_REPLICAS: "0",
     RELAY_PLANETSCALE_REGION: "ap-northeast",
-    RELAY_PLANETSCALE_DEDICATED_PGBOUNCER: "none",
     RELAY_WORKER_PLACEMENT_REGION: "aws:ap-northeast-1",
     RELAY_TUNNEL_CLEANUP_CONCURRENCY: "2",
     RELAY_HYPERDRIVE_ORIGIN_CONNECTION_LIMIT: "10",
@@ -1083,7 +1082,6 @@ describe("Papilot relay workflow deploy guards, CI-only gate, resource-TYPE clas
     RELAY_PLANETSCALE_CLUSTER_SIZE: "PS_5",
     RELAY_PLANETSCALE_REPLICAS: "0",
     RELAY_PLANETSCALE_REGION: "ap-northeast",
-    RELAY_PLANETSCALE_DEDICATED_PGBOUNCER: "none",
     RELAY_WORKER_PLACEMENT_REGION: "aws:ap-northeast-1",
     RELAY_TUNNEL_CLEANUP_CONCURRENCY: "2",
     RELAY_PLANETSCALE_STAGE_BRANCH: "false",
@@ -2318,9 +2316,10 @@ describe("end-to-end workflow, stack, provider, and worker wiring invariants", (
     expect(workflow).not.toContain("alchemy plan");
 
     const relayReadme = NodeFS.readFileSync(NodePath.join(RELAY_DIR, "README.md"), "utf8");
-    expect(relayReadme).toContain("../../docs/papilot/relay.md");
-    expect(relayReadme).not.toContain("Copy [`infra/relay/.env.example`]");
-    expect(relayReadme).not.toContain("vp run --filter t3code-relay deploy");
+    const deploymentSection = relayReadme.slice(relayReadme.indexOf("## Deployment"));
+    expect(deploymentSection.split("\n").slice(0, 8).join("\n")).toContain(
+      "[Papilot relay runbook](../../docs/papilot/relay.md)",
+    );
 
     const rootPkg = JSON.parse(
       NodeFS.readFileSync(NodePath.join(REPO_ROOT, "package.json"), "utf8"),

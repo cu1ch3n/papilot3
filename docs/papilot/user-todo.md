@@ -34,7 +34,7 @@ Tasks only the maintainer can do. Agents append to this list; the integrator kee
       Papilot Cloudflare account (`4c6ec5924f0493e8bcd335d8e08b3828`, `cf --profile papilot`).
 - [x] PlanetScale sizing & region (decided 2026-12-08): single **`PS_5` single-node** (`replicas: 0`,
       $5/mo) in **`ap-northeast`** (Tokyo, matched with Worker placement `aws:ap-northeast-1`),
-      built-in local PgBouncer (no dedicated PgBouncer), Hyperdrive `originConnectionLimit=10`,
+      direct Hyperdrive origin (no PgBouncer, revised 2026-12-09), Hyperdrive `originConnectionLimit=10`,
       reaper concurrency `2`, and no separate billed staging branch (`RELAY_PLANETSCALE_STAGE_BRANCH=false`
       with logical database `relay_staging`, $0 extra).
 - [x] PlanetScale & Axiom orgs/tokens created and stored in 1Password vault `Agent` (`papilot`,
@@ -87,6 +87,9 @@ Tasks only the maintainer can do. Agents append to this list; the integrator kee
       if explicit cross-stage revoke assertion on `postgres` is desired.)
 - [ ] APNs key from the Apple Developer account for `ai.papilot.app`, and a Firebase project with an
       FCM service account for Android (currently `APNS_ENABLED=false`, no FCM).
+- [ ] Delete the unused `PAPILOT_RELAY_PLANETSCALE_DEDICATED_PGBOUNCER` variable from `relay-prod`
+      and `relay-staging`, then redeploy `staging` and `prod` from `main` (Hyperdrive now connects
+      directly to Postgres, 2026-12-09).
 
 ## CI
 
