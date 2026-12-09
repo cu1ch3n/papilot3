@@ -1,6 +1,5 @@
 export {
   createFixtureManuscriptClient,
-  getDefaultFixtureManuscriptClient,
   type FixtureManuscriptClientOptions,
 } from "./fixtureManuscriptClient";
 export {
@@ -22,11 +21,11 @@ export {
   type UpdateAnnotationInput,
 } from "./manuscriptClient";
 export {
-  claimPaperProject,
   isPaperThread,
-  PAPER_WORKSPACE_FLAG_ID,
   PAPER_WORKSPACE_QUERY_PARAM,
   PAPER_WORKSPACE_STORAGE_KEY,
   resetPaperThreadModeForTests,
+  setPaperDetection,
   setPaperWorkspaceOverride,
+  type PaperDetection,
 } from "./paperThreadMode";

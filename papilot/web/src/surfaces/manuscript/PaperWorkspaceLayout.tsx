@@ -21,9 +21,16 @@ import {
   EmptyHeader,
   EmptyTitle,
 } from "~/components/ui/empty";
+import { useComposerDraftStore } from "~/composerDraftStore";
 import type { ThreadLayoutProps } from "~/extensions/threadLayout";
 import { cn } from "~/lib/utils";
-import { getDefaultFixtureManuscriptClient } from "../../client/fixtureManuscriptClient";
+import {
+  putNoteInComposer,
+  removeNoteFromComposer,
+  syncNotesInComposer,
+} from "../../client/noteComposer";
+import { useRecompileAfterRuns } from "../../client/recompileAfterRuns";
+import { getRpcManuscriptClient } from "../../client/rpcManuscriptClient";
 import {
   getActiveManuscriptClient,
   subscribeActiveManuscriptClient,
@@ -80,13 +87,37 @@ export interface PaperWorkspaceLayoutProps extends Omit<ThreadLayoutProps, "chat
   readonly initialOpenPanels?: ReadonlyArray<"source" | "library" | "history"> | undefined;
 }
 
-function useActiveClient(override?: ManuscriptClient): ManuscriptClient {
+// The server's client for the thread's environment and checkout, unless one was set explicitly.
+// A draft has no thread yet, so its environment comes from the draft session and it builds the
+// project root.
+function useActiveClient(
+  override: ManuscriptClient | undefined,
+  target: ThreadLayoutProps["target"],
+): ManuscriptClient | null {
   const registered = useSyncExternalStore(
     subscribeActiveManuscriptClient,
     getActiveManuscriptClient,
     getActiveManuscriptClient,
   );
-  return override ?? registered ?? getDefaultFixtureManuscriptClient();
+  const draftEnvironmentId = useComposerDraftStore((store) =>
+    target.kind === "draft"
+      ? (store.getDraftSession(target.draftId)?.environmentId ??
+        store.getPromotedDraftRedirect(target.draftId)?.environmentId ??
+        null)
+      : null,
+  );
+  const environmentId =
+    target.kind === "server" ? target.threadRef.environmentId : draftEnvironmentId;
+  return (
+    override ??
+    registered ??
+    (environmentId !== null
+      ? getRpcManuscriptClient(
+          environmentId,
+          target.kind === "server" ? target.threadRef.threadId : null,
+        )
+      : null)
+  );
 }
 
 function resolveThreadKey(target: ThreadLayoutProps["target"]): string {
@@ -100,6 +131,25 @@ function extraPanelTabId(panel: "source" | "library" | "history"): string {
 }
 
 export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
+  const client = useActiveClient(props.client, props.target);
+  if (client === null) {
+    return (
+      <Empty className="h-full flex-1">
+        <EmptyHeader>
+          <EmptyTitle>
+            <T>No paper to show</T>
+          </EmptyTitle>
+          <EmptyDescription>
+            <T>This thread is not connected to an environment yet.</T>
+          </EmptyDescription>
+        </EmptyHeader>
+      </Empty>
+    );
+  }
+  return <PaperWorkspace {...props} client={client} />;
+}
+
+function PaperWorkspace(props: PaperWorkspaceLayoutProps & { readonly client: ManuscriptClient }) {
   const gt = useGT();
   const {
     chat,
@@ -107,7 +157,7 @@ export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
     projectId,
     threadTitle,
     chatInstanceKey,
-    client: clientOverride,
+    client,
     storageKey,
     onToggleSidebar,
     initialMode = "pdf",
@@ -115,7 +165,6 @@ export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
   } = props;
 
   const backgroundThread = use(BackgroundThreadContext);
-  const client = useActiveClient(clientOverride);
   const currentThreadKey = chatInstanceKey ?? resolveThreadKey(target);
   const currentChatTabId = chatTab(currentThreadKey);
 
@@ -162,10 +211,15 @@ export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
     () => client.listAnnotations(projectId),
     () => client.listAnnotations(projectId),
   );
+  // A detached note's text is gone from the latest build; drawing it would point at the wrong place.
+  const placedAnnotations = annotations.filter((note) => !note.detached);
   const pdfFetchKey = `${projectId ?? ""}:${buildState.buildKey ?? ""}`;
   const pdfMatchesClient =
     pdfFetch !== null && pdfFetch.client === client && pdfFetch.key === pdfFetchKey;
-  const pdfLoading = !pdfMatchesClient;
+  // A build that failed before ever producing a PDF has nothing to open; the viewer's build
+  // banner carries its error.
+  const noPdfToOpen = buildState.buildKey === null && buildState.status === "failed";
+  const pdfLoading = !pdfMatchesClient && !noPdfToOpen;
   const pdfBytes = pdfMatchesClient ? pdfFetch.bytes : null;
   const pdfLoadError = pdfMatchesClient ? pdfFetch.error : null;
   const outline =
@@ -195,6 +249,7 @@ export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
     panels.layout.groups.some((entry) => entry.id === panels.filled);
   const pdfSurfaceVisible =
     !backgroundThread && mode === "pdf" && !pdfCovered && (!isPhone || mobileSurface === "pdf");
+  useRecompileAfterRuns(client, projectId, target, pdfSurfaceVisible);
   const knownTabIds = new Set<string>([
     NEW_TASK,
     currentChatTabId,
@@ -228,6 +283,20 @@ export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
   const pdfRef = useRef<ManuscriptPdfHandle>(null);
   const manuscriptSurfaceRef = useRef<HTMLElement>(null);
 
+  const composerTargetRef = useRef(target);
+  useLayoutEffect(() => {
+    composerTargetRef.current = target;
+  });
+  // The note stream drives the composer's chips, so a note deleted or edited anywhere (undo,
+  // another thread) can't linger in this draft.
+  useEffect(
+    () =>
+      client.subscribeAnnotations(projectId, (notes) =>
+        syncNotesInComposer(composerTargetRef.current, notes),
+      ),
+    [client, projectId],
+  );
+
   useEffect(() => {
     if (!flashTarget) return;
     const timer = setTimeout(() => setFlashTarget(null), 2000);
@@ -255,9 +324,11 @@ export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
     reveal(currentChatTabId, { preserveHidden: true });
   }, [currentChatTabId, reveal]);
 
+  // Headings are placed on pages through SyncTeX, so each new build can move them.
+  const outlineBuildKey = buildState.buildKey;
   useEffect(() => {
     let alive = true;
-    void client.getOutline(projectId).then((items) => {
+    void client.getOutline(projectId, outlineBuildKey).then((items) => {
       if (alive && items.length > 0) {
         setOutlineState({ client, projectId, items });
       }
@@ -265,9 +336,11 @@ export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
     return () => {
       alive = false;
     };
-  }, [client, projectId]);
+  }, [client, projectId, outlineBuildKey]);
 
   useEffect(() => {
+    // No build has landed yet (first compile, or before the first snapshot): stay loading.
+    if (buildState.buildKey === null) return;
     let cancelled = false;
     void client
       .loadPdfBytes(projectId, buildState.buildKey)
@@ -315,6 +388,7 @@ export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
     const originProjectId = projectId;
     return enqueueScoped(originClient, originProjectId, async () => {
       const created = await originClient.createAnnotation(originProjectId, input);
+      putNoteInComposer(target, created);
       applyHistoryUpdate((current) =>
         pushScopedHistory(current, originClient, originProjectId, {
           kind: "create",
@@ -330,6 +404,9 @@ export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
     return enqueueScoped(originClient, originProjectId, async () => {
       const updated = await originClient.updateAnnotation(originProjectId, id, { comment });
       if (updated !== null) {
+        // The reply is the note as made; where it sits on this build comes from the stream.
+        const placed = originClient.listAnnotations(originProjectId).find((note) => note.id === id);
+        putNoteInComposer(target, placed ? { ...placed, comment: updated.comment } : updated);
         applyHistoryUpdate((current) =>
           updateScopedHistoryAnnotation(current, originClient, originProjectId, updated),
         );
@@ -343,6 +420,7 @@ export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
     return enqueueScoped(originClient, originProjectId, async () => {
       const removed = await originClient.deleteAnnotation(originProjectId, annotation.id);
       if (!removed) return;
+      removeNoteFromComposer(target, annotation.id);
       applyHistoryUpdate((current) =>
         pushScopedHistory(current, originClient, originProjectId, {
           kind: "delete",
@@ -658,7 +736,11 @@ export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
                       <span className="inline-flex size-4 items-center justify-center rounded-full bg-amber-500/20 text-[10px] font-semibold text-amber-700 dark:text-amber-300">
                         {idx + 1}
                       </span>
-                      <span>{gt`Page ${{ page: String(note.page + 1) }}`}</span>
+                      <span>
+                        {note.detached
+                          ? gt`Text not found in the latest build`
+                          : gt`Page ${{ page: String(note.page + 1) }}`}
+                      </span>
                     </div>
                     {note.quote ? (
                       <p className="mb-1 line-clamp-1 italic text-muted-foreground">{note.quote}</p>
@@ -891,7 +973,7 @@ export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
           spaceHand={spaceHand}
           group={group}
           lockedStamp={lockedStamp}
-          annotations={annotations}
+          annotations={placedAnnotations}
           onCreateAnnotation={handleCreateAnnotation}
           onUpdateAnnotation={handleUpdateAnnotation}
           onDeleteAnnotation={handleDeleteAnnotation}

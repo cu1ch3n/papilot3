@@ -1,7 +1,17 @@
 import "../../testStyles.css";
 
-import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
-import { use, useEffect, useRef, useState } from "react";
+import { PapilotRpcError } from "@papilot/contracts";
+import {
+  AuthOrchestrationOperateScope,
+  EnvironmentAuthorizationError,
+  EnvironmentId,
+  ProjectId,
+  ThreadId,
+} from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
+import * as Exit from "effect/Exit";
+import { RpcClientError } from "effect/rpc";
+import { use, useEffect, useMemo, useRef, useState } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { commands, page, userEvent } from "vite-plus/test/browser";
 
@@ -20,9 +30,16 @@ import {
   shouldTypeToFocusComposer,
 } from "~/components/chat/composerFocusRedirect";
 import { DraftId } from "~/composerDraftStore";
-import { render } from "../../../../../apps/web/test/render";
+import { useThreadLayout } from "~/extensions/threadLayout";
+import { act, fakeTimers, render } from "../../../../../apps/web/test/render";
 import { createFixtureManuscriptClient } from "../../client/fixtureManuscriptClient";
-import type { ManuscriptClient } from "../../client/manuscriptClient";
+import {
+  setManuscriptClient,
+  type ManuscriptBuildState,
+  type ManuscriptClient,
+} from "../../client/manuscriptClient";
+import { resetPaperThreadModeForTests, setPaperDetection } from "../../client/paperThreadMode";
+import { decidePaper } from "../../client/rpcManuscriptClient";
 import { createPaperThreadLayoutRenderer } from "../../index";
 import { LIBRARY } from "../../layout/panelLayout";
 import { PaperWorkspaceLayout } from "./PaperWorkspaceLayout";
@@ -618,6 +635,7 @@ describe("PaperWorkspaceLayout", () => {
     const storageKey = "papilot:test:panels:phone";
     window.localStorage.removeItem(storageKey);
     const client = createFixtureManuscriptClient({ compileDelayMs: 0 });
+    const compile = vi.spyOn(client, "compile");
     const container = document.createElement("div");
     container.style.width = "390px";
     container.style.height = "844px";
@@ -657,6 +675,7 @@ describe("PaperWorkspaceLayout", () => {
     expect(rail.getAttribute("data-collapsed")).toBe("true");
 
     // Switch to the Chat/panels surface and switch tabs freely between Chat and Source.
+    expect(compile).toHaveBeenCalledTimes(1);
     await userEvent.click(screen.getByRole("button", { name: "Chat" }));
     await expect.element(screen.getByTestId("docked-chat")).toBeVisible();
 
@@ -669,13 +688,16 @@ describe("PaperWorkspaceLayout", () => {
     await userEvent.click(chatTabBtn);
     await expect.element(chatTabBtn).toHaveAttribute("aria-selected", "true");
     await expect.element(screen.getByTestId("docked-chat")).toBeVisible();
+    expect(compile).toHaveBeenCalledTimes(1);
 
+    // Coming back to the PDF asks for a build, so edits made meanwhile show up.
     await userEvent.click(screen.getByRole("button", { name: "PDF" }).first());
     expect(
       screen.container
         .querySelector("[data-papilot-workspace]")
         ?.getAttribute("data-mobile-surface"),
     ).toBe("pdf");
+    expect(compile).toHaveBeenCalledTimes(2);
   });
 
   it("scopes viewer annotation drafts and edit state to client and project so open notes cannot cross projects", async () => {
@@ -1150,6 +1172,69 @@ describe("PaperWorkspaceLayout", () => {
     } finally {
       createObjectUrlSpy.mockRestore();
     }
+  });
+
+  it("waits for the first PDF without fetching, and shows a failed first build's error instead", async () => {
+    await page.viewport(1280, 800);
+    const storageKey = "papilot:test:panels:first-build";
+    window.localStorage.removeItem(storageKey);
+    const projectId = ProjectId.make("project-first-build");
+    const baseClient = createFixtureManuscriptClient({ compileDelayMs: 0 });
+    const notBuilt: ManuscriptBuildState = {
+      ...baseClient.getBuildState(projectId),
+      status: "building",
+      buildKey: null,
+    };
+    let current: ManuscriptBuildState | null = notBuilt;
+    const listeners = new Set<(state: ManuscriptBuildState) => void>();
+    const publish = (next: ManuscriptBuildState | null) => {
+      current = next;
+      for (const listener of listeners) listener(next ?? baseClient.getBuildState(projectId));
+    };
+    const requestedKeys: Array<string | null | undefined> = [];
+    const firstBuildClient: ManuscriptClient = {
+      ...baseClient,
+      getBuildState: (id) => current ?? baseClient.getBuildState(id),
+      subscribeBuildState: (_id, listener) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      loadPdfBytes: async (id, buildKey) => {
+        requestedKeys.push(buildKey);
+        if (!buildKey) throw new Error("No PDF has been built yet.");
+        return baseClient.loadPdfBytes(id, buildKey);
+      },
+    };
+
+    const container = document.createElement("div");
+    container.style.width = "1280px";
+    container.style.height = "800px";
+    await using screen = await render(
+      <PaperWorkspaceLayout
+        chat={<div data-testid="docked-chat">Chat</div>}
+        target={makeTarget()}
+        chatInstanceKey="thread-paper-1"
+        projectId={projectId}
+        threadTitle="First build test"
+        client={firstBuildClient}
+        storageKey={storageKey}
+      />,
+      { container },
+    );
+
+    await expect.element(screen.getByText("Opening the PDF…")).toBeVisible();
+    expect(requestedKeys).toEqual([]);
+
+    publish({ ...notBuilt, status: "failed", error: "Undefined control sequence \\foo." });
+    await expect.element(screen.getByText("Undefined control sequence \\foo.")).toBeVisible();
+    expect(screen.container.textContent).not.toContain("Opening the PDF…");
+    expect(requestedKeys).toEqual([]);
+
+    publish(null);
+    await expect
+      .poll(() => screen.container.querySelector('[data-pdf-page="1"]'), { timeout: 10_000 })
+      .not.toBeNull();
+    expect(requestedKeys).toEqual([baseClient.getBuildState(projectId).buildKey]);
   });
 
   it("preserves edits made to a created note across undo and redo", async () => {
@@ -4228,5 +4313,326 @@ describe("PaperWorkspaceLayout", () => {
     expect(
       screen.container.querySelector('[role="dialog"][aria-label="New annotation"]'),
     ).toBeNull();
+  });
+});
+
+// Mirrors ThreadRouteView: an extension layout docks the chat, otherwise the upstream view shows.
+function ThreadRoute(props: { readonly projectId: string; readonly threadId?: string }) {
+  const threadId = props.threadId ?? `thread-${props.projectId}`;
+  // The route hands the layout one target object per thread, as `_chat.tsx` does.
+  const target = useMemo(() => makeTarget(threadId), [threadId]);
+  const projectId = ProjectId.make(props.projectId);
+  const layout = useThreadLayout({ target, projectId, threadTitle: props.projectId });
+  const chat = <div data-testid={`chat-${props.projectId}`}>Chat</div>;
+  if (layout === null) return <div data-testid={`upstream-${props.projectId}`}>{chat}</div>;
+  return layout({
+    chat,
+    target,
+    projectId,
+    threadTitle: props.projectId,
+    chatInstanceKey: target.threadRef.threadId,
+  });
+}
+
+const ignoreRuns = () => () => undefined;
+
+const SAVED_PAPER = {
+  projectId: ProjectId.make("project-gone"),
+  main: "main.tex",
+  engine: "pdflatex" as const,
+  sourceDir: ".",
+  haltOnError: false,
+  latexmkrc: null,
+  createdAt: 0,
+  updatedAt: 0,
+};
+
+/** Detection whose run watchers are visible by thread id, so a test can finish a run in one. */
+function watchedDetection(detect: () => Promise<boolean | null>) {
+  const watching = new Map<string, () => void>();
+  setPaperDetection({
+    detect,
+    watchRuns: (target, onFinished) => {
+      const id = target.kind === "server" ? target.threadRef.threadId : target.draftId;
+      watching.set(id, onFinished);
+      return () => void watching.delete(id);
+    },
+  });
+  return watching;
+}
+
+function OneThread(props: { readonly projectId: string; readonly threadId: string }) {
+  return (
+    <div style={{ width: 1280, height: 800, display: "flex", flexDirection: "column" }}>
+      <ThreadRoute projectId={props.projectId} threadId={props.threadId} />
+    </div>
+  );
+}
+
+const paperWorkspace = () => document.querySelector("[data-papilot-manuscript-workspace]");
+
+describe("paper thread routing", () => {
+  it("opens a project with a LaTeX root document in the paper workspace and others in the upstream layout", async () => {
+    await page.viewport(1280, 800);
+    setManuscriptClient(createFixtureManuscriptClient({ compileDelayMs: 0 }));
+    const asked: string[] = [];
+    setPaperDetection({
+      detect: async (_target, projectId) => {
+        asked.push(projectId);
+        return projectId === "project-paper";
+      },
+      watchRuns: ignoreRuns,
+    });
+
+    try {
+      await using screen = await render(
+        <div style={{ width: 1280, height: 800, display: "flex", flexDirection: "column" }}>
+          <ThreadRoute projectId="project-paper" />
+          <ThreadRoute projectId="project-code" />
+        </div>,
+      );
+      await expect
+        .poll(() => screen.container.querySelector("[data-papilot-manuscript-workspace]"))
+        .not.toBeNull();
+      await expect.element(screen.getByTestId("chat-project-paper")).toBeInTheDocument();
+      expect(screen.container.querySelector('[data-testid="upstream-project-paper"]')).toBeNull();
+      await expect.element(screen.getByTestId("upstream-project-code")).toBeInTheDocument();
+      expect(screen.container.querySelectorAll("[data-papilot-manuscript-workspace]")).toHaveLength(
+        1,
+      );
+      expect([...asked].sort()).toEqual(["project-code", "project-paper"]);
+    } finally {
+      resetPaperThreadModeForTests();
+      setManuscriptClient(null);
+    }
+  });
+
+  it("asks again when another thread of the project opens and after a run in it finishes", async () => {
+    await page.viewport(1280, 800);
+    setManuscriptClient(createFixtureManuscriptClient({ compileDelayMs: 0 }));
+    let hasPaper = false;
+    let asks = 0;
+    let finishRun = () => {};
+    setPaperDetection({
+      detect: async () => {
+        asks += 1;
+        return hasPaper;
+      },
+      watchRuns: (_target, onFinished) => {
+        finishRun = onFinished;
+        return () => undefined;
+      },
+    });
+    const workspace = () => document.querySelector("[data-papilot-manuscript-workspace]");
+
+    try {
+      await using screen = await render(
+        <div style={{ width: 1280, height: 800, display: "flex", flexDirection: "column" }}>
+          <ThreadRoute projectId="project-new" threadId="thread-a" />
+        </div>,
+      );
+      await expect.poll(() => asks).toBe(1);
+      await expect.element(screen.getByTestId("upstream-project-new")).toBeInTheDocument();
+
+      hasPaper = true;
+      await screen.rerender(
+        <div style={{ width: 1280, height: 800, display: "flex", flexDirection: "column" }}>
+          <ThreadRoute projectId="project-new" threadId="thread-b" />
+        </div>,
+      );
+      await expect.poll(workspace).not.toBeNull();
+      expect(asks).toBe(2);
+
+      hasPaper = false;
+      finishRun();
+      await expect.poll(workspace).toBeNull();
+      await expect.element(screen.getByTestId("upstream-project-new")).toBeInTheDocument();
+      expect(asks).toBe(3);
+    } finally {
+      resetPaperThreadModeForTests();
+      setManuscriptClient(null);
+    }
+  });
+
+  it("decides from the root document the project has now, not the saved paper", async () => {
+    const found = { engine: "pdflatex" as const, candidates: [], paper: SAVED_PAPER };
+    const saved = async () => Exit.succeed({ paper: SAVED_PAPER });
+    const detect = (main: string | null) => async () => Exit.succeed({ ...found, main });
+
+    expect(await decidePaper({ detect: detect(null), saved })).toBe(false);
+    expect(await decidePaper({ detect: detect("main.tex"), saved })).toBe(true);
+  });
+
+  it("keeps the run watcher on the thread on screen when going back to an earlier one", async () => {
+    await page.viewport(1280, 800);
+    setManuscriptClient(createFixtureManuscriptClient({ compileDelayMs: 0 }));
+    let paper = false;
+    let asks = 0;
+    const watching = watchedDetection(async () => {
+      asks += 1;
+      return paper;
+    });
+
+    try {
+      await using screen = await render(<OneThread projectId="project-new" threadId="thread-a" />);
+      await expect.poll(() => [...watching.keys()]).toEqual(["thread-a"]);
+      await screen.rerender(<OneThread projectId="project-new" threadId="thread-b" />);
+      await expect.poll(() => [...watching.keys()]).toEqual(["thread-b"]);
+      await screen.rerender(<OneThread projectId="project-new" threadId="thread-a" />);
+      await expect.poll(() => [...watching.keys()]).toEqual(["thread-a"]);
+      await expect.poll(() => asks).toBe(3);
+
+      paper = true;
+      watching.get("thread-a")?.();
+      await expect.poll(paperWorkspace).not.toBeNull();
+      expect(asks).toBe(4);
+    } finally {
+      resetPaperThreadModeForTests();
+      setManuscriptClient(null);
+    }
+  });
+
+  it("follows a thread opened while the project's detection is still out", async () => {
+    await page.viewport(1280, 800);
+    setManuscriptClient(createFixtureManuscriptClient({ compileDelayMs: 0 }));
+    let paper = false;
+    let asks = 0;
+    let answerFirst = (_paper: boolean) => {};
+    const watching = watchedDetection(() => {
+      asks += 1;
+      if (asks > 1) return Promise.resolve(paper);
+      return new Promise((resolve) => {
+        answerFirst = resolve;
+      });
+    });
+
+    try {
+      await using screen = await render(<OneThread projectId="project-new" threadId="thread-a" />);
+      await expect.poll(() => asks).toBe(1);
+      await screen.rerender(<OneThread projectId="project-new" threadId="thread-b" />);
+      await expect.poll(() => [...watching.keys()]).toEqual(["thread-b"]);
+      expect(asks).toBe(1);
+
+      paper = true;
+      answerFirst(true);
+      await expect.poll(paperWorkspace).not.toBeNull();
+      await expect.poll(() => asks).toBe(2);
+
+      paper = false;
+      watching.get("thread-b")?.();
+      await expect.poll(paperWorkspace).toBeNull();
+      await expect.element(screen.getByTestId("upstream-project-new")).toBeInTheDocument();
+      expect(asks).toBe(3);
+    } finally {
+      resetPaperThreadModeForTests();
+      setManuscriptClient(null);
+    }
+  });
+
+  it("retries a dropped connection instead of answering from the saved paper", async () => {
+    const saved = vi.fn(async () => Exit.succeed({ paper: null }));
+    const dropped = new RpcClientError.RpcClientError({
+      reason: new RpcClientError.RpcClientDefect({
+        message: "socket closed",
+        cause: new Error("socket closed"),
+      }),
+    });
+    await expect(decidePaper({ detect: async () => Exit.fail(dropped), saved })).rejects.toBe(
+      dropped,
+    );
+    expect(saved).not.toHaveBeenCalled();
+
+    const readOnly = new EnvironmentAuthorizationError({
+      message: "This connection may only read.",
+      requiredScope: AuthOrchestrationOperateScope,
+    });
+    expect(
+      await decidePaper({
+        detect: async () => Exit.fail(readOnly),
+        saved: async () => Exit.succeed({ paper: SAVED_PAPER }),
+      }),
+    ).toBe(true);
+
+    const noPapilot = new PapilotRpcError({
+      code: "unavailable",
+      message: "This connection cannot reach Papilot.",
+    });
+    expect(await decidePaper({ detect: async () => Exit.fail(noPapilot), saved })).toBe(false);
+  });
+
+  it("retries a call the closing session interrupted before the protocol error arrived", async () => {
+    const saved = vi.fn(async () => Exit.succeed({ paper: null }));
+    await expect(
+      decidePaper({ detect: async () => Exit.failCause(Cause.interrupt()), saved }),
+    ).rejects.toBeDefined();
+    expect(saved).not.toHaveBeenCalled();
+  });
+
+  it("asks once more when runs finish while a detection that read the empty checkout is out", async () => {
+    await page.viewport(1280, 800);
+    setManuscriptClient(createFixtureManuscriptClient({ compileDelayMs: 0 }));
+    let paper = false;
+    let asks = 0;
+    let answerFirst = (_paper: boolean) => {};
+    const watching = watchedDetection(() => {
+      asks += 1;
+      if (asks > 1) return Promise.resolve(paper);
+      return new Promise((resolve) => {
+        answerFirst = resolve;
+      });
+    });
+
+    try {
+      await using _screen = await render(<OneThread projectId="project-new" threadId="thread-a" />);
+      await expect.poll(() => [...watching.keys()]).toEqual(["thread-a"]);
+      expect(asks).toBe(1);
+
+      paper = true;
+      for (let run = 0; run < 3; run += 1) watching.get("thread-a")?.();
+      expect(asks).toBe(1);
+
+      answerFirst(false);
+      await expect.poll(paperWorkspace).not.toBeNull();
+      expect(asks).toBe(2);
+    } finally {
+      resetPaperThreadModeForTests();
+      setManuscriptClient(null);
+    }
+  });
+
+  it("retries a failed detection once after five seconds and keeps the last answer", async () => {
+    await page.viewport(1280, 800);
+    setManuscriptClient(createFixtureManuscriptClient({ compileDelayMs: 0 }));
+    let connected = true;
+    let asks = 0;
+    const watching = watchedDetection(async () => {
+      asks += 1;
+      if (!connected) throw new Error("not connected");
+      return true;
+    });
+
+    try {
+      await using _screen = await render(<OneThread projectId="project-new" threadId="thread-a" />);
+      await expect.poll(paperWorkspace).not.toBeNull();
+      await expect.poll(() => watching.size).toBe(1);
+
+      using _timers = fakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      connected = false;
+      watching.get("thread-a")?.();
+      await expect.poll(() => asks).toBe(2);
+      await act(() => vi.advanceTimersByTimeAsync(4_999));
+      expect(asks).toBe(2);
+      await act(() => vi.advanceTimersByTimeAsync(1));
+      await expect.poll(() => asks).toBe(3);
+      await act(() => vi.advanceTimersByTimeAsync(60_000));
+      expect(asks).toBe(3);
+      expect(paperWorkspace()).not.toBeNull();
+
+      watching.get("thread-a")?.();
+      await expect.poll(() => asks).toBe(4);
+    } finally {
+      resetPaperThreadModeForTests();
+      setManuscriptClient(null);
+    }
   });
 });

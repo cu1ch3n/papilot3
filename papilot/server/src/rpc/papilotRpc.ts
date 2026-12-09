@@ -2,11 +2,15 @@ import { PAPILOT_WS_METHODS, PapilotRpcError, PapilotRpcGroup } from "@papilot/c
 import { checkSystemRequirements } from "@papilot/latex/installation";
 import * as Effect from "effect/Effect";
 
+import { AnnotationService } from "../services/AnnotationService.ts";
 import { ManuscriptService } from "../services/ManuscriptService.ts";
+import { PapilotSettingsService } from "../services/PapilotSettingsService.ts";
 
 export const layerPapilotRpcHandlers = PapilotRpcGroup.toLayer(
   Effect.gen(function* () {
     const manuscripts = yield* ManuscriptService;
+    const annotations = yield* AnnotationService;
+    const settings = yield* PapilotSettingsService;
 
     return {
       [PAPILOT_WS_METHODS.paperGet]: (input) =>
@@ -29,8 +33,28 @@ export const layerPapilotRpcHandlers = PapilotRpcGroup.toLayer(
 
       [PAPILOT_WS_METHODS.outlineGet]: (input) => manuscripts.getOutline(input),
 
+      [PAPILOT_WS_METHODS.annotationsList]: (input) => annotations.list(input),
+      [PAPILOT_WS_METHODS.annotationsCreate]: (input) => manuscripts.createAnnotation(input),
+      [PAPILOT_WS_METHODS.annotationsUpdate]: (input) => annotations.update(input),
+      [PAPILOT_WS_METHODS.annotationsDelete]: (input) => annotations.delete(input),
+      [PAPILOT_WS_METHODS.annotationsRestore]: (input) => annotations.restore(input),
+      [PAPILOT_WS_METHODS.annotationsRegroup]: (input) => annotations.regroup(input),
+      [PAPILOT_WS_METHODS.annotationsBatchClear]: (input) => annotations.batchClear(input),
+      [PAPILOT_WS_METHODS.annotationsBatchUndoClear]: (input) => annotations.batchUndoClear(input),
+      [PAPILOT_WS_METHODS.annotationsSetGroupInstructions]: (input) =>
+        annotations.setGroupInstructions(input),
+
       [PAPILOT_WS_METHODS.synctexForward]: (input) => manuscripts.synctexForward(input),
       [PAPILOT_WS_METHODS.synctexInverse]: (input) => manuscripts.synctexInverse(input),
+      [PAPILOT_WS_METHODS.anchorsCapture]: (input) => manuscripts.captureAnchor(input),
+      [PAPILOT_WS_METHODS.anchorsResolve]: (input) => manuscripts.resolveAnchors(input),
+
+      [PAPILOT_WS_METHODS.settingsGet]: () => settings.getSettings(),
+      [PAPILOT_WS_METHODS.settingsUpdate]: (input) => settings.updateSettings(input),
+      [PAPILOT_WS_METHODS.quickNotesGet]: () =>
+        settings.getQuickNotes().pipe(Effect.map((quickNotes) => ({ quickNotes }))),
+      [PAPILOT_WS_METHODS.quickNotesSet]: (input) =>
+        settings.setQuickNotes(input.quickNotes).pipe(Effect.map((quickNotes) => ({ quickNotes }))),
 
       [PAPILOT_WS_METHODS.systemRequirements]: () =>
         Effect.tryPromise({

@@ -276,10 +276,3 @@ export function createFixtureManuscriptClient(
     },
   };
 }
-
-let defaultFixtureClient: ManuscriptClient | null = null;
-
-export function getDefaultFixtureManuscriptClient(): ManuscriptClient {
-  defaultFixtureClient ??= createFixtureManuscriptClient();
-  return defaultFixtureClient;
-}

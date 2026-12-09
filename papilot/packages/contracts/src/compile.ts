@@ -1,4 +1,4 @@
-import { ProjectId } from "@t3tools/contracts";
+import { ProjectId, ThreadId } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 
 export const NormalizedRect = Schema.Tuple([
@@ -110,6 +110,8 @@ export type ManuscriptProblems = typeof ManuscriptProblems.Type;
 
 export const ManuscriptCompileInput = Schema.Struct({
   projectId: ProjectId,
+  /** Compile the thread's checkout: its worktree when it has one, else the project root. */
+  threadId: Schema.optionalKey(ThreadId),
   document: Schema.optionalKey(Schema.String),
   force: Schema.optionalKey(Schema.Boolean),
 });
@@ -123,6 +125,7 @@ export type ManuscriptChooseDocumentInput = typeof ManuscriptChooseDocumentInput
 
 export const ManuscriptLogInput = Schema.Struct({
   projectId: ProjectId,
+  threadId: Schema.optionalKey(ThreadId),
   document: Schema.optionalKey(Schema.String),
 });
 export type ManuscriptLogInput = typeof ManuscriptLogInput.Type;

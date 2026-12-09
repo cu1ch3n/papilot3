@@ -8,6 +8,22 @@ import * as RpcGroup from "effect/rpc/RpcGroup";
 import * as Schema from "effect/Schema";
 
 import {
+  Annotation,
+  AnnotationBatchClearInput,
+  AnnotationBatchResult,
+  AnnotationBatchUndoClearInput,
+  AnnotationCreateInput,
+  AnnotationDeleteInput,
+  AnnotationRegroupInput,
+  AnnotationRestoreInput,
+  AnnotationSetGroupInstructionsInput,
+  AnnotationSetGroupInstructionsResult,
+  AnnotationUpdateInput,
+  AnnotationsListInput,
+  AnnotationsListResult,
+  QuickNote,
+} from "./annotations.ts";
+import {
   ManuscriptBuild,
   ManuscriptChooseDocumentInput,
   ManuscriptCompileInput,
@@ -30,7 +46,12 @@ import {
   SystemRequirements,
 } from "./paper.ts";
 import { PAPILOT_WS_METHODS } from "./scopes.ts";
+import { PapilotSetQuickNotesInput, PapilotSettings, PapilotSettingsPatch } from "./settings.ts";
 import {
+  AnchorCaptureInput,
+  AnchorCaptureResult,
+  AnchorResolveInput,
+  AnchorResolveResult,
   SynctexForwardInput,
   SynctexForwardResult,
   SynctexInverseInput,
@@ -120,6 +141,63 @@ const PapilotOutlineGetRpc = Rpc.make(PAPILOT_WS_METHODS.outlineGet, {
   error: PapilotError,
 });
 
+const PapilotAnnotationsListRpc = Rpc.make(PAPILOT_WS_METHODS.annotationsList, {
+  payload: AnnotationsListInput,
+  success: AnnotationsListResult,
+  error: PapilotError,
+});
+
+const PapilotAnnotationsCreateRpc = Rpc.make(PAPILOT_WS_METHODS.annotationsCreate, {
+  payload: AnnotationCreateInput,
+  success: Annotation,
+  error: PapilotError,
+});
+
+const PapilotAnnotationsUpdateRpc = Rpc.make(PAPILOT_WS_METHODS.annotationsUpdate, {
+  payload: AnnotationUpdateInput,
+  success: Annotation,
+  error: PapilotError,
+});
+
+const PapilotAnnotationsDeleteRpc = Rpc.make(PAPILOT_WS_METHODS.annotationsDelete, {
+  payload: AnnotationDeleteInput,
+  success: Annotation,
+  error: PapilotError,
+});
+
+const PapilotAnnotationsRestoreRpc = Rpc.make(PAPILOT_WS_METHODS.annotationsRestore, {
+  payload: AnnotationRestoreInput,
+  success: Annotation,
+  error: PapilotError,
+});
+
+const PapilotAnnotationsRegroupRpc = Rpc.make(PAPILOT_WS_METHODS.annotationsRegroup, {
+  payload: AnnotationRegroupInput,
+  success: AnnotationBatchResult,
+  error: PapilotError,
+});
+
+const PapilotAnnotationsBatchClearRpc = Rpc.make(PAPILOT_WS_METHODS.annotationsBatchClear, {
+  payload: AnnotationBatchClearInput,
+  success: AnnotationBatchResult,
+  error: PapilotError,
+});
+
+const PapilotAnnotationsBatchUndoClearRpc = Rpc.make(PAPILOT_WS_METHODS.annotationsBatchUndoClear, {
+  payload: AnnotationBatchUndoClearInput,
+  success: AnnotationBatchResult,
+  error: PapilotError,
+});
+
+const PapilotAnnotationsSetGroupInstructionsRpc = Rpc.make(
+  PAPILOT_WS_METHODS.annotationsSetGroupInstructions,
+  {
+    payload: AnnotationSetGroupInstructionsInput,
+    success: AnnotationSetGroupInstructionsResult,
+    error: PapilotError,
+  },
+);
+
 const PapilotSynctexForwardRpc = Rpc.make(PAPILOT_WS_METHODS.synctexForward, {
   payload: SynctexForwardInput,
   success: SynctexForwardResult,
@@ -129,6 +207,42 @@ const PapilotSynctexForwardRpc = Rpc.make(PAPILOT_WS_METHODS.synctexForward, {
 const PapilotSynctexInverseRpc = Rpc.make(PAPILOT_WS_METHODS.synctexInverse, {
   payload: SynctexInverseInput,
   success: SynctexInverseResult,
+  error: PapilotError,
+});
+
+const PapilotAnchorsCaptureRpc = Rpc.make(PAPILOT_WS_METHODS.anchorsCapture, {
+  payload: AnchorCaptureInput,
+  success: AnchorCaptureResult,
+  error: PapilotError,
+});
+
+const PapilotAnchorsResolveRpc = Rpc.make(PAPILOT_WS_METHODS.anchorsResolve, {
+  payload: AnchorResolveInput,
+  success: AnchorResolveResult,
+  error: PapilotError,
+});
+
+const PapilotSettingsGetRpc = Rpc.make(PAPILOT_WS_METHODS.settingsGet, {
+  payload: EmptyPayload,
+  success: PapilotSettings,
+  error: PapilotError,
+});
+
+const PapilotSettingsUpdateRpc = Rpc.make(PAPILOT_WS_METHODS.settingsUpdate, {
+  payload: PapilotSettingsPatch,
+  success: PapilotSettings,
+  error: PapilotError,
+});
+
+const PapilotQuickNotesGetRpc = Rpc.make(PAPILOT_WS_METHODS.quickNotesGet, {
+  payload: EmptyPayload,
+  success: Schema.Struct({ quickNotes: Schema.Array(QuickNote) }),
+  error: PapilotError,
+});
+
+const PapilotQuickNotesSetRpc = Rpc.make(PAPILOT_WS_METHODS.quickNotesSet, {
+  payload: PapilotSetQuickNotesInput,
+  success: Schema.Struct({ quickNotes: Schema.Array(QuickNote) }),
   error: PapilotError,
 });
 
@@ -152,7 +266,22 @@ export const PapilotRpcGroup = RpcGroup.make(
   PapilotManuscriptDocumentsRpc,
   PapilotManuscriptChooseDocumentRpc,
   PapilotOutlineGetRpc,
+  PapilotAnnotationsListRpc,
+  PapilotAnnotationsCreateRpc,
+  PapilotAnnotationsUpdateRpc,
+  PapilotAnnotationsDeleteRpc,
+  PapilotAnnotationsRestoreRpc,
+  PapilotAnnotationsRegroupRpc,
+  PapilotAnnotationsBatchClearRpc,
+  PapilotAnnotationsBatchUndoClearRpc,
+  PapilotAnnotationsSetGroupInstructionsRpc,
   PapilotSynctexForwardRpc,
   PapilotSynctexInverseRpc,
+  PapilotAnchorsCaptureRpc,
+  PapilotAnchorsResolveRpc,
+  PapilotSettingsGetRpc,
+  PapilotSettingsUpdateRpc,
+  PapilotQuickNotesGetRpc,
+  PapilotQuickNotesSetRpc,
   PapilotSystemRequirementsRpc,
 ).middleware(RpcScopeAuthorization);

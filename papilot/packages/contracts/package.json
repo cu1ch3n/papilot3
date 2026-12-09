@@ -20,9 +20,17 @@
       "types": "./src/outline.ts",
       "import": "./src/outline.ts"
     },
+    "./annotations": {
+      "types": "./src/annotations.ts",
+      "import": "./src/annotations.ts"
+    },
     "./synctex": {
       "types": "./src/synctex.ts",
       "import": "./src/synctex.ts"
+    },
+    "./settings": {
+      "types": "./src/settings.ts",
+      "import": "./src/settings.ts"
     },
     "./manuscript": {
       "types": "./src/manuscript.ts",

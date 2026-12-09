@@ -22,6 +22,7 @@ import {
   makeTestHostLayer,
   writeDisposablePaper,
 } from "../testHelpers.ts";
+import { layer as annotationServiceLayer } from "./AnnotationService.ts";
 import { layer as manuscriptEventsLayer } from "./ManuscriptEvents.ts";
 import { ManuscriptService, layer as manuscriptServiceLayer } from "./ManuscriptService.ts";
 
@@ -200,6 +201,10 @@ describe("ManuscriptService documents & project lifecycle hook", () => {
           INSERT INTO paper_projects (project_id, main, engine, source_dir, halt_on_error, latexmkrc, created_at, updated_at)
           VALUES (${orphanId}, 'main.tex', 'pdflatex', '', 0, NULL, 1, 1)
         `;
+        yield* sql`
+          INSERT INTO annotations (id, project_id, document, build_key, data, created_at, updated_at)
+          VALUES ('orphan-note', ${orphanId}, 'main.tex', 'k', '{}', 1, 1)
+        `;
 
         // Startup already cleaned the orphan dir; re-create it to prove reconcileOrphanedProjects removes both rows & dirs.
         NodeFS.mkdirSync(orphanBuildDir, { recursive: true });
@@ -306,7 +311,10 @@ describe("ManuscriptService documents & project lifecycle hook", () => {
         manuscriptEventsLayer,
       ).pipe(Layer.provide(NodeServices.layer));
 
-      const diskLayer = manuscriptServiceLayer.pipe(Layer.provide(baseDeps));
+      const diskLayer = manuscriptServiceLayer.pipe(
+        Layer.provideMerge(annotationServiceLayer),
+        Layer.provide(baseDeps),
+      );
 
       return Effect.gen(function* () {
         const manuscripts = yield* ManuscriptService;
@@ -348,6 +356,7 @@ describe("ManuscriptService documents & project lifecycle hook", () => {
       return Effect.gen(function* () {
         const host = makeGatedHostLayer(workspace);
         const raceLayer = manuscriptServiceLayer.pipe(
+          Layer.provideMerge(annotationServiceLayer),
           Layer.provide(
             Layer.mergeAll(
               host.layer,
@@ -402,6 +411,7 @@ describe("ManuscriptService documents & project lifecycle hook", () => {
       return Effect.gen(function* () {
         const host = makeGatedHostLayer(workspace);
         const raceLayer = manuscriptServiceLayer.pipe(
+          Layer.provideMerge(annotationServiceLayer),
           Layer.provide(
             Layer.mergeAll(
               host.layer,
@@ -628,6 +638,7 @@ describe("ManuscriptService documents & project lifecycle hook", () => {
 
       const host = makeGatedHostLayer(workspace);
       const fullLayer = manuscriptServiceLayer.pipe(
+        Layer.provideMerge(annotationServiceLayer),
         Layer.provideMerge(
           Layer.mergeAll(host.layer, PapilotSqliteModule.layerMemory, manuscriptEventsLayer),
         ),

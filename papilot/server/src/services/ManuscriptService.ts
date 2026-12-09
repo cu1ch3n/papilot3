@@ -7,7 +7,16 @@ import {
   countProblems,
   MAX_SYNCTEX_LINE,
   MAX_SYNCTEX_LINE_SPAN,
+  MAX_SYNCTEX_PAGE,
   PapilotRpcError,
+  type AnchorCaptureInput,
+  type AnchorCaptureResult,
+  type AnchorResolveInput,
+  type AnchorResolveItem,
+  type AnchorResolveResult,
+  type Annotation,
+  type AnnotationCreateInput,
+  type AnnotationSource,
   type BuildProblem,
   type BuildProblemCounts,
   type BuildProgress,
@@ -36,6 +45,17 @@ import {
   type SynctexInverseInput,
   type SynctexInverseResult,
 } from "@papilot/contracts";
+import {
+  computeRevision,
+  findQuoteLines,
+  quoteSpans,
+  followAnchor,
+  linesOf,
+  opcodesWithin,
+  quoteSurvives,
+  sourceExcerptFromText,
+  type LineOp,
+} from "@papilot/latex/anchors";
 import {
   BuildCancelledError,
   BuildError,
@@ -70,7 +90,7 @@ import {
   SynctexIndex,
   type ViewResult,
 } from "@papilot/latex/synctex";
-import type { ProjectId } from "@t3tools/contracts";
+import type { ProjectId, ThreadId } from "@t3tools/contracts";
 import * as ServerExtensions from "@t3tools/shared/serverExtensions";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -85,6 +105,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 import { PapilotSqlite } from "../persistence/PapilotSqlite.ts";
+import { AnnotationService } from "./AnnotationService.ts";
 import { ManuscriptEvents } from "./ManuscriptEvents.ts";
 
 const PROGRESS_COALESCE_MS = 100;
@@ -116,6 +137,8 @@ interface PaperProjectRow {
 
 interface ManuscriptBuildRow {
   readonly project_id: string;
+  /** "" for the project root, otherwise the thread worktree that was compiled. */
+  readonly workspace: string;
   readonly document: string;
   readonly build_key: string;
   readonly status: string;
@@ -133,6 +156,8 @@ interface ManuscriptBuildRow {
 export interface ResolvedBuildArtifact {
   readonly projectId: ProjectId;
   readonly buildKey: string;
+  /** The checkout this build compiled: the project root or a thread worktree. */
+  readonly root: string;
   readonly document: string;
   readonly pdfPath: string;
   readonly synctexPath: string | null;
@@ -229,6 +254,21 @@ function rowToManuscriptBuild(
     ...(hasPdf ? { pdfUrl: buildPdfRouteUrl(row.project_id, row.build_key) } : {}),
     ...(hasSynctex ? { synctexUrl: buildSynctexRouteUrl(row.project_id, row.build_key) } : {}),
   };
+}
+
+/** Build events, and notes placed on a build, from another checkout of the same project. */
+function isOtherCheckout(event: ManuscriptStreamEvent, workspace: string): boolean {
+  switch (event.type) {
+    case "build_updated":
+    case "build_progress":
+    case "problems_updated":
+    case "outline_updated":
+      return (event.workspace ?? "") !== workspace;
+    case "annotations_replaced":
+      return event.workspace !== undefined && event.workspace !== workspace;
+    default:
+      return false;
+  }
 }
 
 function safeSegment(value: string): string {
@@ -330,6 +370,40 @@ function boxesToPlace(
     clamp01(Math.max(y1, y0 + 8) / height),
   ];
   return { page: pageIndex, rect };
+}
+
+function boxesForLines(
+  index: SynctexIndex,
+  realPath: string,
+  line: number,
+  endLine: number,
+): SynctexBox[] {
+  const found: SynctexBox[] = [];
+  for (let at = line; at <= Math.min(endLine, line + MAX_SYNCTEX_LINE_SPAN); at++) {
+    for (const row of index.view(realPath, at)) found.push(viewResultToSynctexBox(row));
+  }
+  return found;
+}
+
+/** Whether the text under `place` maps back to `lines` of `file`, give or take two lines. */
+function landsOn(
+  index: SynctexIndex,
+  cwd: string,
+  artifact: ResolvedBuildArtifact,
+  place: SourcePlace,
+  file: string,
+  [start, end]: readonly [number, number],
+): boolean {
+  const dims = artifact.pages[place.page];
+  if (!dims) return false;
+  const x = ((place.rect[0] + place.rect[2]) / 2) * dims[0];
+  const y = ((place.rect[1] + place.rect[3]) / 2) * dims[1];
+  for (const hit of index.edit(place.page + 1, x, y)) {
+    const canonical = canonicalInside(artifact.root, resolveSynctexInput(hit.input, cwd));
+    if (!canonical) continue;
+    return canonical.relative === file && hit.line >= start - 2 && hit.line <= end + 2;
+  }
+  return false;
 }
 
 function readOutlineForWorkspace(workspaceRoot: string, main: string): OutlineResult {
@@ -580,6 +654,15 @@ export class ManuscriptService extends Context.Service<
     readonly synctexInverse: (
       input: SynctexInverseInput,
     ) => Effect.Effect<SynctexInverseResult, PapilotRpcError>;
+    readonly captureAnchor: (
+      input: AnchorCaptureInput,
+    ) => Effect.Effect<AnchorCaptureResult, PapilotRpcError>;
+    readonly resolveAnchors: (
+      input: AnchorResolveInput,
+    ) => Effect.Effect<AnchorResolveResult, PapilotRpcError>;
+    readonly createAnnotation: (
+      input: AnnotationCreateInput,
+    ) => Effect.Effect<Annotation, PapilotRpcError>;
     readonly resolveBuildArtifact: (
       projectId: ProjectId,
       buildKey: string,
@@ -601,6 +684,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
 
   const sql = yield* PapilotSqlite;
   const host = yield* ServerExtensions.ServerExtensionHost;
+  const annotations = yield* AnnotationService;
   const events = yield* ManuscriptEvents;
   const clock = yield* Clock.Clock;
   const serviceScope = yield* Effect.scope;
@@ -617,6 +701,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
   interface CompileJob {
     readonly id: number;
     readonly project: ServerExtensions.ServerExtensionProject;
+    readonly workspace: string;
     readonly paper: PaperProject;
     readonly force: boolean;
     readonly reply: OwnedReply<ManuscriptBuild>;
@@ -645,6 +730,8 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
     | {
         readonly _tag: "configure_paper";
         readonly input: PaperProjectConfigureInput;
+        /** The checkout the root document must exist in; the project root when absent. */
+        readonly root: string | undefined;
         readonly reply: OwnedReply<PaperProject>;
       }
     | { readonly _tag: "delete_project"; readonly done: OwnedReply<string | null> }
@@ -665,7 +752,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
     readonly projectId: ProjectId;
     readonly mailbox: Queue.Queue<ProjectActorCommand>;
     readonly exited: Deferred.Deferred<void>;
-    readonly getActiveProgress: (document?: string) => BuildProgress | undefined;
+    readonly getActiveProgress: (workspace: string, document?: string) => BuildProgress | undefined;
   }
 
   const projectActors = new Map<ProjectId, ProjectCompileActor>();
@@ -676,12 +763,14 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
   let serviceClosed = false;
 
   /** latexmk's persistent `-outdir`, immutable per-key artifacts, and per-run logs. */
-  const documentDirs = (projectId: ProjectId, document: string) => {
+  const documentDirs = (projectId: ProjectId, workspace: string, document: string) => {
+    // Worktree builds live inside the project's folder so deleting the project removes them.
     const root = NodePath.join(
       host.stateDir,
       "papilot",
       "builds",
       safeSegment(projectId),
+      ...(workspace ? [`w-${safeSegment(workspace)}`] : []),
       safeSegment(document),
     );
     return {
@@ -757,8 +846,10 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
 
   const activeProgressForProject = (
     projectId: ProjectId,
+    workspace: string,
     document?: string,
-  ): BuildProgress | undefined => projectActors.get(projectId)?.getActiveProgress(document);
+  ): BuildProgress | undefined =>
+    projectActors.get(projectId)?.getActiveProgress(workspace, document);
 
   const removeDirectoryWithRetry = Effect.fn("ManuscriptService.removeDirectoryWithRetry")(
     function* (targetDir: string) {
@@ -840,6 +931,32 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
     return row ? rowToPaper(row) : null;
   });
 
+  /**
+   * The paper a checkout builds: the project's, unless a worktree lacks its root document, then the
+   * one found in that worktree. That one is never saved, so it can't redirect the project root.
+   * Only the root document and its folder differ; engine and latexmkrc stay the project's.
+   */
+  const paperIn = Effect.fn("ManuscriptService.paperIn")(function* (
+    projectId: ProjectId,
+    workspace: string,
+  ) {
+    const paper = yield* getPaper(projectId);
+    if (!workspace || (paper && resolveCanonicalFileInside(workspace, paper.main))) return paper;
+    const found = yield* Effect.sync(() => inspectPaperImpl(workspace));
+    if (!found.main) return paper;
+    if (paper) return { ...paper, main: found.main, sourceDir: found.sourceDir };
+    return {
+      projectId,
+      main: found.main,
+      engine: found.engine,
+      sourceDir: found.sourceDir,
+      haltOnError: false,
+      latexmkrc: found.latexmkrc,
+      createdAt: 0,
+      updatedAt: 0,
+    } satisfies PaperProject;
+  });
+
   const listPapers = Effect.fn("ManuscriptService.listPapers")(function* () {
     const rows = yield* sql<PaperProjectRow>`
       SELECT project_id, main, engine, source_dir, halt_on_error, latexmkrc, latexmkrc_disabled, created_at, updated_at
@@ -848,16 +965,35 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
     return rows.map(rowToPaper);
   });
 
+  /**
+   * "" is the project root; a thread with its own worktree builds that checkout instead. The path
+   * is trusted as stored: setting it and compiling both need orchestration:operate, which can
+   * already start a full-access agent (SECURITY.md), so building there grants nothing new.
+   */
+  const resolveWorkspace = Effect.fn("ManuscriptService.resolveWorkspace")(function* (
+    projectId: ProjectId,
+    threadId: ThreadId | undefined,
+  ) {
+    if (threadId === undefined) return "";
+    const thread = yield* host.getThreadWorkspace(threadId);
+    if (Option.isNone(thread) || thread.value.projectId !== projectId) {
+      return yield* rpcError("not_found", `Thread '${threadId}' is not in project '${projectId}'.`);
+    }
+    return thread.value.worktreePath ?? "";
+  });
+
   const readBuildRow = Effect.fn("ManuscriptService.readBuildRow")(function* (
     projectId: ProjectId,
+    workspace: string,
     document?: string,
   ) {
-    const targetDocument = document ?? (yield* getPaper(projectId))?.main;
+    const targetDocument = document ?? (yield* paperIn(projectId, workspace))?.main;
     if (targetDocument === undefined) return undefined;
     const rows = yield* sql<ManuscriptBuildRow>`
-      SELECT project_id, document, build_key, status,
+      SELECT project_id, workspace, document, build_key, status,
              pdf_path, synctex_path, log_path, pages_json, problems_json, error, failure_id, built_at, updated_at
-      FROM manuscript_builds WHERE project_id = ${projectId} AND document = ${targetDocument}
+      FROM manuscript_builds
+      WHERE project_id = ${projectId} AND workspace = ${workspace} AND document = ${targetDocument}
     `.pipe(Effect.mapError(mapSqlError("load manuscript build")));
     return rows[0];
   });
@@ -866,9 +1002,9 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
     projectId: ProjectId,
     buildKey?: string,
   ) {
-    if (!buildKey || buildKey === "latest") return yield* readBuildRow(projectId);
+    if (!buildKey || buildKey === "latest") return yield* readBuildRow(projectId, "");
     const rows = yield* sql<ManuscriptBuildRow>`
-      SELECT project_id, document, build_key, status,
+      SELECT project_id, workspace, document, build_key, status,
              pdf_path, synctex_path, log_path, pages_json, problems_json, error, failure_id, built_at, updated_at
       FROM manuscript_builds WHERE project_id = ${projectId} AND build_key = ${buildKey} LIMIT 1
     `.pipe(Effect.mapError(mapSqlError("load manuscript build by key")));
@@ -877,14 +1013,21 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
 
   const readCurrentBuildState = Effect.fn("ManuscriptService.readCurrentBuildState")(function* (
     projectId: ProjectId,
+    workspace: string,
   ) {
-    const paper = yield* getPaper(projectId).pipe(Effect.orElseSucceed(() => null));
+    const paper = yield* paperIn(projectId, workspace).pipe(Effect.orElseSucceed(() => null));
     const document = paper?.main;
     const row =
       document !== undefined
-        ? yield* readBuildRow(projectId, document).pipe(Effect.orElseSucceed(() => undefined))
+        ? yield* readBuildRow(projectId, workspace, document).pipe(
+            Effect.orElseSucceed(() => undefined),
+          )
         : undefined;
-    return rowToManuscriptBuild(row, activeProgressForProject(projectId, document), document);
+    return rowToManuscriptBuild(
+      row,
+      activeProgressForProject(projectId, workspace, document),
+      document,
+    );
   });
 
   const failCommandOnExit = Effect.fn("ManuscriptService.failCommandOnExit")(function* (
@@ -966,15 +1109,15 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
     ) {
       yield* sql`
         INSERT INTO manuscript_builds (
-          project_id, document, build_key, status,
+          project_id, workspace, document, build_key, status,
           pdf_path, synctex_path, log_path, pages_json, problems_json, error, failure_id, built_at, updated_at
         )
         VALUES (
-          ${row.project_id}, ${row.document}, ${row.build_key}, ${row.status},
+          ${row.project_id}, ${row.workspace}, ${row.document}, ${row.build_key}, ${row.status},
           ${row.pdf_path}, ${row.synctex_path}, ${row.log_path},
           ${row.pages_json}, ${row.problems_json}, ${row.error}, ${row.failure_id}, ${row.built_at}, ${row.updated_at}
         )
-        ON CONFLICT(project_id, document) DO UPDATE SET
+        ON CONFLICT(project_id, workspace, document) DO UPDATE SET
           build_key = excluded.build_key, status = excluded.status, pdf_path = excluded.pdf_path,
           synctex_path = excluded.synctex_path, log_path = excluded.log_path, pages_json = excluded.pages_json,
           problems_json = excluded.problems_json, error = excluded.error, failure_id = excluded.failure_id,
@@ -989,6 +1132,9 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
             Effect.all([
               sql`DELETE FROM paper_projects WHERE project_id = ${projectId}`,
               sql`DELETE FROM manuscript_builds WHERE project_id = ${projectId}`,
+              sql`DELETE FROM annotations WHERE project_id = ${projectId}`,
+              sql`DELETE FROM annotation_group_instructions WHERE project_id = ${projectId}`,
+              sql`DELETE FROM anchor_sources WHERE project_id = ${projectId}`,
             ]),
           )
           .pipe(Effect.mapError(mapSqlError("delete project paper state")));
@@ -1001,8 +1147,8 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
         if (Option.isNone(liveProject)) return { inserted: false, paper: null };
         const existingBefore = yield* getPaper(project.projectId);
         if (existingBefore) return { inserted: false, paper: existingBefore };
-        const inspectedRoot = liveProject.value.workspaceRoot;
-        const inspected = yield* Effect.sync(() => inspectPaperImpl(inspectedRoot));
+        const projectRoot = liveProject.value.workspaceRoot;
+        const inspected = yield* Effect.sync(() => inspectPaperImpl(projectRoot));
         if (!inspected.main) return { inserted: false, paper: null };
         const now = yield* Clock.currentTimeMillis;
         return yield* sql
@@ -1011,8 +1157,8 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
               const liveInTx = yield* host.getProject(project.projectId);
               if (
                 Option.isNone(liveInTx) ||
-                liveInTx.value.workspaceRoot !== inspectedRoot ||
-                resolveCanonicalFileInside(inspectedRoot, inspected.main!) === null
+                liveInTx.value.workspaceRoot !== projectRoot ||
+                resolveCanonicalFileInside(projectRoot, inspected.main!) === null
               ) {
                 return { inserted: false, paper: null };
               }
@@ -1038,9 +1184,10 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
     );
 
     const actorPerformConfigurePaper = Effect.fn("ManuscriptService.actor.performConfigurePaper")(
-      function* (input: PaperProjectConfigureInput) {
+      function* (input: PaperProjectConfigureInput, root: string | undefined) {
         const project = yield* requireProject(input.projectId);
-        const inspected = yield* Effect.sync(() => inspectPaperImpl(project.workspaceRoot));
+        const checkout = root ?? project.workspaceRoot;
+        const inspected = yield* Effect.sync(() => inspectPaperImpl(checkout));
 
         return yield* sql
           .withTransaction(
@@ -1068,7 +1215,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
                   `Root document '${mainCandidate}' must be a regular .tex file.`,
                 );
               }
-              const resolved = resolveCanonicalFileInside(project.workspaceRoot, mainCandidate);
+              const resolved = resolveCanonicalFileInside(checkout, mainCandidate);
               if (!resolved) {
                 return yield* rpcError(
                   "invalid_input",
@@ -1079,10 +1226,10 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
               const docDir = NodePath.posix.dirname(resolved.relative);
               const derivedSourceDir = docDir === "." ? "" : docDir;
               const detectedEngine = yield* Effect.sync(() =>
-                detectEngine(project.workspaceRoot, resolved.relative),
+                detectEngine(checkout, resolved.relative),
               );
               const detectedRc = yield* Effect.sync(() =>
-                findLatexmkrc(project.workspaceRoot, derivedSourceDir),
+                findLatexmkrc(checkout, derivedSourceDir),
               );
 
               let validatedLatexmkrc: string | null;
@@ -1091,10 +1238,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
                 validatedLatexmkrc = null;
                 latexmkrcDisabled = true;
               } else if (input.latexmkrc !== undefined) {
-                const resolvedRc = resolveCanonicalFileInside(
-                  project.workspaceRoot,
-                  input.latexmkrc,
-                );
+                const resolvedRc = resolveCanonicalFileInside(checkout, input.latexmkrc);
                 if (!resolvedRc) {
                   return yield* rpcError(
                     "invalid_input",
@@ -1112,8 +1256,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
                     ? existing.latexmkrc
                     : (existing?.latexmkrc ?? detectedRc);
                 validatedLatexmkrc = candidateRc
-                  ? (resolveCanonicalFileInside(project.workspaceRoot, candidateRc)?.relative ??
-                    null)
+                  ? (resolveCanonicalFileInside(checkout, candidateRc)?.relative ?? null)
                   : null;
                 latexmkrcDisabled = false;
               }
@@ -1144,17 +1287,21 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
     );
 
     // All mutable compile/config lifecycle state stays private to this actor fiber.
-    let activeProgress: { readonly document: string; readonly progress: BuildProgress } | null =
-      null;
+    let activeProgress: {
+      readonly workspace: string;
+      readonly document: string;
+      readonly progress: BuildProgress;
+    } | null = null;
 
     interface RunningCompileState {
       readonly runId: number;
       /** Callers waiting on this compile. An interrupted caller leaves; the compile continues. */
       readonly jobs: CompileJob[];
+      readonly workspace: string;
       readonly paper: PaperProject;
       readonly controller: AbortController;
       readonly dirs: DocumentDirs;
-      /** Canonical project root and document directory. */
+      /** Canonical root of the compiled checkout, and the document directory. */
       readonly root: string;
       readonly cwd: string;
       readonly outline: OutlineResult;
@@ -1169,14 +1316,16 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
     }
 
     let running: RunningCompileState | null = null;
-    // Requests that arrive during a compile coalesce into one follow-up compile after it. The
-    // follow-up still runs when every caller waiting for it has disconnected.
-    let pending: {
+    // Requests that arrive during a compile coalesce into one follow-up compile per workspace,
+    // run in arrival order. A follow-up still runs when every caller waiting for it has left.
+    const pending: Array<{
+      readonly workspace: string;
       readonly jobs: CompileJob[];
       document: string;
       force: boolean;
-    } | null = null;
-    let buildingPublished = false;
+    }> = [];
+    // The workspace whose "building" state was published and still needs a terminal update.
+    let buildingWorkspace: string | null = null;
     let deleting = false;
     let deleteCommitted = false;
     let closed = false;
@@ -1186,8 +1335,8 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
       projectId,
       mailbox,
       exited,
-      getActiveProgress: (document?: string) => {
-        if (!activeProgress) return undefined;
+      getActiveProgress: (workspace: string, document?: string) => {
+        if (!activeProgress || activeProgress.workspace !== workspace) return undefined;
         if (document !== undefined && activeProgress.document !== document) return undefined;
         return activeProgress.progress;
       },
@@ -1254,20 +1403,30 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
 
     const flushTerminalIfIdle = Effect.fn("ManuscriptService.actor.flushTerminalIfIdle")(
       function* () {
-        if (closed || deleting || !buildingPublished || running !== null || pending !== null) {
+        if (
+          closed ||
+          deleting ||
+          buildingWorkspace === null ||
+          running !== null ||
+          pending.length > 0
+        ) {
           return;
         }
-        buildingPublished = false;
-        const terminalBuild = yield* readCurrentBuildState(projectId);
-        yield* publishBestEffort(projectId, { type: "build_updated", build: terminalBuild });
+        const workspace = buildingWorkspace;
+        buildingWorkspace = null;
+        const terminalBuild = yield* readCurrentBuildState(projectId, workspace);
+        yield* publishBestEffort(projectId, {
+          type: "build_updated",
+          build: terminalBuild,
+          ...(workspace ? { workspace } : {}),
+        });
       },
     );
 
     const failPending = Effect.fn("ManuscriptService.actor.failPending")(function* (
       error: PapilotRpcError,
     ) {
-      const jobs = pending?.jobs ?? [];
-      pending = null;
+      const jobs = pending.splice(0).flatMap((entry) => entry.jobs);
       for (const job of jobs) yield* failJob(job, error);
     });
 
@@ -1279,18 +1438,24 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
               yield* failJob(cmd.job, makeConflictError("Compilation was cancelled."));
               return;
             }
-            if (pending === null) {
-              pending = { jobs: [cmd.job], document: cmd.job.paper.main, force: cmd.job.force };
+            const queued = pending.find((entry) => entry.workspace === cmd.job.workspace);
+            if (queued === undefined) {
+              pending.push({
+                workspace: cmd.job.workspace,
+                jobs: [cmd.job],
+                document: cmd.job.paper.main,
+                force: cmd.job.force,
+              });
             } else {
-              pending.jobs.push(cmd.job);
-              pending.document = cmd.job.paper.main;
-              pending.force ||= cmd.job.force;
+              queued.jobs.push(cmd.job);
+              queued.document = cmd.job.paper.main;
+              queued.force ||= cmd.job.force;
             }
             return;
           }
           case "cancel": {
             let cancelled = false;
-            if (pending !== null) {
+            if (pending.length > 0) {
               cancelled = true;
               yield* failPending(makeConflictError());
             }
@@ -1307,13 +1472,13 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
           }
           case "interrupt_job": {
             const interrupted = makeConflictError("Compilation request was interrupted.");
-            const queuedIndex = pending
-              ? pending.jobs.findIndex((job) => job.id === cmd.jobId)
-              : -1;
-            if (pending && queuedIndex >= 0) {
-              const [queued] = pending.jobs.splice(queuedIndex, 1);
-              yield* failJob(queued!, interrupted);
-              return;
+            for (const entry of pending) {
+              const queuedIndex = entry.jobs.findIndex((job) => job.id === cmd.jobId);
+              if (queuedIndex >= 0) {
+                const [queued] = entry.jobs.splice(queuedIndex, 1);
+                yield* failJob(queued!, interrupted);
+                return;
+              }
             }
             const index = running ? running.jobs.findIndex((job) => job.id === cmd.jobId) : -1;
             if (running && index >= 0) {
@@ -1346,7 +1511,9 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
               );
               return;
             }
-            const outcome = yield* actorPerformConfigurePaper(cmd.input).pipe(Effect.result);
+            const outcome = yield* actorPerformConfigurePaper(cmd.input, cmd.root).pipe(
+              Effect.result,
+            );
             if (Result.isFailure(outcome)) {
               yield* cmd.reply.fail(outcome.failure);
               return;
@@ -1356,18 +1523,25 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
               yield* publishBestEffort(projectId, { type: "paper_updated", paper });
             }
             if (previousMain !== null && previousMain !== paper.main) {
-              if (pending !== null && pending.document !== paper.main) {
+              if (pending.some((entry) => entry.document !== paper.main)) {
                 yield* failPending(makeConflictError());
               }
+              const affected = new Set(["", ...(running ? [running.workspace] : [])]);
               if (running !== null && running.paper.main !== paper.main) {
                 running.cancelled = true;
                 running.controller.abort();
                 activeProgress = null;
               }
-              buildingPublished = false;
+              buildingWorkspace = null;
               if (!closed && !deleting) {
-                const currentBuild = yield* readCurrentBuildState(projectId);
-                yield* publishBestEffort(projectId, { type: "build_updated", build: currentBuild });
+                for (const workspace of affected) {
+                  const currentBuild = yield* readCurrentBuildState(projectId, workspace);
+                  yield* publishBestEffort(projectId, {
+                    type: "build_updated",
+                    build: currentBuild,
+                    ...(workspace ? { workspace } : {}),
+                  });
+                }
               }
             }
             yield* cmd.reply.succeed(paper);
@@ -1377,7 +1551,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
             deleting = true;
             pendingDeletes.push(cmd.done);
             yield* failPending(makeConflictError("Compilation was cancelled."));
-            buildingPublished = false;
+            buildingWorkspace = null;
             if (running !== null) {
               running.cancelled = true;
               running.controller.abort();
@@ -1397,15 +1571,14 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
       },
     );
 
-    const canStartPending = () => !closed && !deleting && running === null && pending !== null;
+    const canStartPending = () => !closed && !deleting && running === null && pending.length > 0;
     const isActorOpen = () => !closed;
 
     const tryStartPending = Effect.fn("ManuscriptService.actor.tryStartPending")(function* () {
       while (canStartPending()) {
-        const requested = pending!;
-        pending = null;
+        const requested = pending.shift()!;
 
-        const paper = yield* getPaper(projectId);
+        const paper = yield* paperIn(projectId, requested.workspace);
         const jobs: CompileJob[] = [];
         for (const job of requested.jobs) {
           if (paper && job.paper.main === paper.main) jobs.push(job);
@@ -1431,13 +1604,15 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
         // Canonicalize workspaceRoot once so symlinked roots (e.g. macOS /var -> /private/var)
         // never diverge from TeX's recorded paths and SyncTeX inputs.
         const canonicalWorkspaceRoot = yield* Effect.promise(() =>
-          NodeFS.promises.realpath(project.workspaceRoot).catch(() => null),
+          NodeFS.promises.realpath(requested.workspace || project.workspaceRoot).catch(() => null),
         );
         if (!canonicalWorkspaceRoot) {
           yield* rejectAll(
             rpcError(
               "invalid_input",
-              `Workspace directory for project '${projectId}' does not exist.`,
+              requested.workspace
+                ? `Worktree '${requested.workspace}' does not exist.`
+                : `Workspace directory for project '${projectId}' does not exist.`,
             ),
           );
           continue;
@@ -1473,7 +1648,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
           validatedRcRelative = resolvedRc.relative;
         }
 
-        const existingRow = yield* readBuildRow(projectId, paper.main);
+        const existingRow = yield* readBuildRow(projectId, requested.workspace, paper.main);
         const outline = yield* Effect.sync(() =>
           readOutlineForWorkspace(canonicalWorkspaceRoot, validatedMain.relative),
         );
@@ -1486,7 +1661,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
         const latexmkrcArg = validatedRcRelative
           ? NodePath.posix.relative(docRelDir === "." ? "." : docRelDir, validatedRcRelative)
           : null;
-        const dirs = documentDirs(projectId, paper.main);
+        const dirs = documentDirs(projectId, requested.workspace, paper.main);
 
         const startedAt = yield* Clock.currentTimeMillis;
         const initialProgress: BuildProgress = {
@@ -1500,6 +1675,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
         const nextRun: RunningCompileState = {
           runId: ++nextRunId,
           jobs,
+          workspace: requested.workspace,
           paper,
           controller,
           dirs,
@@ -1516,12 +1692,17 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
           lastPublishedAt: 0,
         };
         running = nextRun;
-        activeProgress = { document: paper.main, progress: initialProgress };
-        buildingPublished = true;
+        activeProgress = {
+          workspace: requested.workspace,
+          document: paper.main,
+          progress: initialProgress,
+        };
+        buildingWorkspace = requested.workspace;
 
         yield* publishBestEffort(projectId, {
           type: "build_updated",
           build: rowToManuscriptBuild(existingRow, initialProgress, paper.main),
+          ...(requested.workspace ? { workspace: requested.workspace } : {}),
         });
 
         // Drain control commands that arrived before spawning so a cancel, delete or root change
@@ -1539,7 +1720,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
             yield* commitPendingDelete();
             return;
           }
-          if (pending === null) {
+          if (pending.length === 0) {
             yield* flushTerminalIfIdle();
           }
           continue;
@@ -1633,11 +1814,11 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
         yield* commitPendingDelete();
         return;
       }
-      if (pending === null) {
+      if (pending.length === 0) {
         yield* flushTerminalIfIdle();
       }
       for (const job of jobs) yield* failJob(job, error);
-      if (pending !== null) {
+      if (pending.length > 0) {
         yield* tryStartPending();
       }
     });
@@ -1651,21 +1832,42 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
       yield* Effect.promise(() => pruneDocumentDirs(activeRun.dirs, row));
       running = null;
       activeProgress = null;
-      buildingPublished = false;
-      const currentPaper = yield* getPaper(projectId).pipe(Effect.orElseSucceed(() => null));
-      const currentBuild = yield* readCurrentBuildState(projectId);
+      buildingWorkspace = null;
+      const currentPaper = yield* paperIn(projectId, activeRun.workspace).pipe(
+        Effect.orElseSucceed(() => null),
+      );
+      const currentBuild = yield* readCurrentBuildState(projectId, activeRun.workspace);
+      const workspaceField = activeRun.workspace ? { workspace: activeRun.workspace } : {};
       if (!closed && !deleting) {
-        yield* publishBestEffort(projectId, { type: "build_updated", build: currentBuild });
+        yield* publishBestEffort(projectId, {
+          type: "build_updated",
+          build: currentBuild,
+          ...workspaceField,
+        });
         if (currentPaper?.main === activeRun.paper.main) {
           yield* publishBestEffort(projectId, {
             type: "problems_updated",
             problems: countProblems(problems),
+            ...workspaceField,
           });
           if (row.status === "ready") {
             yield* publishBestEffort(projectId, {
               type: "outline_updated",
               outline: activeRun.outline,
+              ...workspaceField,
             });
+            // Subscribers on this checkout re-place their notes on the new build.
+            const notes = yield* annotations
+              .list({ projectId, document: row.document })
+              .pipe(Effect.orElseSucceed(() => null));
+            if (notes) {
+              yield* publishBestEffort(projectId, {
+                type: "annotations_replaced",
+                annotations: notes.annotations,
+                groupInstructions: notes.groupInstructions,
+                workspace: activeRun.workspace,
+              });
+            }
           }
         }
       }
@@ -1674,7 +1876,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
       );
       const build = rowToManuscriptBuild(row, undefined, undefined, { hasPdf, hasSynctex });
       for (const job of activeRun.jobs.splice(0)) yield* succeedJob(job, build);
-      if (pending !== null) {
+      if (pending.length > 0) {
         yield* tryStartPending();
       }
     });
@@ -1691,7 +1893,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
         case "delete_project":
         case "shutdown": {
           yield* handleControlCommand(cmd);
-          if (!closed && !deleting && running === null && pending !== null) {
+          if (!closed && !deleting && running === null && pending.length > 0) {
             yield* tryStartPending();
           }
           return;
@@ -1709,7 +1911,11 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
             return;
           }
           running.progress = cmd.progress;
-          activeProgress = { document: running.paper.main, progress: cmd.progress };
+          activeProgress = {
+            workspace: running.workspace,
+            document: running.paper.main,
+            progress: cmd.progress,
+          };
           const nowMs = clock.currentTimeMillisUnsafe();
           const stepOrPassChanged =
             cmd.progress.step !== running.lastPublishedStep ||
@@ -1722,7 +1928,11 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
             running.lastPublishedPass = cmd.progress.pass;
             running.lastPublishedPages = cmd.progress.pages;
             running.lastPublishedAt = nowMs;
-            yield* publishBestEffort(projectId, { type: "build_progress", progress: cmd.progress });
+            yield* publishBestEffort(projectId, {
+              type: "build_progress",
+              progress: cmd.progress,
+              ...(running.workspace ? { workspace: running.workspace } : {}),
+            });
           }
           return;
         }
@@ -1749,6 +1959,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
             yield* publishBestEffort(projectId, {
               type: "build_progress",
               progress: activeRun.progress,
+              ...(activeRun.workspace ? { workspace: activeRun.workspace } : {}),
             });
           }
 
@@ -1817,6 +2028,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
             const failedAt = yield* Clock.currentTimeMillis;
             const failedRow: ManuscriptBuildRow = {
               project_id: projectId,
+              workspace: activeRun.workspace,
               document: activeRun.paper.main,
               build_key: existing?.build_key ?? nextId(),
               status: "failed",
@@ -1944,6 +2156,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
           const builtAt = yield* Clock.currentTimeMillis;
           const readyRow: ManuscriptBuildRow = {
             project_id: projectId,
+            workspace: activeRun.workspace,
             document: activeRun.paper.main,
             build_key: key,
             status: "ready",
@@ -2091,11 +2304,13 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
 
   const configurePaper = Effect.fn("ManuscriptService.configurePaper")(function* (
     input: PaperProjectConfigureInput,
+    root?: string,
   ) {
     yield* requireProject(input.projectId);
     return yield* dispatchActorRequest<PaperProject>(input.projectId, (reply) => ({
       _tag: "configure_paper",
       input,
+      root,
       reply,
     }));
   });
@@ -2131,10 +2346,15 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
 
   const compile = Effect.fn("ManuscriptService.compile")(function* (input: ManuscriptCompileInput) {
     const project = yield* requireProject(input.projectId);
-    let paper = (yield* getPaper(input.projectId)) ?? (yield* ensurePaperForProject(project));
+    const workspace = yield* resolveWorkspace(input.projectId, input.threadId);
+    yield* ensurePaperForProject(project);
     if (input.document) {
-      paper = yield* configurePaper({ projectId: input.projectId, main: input.document });
+      yield* configurePaper(
+        { projectId: input.projectId, main: input.document },
+        workspace || project.workspaceRoot,
+      );
     }
+    const paper = yield* paperIn(input.projectId, workspace);
     if (!paper) {
       return yield* rpcError("invalid_input", "No LaTeX root document was found for this project.");
     }
@@ -2148,6 +2368,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
     const job: CompileJob = {
       id: ++nextJobId,
       project,
+      workspace,
       paper,
       force: Boolean(input.force),
       reply,
@@ -2225,7 +2446,12 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
           SELECT DISTINCT project_id FROM paper_projects
           UNION
           SELECT DISTINCT project_id FROM manuscript_builds
-
+          UNION
+          SELECT DISTINCT project_id FROM annotations
+          UNION
+          SELECT DISTINCT project_id FROM annotation_group_instructions
+          UNION
+          SELECT DISTINCT project_id FROM anchor_sources
         `.pipe(
         Effect.map((rows) =>
           rows.map((row) => row.project_id as ProjectId).filter((id) => !liveIds.has(id)),
@@ -2269,26 +2495,27 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
 
   const getOutline = Effect.fn("ManuscriptService.getOutline")(function* (input: OutlineGetInput) {
     const project = yield* requireProject(input.projectId);
-    const paper = (yield* getPaper(input.projectId)) ?? (yield* ensurePaperForProject(project));
-    const document = input.document ?? paper?.main;
+    const workspace = yield* resolveWorkspace(input.projectId, input.threadId);
+    const root = workspace || project.workspaceRoot;
+    yield* ensurePaperForProject(project);
+    const document = input.document ?? (yield* paperIn(input.projectId, workspace))?.main;
     if (!document)
       return { document: "", nodes: [], warnings: [], signature: "" } satisfies OutlineResult;
-    const resolved = resolveCanonicalFileInside(project.workspaceRoot, document);
+    const resolved = resolveCanonicalFileInside(root, document);
     if (!resolved) {
       return yield* rpcError(
         "invalid_input",
         `Document '${document}' is missing or outside the project workspace.`,
       );
     }
-    return yield* Effect.sync(() =>
-      readOutlineForWorkspace(project.workspaceRoot, resolved.relative),
-    );
+    return yield* Effect.sync(() => readOutlineForWorkspace(root, resolved.relative));
   });
 
   const getSnapshot = Effect.fn("ManuscriptService.getSnapshot")(function* (
     input: ManuscriptGetInput,
   ) {
     const project = yield* requireProject(input.projectId);
+    const workspace = yield* resolveWorkspace(input.projectId, input.threadId);
     yield* ensurePaperForProject(project);
 
     // Capture sequence BEFORE reading SQLite in a single transaction.
@@ -2296,30 +2523,48 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
     // any event with seq <= sequence is guaranteed present in this snapshot, and
     // any later mutation publishes seq > sequence for subscribers.
     const sequence = yield* events.currentSequence(input.projectId);
-    const { paper, document, buildRow } = yield* sql
+    const { paper, document, buildRow, annotationList } = yield* sql
       .withTransaction(
         Effect.gen(function* () {
-          const nextPaper = yield* getPaper(input.projectId);
+          const nextPaper = yield* paperIn(input.projectId, workspace);
           const nextDoc = input.document ?? nextPaper?.main;
-          const nextBuildRow = yield* readBuildRow(input.projectId, nextDoc);
-          return { paper: nextPaper, document: nextDoc, buildRow: nextBuildRow };
+          const nextBuildRow = yield* readBuildRow(input.projectId, workspace, nextDoc);
+          const nextAnnotations = yield* annotations.list({
+            projectId: input.projectId,
+            ...(nextDoc ? { document: nextDoc } : {}),
+          });
+          return {
+            paper: nextPaper,
+            document: nextDoc,
+            buildRow: nextBuildRow,
+            annotationList: nextAnnotations,
+          };
         }),
       )
       .pipe(Effect.mapError(mapSqlError("read manuscript snapshot")));
 
     const build = rowToManuscriptBuild(
       buildRow,
-      activeProgressForProject(input.projectId, document),
+      activeProgressForProject(input.projectId, workspace, document),
       document,
     );
     const outline = document
-      ? yield* Effect.sync(() => readOutlineForWorkspace(project.workspaceRoot, document))
+      ? yield* Effect.sync(() =>
+          readOutlineForWorkspace(workspace || project.workspaceRoot, document),
+        )
       : null;
+    const placed = yield* placeAnnotations(
+      input.projectId,
+      buildRow?.pdf_path ? yield* resolveBuildArtifact(input.projectId, buildRow.build_key) : null,
+      annotationList.annotations,
+    );
 
     return {
       projectId: input.projectId,
       paper,
       build,
+      annotations: placed,
+      groupInstructions: annotationList.groupInstructions,
       problems: build.problems ?? ZERO_PROBLEMS,
       outline,
       sequence,
@@ -2331,6 +2576,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
   ): Stream.Stream<ManuscriptStreamEvent, PapilotRpcError> =>
     Stream.unwrap(
       Effect.gen(function* () {
+        const workspace = yield* resolveWorkspace(input.projectId, input.threadId);
         const live = yield* events.openSubscription(input.projectId);
         const snapshot = yield* getSnapshot(input);
         const initial: ManuscriptStreamEvent = {
@@ -2339,6 +2585,38 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
           snapshot,
         };
         let minSequence = snapshot.sequence;
+        // Notes are stored as made; each subscriber sees them placed on its own checkout's build.
+        const placeForSubscriber = Effect.fn("ManuscriptService.subscribe.place")(function* (
+          event: ManuscriptStreamEvent,
+        ) {
+          if (event.type !== "annotation_upserted" && event.type !== "annotations_replaced") {
+            return Option.some<ManuscriptStreamEvent>(event);
+          }
+          const main = (yield* paperIn(input.projectId, workspace))?.main;
+          const document = input.document ?? main;
+          const artifact = yield* placementBuild(input.projectId, workspace, document);
+          if (event.type === "annotation_upserted") {
+            if (document !== undefined && event.annotation.document !== document) {
+              return Option.none<ManuscriptStreamEvent>();
+            }
+            const [annotation] = yield* placeAnnotations(input.projectId, artifact, [
+              event.annotation,
+            ]);
+            return Option.some<ManuscriptStreamEvent>({
+              ...event,
+              annotation: annotation ?? event.annotation,
+            });
+          }
+          const listed = yield* annotations.list({
+            projectId: input.projectId,
+            ...(document !== undefined ? { document } : {}),
+          });
+          return Option.some<ManuscriptStreamEvent>({
+            ...event,
+            annotations: yield* placeAnnotations(input.projectId, artifact, listed.annotations),
+            groupInstructions: listed.groupInstructions,
+          });
+        });
         const liveWithResync = live.pipe(
           Stream.flatMap((event): Stream.Stream<ManuscriptStreamEvent, PapilotRpcError> => {
             if (event.type === "resync") {
@@ -2354,7 +2632,16 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
                 ),
               );
             }
-            return event.sequence <= minSequence ? Stream.empty : Stream.make(event);
+            if (event.sequence <= minSequence || isOtherCheckout(event, workspace)) {
+              return Stream.empty;
+            }
+            return Stream.unwrap(
+              placeForSubscriber(event).pipe(
+                Effect.map((placed) =>
+                  Option.isSome(placed) ? Stream.make(placed.value) : Stream.empty,
+                ),
+              ),
+            );
           }),
         );
         return Stream.concat(Stream.make(initial), liveWithResync);
@@ -2365,7 +2652,8 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
     input: ManuscriptGetInput,
   ) {
     yield* requireProject(input.projectId);
-    const row = yield* readBuildRow(input.projectId, input.document);
+    const workspace = yield* resolveWorkspace(input.projectId, input.threadId);
+    const row = yield* readBuildRow(input.projectId, workspace, input.document);
     if (!row) return { status: "idle", problems: [], log: false } satisfies ManuscriptProblems;
     return {
       status: toBuildStatus(row.status),
@@ -2378,7 +2666,8 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
 
   const getLog = Effect.fn("ManuscriptService.getLog")(function* (input: ManuscriptLogInput) {
     const project = yield* requireProject(input.projectId);
-    const row = yield* readBuildRow(input.projectId, input.document);
+    const workspace = yield* resolveWorkspace(input.projectId, input.threadId);
+    const row = yield* readBuildRow(input.projectId, workspace, input.document);
     if (!row?.log_path || !NodeFS.existsSync(row.log_path)) {
       return {
         ...(row?.build_key ? { key: row.build_key } : {}),
@@ -2392,7 +2681,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
     const text = truncated ? `[log truncated to last ${MAX_LOG_BYTES} bytes]\n${raw}` : raw;
     return {
       key: row.build_key,
-      log: scrubLog(text, project.workspaceRoot),
+      log: scrubLog(text, workspace || project.workspaceRoot),
     } satisfies ManuscriptLogResult;
   });
 
@@ -2429,6 +2718,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
     return {
       projectId,
       buildKey: row.build_key,
+      root: row.workspace || project.value.workspaceRoot,
       document: row.document,
       pdfPath: row.pdf_path,
       synctexPath:
@@ -2475,7 +2765,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
       );
     }
 
-    const project = yield* requireProject(input.projectId);
+    yield* requireProject(input.projectId);
     const artifact = yield* resolveBuildArtifact(input.projectId, input.buildKey ?? "latest");
     if (!artifact) {
       return yield* rpcError(
@@ -2483,7 +2773,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
         "No compiled PDF is available for SyncTeX forward lookup.",
       );
     }
-    const resolvedFile = resolveCanonicalFileInside(project.workspaceRoot, input.file);
+    const resolvedFile = resolveCanonicalFileInside(artifact.root, input.file);
     if (!resolvedFile) {
       return yield* rpcError(
         "invalid_input",
@@ -2491,17 +2781,9 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
       );
     }
     const rawEnd = input.endLine !== undefined ? Math.max(input.line, input.endLine) : input.line;
-    const span = Math.min(rawEnd - input.line, MAX_SYNCTEX_LINE_SPAN);
-
-    const boxes = yield* withSynctexIndex(project.workspaceRoot, artifact, (index) => {
-      const found: SynctexBox[] = [];
-      for (let offset = 0; offset <= span; offset++) {
-        for (const row of index.view(resolvedFile.realPath, input.line + offset)) {
-          found.push(viewResultToSynctexBox(row));
-        }
-      }
-      return found;
-    });
+    const boxes = yield* withSynctexIndex(artifact.root, artifact, (index) =>
+      boxesForLines(index, resolvedFile.realPath, input.line, rawEnd),
+    );
 
     return {
       buildKey: artifact.buildKey,
@@ -2513,7 +2795,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
   const synctexInverse = Effect.fn("ManuscriptService.synctexInverse")(function* (
     input: SynctexInverseInput,
   ) {
-    const project = yield* requireProject(input.projectId);
+    yield* requireProject(input.projectId);
     const artifact = yield* resolveBuildArtifact(input.projectId, input.buildKey ?? "latest");
     if (!artifact) {
       return yield* rpcError(
@@ -2528,13 +2810,10 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
     const xPt = input.normalized && dims ? input.x * dims[0] : input.x;
     const yPt = input.normalized && dims ? input.y * dims[1] : input.y;
 
-    const hits = yield* withSynctexIndex(project.workspaceRoot, artifact, (index, cwd) => {
+    const hits = yield* withSynctexIndex(artifact.root, artifact, (index, cwd) => {
       const mapped: Array<{ file: string; line: number }> = [];
       for (const hit of index.edit(input.page + 1, xPt, yPt)) {
-        const canonical = canonicalInside(
-          project.workspaceRoot,
-          resolveSynctexInput(hit.input, cwd),
-        );
+        const canonical = canonicalInside(artifact.root, resolveSynctexInput(hit.input, cwd));
         if (!canonical) continue;
         if (!mapped.some((e) => e.file === canonical.relative && e.line === hit.line)) {
           mapped.push({ file: canonical.relative, line: hit.line });
@@ -2552,7 +2831,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
       } satisfies SynctexInverseResult;
     }
 
-    const resolvedHit = resolveCanonicalFileInside(project.workspaceRoot, firstHit.file);
+    const resolvedHit = resolveCanonicalFileInside(artifact.root, firstHit.file);
     const sourceLines = resolvedHit
       ? NodeFS.readFileSync(resolvedHit.realPath, "utf8").split(/\r?\n/u)
       : [];
@@ -2567,6 +2846,399 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
         ...(excerpt !== undefined ? { excerpt } : {}),
       },
     } satisfies SynctexInverseResult;
+  });
+
+  /** The source lines SyncTeX finds under a mark on a build's page, with that file's text. */
+  /**
+   * The source lines under a mark. SyncTeX names where text was typeset, which for boxed text (an
+   * abstract set by \maketitle, say) is not where it is written; then the one place among the
+   * build's own source files that holds the marked quote wins.
+   */
+  const linesUnder = Effect.fn("ManuscriptService.linesUnder")(function* (
+    projectId: ProjectId,
+    artifact: ResolvedBuildArtifact,
+    page: number,
+    rect: NormalizedRect,
+    quote: string | undefined,
+  ) {
+    const typeset = yield* synctexLinesUnder(projectId, artifact, page, rect);
+    if (!quote) return typeset;
+    const holds = (text: string, [start, end]: readonly [number, number]) =>
+      quoteSpans(linesOf(text), quote).some(([from, to]) => from <= end && to >= start);
+    if (typeset && holds(typeset.text, typeset.lines)) return typeset;
+    const inputs = yield* withSynctexIndex(artifact.root, artifact, (index) => index.inputs());
+    const written: Array<NonNullable<typeof typeset>> = [];
+    for (const input of inputs) {
+      const inside = /\.tex$/i.test(input) ? canonicalInside(artifact.root, input) : null;
+      if (!inside) continue;
+      const text = yield* Effect.promise(() =>
+        NodeFS.promises.readFile(inside.realPath, "utf8").catch(() => null),
+      );
+      if (text === null) continue;
+      for (const lines of quoteSpans(linesOf(text), quote)) {
+        written.push({ file: inside.relative, realPath: inside.realPath, lines, text });
+      }
+    }
+    return written.length === 1 ? written[0]! : typeset;
+  });
+
+  const synctexLinesUnder = Effect.fn("ManuscriptService.synctexLinesUnder")(function* (
+    projectId: ProjectId,
+    artifact: ResolvedBuildArtifact,
+    page: number,
+    [x0, y0, x1, y1]: NormalizedRect,
+  ) {
+    const probes: ReadonlyArray<readonly [number, number]> = [
+      [(x0 + x1) / 2, (y0 + y1) / 2],
+      [x0, (y0 + y1) / 2],
+      [x1, (y0 + y1) / 2],
+    ];
+    const lineHits = new Map<string, number[]>();
+    for (const [x, y] of probes) {
+      const inverse = yield* synctexInverse({
+        projectId,
+        buildKey: artifact.buildKey,
+        page,
+        x,
+        y,
+        normalized: true,
+      });
+      const first = inverse.hits[0];
+      if (!first) continue;
+      const list = lineHits.get(first.file) ?? [];
+      list.push(first.line);
+      lineHits.set(first.file, list);
+    }
+
+    const best = [...lineHits.entries()].sort((a, b) => b[1].length - a[1].length)[0];
+    if (!best) return null;
+    const [file, hitLines] = best;
+    const resolved = resolveCanonicalFileInside(artifact.root, file);
+    if (!resolved) return null;
+    const text = yield* Effect.promise(() => NodeFS.promises.readFile(resolved.realPath, "utf8"));
+    const lines: [number, number] = [Math.min(...hitLines), Math.max(...hitLines)];
+    if (lines[0] < 1 || lines[1] > linesOf(text).length) return null;
+    return { file: resolved.relative, realPath: resolved.realPath, lines, text };
+  });
+
+  const captureAnchor = Effect.fn("ManuscriptService.captureAnchor")(function* (
+    input: AnchorCaptureInput,
+  ) {
+    if (!Number.isSafeInteger(input.page) || input.page < 0 || input.page > MAX_SYNCTEX_PAGE) {
+      return yield* rpcError(
+        "invalid_input",
+        `Anchor page must be an integer between 0 and ${MAX_SYNCTEX_PAGE}.`,
+      );
+    }
+    yield* requireProject(input.projectId);
+    const artifact = yield* resolveBuildArtifact(input.projectId, input.buildKey ?? "latest");
+    if (!artifact) return { source: null } satisfies AnchorCaptureResult;
+    const under = yield* linesUnder(input.projectId, artifact, input.page, input.rect, input.quote);
+    if (!under) return { source: null } satisfies AnchorCaptureResult;
+    const revision = computeRevision(under.text);
+    yield* annotations.saveAnchorSource(input.projectId, revision, under.text);
+    const quote = (input.quote ?? "").replace(/‸/g, "").replace(/\s+/g, " ").trim();
+    return {
+      source: {
+        file: under.file,
+        revision,
+        lines: under.lines,
+        ...(quote ? { quote } : {}),
+      },
+    } satisfies AnchorCaptureResult;
+  });
+
+  const resolveAnchors = Effect.fn("ManuscriptService.resolveAnchors")(function* (
+    input: AnchorResolveInput,
+  ) {
+    for (const request of input.anchors) {
+      if (
+        !Number.isSafeInteger(request.near) ||
+        request.near < 0 ||
+        request.near > MAX_SYNCTEX_PAGE
+      ) {
+        return yield* rpcError(
+          "invalid_input",
+          `Anchor near page must be an integer between 0 and ${MAX_SYNCTEX_PAGE}.`,
+        );
+      }
+      const [startLine, endLine] = request.source.lines;
+      if (
+        !Number.isSafeInteger(startLine) ||
+        !Number.isSafeInteger(endLine) ||
+        startLine < 1 ||
+        endLine < 1 ||
+        startLine > MAX_SYNCTEX_LINE ||
+        endLine > MAX_SYNCTEX_LINE
+      ) {
+        return yield* rpcError(
+          "invalid_input",
+          `Anchor source lines must be integers between 1 and ${MAX_SYNCTEX_LINE}.`,
+        );
+      }
+    }
+    yield* requireProject(input.projectId);
+    const artifact = yield* resolveBuildArtifact(input.projectId, input.buildKey ?? "latest");
+    if (!artifact) {
+      return {
+        anchors: input.anchors.map((item): AnchorResolveItem => ({ id: item.id, place: null })),
+      } satisfies AnchorResolveResult;
+    }
+
+    const comparisons = new Map<
+      string,
+      { before: string[]; after: string[]; ops: ReturnType<typeof opcodesWithin> } | null
+    >();
+    const results: AnchorResolveItem[] = [];
+
+    for (const request of input.anchors) {
+      const { source } = request;
+      const cacheKey = toJsonString([source.file, source.revision]);
+      if (!comparisons.has(cacheKey)) {
+        const original = yield* annotations.getAnchorSource(input.projectId, source.revision);
+        const resolved = resolveCanonicalFileInside(artifact.root, source.file);
+        const current = resolved
+          ? yield* Effect.promise(() =>
+              NodeFS.promises.readFile(resolved.realPath, "utf8").catch(() => null),
+            )
+          : null;
+        if (original !== null && current !== null) {
+          const before = linesOf(original);
+          const after = linesOf(current);
+          comparisons.set(cacheKey, { before, after, ops: opcodesWithin(before, after, 1000) });
+        } else {
+          comparisons.set(cacheKey, null);
+        }
+      }
+
+      const comparison = comparisons.get(cacheKey);
+      const followed =
+        comparison && source.lines[1] <= comparison.before.length
+          ? followAnchor(comparison.before, comparison.after, source.lines, comparison.ops)
+          : null;
+
+      if (!followed) {
+        results.push({ id: request.id, place: null });
+        continue;
+      }
+
+      const forward = yield* synctexForward({
+        projectId: input.projectId,
+        buildKey: artifact.buildKey,
+        file: source.file,
+        line: followed[0],
+        endLine: followed[1],
+        nearPage: request.near,
+      });
+
+      let place = forward.place;
+      if (place) {
+        const centerX = (place.rect[0] + place.rect[2]) / 2;
+        const centerY = (place.rect[1] + place.rect[3]) / 2;
+        const check = yield* synctexInverse({
+          projectId: input.projectId,
+          buildKey: artifact.buildKey,
+          page: place.page,
+          x: centerX,
+          y: centerY,
+          normalized: true,
+        });
+        const primary = check.primary;
+        if (
+          !primary ||
+          primary.file !== source.file ||
+          primary.lines[1] < followed[0] - 2 ||
+          primary.lines[0] > followed[1] + 2
+        ) {
+          place = null;
+        }
+      }
+      results.push({ id: request.id, place });
+    }
+
+    return { anchors: results } satisfies AnchorResolveResult;
+  });
+
+  /**
+   * Creates a note on a build, recording the source lines under it, that file's revision and
+   * where those lines sat on the page, so later builds can move the note with its text.
+   */
+  const createAnnotation = Effect.fn("ManuscriptService.createAnnotation")(function* (
+    input: AnnotationCreateInput,
+  ) {
+    const project = yield* requireProject(input.projectId);
+    const artifact = input.key ? yield* resolveBuildArtifact(input.projectId, input.key) : null;
+    const document = input.document ?? artifact?.document;
+    if (
+      document !== undefined &&
+      !resolveCanonicalFileInside(artifact?.root ?? project.workspaceRoot, document)
+    ) {
+      return yield* rpcError(
+        "invalid_input",
+        `Document '${document}' is missing or outside the checkout this build came from.`,
+      );
+    }
+    const validPage =
+      Number.isSafeInteger(input.page) && input.page >= 0 && input.page <= MAX_SYNCTEX_PAGE;
+    const under =
+      artifact && validPage
+        ? yield* linesUnder(input.projectId, artifact, input.page, input.rect, input.quote)
+        : null;
+    let source: AnnotationSource | null = input.source ?? null;
+    if (artifact && under) {
+      const revision = computeRevision(under.text);
+      yield* annotations.saveAnchorSource(input.projectId, revision, under.text);
+      const place = yield* withSynctexIndex(artifact.root, artifact, (index) =>
+        boxesToPlace(
+          boxesForLines(index, under.realPath, under.lines[0], under.lines[1]),
+          artifact.pages,
+          input.page,
+        ),
+      );
+      source = {
+        file: under.file,
+        lines: under.lines,
+        excerpt: sourceExcerptFromText(under.text, under.lines),
+        revision,
+        ...(place ? { place } : {}),
+      };
+    }
+    return yield* annotations.create({
+      ...input,
+      ...(document !== undefined ? { document } : {}),
+      source,
+    });
+  });
+
+  /**
+   * Moves notes made on older builds onto `artifact`: their lines are followed through the source
+   * edits since, or found again by quote, then SyncTeX gives the new spot. A note whose text can't
+   * be found is marked detached rather than left pointing at the wrong place.
+   */
+  const placeAnnotations = Effect.fn("ManuscriptService.placeAnnotations")(function* (
+    projectId: ProjectId,
+    artifact: ResolvedBuildArtifact | null,
+    list: ReadonlyArray<Annotation>,
+  ) {
+    // Without SyncTeX nothing can be placed or checked, so notes stay as they were.
+    if (!artifact?.synctexPath) return list;
+    const moving = list.filter(
+      (note) =>
+        note.source?.revision !== undefined &&
+        note.key !== artifact.buildKey &&
+        note.deletedAt === undefined,
+    );
+    if (moving.length === 0) return list;
+
+    const currents = new Map<string, { realPath: string; text: string; lines: string[] } | null>();
+    const originals = new Map<string, string[] | null>();
+    for (const note of moving) {
+      const { file, revision } = note.source!;
+      if (!currents.has(file)) {
+        const resolved = resolveCanonicalFileInside(artifact.root, file);
+        const text = resolved
+          ? yield* Effect.promise(() =>
+              NodeFS.promises.readFile(resolved.realPath, "utf8").catch(() => null),
+            )
+          : null;
+        currents.set(
+          file,
+          resolved && text !== null
+            ? { realPath: resolved.realPath, text, lines: linesOf(text) }
+            : null,
+        );
+      }
+      if (!originals.has(revision!)) {
+        const original = yield* annotations.getAnchorSource(projectId, revision!);
+        originals.set(revision!, original === null ? null : linesOf(original));
+      }
+    }
+
+    const placed = yield* withSynctexIndex(artifact.root, artifact, (index, cwd) => {
+      const built = new Set(index.inputs());
+      const diffs = new Map<string, LineOp[] | null>();
+      const result = new Map<string, Annotation>();
+      for (const note of moving) {
+        const source = note.source!;
+        const before = originals.get(source.revision!);
+        // Without the text the note was made on there is nothing to follow; leave it be.
+        if (!before) continue;
+        const current = currents.get(source.file);
+        let lines: [number, number] | null = null;
+        if (current) {
+          const diffKey = toJsonString([source.file, source.revision]);
+          if (!diffs.has(diffKey)) diffs.set(diffKey, opcodesWithin(before, current.lines, 1000));
+          const followed =
+            source.lines[1] <= before.length
+              ? followAnchor(before, current.lines, source.lines, diffs.get(diffKey) ?? null)
+              : null;
+          // An in-place rewrite follows too; the quote decides whether it's still the same text.
+          lines =
+            (followed && quoteSurvives(before, source.lines, current.lines, followed, note.quote)
+              ? followed
+              : null) ?? findQuoteLines(current.lines, note.quote, source.lines);
+        }
+        const place =
+          current && lines
+            ? boxesToPlace(
+                boxesForLines(index, current.realPath, lines[0], lines[1]),
+                artifact.pages,
+                note.page,
+              )
+            : null;
+        if (!current || !lines) {
+          result.set(note.id, { ...note, detached: true });
+          continue;
+        }
+        if (!place || !landsOn(index, cwd, artifact, place, source.file, lines)) {
+          // Boxed text (an abstract set by \maketitle, say) is typeset away from where it's
+          // written, so SyncTeX can't draw it; while the build still reads it, it stays as marked.
+          result.set(
+            note.id,
+            built.has(current.realPath)
+              ? {
+                  ...note,
+                  source: { ...source, lines, excerpt: sourceExcerptFromText(current.text, lines) },
+                }
+              : { ...note, detached: true },
+          );
+          continue;
+        }
+        const from = source.place;
+        const dx = from ? place.rect[0] - from.rect[0] : 0;
+        const dy = from ? place.rect[1] - from.rect[1] : 0;
+        const shift = ([x0, y0, x1, y1]: NormalizedRect): NormalizedRect => [
+          clamp01(x0 + dx),
+          clamp01(y0 + dy),
+          clamp01(x1 + dx),
+          clamp01(y1 + dy),
+        ];
+        const { rects: _rects, ...rest } = note;
+        result.set(note.id, {
+          ...rest,
+          page: place.page,
+          rect: from ? shift(note.rect) : place.rect,
+          ...(from && note.rects ? { rects: note.rects.map(shift) } : {}),
+          source: {
+            ...source,
+            lines,
+            excerpt: sourceExcerptFromText(current.text, lines),
+          },
+        });
+      }
+      return result;
+    });
+    return list.map((note) => placed.get(note.id) ?? note);
+  });
+
+  /** The build a checkout's notes are drawn on: its latest PDF for the document. */
+  const placementBuild = Effect.fn("ManuscriptService.placementBuild")(function* (
+    projectId: ProjectId,
+    workspace: string,
+    document: string | undefined,
+  ) {
+    const row = yield* readBuildRow(projectId, workspace, document);
+    return row?.pdf_path ? yield* resolveBuildArtifact(projectId, row.build_key) : null;
   });
 
   return ManuscriptService.of({
@@ -2588,7 +3260,10 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
     getOutline,
     synctexForward,
     synctexInverse,
+    captureAnchor,
+    resolveAnchors,
     resolveBuildArtifact,
+    createAnnotation,
   });
 });
 
