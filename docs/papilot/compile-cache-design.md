@@ -1,267 +1,380 @@
 # Compile cache, process supervision and project lifecycle: Phase 1 redesign
 
-Status: **proposal for maintainer review**. It covers branch `papilot/phase1-backend-v2`, based on `dd6c520afb`. No production code is changed by this document.
+Status: **revision 2, for design review.** Revision 1 (`8d2ae6f193`) went through an independent design review, which returned "design needs revision": three blockers, four high, two medium/low (§5.3). This revision:
 
-Scope: the three contested areas of the Phase 1 backend:
+- replaces the cache decision and the work-directory model;
+- amends supervision and lifecycle;
+- re-maps the review history.
 
-1. the compile build cache;
-2. compile process supervision;
-3. ensure/delete/recreate races.
+No production code is changed by this document.
 
-It replaces the recorder-proof cache in `papilot/packages/latex/src/compiler.ts` and `papilot/server/src/services/ManuscriptService.ts`. Every scenario in the 15 review rounds is treated as an acceptance case (§5).
+Branch `papilot/phase1-backend-v2`, based on `dd6c520afb`. Scope: the three contested areas of the Phase 1 backend: the compile build cache, compile process supervision, and project ensure/delete/recreate races. It replaces the recorder-proof cache in `papilot/packages/latex/src/compiler.ts` and `papilot/server/src/services/ManuscriptService.ts`. Every scenario in the review history is an acceptance case (§5).
 
-Measurements and behaviours below were taken on this machine: latexmk 4.87 (15 June 2025), TeX Live 2026 / MacTeX, macOS 26, Node 26.14.0. They use the production flag set: `-norc [-r rc] -pdf -outdir=… -jobname=… -recorder -synctex=1 -interaction=nonstopmode -no-shell-escape -f -file-line-error ./main.tex`. Spike IDs (A1, D3, G1, …) refer to the reproduction appendix.
+Environment for every measurement below: latexmk 4.87, TeX Live 2026 / MacTeX, macOS 26 on APFS (a disk image under load), Node 26.14.0. Production flag set: `-norc [-r rc] -pdf -outdir=… -jobname=… -recorder -synctex=1 -interaction=nonstopmode -no-shell-escape -f -file-line-error ./main.tex`.
+
+Labels used throughout:
+
+- `A1`…`K4`: revision-1 spikes;
+- `S1`…`S10`: revision-2 spikes;
+- `R1`…`R9`: the reviewer's reproductions of revision 1.
+
+The appendix lists the spikes.
 
 ## 0. Decision summary
 
-1. **latexmk is the make.** Each `(project, document)` gets one persistent work directory. Every compile runs latexmk there. "latexmk had nothing to do" *is* the cache hit (0.15 s on a 246-page, 51 MB thesis). Papilot stops parsing recorder files to prove reusability.
-2. **Papilot only adds work, never removes it** (the monotonicity rule). Papilot's checks can choose a fresh work directory or pass `-g`, which forces every rule to rerun. No Papilot check can skip latexmk, so a bug in Papilot code costs time, never a stale PDF.
-3. **Eight real latexmk gaps were found and reproduced; each closes with a small, explicit addition** (§1.4):
-   - deleted inputs;
-   - helper-program inputs such as a makeindex style named in `.latexmkrc`;
-   - edits during the run in which a file was first discovered;
-   - new files that shadow a resolved dependency;
-   - sticky failures;
-   - `\include` from subdirectories under `-file-line-error`;
-   - killed runs;
-   - configuration and toolchain changes latexmk can't see.
-4. **The work-directory stamp** covers what latexmk can't see: engine, rc content, rc-referenced files, TeX binaries, kpathsea environment, canonical directory and Papilot's own rc version. A mismatch means a fresh work directory.
-5. **Published artifacts are immutable and content-addressed.** The key is `sha256(pdf ‖ synctex)`, stored in `artifacts/<key>/`. Clients never read the work directory latexmk is writing.
-6. **Process supervision uses an anchor.** A tiny POSIX `sh` leader owns the process group and stays alive until Papilot releases it or Papilot dies. On release it SIGKILLs its own group. Papilot signals `-pgid` only while the anchor is unreaped, so the group ID provably can't have been reused. Safety needs no clocks, `kill(-pgid, 0)` probes or `ps` lookups.
-7. **The caller settles immediately on abort or timeout.** Cleanup owns only the per-document work-directory lock. A run that can't be confirmed gone is reported as a possible leftover and its work directory is quarantined. Papilot never signals it again.
-8. **Lifecycle is simplified by a host fact: T3 never reuses a project ID.** `project.create` rejects any existing row, deleted rows included. So delete is terminal, and every "recreate with the same ID" race is moot. The generation map, ensure retries and identity comparisons are deleted. All per-project writes stay inside the project actor.
-9. **Size:** compiler.ts plus ManuscriptService.ts go from 4,663 lines to a target of ≤ 3,500 (§7). The ~700 lines of recorder, kpsewhich and manifest machinery go away. The ~285 lines of process-termination code are replaced by a ~150-line supervisor. Edits also get faster: a one-section edit takes 3.6 s instead of a 6.2 s cold rebuild, because the work directory keeps its aux state.
-10. **Windows** keeps `taskkill /T /F` while the leader handle is held. It reports leftovers otherwise and never gives a false success. A Job Object helper is the planned closure (§2.6, §8).
+1. **Standard.** Make semantics with no stale PDF. A compile reuses its last result exactly when no real dependency changed. Anything Papilot can't establish counts as a change. A reply is marked current only when the inputs it was built from are verified to be the inputs as they stand.
+2. **Completeness criterion, in one sentence:** _the last accepted result of a document is current exactly when its compile stamp is unchanged, every file in its recorded dependency set has the same content and every recorded absence is still absent, and the set of path names under its search roots is unchanged_ (§1.4).
+3. **latexmk builds; Papilot judges.** latexmk's own "up-to-date" verdict missed three kinds of change: absent-file lookups that later appear (R2), edits that restore mtime (R4), and edits during the run that first discovered a file (R1). Papilot decides reuse with the criterion, and latexmk runs the passes. latexmk's FDB remains the source of the dependency set, because it already merges TeX's recorder with bibtex/biber log parsing.
+4. **Immutable generations.** Every build runs in a new generation directory with a unique, never-reused path, seeded by cloning the last _accepted_ generation (22 ms to clone 44 MB on APFS, S2). Accepted generations are read-only. Failed, interrupted, rejected and abandoned generations are never seeds. This one rule closes interrupted-state reuse (R3), sticky failures, old writers reaching a replacement directory (R5) and leftovers corrupting later builds (R6).
+5. **Always `latexmk -g` in a seeded clone.** On a seeded clone, forcing every rule costs about what incremental costs: a section edit takes 1.66–1.75 s against 1.77 s, and a `.bib` edit 2.17 s against 1.57 s (S3, S5, S10). Every "will latexmk notice this?" judgement disappears. A cold build is 6.5–6.9 s.
+6. **Validate, then publish.** Papilot snapshots the inputs before the run and checks them after. A result is published as current only if nothing it read changed during the run, and neither the tree shape nor the stamp did. Otherwise it retries, up to three attempts, then publishes with `current: false`. Content hashes are cached by full stat including ctime, which `touch` can't restore (S7).
+7. **Publication.** Stage, hash the _staged_ bytes, install idempotently by rename, then commit only if the job, project and root are still live. Logs are kept per run.
+8. **Guarantees per engine and helper are explicit** (§1.5). These are exact:
+   - TeX-level reads, on every engine;
+   - LuaTeX `io.open`, which LuaTeX itself records (S8);
+   - bibtex, local biber data and makeindex styles.
+
+   Custom dependencies, hooks, unexpected helper programs, shell escape and remote data sources put the document in _always-rebuild_: validated on every compile, never reused.
+
+9. **Supervision.** The anchor stays. Papilot releases it on every exit and signals only an unreaped anchor's group. It never claims the group is empty. The caller settles immediately. Nothing waits on cleanup, because each run writes only into its own generation.
+10. **Lifecycle.** Project IDs are never reused, but roots can change under an ID, and T3 commits a deletion before Papilot's hook runs. So Papilot writes a tombstone in its delete transaction, every Papilot write transaction checks it, and build commits check the live root. The generation counter and the ensure retries are deleted.
+11. **Size.** The honest estimate is about 4,000 physical lines against 4,663 today (−14%). This withdraws revision 1's 3,500-line target, which mixed units (§7).
 
 ---
 
 ## 1. Compile cache
 
-### 1.1 What the cache is for and the correctness standard
+### 1.1 Standard
 
 User value, in priority order:
 
-1. **Never a stale PDF.** If anything the document depends on changes, the next compile runs TeX.
-2. **Edits cost what they require.** One edited chapter reruns the passes that edit needs, not a cold build.
+1. **Never a stale PDF.** If anything the document depends on changes, the next compile runs TeX. A reply never claims to be current for inputs it wasn't built from.
+2. **Edits cost what they require.** A changed chapter costs one pass over aux state that already converged, not a cold build.
 3. **Unchanged projects compile almost instantly**, including after a server restart.
-4. **Unrelated edits don't recompile.** Examples are notes, an unincluded chapter, a README, or another document's assets.
+4. **Editing unrelated files doesn't recompile.** Examples are notes, an unincluded chapter, a README, or another document's assets.
 
-The standard is **Make semantics with a fail-run rule**. A rebuild happens exactly when a real input changed. Real inputs are sources, `\input`/`\include` files, `.bib`, `.sty`/`.cls`, images, makeindex styles, rc-selected files, the compile configuration and the TeX installation. When Papilot can't establish that, it runs more work, never less.
+Definitions:
 
-### 1.2 Why fifteen rounds didn't converge
+- A **real dependency** is any file a build tool read or looked up to produce the result, plus the compile configuration and the TeX installation.
+- A result is **current** when it equals what a clean build would produce from the inputs as they stood when the result was validated, up to the residuals in §1.15.
 
-The branch tries to **prove** a previous PDF is reusable. It parses `.fls` and `.fdb_latexmk` itself, resolves paths itself, exempts the TeX distribution through kpsewhich, and fingerprints the result into its own manifest (`compiler.ts:786-1226`, `ManuscriptService.ts:154-551`). Every round found another hole in that proof:
+### 1.2 Why fifteen rounds did not converge
 
-- recorder formats: fractional times, quoted paths, truncated or partial FDBs, UNC paths;
-- path semantics: `symlink/..`, case, drive-relative paths, ancestor links;
-- the distribution exemption: TEXMFHOME, editable symlinks, partial kpsewhich results;
-- inputs the recorder never sees: the makeindex style.
+The branch tries to _prove_ a previous PDF is reusable. It parses recorder files itself, resolves and canonicalizes paths itself, exempts the TeX distribution via kpsewhich, and fingerprints the result by `(size, mtime)` (`compiler.ts:786-1226`, `ManuscriptService.ts:154-551`). Each round found a new hole, and every hole failed towards a stale PDF. The branch also keys build directories by the pre-build tree hash (`ManuscriptService.ts:1793-1794`), so every edit is a cold build: 6.5–6.9 s on the thesis fixture.
 
-Every hole fails in the dangerous direction: a stale PDF marked current. The proof also re-implements a database latexmk already keeps, with content checksums, in the build directory.
+### 1.3 What revision 1 got wrong
 
-There is also a performance regression. Build directories are keyed by the pre-build tree hash (`ManuscriptService.ts:1793-1794`), so **every edit starts latexmk in an empty directory**, which is a cold build. On the thesis fixture that is 6.2 s per edit, against 3.6 s incremental. Papilot 0.15 (`/Users/chen/papilot/engine/src/core/build.ts:830-1116`) cloned the previous build's outputs so that latexmk ran incrementally: "latexmk compares contents, so an unchanged chapter causes no rerun". It also used a `.papilot` marker to force `-g` on a folder of unknown provenance. Option (b) is closer to what 0.15 shipped than the current branch is.
+Revision 1 made latexmk's "nothing to do" the cache hit, in one persistent work directory per document, with guards that could only add work. The review reproduced failures on this machine:
 
-### 1.3 Options evaluated
+| #   | Reproduction                                                                                                                                                                                                                                    | Root cause in revision 1                                                                          |
+| --- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| R1  | `sub.tex` edited OLD→NEW after TeX read it in the final pass. latexmk exits 0 and the PDF says OLD. The FDB-time audit fired, but only for the _next_ compile; an edit backdated to mtime 1700000000 defeated it entirely.                      | Published first and audited later. The audit compared timestamps.                                 |
+| R2  | `\IfFileExists`, `\openin` or `\input@path` probe a file that is absent at the first build. Creating it later gives zero passes. `\graphicspath{{first/}{second/}}`: adding `first/fig.pdf` ahead of `second/fig.png` gives zero passes.        | The recorder and latexmk only record successful opens. The shadow audit was a filename heuristic. |
+| R3  | Killed after TeX wrote PARTIAL to a generated input. `latexmk -g` then exits 0 with PARTIAL; a fresh dir gives COMPLETE. A deleted input gives exit 12 and "no output PDF file produced", yet the old PDF still sits at the expected path.      | Mutable work dir reused after interruption. "Publish if a PDF exists" has no provenance.          |
+| R4  | A same-size edit with mtime restored gives OLD with zero passes. So does an `.ist` changed in place with mtime restored (the stamp is unchanged). So does an `add_cus_dep` rule reading a computed aux filename, and biber with an HTTP `.bib`. | Trusting `(size, mtime)`; opaque rules.                                                           |
+| R5  | Hash A, then `work/` is replaced, then copying by path gives bytes ≠ key A. An old writer reopening its absolute path writes into the replacement dir.                                                                                          | Stable, reused work path; hash taken before the copy.                                             |
+| R6  | A `setsid()` grandchild is still alive when the anchor reports exit 0. An externally killed anchor can leave members alive.                                                                                                                     | Treating anchor exit as "group gone".                                                             |
+| R7  | `workspaceRoot` changes under the same ID. T3 commits a deletion before Papilot's hook runs (`ProjectService.ts:898`). `AnnotationService.create` checks liveness outside the actor (`:294`).                                                   | Relied on ID non-reuse alone.                                                                     |
+| R8  | Removing `.fls`, or deleting the `sub.tex` entry from the FDB, then editing `sub.tex` gives zero passes.                                                                                                                                        | latexmk's database was the only record.                                                           |
 
-Numbers come from the thesis fixture (§1.8).
+Revision-2 spikes add one more reason the stable directory can't simply be replaced by copies:
 
-| | (a) Hash whole project + config + TeX identity | (b) latexmk as make (chosen, with guards) | (c) In-memory reuse only | Current branch |
-| --- | --- | --- | --- | --- |
-| Unchanged recompile | ~25 ms hash, then reuse | 0.15 s (latexmk up-to-date check) | 0 ms in-session; cold after restart | stat manifest, then reuse |
-| One-section edit | depends on the TeX strategy; with a cold dir 6.2 s | **3.6 s** (incremental passes) | 6.2 s | 6.2 s (fresh dir) |
-| Unrelated file edit | **rebuild** (violates requirement 4) | no TeX run | rebuild | no TeX run |
-| Stale-PDF exposure | workspace edits impossible; external inputs still need recorders | latexmk's model plus 8 closed gaps (§1.4); residuals in §1.12 | same as underlying model | 15 rounds of holes |
-| Papilot-owned dependency logic | tree walk + recorder parsing for external files | none that can skip work | — | ~770 lines |
-| Cross-session | yes (manifest) | yes (work dir persists) | no | yes |
+- **Clone without rewrite (S2, S4).** latexmk embeds the absolute out dir in rule names (`bibtex /…/gA/main`) and in FDB paths. A clone at a new path therefore reruns as if new (3.2 s). With `-g`, latexmk **ran bibtex and makeindex against the seed directory's paths, modifying the seed**. Deleting only the clone's FDB made latexmk rebuild its rules from the cloned `.log`/`.fls` and again write into the seed.
+- **Clone with rewrite (S3, S5).** Rewriting the seed path in the FDB and dropping the `.fls`/`.log` gives correct incremental behaviour and leaves the seed byte-identical.
 
-Assessment:
+Conclusions: "latexmk's verdict is the hit" is unsafe, a stable work directory is unsafe, and generations need a verified seeding protocol (§1.6).
 
-- **(a)** removes the "recorder missed a workspace file" class by construction, and hashing is cheap: 254 files and 49 MB take 24 ms warm. But it rebuilds on every unrelated edit. That breaks the maintainer's explicit requirement 4, and an AI agent writing notes into the workspace would trigger it constantly. It still needs recorder parsing for files outside the project.
-- **(c)** is strictly worse than (b). The work directory already gives cross-session reuse for free, and (c) still needs a staleness model within a session.
-- **(b)** delegates dependency tracking to the tool that already does it with content checksums, per-rule reruns and helper-program awareness (bibtex, biber, makeindex, custom deps). The question is whether latexmk is good enough. §1.4 answers that empirically.
+### 1.4 Options and the completeness criterion
 
-**Chosen: (b+).** latexmk is the make, guarded by a handful of monotone additions. Each addition fixes a reproduced latexmk gap and can only add work.
+| Option                                         | Hit decided by                           | Edit unrelated file | Add unrelated file             | Absent-file lookups      | Metadata-hidden edits | Verdict                        |
+| ---------------------------------------------- | ---------------------------------------- | ------------------- | ------------------------------ | ------------------------ | --------------------- | ------------------------------ |
+| (a) hash the whole workspace                   | content hash of the tree                 | rebuild             | rebuild                        | ✓ in workspace           | ✓                     | rejected: breaks requirement 4 |
+| (b) latexmk's verdict, stable dir (revision 1) | latexmk                                  | hit                 | hit                            | ✗ (R2)                   | ✗ (R4)                | rejected on evidence           |
+| (c) record failed lookups                      | recorded opens + recorded failed lookups | hit                 | hit unless looked up           | partial                  | still needs hashes    | rejected (below)               |
+| **(d) dependency hashes + tree shape**         | the criterion                            | **hit**             | rebuild (≈1.7 s on the thesis) | ✓ under the search roots | ✓                     | **chosen**                     |
 
-### 1.4 What latexmk actually tracks (evidence) and the gaps
+**Why not (c).** TeX's recorder and latexmk record successful opens only. Failed lookups surface only through kpathsea debug tracing (`-kpathsea-debug`). That output is engine-wide, high-volume, version-specific, and blind to readers that bypass kpathsea: `fopen` of explicit paths, biber's own resolution, and Perl in rc rules. A tracker built on it is the parallel tracker that failed for fifteen rounds, and it would still need a fallback for non-kpathsea readers. Option (d) covers every reader with one rule, at the price of rebuilding when files are added, removed or renamed. That happens far less often than editing.
 
-latexmk reads its own `.fdb_latexmk`. It seeds its checksum cache from it and rehashes a file only when its sub-second mtime or size changed (`latexmk.pl` `fdb_get`, `rdb_read` line ~7928). A rule reruns when an input's MD5 differs. Before each run it captures source state (`rdb_update_files`, "source file data correspond to the file state just before the latest run").
+**Criterion C.** The last accepted result of a document is current exactly when all of these hold. Anything Papilot can't establish counts as "not current": a parse failure, an unreadable file, a walk over the bound, a missing or old-version manifest.
 
-| Spike | Scenario | latexmk 4.87 behaviour | Verdict |
-| --- | --- | --- | --- |
-| A2/A3 | no change; edit `notes.md` and an unincluded chapter | "All targets up-to-date", no TeX | ✅ precise |
-| A4 | edit an `\include`d chapter | 1 pdflatex pass | ✅ |
-| A5 | retarget image symlink to different bytes | rerun | ✅ (stat/MD5 follow the link) |
-| A6 | replace image directory (ancestor) with a copy of other bytes | rerun | ✅ |
-| K2/K3 | `\input{alias/../x.tex}`, `alias→b/deep`: edit `b/x.tex`; edit root `x.tex` | rerun; no rerun | ✅ latexmk stores the raw path and lets the OS resolve it |
-| K4 | edit an absolute external input (`/…/ext/shared.tex`) | rerun | ✅ (all `.fls` inputs tracked, incl. TEXMFHOME/dist) |
-| B3/B4/B5 | BibTeX: cited edit / uncited edit / second `.bib` | bibtex + pdflatex / bibtex only, PDF bytes unchanged / bibtex + pdflatex | ✅ |
-| C3 | Biber `.bib` edit | biber + 2 passes | ✅ |
-| E3 | glossaries (`glossaries_latexmkrc`) definition edit | rerun, new text | ✅ |
-| F3 | LuaLaTeX + fontspec + makeindex edit | rerun | ✅ |
-| G2 | already-known input edited **during** a run | latexmk reruns within the same invocation, final PDF has the edit | ✅ |
-| **A7** | **delete an included image** | **"up-to-date", exit 0, PDF still shows image** | ❌ **G1** |
-| **D3** | **edit `layout.ist` selected by `$makeindex = 'makeindex -s …ist …'`** | **"up-to-date", index heading unchanged** | ❌ **G2** |
-| **G1/G3** | **input first discovered in this run, edited during that run** (first build, or a newly added `\input`) | **PDF has old text; next run "up-to-date"** | ❌ **G3** |
-| **H2/H3** | **add `./lipsum.sty` shadowing the dist copy; add `figs/fig.pdf` next to `fig.png`** | **"up-to-date"; forced run shows the new file** | ❌ **G4** |
-| **A2-A8, D2** | **previous run failed** | **latexmk reports the cached error without rerunning**, even after an environmental fix | ❌ **G5** |
-| **A1** | **`\include{chapters/one}` with `-outdir` and `-file-line-error`** | **"I can't write on file `chapters/one.aux`", sticky failure** | ❌ **G6**. latexmk's subdir auto-creation matches `^! I can't write…`, which `-file-line-error` rewrites to `./main.tex:4: I can't…` (`latexmk.pl` ~6359). Confirmed by dropping the flag. **This also breaks the current branch.** |
-| I1 | build killed mid-run | here latexmk happened to rerun, but the FDB and PDF may be partial | ⚠️ **G7** (unknown state) |
-| — | engine, rc, TeX installation or kpathsea env change; workspace root moved | not modelled by latexmk | ⚠️ **G8** |
+1. the **compile stamp** is unchanged (§1.7);
+2. every path in the **recorded dependency set D** has the same sha256, and every **recorded absence** is still absent;
+3. the **tree shape** of every **search root** is unchanged.
 
-How each gap closes. Each fix is small, explicit and monotone.
+The terms:
 
-| Gap | Fix | Size |
-| --- | --- | --- |
-| **G1** deleted input | Papilot rc sets the documented knob `$user_deleted_file_treated_as_changed = 2;`, loaded after the project rc. Verified: A11 reruns and fails correctly. | 1 line |
-| **G2** helper inputs | (i) Spawn latexmk with `INDEXSTYLE=<doc dir><delim><existing>`. Otherwise `makeindex -s layout.ist` **cannot find the style at all** with Papilot's external out dir, because latexmk's default `$makeindex_fudge = 1` `cd`s into the out dir. Verified both ways. (ii) **rc-referenced files** go in the stamp: tokens in the latexmkrc that resolve to regular files under the workspace, fingerprinted by `(size, mtimeNs, ino)`. Editing `layout.ist` gives a new stamp and a fresh work dir. | ~40 lines |
-| **G3** discovery-run edits | Post-run **FDB audit**: if any non-generated source of a rule (empty from-rule, not in that rule's `(generated)` list) has a recorded time ≥ that rule's `run_time`, the next run uses `-g`. On G1 the condition held (`sub.tex` 1796786120.49 ≥ run_time 1796786119.37) and on G3 (`newf.tex`). This reads latexmk's own database only to *add* work, so an unparseable FDB also means `-g`. | ~60 lines incl. G4 |
-| **G4** shadowing | Pre-run **shadow audit**, two TeX lookup rules only: (1) a file directly in the doc dir whose basename equals the basename of a recorded *absolute* input; (2) a file with the same dir+stem as a recorded graphics input and another graphics extension. Either one, if newer than the last run start, means `-g`. | (in the above) |
-| **G5** sticky failure | `state.run == "failed"` means the next run uses `-g`. The trade-off: documents that always error don't get the 0.15 s hit. That matches today's rule that only `ready` builds are reused, and 0.15's `closest()`, which skips builds with errors. | 1 rule |
-| **G6** `\include` subdirs | Before each run, mirror the doc dir's non-hidden subdirectories into the out dir (`mkdir -p`, dirs only, depth/count bounded). No source parsing. | ~15 lines |
-| **G7** killed or crashed run | The work-dir state file is written as `run: "incomplete"` before spawn and is only cleared after a normal exit, so the next run uses `-g`. | 1 rule |
-| **G8** invisible config | Work-dir stamp (§1.6). A mismatch means a fresh work dir. | ~60 lines |
+- **D** is assembled when a result is accepted, and holds paths exactly as recorded, resolved by the OS against the run's cwd. There's no canonicalization and no exemptions, so TeX-distribution files are hashed like any other input. It is the union of:
+  - every source of every rule in latexmk's FDB. That covers TeX reads (via `-recorder`, including LuaTeX `io.open`, S8) and bibtex/biber data and style files (latexmk parses `.blg`/`.bcf`);
+  - makeindex style files from the `.ilg` "Scanning style file" line, which latexmk doesn't record (D3);
+  - minus files generated inside the generation.
+- **Recorded absences** are files latexmk lists as missing (its "No file …" handling), plus recorded inputs that didn't exist.
+- **Search roots** are:
+  - the canonical workspace root;
+  - `TEXMFHOME`, if it exists;
+  - every existing directory named in user-set kpathsea path variables, outside the TeX installation.
+- **Tree shape** is the sorted list of `(relative path, type, symlink target)` for every entry under a root. It records names only, no content. Directory symlinks are followed once, deduplicated by realpath. Excluded:
+  - VCS metadata directories `.git`, `.hg`, `.svn` and `.jj`;
+  - editor and OS scratch names: `.DS_Store`, `Thumbs.db`, `desktop.ini`, `*~`, `.#*`, `#*#`, `.*.sw?`, `4913`, `*___jb_tmp___`, `*___jb_old___`, `.~lock.*#`;
+  - entries the run itself recorded as written.
 
-### 1.5 The model
+  A file whose name is excluded is still content-checked if TeX actually read it, because it's then in D.
+
+**Why this is Make semantics.** Editing a file outside D changes neither D's hashes nor the tree shape, so it's a hit. Examples: notes, an unincluded chapter, a README, another document's assets. Any add, remove or rename under the roots causes one rebuild. That is the deliberate over-approximation that covers absent-file lookups, including `\graphicspath` ordering and local shadowing, without tracing lookups per engine.
+
+### 1.5 Guarantees per engine and helper
+
+Coverage is classified for each accepted result and stored in its manifest:
+
+- **exact**: criterion C decides reuse.
+- **always-rebuild**: every compile runs and is validated, and the result is never reused.
+- **unverifiable**: the result is published with `current: false` and never reused.
+
+| Reader                                                                                                     | How its reads enter D                                                                                                                             | Content edits                   | Absent-file lookups                       | Coverage                                                                     |
+| ---------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------- | ----------------------------------------- | ---------------------------------------------------------------------------- |
+| pdfTeX, XeTeX, LuaTeX: TeX-level opens (`\input`, `\include`, `\openin`, packages, classes, fonts, images) | `-recorder` → FDB                                                                                                                                 | exact                           | exact under the search roots (tree shape) | exact                                                                        |
+| LuaTeX `io.open` from Lua code                                                                             | LuaTeX's built-in `luatex-core.lua` wraps `io.open` with `kpse.record_input_file`; S8 shows a data file in the `.fls` and FDB and a rerun on edit | exact                           | tree shape                                | exact; other Lua file APIs are a residual (§1.15)                            |
+| bibtex, bibtex8, bibtexu (local `.bib`, `.bst`)                                                            | latexmk `.blg` parsing → FDB                                                                                                                      | exact                           | tree shape                                | exact                                                                        |
+| biber, local data and styles (`.bbx`/`.cbx`/`.dbx`)                                                        | latexmk `.bcf`/`.blg` parsing → FDB                                                                                                               | exact                           | tree shape                                | exact; biber's own config file is a residual                                 |
+| biber, remote data source (`http(s)://`)                                                                   | detected in the `.bcf`                                                                                                                            | —                               | —                                         | always-rebuild (R4)                                                          |
+| makeindex, any arguments, style via `-s`/`INDEXSTYLE`                                                      | FDB (`.idx`) + `.ilg` style line                                                                                                                  | exact, including restored mtime | tree shape                                | exact                                                                        |
+| custom dependencies (`add_cus_dep`), glossaries recipes included                                           | unknown                                                                                                                                           | —                               | —                                         | always-rebuild (R4)                                                          |
+| hooks (`add_hook`) or a helper command running an unexpected program                                       | unknown                                                                                                                                           | —                               | —                                         | always-rebuild                                                               |
+| shell escape enabled                                                                                       | unknown                                                                                                                                           | —                               | —                                         | always-rebuild                                                               |
+| TeX installation                                                                                           | stamp: binary identity + TeX Live package database                                                                                                | —                               | —                                         | TeX Live: exact. Other distributions: binary identity only, residual (§1.15) |
+
+How Papilot classifies:
+
+- **Papilot's rc** is loaded last (`-norc [-r project.rc] … -outdir=… -r papilot.latexmkrc`). It writes `papilot-effective.txt` into the generation with:
+  - the effective helper command strings (`$latex`, `$pdflatex`, `$lualatex`, `$xelatex`, `$bibtex`, `$biber`, `$makeindex`);
+  - the entries of `@cus_dep_list`;
+  - the keys of `%hooks`.
+
+  Both are package variables in latexmk 4.87 (`latexmk.pl:1281`, `:399`).
+
+- **Exact coverage requires all of:**
+  - no custom dependencies and no hooks;
+  - each helper command runs the expected program;
+  - every FDB rule is of a known kind (engine, `bibtex`, `biber`, `makeindex`);
+  - no URL data source in the `.bcf`;
+  - shell escape off;
+  - every recorded path resolves unambiguously against the run's cwd. A Windows drive-relative `D:foo` or a device path doesn't.
+
+  Otherwise the result is always-rebuild, and the reason is logged and returned.
+
+- **Unverifiable** applies when the recorder outputs don't strict-parse or the walk exceeds its bound.
+
+### 1.6 The model
 
 ```
-<stateDir>/papilot/builds/<projectId>/
-  docs/<docKey>/                  docKey = sha256(document relative path)[:16]
-    work/                         latexmk -outdir (persistent; only the supervised group writes here)
-      papilot-state.json          { v, stamp, run: ok|failed|incomplete|changed-during-run, lastRunStartMs }
-      papilot.latexmkrc           Papilot's rc (G1 knob); versioned by PAPILOT_RC_VERSION
-      main.fdb_latexmk, *.aux, …  latexmk-owned
-  artifacts/<artifactKey>/        immutable: main.pdf, main.synctex.gz, main.log
+<stateDir>/papilot/builds/<projectId>/docs/<docKey>/      docKey = sha256(document path)[:16]
+  gen/<genId>/          one build. genId: 32 random hex, never reused. Read-only once accepted.
+  artifacts/<K>/        immutable main.pdf + main.synctex.gz. K = sha256 of the staged bytes.
+  logs/<runId>.log      one per run, bounded
 ```
 
-A compile of `(project, document)`, run as one actor job:
+SQLite (`manuscript_builds`) records the accepted generation, its manifest and the current artifact. Nothing is recorded by a symlink or by a fixed path.
 
-1. **Stamp.** Compute the stamp (§1.6) and read `papilot-state.json`. If the file is missing or invalid, or `v` or `stamp` differ, quarantine the work dir (rename to `.trash-*`) and start a fresh one.
-2. **Decide `-g`.** Force when the user asked for a clean build (that becomes a fresh dir instead), `run ≠ ok`, the FDB is missing or unparseable, or the shadow audit hits. The decision is a value; it can never mean "skip".
-3. **Prepare.** Mirror subdirectories (G6). Write `run: "incomplete"` atomically.
-4. **Run.** Spawn latexmk under the anchor (§2) with `-norc [-r project.rc] -r papilot.latexmkrc …` plus `-g` when forced, and `INDEXSTYLE` set.
-5. **Classify** the exit as today: success, success-with-errors (`-f`) or failure.
-6. **Post-run audit (G3).** Write `run: ok | failed | changed-during-run`.
-7. **Publish** if a PDF exists. `artifactKey = sha256(pdf ‖ 0x00 ‖ synctex.gz)`. If it equals the current row's key, no copy is made: this is the cache hit. Otherwise clone-copy (`COPYFILE_FICLONE`) into `artifacts/<key>.tmp-*`, rename, commit the row, then prune.
+A compile of `(project, document)` is one actor job:
 
-There is **no Papilot code path that returns a build without step 4 having completed in that job.** latexmk's "up-to-date" is the only reuse decision in the system.
+1. **Hit check.**
+   1. Compute the stamp.
+   2. If the row holds an accepted result with this stamp and coverage `exact`, evaluate C against its manifest. Hashing is cached by full stat (§1.10).
+   3. If the result is current, reply with the accepted artifact. No TeX runs. This takes about 6 ms on the thesis.
+2. **Seed** a new generation `gen/<new>`.
+   - Clone the accepted generation if it exists, has this stamp and its `main.fdb_latexmk` matches the manifest's digest. The clone uses `COPYFILE_FICLONE`, falling back to a copy. Then:
+     1. make the clone writable;
+     2. rewrite the seed's path to the new path in `main.fdb_latexmk`; the paths have equal length because IDs are fixed-length;
+     3. verify that no occurrence of the seed path remains and that the FDB strict-parses;
+     4. delete `main.fls`, `main.log`, `main.pdf`, `main.synctex.gz`, `*.blg` and `*.ilg`.
+   - Any failure gives an empty generation, a cold build. So does a user "Force rebuild".
+3. **Prepare.**
+   - Mirror the document's subdirectories into the generation. latexmk's own subdirectory creation doesn't work under `-file-line-error`, which is spike A1.
+   - Take the pre-snapshot (§1.10).
+4. **Run** `latexmk -g …` under the anchor (§2), with `INDEXSTYLE=<doc dir><sep><inherited>`. Without it, makeindex can't find `-s layout.ist` from an external out dir (D3).
+5. **Classify** the exit: success; success with errors (`-f` and a PDF exists); or failure (no PDF). The clone's outputs were deleted and `-g` always runs the engine, so **any PDF present was written by this run**. This is the provenance R3 asked for.
+6. **Validate** (§1.10). On failure, retry from step 2: a new generation from the _same accepted seed_. After three attempts, publish the last one with `current: false`.
+7. **Publish** (§1.11). A clean success with coverage `exact` or `always-rebuild` becomes the accepted generation; it's made read-only before the commit. Errored, failed or non-current results are published for display but never accepted.
+8. **Retire** the previous accepted generation and abandoned generations once their supervisors are released. They're deleted, never renamed into a reused path. Prune artifacts beyond retention.
 
-Why the work dir isn't served directly: pdflatex truncates and rewrites `main.pdf` in place, so hard links and direct serving would expose torn reads to range requests. Content addressing makes "artifact K has exactly these bytes" true by construction. `SOURCE_DATE_EPOCH` is fixed per day (`buildDate`), so identical rebuilds on the same day dedupe to the same key.
+Because a seed is always an accepted generation, a failed or killed run can't leak state into the next build. That covers sticky errors, PARTIAL generated files and truncated FDBs. Because a seed is never written to (read-only, plus the verified rewrite), the accepted state can't change underneath a later build.
 
-### 1.6 Exact key composition
+### 1.7 Exact key composition
 
-**Work-dir stamp.** This is `sha256` over a canonical JSON of the fields below. A mismatch means a fresh work dir.
+**Compile stamp.** sha256 over a canonical JSON of the fields below. A mismatch means no hit and an empty generation.
 
-| Field | Why latexmk can't see it |
-| --- | --- |
-| `PAPILOT_WORKDIR_VERSION`, `PAPILOT_RC_VERSION`, argv template | Papilot's own behaviour |
-| engine, compiler (`latexmk`/`phitex`), `haltOnError`, `allowShellEscape` | command-line semantics; aux files aren't portable across engines |
-| document relative path, canonical cwd (realpath of the doc dir) | workspace root moves (`project.meta.update` can change `workspaceRoot`, `ProjectCommands.ts:213`); symlinked roots |
-| latexmkrc: workspace-relative path + `sha256(content)` | rc is Perl that latexmk reads but doesn't track |
-| rc-referenced files: `[(relPath, size, mtimeNs, ino)]` | G2 |
-| TeX identity: for each of `latexmk`, the engine binary, `bibtex`, `biber`, `makeindex`, `makeglossaries`, a PATH lookup in Node (no subprocess) giving `realpath + size + mtimeNs`, or `absent` | a TeX Live year switch or a binary upgrade can leave old recorded files intact |
-| kpathsea environment: `TEXINPUTS BIBINPUTS BSTINPUTS INDEXSTYLE TEXMFHOME TEXMFLOCAL TEXMFCNF TEXMFVAR TEXMFCONFIG TEXMFDOTDIR LUAINPUTS TFMFONTS T1FONTS ENCFONTS OPENTYPEFONTS TTFONTS OSFONTDIR` (raw values) | changes which file a lookup resolves to |
+| Field                                                                                                                                                                                                              | Why the result depends on it                                                                                |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------- |
+| Papilot versions: layout, rc, argv template                                                                                                                                                                        | Papilot's own behaviour                                                                                     |
+| engine, compiler (`latexmk`/`phitex`), `haltOnError`, `allowShellEscape`                                                                                                                                           | command-line semantics; aux files aren't portable across engines                                            |
+| document relative path; host `workspaceRoot` string; canonical cwd (realpath of the document dir)                                                                                                                  | root moves and symlinked roots (`ProjectCommands.ts:213` lets `project.meta.update` change `workspaceRoot`) |
+| latexmkrc relative path and sha256 of its content                                                                                                                                                                  | rc is Perl; it can change any rule                                                                          |
+| TeX installation, part 1: `latexmk`, the engine binary, `bibtex`, `biber`, `makeindex`. Each is found by PATH lookup in Node, with no subprocess, and contributes `realpath, size, mtimeNs, ctimeNs`, or `absent`. | binary upgrades or a TeX Live year switch                                                                   |
+| TeX installation, part 2: when the engine lives in a TeX Live layout (`<root>/bin/<arch>/`), the sha256 of `<root>/tlpkg/texlive.tlpdb`, which every `tlmgr` change rewrites. Stat-cached.                         | package installs and updates, including packages a document only probes for                                 |
+| kpathsea variables: `TEXINPUTS BIBINPUTS BSTINPUTS INDEXSTYLE TEXMFHOME TEXMFLOCAL TEXMFCNF TEXMFVAR TEXMFCONFIG TEXMFDOTDIR LUAINPUTS TFMFONTS T1FONTS ENCFONTS OPENTYPEFONTS TTFONTS OSFONTDIR`, raw values      | which file a lookup resolves to                                                                             |
 
-Deliberately **not** in the stamp:
+Not in the stamp:
 
-- **The date.** `\today` isn't a dependency, as in Papilot 0.15 ("ordinary previews do not expire each day").
-- **`PATH` itself.** Resolved binaries cover it without churn when PATH order changes.
-- **File contents of the project.** latexmk tracks those.
+- **the date.** `\today` isn't treated as a dependency, as in Papilot 0.15;
+- **`PATH` itself.** The resolved binaries cover it;
+- **project files.** D covers them.
 
-**Force (`-g`) conditions:** `run ∈ {failed, incomplete, changed-during-run}`, the FDB is missing or unparseable while a work dir exists, or the shadow audit hits.
+**Manifest**, stored with the accepted result:
 
-**Artifact key:** `sha256(pdf bytes ‖ 0x00 ‖ synctex.gz bytes)`, as 32 hex characters. The build row's `build_key` is the artifact key, so URLs and the client cache stay immutable per key.
+- `version`, `stamp`, `coverage`, `acceptedGen`;
+- sha256 of the generation's `main.fdb_latexmk` and `main.fls`;
+- D as a list of `{path (as recorded), state}`, where `state` is either `absent` or `{dev, ino, size, mtimeNs, ctimeNs, mode, sha256, racy}`;
+- the tree-shape digest and entry count per search root.
 
-### 1.7 What is read or hashed, and when
+The manifest is strict-decoded. Any other version or shape means no hit and an empty generation.
 
-| When | Papilot reads | Cost on the thesis |
-| --- | --- | --- |
-| before spawn | latexmkrc content; stat of rc-referenced files; PATH lookups (about 6 binaries); `papilot-state.json`; FDB parse plus readdir of the doc dir and of recorded graphics dirs (shadow audit) | < 5 ms (FDB audit 0.5 ms for 363 sources) |
-| during the run | latexmk stats every recorded input, and MD5s only those whose mtime or size changed | in the 0.15 s |
-| after the run | FDB parse (G3); `sha256` of the output PDF and synctex | 0.5 ms + 37 ms (49 MB, streamed, async) |
+**Artifact key.** `K = sha256(staged pdf ‖ 0x00 ‖ staged synctex.gz)`, as 32 hex characters. `build_key = K`, so artifact URLs stay immutable per key.
 
-All I/O is async. Nothing reads workspace file contents except the latexmkrc.
+### 1.8 What is read or hashed, and when
 
-### 1.8 Cost on a thesis-sized project
+| When         | What                                                                                                                                 | Cost on the thesis                                                                                                        |
+| ------------ | ------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------- |
+| hit check    | stamp (≈6 stats, rc read, tlpdb stat); tree walk with lstat; stat of D; sha256 only for entries whose stat changed or that were racy | walk 4.2 ms warm / 11.6 ms cold (274 entries, S9); stat of D's 322 paths ≈1 ms (S9); **≈6 ms total** when nothing changed |
+| seed         | clone the accepted generation (44 MB); FDB rewrite                                                                                   | 22 ms APFS clone; 53 ms plain copy (S2)                                                                                   |
+| pre-snapshot | tree walk with lstat; sha256 of racy files                                                                                           | ≈4 ms plus the just-edited files                                                                                          |
+| run          | `latexmk -g`                                                                                                                         | 1.6–2.2 s typical edit; 6.5–6.9 s cold                                                                                    |
+| post         | parse the FDB, `.ilg` and effective config; tree walk; stat of D; sha256 of D entries whose stat changed                             | first acceptance hashes all of D: 53 MB in 23–49 ms (S9)                                                                  |
+| publish      | clone-copy into staging; sha256 of the staged PDF + SyncTeX                                                                          | ≈37 ms for 49 MB (revision 1)                                                                                             |
 
-The fixture is generated by `gen.py` (appendix):
+All I/O is async. Papilot reads no workspace file contents except the latexmkrc, files in D, and racy files under the roots.
 
-- 201 `.tex` files: `main` plus 20 `\include`d chapters in subdirectories, each with 9 `\input` sections;
-- 50 PNG figures of ~1 MB each (49 MB on disk);
-- a 300-entry `.bib` (natbib/bibtex), makeindex and hyperref.
+### 1.9 Cost on a thesis-sized project
 
-The output is 246 pages and a 51 MB PDF.
+The fixture is generated by `gen.py`. It has 201 `.tex` files: `main.tex` plus 20 `\include`d chapters in subdirectories, each with 9 `\input` sections. It also has 50 PNG figures of ~1 MB, a 300-entry `.bib` with natbib, makeindex and hyperref. On disk it's 51 MB; the output is a 44 MB generation.
 
-| Operation | latexmk work | Wall time |
-| --- | --- | --- |
-| Cold build (empty work dir) | 4× pdflatex, 3× makeindex, 3× bibtex | **6.2 s** |
-| Up-to-date check: the cache hit | none | **0.15 s** (Node → anchor → latexmk: 0.145 s steady, 0.26 s first) |
-| Unrelated edit (`notes.md`) | none | 0.15 s |
-| One-section text edit (chapter 7) | 2× pdflatex, makeindex, bibtex | **3.6 s** (current branch: 6.2 s cold) |
-| Edit adding a label and a figure | 2× pdflatex, makeindex, bibtex | 4.1 s |
-| One `.bib` entry edit | bibtex, 1× pdflatex | 1.8 s |
-| For comparison, option (a): sha256 of all 254 files (49 MB) | — | 24 ms warm cache; stat walk 2 ms |
-| Artifact hash of the 49 MB PDF | — | 37 ms |
+| Operation                                                  | Work                                 | Wall time                                                                              |
+| ---------------------------------------------------------- | ------------------------------------ | -------------------------------------------------------------------------------------- |
+| Cold build, empty generation (S1)                          | 4× pdflatex, 3× bibtex, 3× makeindex | 6.5–6.9 s                                                                              |
+| **Cache hit**: criterion C, nothing changed                | none                                 | **≈6 ms**. latexmk's own up-to-date check is 0.13 s (S1), 0.148–0.191 s in the review. |
+| Unrelated file edited                                      | none                                 | ≈6 ms                                                                                  |
+| Unrelated file added                                       | tree shape changed → seeded `-g`     | ≈1.7 s                                                                                 |
+| Word edit in one section, seeded clone, `-g` (S5, S10)     | 1× pdflatex, bibtex, makeindex       | **1.66–1.75 s**; incremental without `-g` 1.77 s (S3)                                  |
+| `.bib` entry edit, seeded clone (S3)                       | `-g`: bibtex, makeindex, 1× pdflatex | 2.17 s; incremental 1.57 s                                                             |
+| Forced `-g` with no change (S5)                            | 1× pdflatex, bibtex, makeindex       | 1.64 s                                                                                 |
+| Edit that shifts page references (revision 1, incremental) | 2× pdflatex, makeindex, bibtex       | 3.6–4.1 s                                                                              |
+| Current branch, any change                                 | cold build in a fresh dir            | 6.5–6.9 s                                                                              |
 
-The cache hit is ~120 ms slower than today's in-process manifest check. In exchange, every edit gets latexmk's incremental passes and the whole recorder-proof class goes away.
+### 1.10 Validation before publication
 
-### 1.9 Invalidation rules
+**Pre-snapshot P**, taken at time `t_pre` before spawn:
 
-| Event | Detected by | Action |
-| --- | --- | --- |
-| Edit to any recorded input (workspace, absolute, TEXMFHOME, dist) | latexmk MD5 (mtime/size-gated) | latexmk reruns the affected rules |
-| Symlink or ancestor-dir retarget to different bytes | latexmk (OS path resolution) | rerun |
-| Recorded input deleted | latexmk + `$user_deleted_file_treated_as_changed=2` (G1) | rerun (usually a TeX error) |
-| Previously missing input created | latexmk (files from "No file …" log lines are tracked as non-existent) | rerun |
-| New file shadows a dependency (doc-dir basename of an absolute input; graphics stem) | shadow audit (G4) | `-g` |
-| Input first discovered in a run and edited during that run | post-run FDB audit (G3) | next run `-g` |
-| `.bib`/`.bst`, biber datasource, glossary files | latexmk rules | rerun the relevant rule(s) |
-| makeindex style or other file named in the latexmkrc | stamp (G2) | fresh work dir |
-| latexmkrc content, engine, compiler, halt/shell-escape, document | stamp | fresh work dir |
-| TeX binaries change or kpathsea env changes | stamp | fresh work dir |
-| Workspace root moved or canonical cwd changes | stamp | fresh work dir |
-| Previous run failed, killed, crashed or interrupted | state `run ≠ ok` (G5/G7) | `-g` |
-| FDB missing or unparseable in an existing work dir | audit parse | `-g` |
-| `papilot-state.json` missing, invalid or old version | strict decode | fresh work dir |
-| User "Force rebuild" | request flag | fresh work dir (clean build, as in 0.15) |
-| Supervisor reports a possible leftover | cleanup outcome (§2.4) | quarantine the work dir; fresh one next time |
+- the stamp and the host root string;
+- a walk of every search root: tree shape plus lstat `(dev, ino, size, mtimeNs, ctimeNs, mode)` of every entry;
+- sha256 of every **racy** regular file under the roots, meaning its mtime or ctime is ≥ `t_pre − 2 s`;
+- stat (and sha256 if racy) of every path in the seed manifest's D that lies outside the roots.
 
-### 1.10 Persisted state and migration
+**Post-run**, after latexmk exits normally: the stamp and host root again; parse the FDB, `.ilg` and `papilot-effective.txt` into D′; walk again.
 
-- **SQLite `manuscript_builds`:** drop `tree_hash`, `config_hash` and `deps_json`. `build_key` becomes the artifact key. `pdf_path`, `synctex_path` and `log_path` point into `artifacts/<key>/`.
-- **Migration `004_LatexmkWorkdirs`** (forward-only):
-  - drop the three columns, which SQLite ≥ 3.35 supports;
-  - delete all `manuscript_builds` rows;
-  - remove legacy per-build directories under `builds/<projectId>/<32-hex>/`, staged to trash.
-  The first compile after upgrade is a cold build. Nothing here has shipped on `main`, so the maintainer may prefer to squash 002 into 001 before first release (§8).
-- **On disk:** `papilot-state.json` lives in the work dir. It's written atomically (temp file plus rename) and decoded strictly. Anything else counts as missing. It moves with the work dir on quarantine or delete, so it can't refer to a different directory's FDB.
-- **Retention:** `MAX_RETAINED_BUILD_DIRS_PER_PROJECT = 2` now applies to **artifacts** per document. There is one work dir per document. Work dirs of documents that are no longer configured are pruned at startup reconciliation.
+**The result is current only if all of these hold:**
 
-### 1.11 Behaviour on uncertainty
+|     | Check                                                                                                                                                |
+| --- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| V1  | stamp and host root unchanged                                                                                                                        |
+| V2  | tree shape unchanged, ignoring entries the run recorded as written                                                                                   |
+| V3  | every path in D′ under the roots has an identical full stat in P and after the run. A racy entry also needs an identical sha256.                     |
+| V4  | every path in D′ outside the roots has an identical stat, if it's in P. Otherwise its ctime must be < `t_pre − 2 s`: unchanged since before the run. |
+| V5  | every recorded absence in D′ is still absent                                                                                                         |
+| V6  | the recorder outputs strict-parse, keeping the revision-14/15 truncation fixtures                                                                    |
 
-| Uncertainty | Behaviour |
-| --- | --- |
-| state file or stamp can't be read or verified | fresh work dir (cold build) |
-| previous run outcome unknown or not `ok` | `-g` |
-| FDB unreadable or unparseable (pre- or post-run audit) | `-g` |
-| PATH lookup fails for latexmk | compile fails with "latexmk not found" (no run, no reuse) |
-| anchor exits without a status line | run treated as failed and incomplete; nothing published |
-| artifact copy or hash fails | compile fails; previous row unchanged |
+**Why it holds.**
 
-### 1.12 Residual risks
+- The kernel sets POSIX ctime on every content or metadata change, and `touch`/`utimes` can't set it. S7: with mtime restored to 2023, ctime still moved forward.
+- An identical full stat across the run means no write happened during the run, so the bytes hashed after the run are the bytes the tool read.
+- The 2-second racy window covers coarse timestamps (HFS+ 1 s, FAT 2 s), the way git handles "racily clean" index entries.
+- On Windows, Node reports NTFS ChangeTime as `ctime`. Windows CI must confirm this (§8).
 
-These are documented and mitigated by **Force rebuild**, which gives a clean work dir:
+**On failure:**
 
-1. **A content change that keeps both size and exact sub-second mtime** (deliberate `touch -r` restore). latexmk's model, like make's, assumes mtime moves.
-2. **Inputs read by Perl code in the latexmkrc, or by custom-dependency scripts, whose names don't appear literally in the rc**, for example `"lay"."out.ist"`.
-3. **Search-path shadowing outside the two audited rules**: new files in TEXMFHOME or TEXMFLOCAL, `TEXINPUTS=.//` subdirectories, fonts.
-4. **Reads that bypass the TeX recorder**: LuaTeX `io.open`, shell-escape subprocesses (disabled by default), biber's own config file.
-5. **A discovery-run edit written with an older mtime**, for example a sync tool restoring timestamps, during the first build.
+- **V1–V5 fail:** retry with a new generation from the same accepted seed and a new P, up to 3 attempts. After the third, publish the last attempt with `current: false` and reason `inputs-changed-during-build`. The accepted generation and manifest stay, so the next compile rebuilds. R1's stale-but-exit-0 run therefore never reaches a client as current, whether the edit was backdated or not.
+- **V6 fails on a clean run:** publish with `current: false` and reason `recorder-unreadable`, and log an error. This means a latexmk format change or a Papilot bug.
 
-Classes 2–4 apply equally to any recorder-based tracker, including the current branch. Only option (a) covers part of class 3, and only for workspace files.
+The hit check uses the same machinery against the stored manifest: full-stat equality, plus a rehash of entries that were racy when they were recorded.
 
-### 1.13 PhiTeX
+### 1.11 Publication protocol
 
-`compiler: "phitex"` has no latexmk database. Papilot always runs PhiTeX in the same work-dir layout, under the same supervisor and the same artifact publication. Any reuse is PhiTeX's own business. Papilot never reuses a PhiTeX build without running it.
+1. **Stage:** clone-copy the PDF and SyncTeX from the generation into `artifacts/.staging-<uuid>/`, then fsync.
+2. **Hash the staged files** to get K. The generation can still be written by a process that escaped the group (R6). The staged copy is private to Papilot, so served bytes always hash to K (R5).
+3. **Install:** rename the staging dir to `artifacts/<K>/`. If that already exists, discard the staging dir and adopt the existing one. Only complete staging dirs are ever renamed, so an existing dir is complete.
+4. **Log:** write `logs/<runId>.log`, a bounded tail. Identical PDF and SyncTeX bytes can come with different diagnostics.
+5. **Make the generation read-only** before committing an acceptance: `chmod -R a-w` on POSIX, the read-only attribute on Windows files. In S6, a clone whose FDB still pointed at a read-only seed failed with exit 12 instead of writing into the seed.
+6. **Commit**, as one actor step and one SQLite transaction, only if all of these hold:
+   - the job is still the document's current job (not cancelled or superseded);
+   - no tombstone exists for the project;
+   - the host project exists with the same `workspaceRoot` string the run used.
+
+   The row, with primary key `(project_id, document)`, records:
+   - K, the log path, status, `current`, problems, stamp and root;
+   - for clean results, the accepted generation and manifest.
+
+A crash between steps 3 and 6 leaves an unreferenced `artifacts/<K>/`. A later identical build adopts it, or startup GC removes it.
+
+### 1.12 Invalidation rules
+
+| Event                                                                                                                                                    | Detected by                                  | Action                                                                       |
+| -------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------- | ---------------------------------------------------------------------------- |
+| Content edit to any file in D: workspace, absolute path, TEXMFHOME, distribution; includes a restored mtime or same-size edit                            | C2 (sha256, stat-cached with ctime)          | seeded `-g`                                                                  |
+| Recorded input deleted                                                                                                                                   | C2                                           | seeded `-g`. TeX errors, and the old PDF isn't republished (provenance).     |
+| Previously missing (recorded-absent) file created                                                                                                        | C2                                           | seeded `-g`                                                                  |
+| Any file or directory added, removed or renamed under a search root. Includes `\IfFileExists` targets, `\graphicspath` order and local `.sty` shadowing. | C3 tree shape                                | seeded `-g`                                                                  |
+| Symlink or ancestor-directory retarget                                                                                                                   | C3 (link target) and C2 (stat follows links) | seeded `-g`                                                                  |
+| makeindex style edited, including a restored mtime                                                                                                       | C2 (`.ilg` style in D)                       | seeded `-g`                                                                  |
+| latexmkrc, engine, compiler, halt or shell-escape setting, or document changed                                                                           | stamp                                        | empty generation                                                             |
+| TeX binaries, TeX Live package database or kpathsea environment changed                                                                                  | stamp                                        | empty generation                                                             |
+| Workspace root moved or canonical cwd changed                                                                                                            | stamp; V1; commit root check                 | empty generation; in-flight result not committed as current                  |
+| Previous run failed, errored, was killed, was interrupted or failed validation                                                                           | never accepted                               | next compile seeds from the last accepted generation                         |
+| Accepted generation's FDB digest mismatch, or `.fls` missing (R8)                                                                                        | seed check                                   | empty generation. Reuse is unaffected: C uses the manifest's D, not the FDB. |
+| Manifest missing, invalid or old version                                                                                                                 | strict decode                                | no hit; empty generation                                                     |
+| Coverage always-rebuild                                                                                                                                  | manifest                                     | seeded `-g` on every compile                                                 |
+| User "Force rebuild"                                                                                                                                     | request flag                                 | empty generation                                                             |
+
+### 1.13 Persisted state and migration
+
+- **`manuscript_builds`** (PK `project_id, document`):
+  - drop `tree_hash` and `config_hash`;
+  - rename `deps_json` to `manifest_json`;
+  - add `stamp`, `workspace_root`, `accepted_gen`, `current` and a per-run `log_path`;
+  - `build_key` becomes K.
+- **New table:** `papilot_project_tombstones(project_id PRIMARY KEY, deleted_at)` (§3).
+- **Migration `004`**, forward-only: apply the schema changes, delete all build rows, and stage legacy build directories to trash. The first compile after upgrade is cold. None of 001–003 has shipped on `main`, so a squash is possible (§8).
+- **Retention per document:** the accepted generation plus the in-flight one, 2 artifacts, and the last 5 logs. Startup GC removes generations, artifacts and logs that no row references, and directories of tombstoned or unknown projects.
+
+### 1.14 Behaviour on uncertainty
+
+| Uncertainty                                               | Behaviour                                                                 |
+| --------------------------------------------------------- | ------------------------------------------------------------------------- |
+| stamp, manifest or state can't be read or verified        | no hit; empty generation                                                  |
+| seeding fails: clone, rewrite, verification or FDB digest | empty generation                                                          |
+| recorder outputs don't parse                              | result `current: false`; never reused                                     |
+| tree walk over the bound (50,000 entries)                 | result `current: false` (reason `workspace-too-large`); never reused (§8) |
+| inputs keep changing during runs                          | three attempts, then `current: false`                                     |
+| unknown rule, hook, program or URL source                 | always-rebuild                                                            |
+| PATH lookup fails for latexmk                             | compile fails with "latexmk not found"                                    |
+| anchor exits without a status line                        | run failed; nothing published as current                                  |
+| staging, hashing or install fails                         | compile fails; the previous row is unchanged                              |
+
+### 1.15 Residual risks
+
+These are documented. **Force rebuild**, which uses an empty generation, remains available.
+
+1. **Absent-file lookups outside the search roots:** absolute paths, `../` beyond the workspace, TEXMFVAR and TEXMFCONFIG. For non-TeX-Live distributions, also packages installed without a binary change, when the document only _probes_ for them; successful reads are hashed.
+2. **Lookups of names excluded from the tree shape**: VCS metadata directories and editor scratch names.
+3. **Filesystems without a kernel-maintained change time** (FAT, exFAT, some network mounts), and **clock skew** for V4 on network-mounted inputs outside the roots.
+4. **Lua file APIs other than `io.open`**, for example `lfs` reads, unless LuaTeX's core wraps them (only `io.open` was verified, S8).
+5. **System fonts that XeTeX resolves through fontconfig or CoreText.** luaotfload's name database is recorded, so LuaTeX font-index changes do rebuild.
+6. **Biber's configuration file.**
+7. **In always-rebuild mode, edits during the run to inputs that only opaque rules read.** These can't be validated; the next compile rebuilds anyway.
+8. **A workspace above the walk bound:** results are flagged `current: false` and never reused.
+9. **Processes that escape the group (`setsid`):** they write only into their abandoned generation and can't affect results, but they consume CPU until they exit (§2.5).
+
+Classes 1, 4, 5 and 6 apply to every recorder-based design, including the current branch. Option (a) would close only the workspace part of class 1.
+
+### 1.16 PhiTeX
+
+`compiler: "phitex"` has no latexmk database. It always runs in an empty generation with coverage always-rebuild, under the same supervisor, validation and publication protocol. Papilot never reuses a PhiTeX result.
 
 ---
 
@@ -269,9 +382,7 @@ Classes 2–4 apply equally to any recorder-based tracker, including the current
 
 ### 2.1 Ownership model: the anchor
 
-The previous design signalled `-pid` after the leader (latexmk) was gone, and tried to prove the group was still ours with probes and clocks. That can't be proven: once every member has exited, the PGID can be reused. The fix is to **make sure the group always has a member we control until we are done.**
-
-Papilot spawns, detached (libuv `setsid`), `/bin/sh -c ANCHOR papilot-anchor <command> <args…>`. The script is inline, so there's no asset to package for the SEA build:
+This part is unchanged from revision 1. Papilot spawns `/bin/sh -c ANCHOR papilot-anchor <command> <args…>` detached (libuv `setsid`). The script is inline, so there's no asset to package for the SEA build.
 
 ```sh
 trap '' TERM INT HUP                          # the anchor ignores polite signals
@@ -284,315 +395,285 @@ wait "$job"; echo "exit $?" >&3; exec 3>&-    # report the job's status on fd 3
 wait                                          # live until the watcher kills the group (and us)
 ```
 
-- **Release** means Papilot closes the anchor's stdin. The watcher sees EOF and SIGKILLs the whole group, including the anchor. Papilot uses this for normal completion (right after the status arrives), abort, timeout, delete and shutdown.
-- **Parent death** closes the pipe the same way, so a crashed or SIGKILLed server leaves no TeX processes behind. The current branch has no answer for this.
-- The job's own `kill 0` or `-pgid` SIGTERM can't kill the anchor (spike R4: status `exit 143` reported).
+**Release** means closing the anchor's stdin. The watcher sees EOF and SIGKILLs the whole process group. Parent death closes the pipe the same way. Measured on macOS in revision 1:
 
-Measured on macOS (spikes R1–R4, L1):
-
-| Case | Result |
-| --- | --- |
-| Normal exit with a TERM-ignoring, pipe-holding grandchild | status `exit 7`; group gone and `close` fired 13 ms after spawn |
-| Abort at 300 ms of a long job | group gone at 302 ms |
-| Job sends SIGTERM to its own group | anchor survives, reports `exit 143` |
-| Node parent SIGKILLed | group gone, no leftovers |
-| Real latexmk + pdflatex on the thesis, released at 700 ms | `sh, perl, sh, pdflatex` all gone at 711 ms; no leftovers |
-| Missing binary | status `exit 126`. The runner pre-resolves latexmk via the PATH lookup (§1.6) to report a clear error. |
+| Case                                                      | Result                            |
+| --------------------------------------------------------- | --------------------------------- |
+| normal exit with a TERM-ignoring, pipe-holding grandchild | group gone 13 ms after the status |
+| release at 300 ms                                         | group gone at 302 ms              |
+| a job that SIGTERMs its own group                         | anchor survives and reports 143   |
+| Node parent SIGKILLed                                     | group gone                        |
+| real latexmk + pdflatex, released at 700 ms               | all members gone at 711 ms        |
 
 ### 2.2 Signal rules (POSIX)
 
-- **S1.** Papilot sends a signal only to `-anchor.pid`, and only while that `ChildProcess` has `exitCode === null && signalCode === null`, which means it's unreaped. An unreaped leader, even a zombie, holds both its PID and its group membership, so the group exists and is ours. No clock, sleep or event-loop stall can change that.
-- **S2.** Signals are sent only from a timer callback, after re-checking S1. libuv reaps a batch of children and runs all their exit callbacks inside one poll-phase callback. A timer can't interleave with that batch, so this closes even the theoretical "reaped, exit event not yet delivered" window.
-- **S3.** No positive-PID fallback; remove today's `kill(pid)` after a failed `kill(-pid)`. No `kill(-pgid, 0)` probing, `ps`, `/proc` or start-time identity.
-- **S4.** The anchor kills its own group, which is always safe because it's a live member. Papilot's own SIGKILL is only a liveness fallback (§2.4).
-- **S5.** **Once the anchor's exit is observed, Papilot never signals that group again.** Anything still alive past that point has escaped through `setsid`, double-fork or a daemon. It can't be identified safely, so it's reported, never signalled.
+- **S1.** Papilot signals only `-anchor.pid`, and only while that `ChildProcess` is unreaped (`exitCode === null && signalCode === null`). An unreaped leader, even a zombie, holds its PID and its group, so the group can't have been reused.
+- **S2.** Signals are sent only from timer callbacks, after re-checking S1. libuv processes its batch of reaped children inside one poll-phase callback, and a timer can't interleave with that batch.
+- **S3.** No positive-PID signals. No `kill(-pgid, 0)`, `ps`, `/proc` or start-time probes.
+- **S4.** The watcher kills its own group. That is always safe, because the watcher is a live member.
+- **S5.** Once the anchor's exit has been observed, Papilot never signals that group again.
+- **S6.** _Assumption:_ libuv is the only reaper of Papilot's children. No code in the server process calls `waitpid(-1)` or installs a SIGCHLD reaper. If something else reaped the anchor, S1's "unreaped" check would be meaningless. A structural test bans `waitpid` bindings and SIGCHLD handlers in Papilot code; the assumption is stated for dependencies.
 
-No wall-clock bound is part of safety. The 2.5 s POSIX window, the `performance.now` check before SIGKILL and the start-time probing are all deleted.
+### 2.3 Release on every exit
 
-### 2.3 How the caller settles
+Papilot closes the anchor's stdin as soon as any of these happens:
 
-`compileLatex` becomes `startLatexmk(…) → { result: Promise<RunOutcome>, abort(): void, done: Promise<CleanupOutcome> }`:
+- the status line arrives;
+- the run is aborted, times out, is deleted or the server shuts down;
+- the anchor exits for **any** reason, including an external kill.
 
-- `abort()` is idempotent and non-blocking. It closes the anchor's stdin.
-- `result` resolves when the status line arrives and the anchor has exited, or rejects **immediately** on `abort()` or timeout. Stdio streams are destroyed at that point. Nothing ever waits on `close` after an abort.
-- `done` resolves when the anchor's exit has been observed (`gone`), or at the deadline with `possible-leftover`.
+In the last case the watcher, if it's still alive, kills the remaining members. It is a member itself, so its `kill 0` can't reach another group (R6, second half).
 
-In the actor:
+### 2.4 Settlement and isolation
 
-- **Interrupt, cancel and supersede** call `abort()`, mark the job cancelled and reply to the job **at once**. `cancelCompile` replies `{ cancelled: true }` without waiting for cleanup. The RPC `onInterrupt` no longer awaits `settledDeferred`.
-- **The per-document work-dir lock** is held from spawn until `done`. The next build of that document waits on `done`, which is ~10 ms normally and ≤ 2 s at worst. Builds of other documents and other projects don't wait.
-- **Timeout** (`timeoutMs`, default 300 s) works like abort, plus a "timed out" failure for that job.
-- **Delete** calls `abort()`, renames `builds/<projectId>` to trash and deletes the rows, without waiting on `done`. Project IDs are never reused (§3.1), so a straggler writing into the renamed or old path can only create garbage, which startup reconciliation removes.
-- **Shutdown** releases every anchor and awaits all `done`s bounded by D1 + D2 in the service finalizer, then logs leftovers.
+`startLatexmk(…)` returns `{ result, abort(), outcome }`.
 
-### 2.4 Cleanup handle and leftover reporting
+- `abort()` is idempotent and non-blocking: it releases the anchor.
+- `result` resolves when the status line arrives and the anchor exits. It rejects **immediately** on abort or timeout. Stdio streams are destroyed at that point, and nothing waits on `close`.
+- `outcome` resolves when the anchor is reaped, or at the deadline (§2.5).
 
-After release, everything is driven by injected timers (`Clock`) so tests are deterministic:
+**Nothing waits on `outcome`.** Each run writes only into its own generation, and the publication protocol (§1.11) stages and hashes private copies. A lingering process can't affect any later build or any published artifact. So:
 
-- **D1 (1,000 ms) after release:** if the anchor hasn't exited and is still unreaped (S1/S2), send `SIGKILL` to `-pgid` **once**.
-- **D2 (1,000 ms after D1):** if it still hasn't exited, set `done = possible-leftover`, log at warning level with `{projectId, document, pgid, phase}`, and quarantine the work dir. Quarantine is a rename to `.trash-*`; the next build gets a fresh dir. The lock is then released.
-- **Anchor exits without a status line**, killed from outside: the run is failed and incomplete. If the job may have outlived it, the group is reported as a possible leftover and never signalled (S5).
+- interrupt, cancel and supersede abort the run, refuse its commit (job token) and reply at once;
+- the next build of the same document starts immediately in a new generation;
+- the per-document slot covers only prepare → commit of the live run;
+- timeouts (`timeoutMs`, default 300 s) behave like abort, plus a "timed out" failure;
+- delete and shutdown release every anchor without waiting. On shutdown, the service finalizer logs outcomes that arrive within 2 s.
 
-The outcomes are exactly `gone` and `possible-leftover`. There is never a false `gone`.
+### 2.5 Outcome report
 
-### 2.5 POSIX specifics
+```
+{ status: number | "none", anchor: "exited" | "signalled" | "unreaped-at-deadline",
+  fallbackKill: boolean, possibleLeftover: boolean }
+```
 
-- `/bin/sh` is bash 3.2 in POSIX mode on macOS and dash on Debian/Ubuntu. The script uses only POSIX features: `trap ''`, `trap -` in a subshell, explicit `<&4` on an async list, `wait PID`, `kill -KILL 0`. CI runs R1–R4 on Linux to cover dash.
-- `detached: true` makes the anchor a session and group leader with no controlling terminal.
-- Escapees (`setsid`) are the only residual. A later sandbox, cgroup (Linux) or Endpoint Security option could close it; Phase 1 doesn't attempt to.
+- **D1, 1 s after release:** if the anchor is still unreaped (S1/S2), send SIGKILL to `-pgid` once.
+- **D2, 1 s after D1:** stop waiting.
+- **`possibleLeftover`** is true when the anchor exited without a status line (killed from outside), or was still unreaped at D2. It's logged with `{projectId, document, genId, pgid}`.
+- **The report never claims the group is empty.** Processes that left the group (`setsid`/`setpgrp`, R6) can't be observed or signalled safely. Their writes land in their abandoned generation. Deleting that generation while they still have files open is harmless on POSIX; on Windows the deletion is retried at startup.
 
-### 2.6 Windows
+The timers are diagnostics. Correctness doesn't depend on them.
 
-There are no process groups or zombies, but Windows doesn't reuse a PID while any handle to the process is open. Node holds the child's handle until its exit is processed.
+### 2.6 POSIX specifics
+
+`/bin/sh` is bash 3.2 in POSIX mode on macOS and dash on Debian/Ubuntu. The script uses only POSIX features, and CI runs the real-process tests on Linux (dash) and macOS. `detached: true` makes the anchor a session and group leader with no controlling terminal.
+
+### 2.7 Windows
+
+There are no process groups or zombies, but Windows doesn't reuse a PID while a handle to the process is open, and Node holds the child's handle until its exit is processed.
 
 - **Leader:** latexmk, spawned directly with `windowsHide`.
-- **Abort and timeout:** if the leader hasn't exited (handle held, so its PID isn't reusable), spawn `taskkill /PID <pid> /T /F` asynchronously with its own 2 s timeout. The caller settles immediately, as on POSIX.
-- **`done`:** `gone` when the leader has exited and taskkill has exited or timed out. `possible-leftover` if the leader is still alive at D1 + D2. **Never taskkill after the leader has exited.** The PID's handle is about to be released and the parent-PID chain can point at reused PIDs.
-- **Normal completion:** destroy stdio on leader exit; don't wait on `close`. Descendants orphaned before taskkill enumerates the tree can't be found safely. That's a documented residual, until Windows CI covers it.
-- **Closure (§8):** a Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, via a small native helper. All descendants join automatically. Abort becomes `TerminateJobObject`, and the OS kills the job when the server dies. That's the exact Windows analogue of the anchor.
+- **Abort and timeout:** if the leader is still alive, its handle is held and its PID can't be reused. Spawn `taskkill /PID <pid> /T /F` asynchronously, with a 2 s timeout. The caller settles immediately.
+- **Never taskkill after the leader has exited.**
+- **`possibleLeftover`:** the leader exited while taskkill failed or timed out, or the leader was still alive at D1 + D2.
+- **Normal completion:** destroy stdio on leader exit; don't wait on `close`.
+
+Unique generations make Windows leftovers harmless to results. A tree-wide guarantee needs a Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, via a small native helper (§8).
 
 ---
 
-## 3. Project lifecycle (ensure, configure, compile, delete)
+## 3. Project lifecycle
 
-### 3.1 The host fact that removes the race class
+### 3.1 Host facts
 
-T3 loads project command state with deleted rows included (`apps/server/src/project/ProjectService.ts:425`, `readRow(projectId, { includeDeleted: true })`). `project.create` rejects any existing row (`apps/server/src/orchestration-v2/ProjectCommands.ts:167`: "already exists and cannot be created twice").
-
-**A `ProjectId` is therefore an incarnation identity: once deleted, it never comes back.** Rounds 11–14 found four "pause, then recreate the same ID" races:
-
-- delete removing the replacement's PDF;
-- an in-flight ensure returning the previous project's config;
-- the same root with different contents;
-- concurrent ensures and generation bumps.
-
-None of them can happen in production; only the test fake host allowed them.
-
-The design pins the fact rather than defending against its absence:
-
-- an `apps/server` test asserts that create → delete → create with the same ID is rejected;
-- the Papilot fake host enforces the same rule.
-
-If T3 ever allows ID reuse, the hook contract must carry an incarnation token (§8).
+- **Project IDs are never reused.** `project.create` rejects an existing row, deleted rows included (`apps/server/src/orchestration-v2/ProjectCommands.ts:166-170`). The command state loads tombstoned rows (`apps/server/src/project/ProjectService.ts:425`).
+- **The root can change under an ID.** `project.meta.update` can change `workspaceRoot` (`ProjectCommands.ts:213`).
+- **T3 commits a deletion before Papilot's `onProjectDeleted` hook runs** (`ProjectService.ts:898` onward). In between, the host says "deleted" while Papilot's rows still exist.
 
 ### 3.2 Model
 
-- **One actor per project** (kept) owns every write for that project: paper config, build rows, the work-dir lock and deletion. Writer functions stay module-private to the actor (kept structural test).
-- **Ensure** is one actor step. `host.getProject(id)`: if none, return `null`; if a row exists, return it; otherwise inspect the workspace asynchronously and `INSERT … ON CONFLICT DO NOTHING`, then reread. There's no retry loop, no generation and no root or title comparison, because the step is serialized against delete and IDs aren't reused.
-  - If the root moves between the host read and the insert, the config may name a file that doesn't exist in the new root. The next compile fails with "root document missing" and re-detection fixes it. That's an error, never a stale PDF, and the stamp includes the canonical cwd.
-- **Configure** is one actor step. The read-modify-write happens inside one write transaction (kept).
+- **Tombstone.** Papilot's delete step writes `papilot_project_tombstones(project_id)` in the same transaction that deletes the project's rows. **Every Papilot write transaction checks that no tombstone exists**: ensure-insert, configure, build commit, and annotation create, update, clear and delete. They all go through one `withLiveProjectTx` helper. SQLite serializes writers, so a racing write either commits before the delete transaction and is removed by it, or sees the tombstone and is rejected. A writer paused across a whole deletion therefore can't leave rows behind. This replaces `projectLifecycleGen`.
+- **Ensure** is one actor step:
+  1. host check: no project means `null`;
+  2. existing row means return it;
+  3. otherwise inspect asynchronously, insert inside `withLiveProjectTx`, then reread.
+
+  The paper row records the root string it was inspected under. There's no retry loop and no identity comparison.
+
+- **Build commit** checks the job token, the tombstone and the live root (§1.11). A result from an old root therefore never becomes current, even with the same document filename.
+- **Reads.** `manuscript.get`, `subscribe` and the artifact routes report a row as `current: false` when its recorded root differs from the host's current root.
 - **Delete** is one actor step:
-  1. abort a running supervisor;
-  2. fail the pending job;
-  3. delete the rows in one transaction;
-  4. atomically rename `builds/<projectId>` to `.trash-<projectId>-<uuid>`;
+  1. write the tombstone and delete the rows, in one transaction;
+  2. invalidate the in-flight job token, so pending completions can't commit;
+  3. release the supervisors;
+  4. rename `builds/<projectId>` to `.trash-<projectId>-<uuid>`. The ID is never reused, so the path is never needed again;
   5. reply;
   6. remove the trash asynchronously and surface errors (kept).
-  The actor then closes. A later request for that ID starts a new actor whose host check returns `not_found` or `null`.
-- **Startup reconciliation** is kept. A failed inventory deletes nothing. Orphaned rows and dirs are removed only against a successful inventory, along with stale `.trash-*` and work dirs of unconfigured documents.
 
-### 3.3 Deleted from the lifecycle
+  A stray staging install from a paused writer can recreate `builds/<projectId>/`. Startup GC removes it, because the project is tombstoned.
 
-- `projectLifecycleGen` and `bumpProjectLifecycleGen`;
-- the 2-attempt ensure retry and the in-transaction `workspaceRoot`/title/generation comparisons (`ManuscriptService.ts:1226-1281`);
-- the post-delete trash scan in `deletePaperForProject`, which startup reconciliation already covers.
+- **Annotations.** The liveness check in `AnnotationService.create` (`AnnotationService.ts:294`), and in the other annotation writes, moves into the write transaction as the tombstone check, instead of `requireProject` running before it.
+- **Startup reconciliation** is kept. A failed host inventory deletes nothing.
+
+### 3.3 Deleted
+
+- `projectLifecycleGen` and `bumpProjectLifecycleGen` (`ManuscriptService.ts:837-845`, `:958`, `:1233-1249`, `:2574`);
+- the two-attempt ensure retry and its root, title and generation comparisons (`:1226-1282`);
+- the post-delete trash scan, which startup GC already covers.
 
 ---
 
 ## 4. Invariants
 
-| # | Invariant | Enforcement |
-| --- | --- | --- |
-| I1 | No compile reply carries a ready build unless latexmk (or PhiTeX) completed in that job. latexmk "up-to-date" is the only reuse decision. | **By construction.** There is no reuse path. **Structural test:** a fake runner counts invocations; every non-superseded compile request maps to exactly one completed run. |
-| I2 | Papilot's checks are monotone: their only outputs are `none` / `force (-g)` / `fresh`, and the runner always runs. | **By construction** (decision type). **Property test:** random stamps, states and FDB contents (truncated, fuzzed, missing) never yield "skip" and never yield `none` when an input is invalid. |
-| I3 | Any unreadable, unverifiable or old-version work-dir state gives `force` or `fresh`. | **Property test** (as I2). |
-| I4 | At most one supervised process group writes a work dir at a time; the next spawn waits for the previous `done`. | **Structural test** with a fake supervisor whose `done` is controlled. |
-| I5 | Artifacts are immutable and content-addressed: `artifacts/<sha256(pdf‖synctex)>/` is written once via temp + rename. | **Structural test:** the same bytes give the same key and no write; different bytes give a new key. Routes reject paths outside `artifacts/`. |
-| I6 | Clients never read the work dir. | **By construction** (row paths only point into `artifacts/`). **Test:** the route resolver rejects work-dir paths. |
-| I7 | POSIX signals go only to `-pgid` of a Papilot-spawned anchor, only from timer callbacks, only while it's unreaped. | **By construction** (single `signalGroup`). **Property test:** random interleavings of exit, timers, abort and fake PGID-reuse probes; zero signals after the exit event. |
-| I8 | No positive-PID signals and no ownership probes. | **Structural test:** `process.kill(` and `taskkill` appear only in the supervisor module; no `kill(…, 0)`. |
-| I9 | The caller settles on abort or timeout without waiting for cleanup. | **Deterministic test** (TestClock): `done` never resolves, yet the interrupt and cancel replies arrive in the same tick and the timeout reply arrives at the deadline. |
-| I10 | Each run ends in exactly one of `gone` or `possible-leftover`; never a false `gone`. | **Deterministic test:** the anchor never exits, giving SIGKILL at D1, `possible-leftover` plus quarantine at D2. |
-| I11 | A server death leaves no supervised POSIX group alive. | **Real-process test** (POSIX CI, no TeX). |
-| I12 | All per-project writes happen in the project actor. | **Structural** (module-private writers; existing backstop test). |
-| I13 | A deleted `ProjectId` is never live again. | **Host test** in `apps/server`; the fake host enforces it. |
-| I14 | Every compile request gets exactly one terminal reply; every subscriber's terminal event equals the snapshot. | **Existing deterministic model test** (kept). |
-| I15 | No sync filesystem calls or synchronous PDF parsing in the compile path. | **Structural test:** sync `fs` APIs stubbed to throw across compile, publish and prune (extends the existing prune/collect test). |
-| I16 | Every field in §1.6 changes the stamp. | **Table-driven unit test**, one case per field. |
-| I17 | An input edited during its discovery run, or a new shadowing file, forces TeX on the next compile. | **Real latexmk fixtures** F9 and F10. |
+| #   | Invariant                                                                                                                      | Enforcement                                                                                                                                            |
+| --- | ------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| I1  | A reply is marked current only if criterion C held against an accepted manifest, or V1–V6 passed for the run that produced it. | **By construction:** one reply path takes a `CurrentResult`, which only `checkCurrent` and `validateRun` can construct. **Property tests** P8 and P10. |
+| I2  | Every decision is monotone: anything unverifiable means not current and not reused.                                            | **Property test** P8: random stamps, manifests, recorder files (truncated, garbage, missing) and walk results never yield a hit on invalid input.      |
+| I3  | Seeds are accepted generations only.                                                                                           | **By construction:** the seed function takes a branded `AcceptedGeneration`, read only from a committed row. **Test** P14.                             |
+| I4  | Generation paths are unique; nothing is ever renamed into, or reused under, `gen/`.                                            | **By construction:** 128-bit random IDs; no rename targets inside `gen/`. **Structural test.**                                                         |
+| I5  | Accepted generations are read-only, and a seeded clone contains no reference to its seed's path.                               | **Real fixture** F18; seeding verification test P14.                                                                                                   |
+| I6  | A published PDF was produced by the run that publishes it.                                                                     | **By construction:** the clone's outputs are deleted and `-g` always runs the engine. **Real fixture** F1 (deletion).                                  |
+| I7  | Served bytes hash to their key.                                                                                                | **By construction:** K is computed from the staged bytes, installed by rename, idempotently. **Test** P11.                                             |
+| I8  | A commit happens only if the job is live, the project isn't tombstoned and the root is unchanged.                              | **Deterministic test** P12.                                                                                                                            |
+| I9  | Every Papilot write transaction checks the tombstone.                                                                          | **Structural test:** writers are only reachable through `withLiveProjectTx`.                                                                           |
+| I10 | POSIX signals follow S1–S5.                                                                                                    | **Property test** P1/P2/P6: random interleavings and fake PGID reuse give zero signals after exit, and zero probes.                                    |
+| I11 | No positive-PID signals and no ownership probes.                                                                               | **Structural test:** `process.kill` and `taskkill` appear only in the supervisor module.                                                               |
+| I12 | The caller settles immediately, and nothing waits on cleanup.                                                                  | **Deterministic test** P3/P5 with `TestClock`.                                                                                                         |
+| I13 | Papilot releases the anchor on every exit, and the outcome never claims an empty group.                                        | **Deterministic test** P4; **real-process tests** R5/R6.                                                                                               |
+| I14 | Server death releases every group.                                                                                             | **Real-process test** R3.                                                                                                                              |
+| I15 | Every compile request gets exactly one terminal reply, and every subscriber's terminal event equals the snapshot.              | Existing deterministic model test (kept).                                                                                                              |
+| I16 | No sync filesystem calls in compile, publish or prune.                                                                         | **Structural test** (sync `fs` stubbed to throw).                                                                                                      |
+| I17 | Every stamp field changes the stamp.                                                                                           | **Table test** P9.                                                                                                                                     |
+| I18 | Unknown rules, hooks, programs or URL sources are never reused.                                                                | **Real fixtures** F3b, F5, F16.                                                                                                                        |
+| I19 | Edits during a run never reach a client as current, backdated or not.                                                          | **Real fixture** F9 asserts the first reply.                                                                                                           |
 
 ---
 
-## 5. Map of every finding in the review history
+## 5. Map of every finding
 
-**E:** eliminated by the named design element. **M:** moot because the mechanism is gone. **K:** kept as an existing fix in non-contested code; the audit in §9 confirms it holds.
+**Legend:**
 
-**Message 3** (review of `aa56de9e7c`)
+- **E:** eliminated by the named design element; the regression test is named.
+- **M:** moot because the mechanism is gone.
+- **K:** kept as an existing fix in non-contested code (§9 confirms it still holds).
 
-| # | Finding | Disposition |
-| --- | --- | --- |
-| 1 | latexmkrc trust: canonical path, no absolute paths, shell-escape off | K (`validateLatexmkrcPath`, shell-escape off). The rc content is now also in the stamp. |
-| 2 | SyncTeX symlink escape | K |
-| 3 | unbounded line numbers | K |
-| 4 | option injection (`-name.tex`) | K (`./` arguments) |
-| 5 | inconsistent outline scope | K. The audit found a new annotations scope mismatch (§9). |
-| 6 | interrupt releases the semaphore while the process runs | E: work-dir lock until `done` (§2.3, I4) |
-| 7 | Windows kills only the leader | E: `taskkill /T` while the handle is held; Job Object closure (§2.6) |
-| 8 | supersede race | K (single pending slot in the actor) |
-| 9 | stale PDF after `.bib`/figure/class/config edits | E: latexmk tracks inputs (B3, A5, K4); config is in the stamp |
-| 10 | WASM in SEA | K |
-| 11 | snapshot/subscribe gap | K |
-| 12 | deletion cleanup and orphans | K + E: §3.2 |
-| 13, 14 | concurrent clears; partial group patch | K |
-| 15 | progress and cancellation terminal events | K (actor) |
-| 16 | doubled problem prefix | K |
-| 17 | unbounded buffers; whole-file artifact responses | K (bounded tail buffer, streaming routes) |
-| 18 | artifact retention | E: per-document artifact retention + one work dir per document (§1.10) |
+Revision 2 re-maps every item the review flagged as retired too early (R8). Those now carry regressions.
 
-**Message 4:** MIT notice and SyncTeX license. K.
+### 5.1 Review history (messages 3–15 and the latest review)
 
-**Message 5** (review of `3c1092a1e9`)
+**Message 3** (`aa56de9e7c`)
 
-| # | Finding | Disposition |
-| --- | --- | --- |
-| A | inventory failure deletes everything | K |
-| B | lost concurrent annotation edits | K |
-| C | dependencies hashed after TeX exits (mid-build edit) | M: no Papilot dependency hashing. Known inputs are handled by latexmk (G2 spike); discovery-run edits by the G3 audit. |
-| D | unbounded numbers in anchors and annotations | K |
-| E | supersede window before controller registration | K (actor) |
-| F | stuck "building" | K (actor terminal rule) |
-| G | progress buffer cap | K |
-| H | pruning skipped on cancel | E: cancelled runs publish nothing and there are no per-build dirs to leak |
-| I | swallowed delete errors | K |
-| J | license not shipped | K |
-| K | detected rc re-enabled | K |
-| L | idle cancel reports success | K |
+| #       | Finding                                                                                                                                   | Disposition                                                                               |
+| ------- | ----------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| 1       | latexmkrc trust                                                                                                                           | K. Also: rc content in the stamp; shell escape gives always-rebuild.                      |
+| 2, 3, 4 | SyncTeX symlink; line bounds; option injection                                                                                            | K                                                                                         |
+| 5       | outline scope                                                                                                                             | K. Annotations scope mismatch: §9.                                                        |
+| 6       | interrupt releases the semaphore while the process runs                                                                                   | E: unique generations make overlap harmless; immediate settle (§2.4). P5, R2.             |
+| 7       | Windows kills only the leader                                                                                                             | E: `taskkill /T` while the handle is held, plus `possibleLeftover`; Job Object later. P7. |
+| 8       | supersede race                                                                                                                            | K                                                                                         |
+| 9       | stale PDF after `.bib`/figure/class/config edits                                                                                          | E: criterion C (D hashes, stamp). F2, F8, F13.                                            |
+| 10–17   | WASM in SEA; snapshot/subscribe; deletion cleanup; concurrent clears; partial group patch; progress/cancel; doubled prefix; memory bounds | K. Deletion also gets the §3.2 tombstone.                                                 |
+| 18      | artifact retention                                                                                                                        | E: §1.13 retention plus GC                                                                |
 
-**Message 6** (review of `8ac03d70c6`)
+**Messages 4–7**
 
-| # | Finding | Disposition |
-| --- | --- | --- |
-| 1 | deleted recorder-only dependency gives a stale PDF | E: G1 knob (spike A11), I17 |
-| 2 | subscriber stuck on building | K |
-| 3 | concurrent config edits | K |
-| 4 | `latest` serves the wrong document | K |
-| 5 | rejection fixtures prove nothing | K |
-| 6 | memory bound untested | K |
-| 7 | delete hook hides failure | K |
+| Msg | #                            | Finding                                                                                                                                                                                                | Disposition                                                                                        |
+| --- | ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------- |
+| 4   | —                            | license notice                                                                                                                                                                                         | K                                                                                                  |
+| 5   | A, B, D, E, F, G, I, J, K, L | startup data loss; lost annotation edits; unbounded numbers; supersede window; stuck building; progress buffer; swallowed delete errors; license shipping; detected rc re-enabled; cancel-idle success | K                                                                                                  |
+| 5   | C                            | dependencies hashed after TeX (mid-build edit)                                                                                                                                                         | E: validate-then-publish (§1.10). F9.                                                              |
+| 5   | H                            | pruning skipped on cancel                                                                                                                                                                              | E: abandoned generations retired; artifacts only from published runs; GC                           |
+| 6   | 1                            | deleted dependency gives a stale PDF                                                                                                                                                                   | E: C2 (recorded file missing) + provenance (I6). F1.                                               |
+| 6   | 2–7                          | stuck building; concurrent config edits; `latest` serves the wrong doc; rejection fixtures; memory bound test; delete hook                                                                             | K                                                                                                  |
+| 7   | 1                            | symlink target / `..fig.png`                                                                                                                                                                           | E: raw recorded paths resolved by the OS; stat follows links; tree shape records link targets. F8. |
+| 7   | 2                            | terminal-event races                                                                                                                                                                                   | K                                                                                                  |
 
-**Message 7** (review of `cca28af728`)
+**Messages 8–11**
 
-| # | Finding | Disposition |
-| --- | --- | --- |
-| 1 | symlink checked instead of its target; `..fig.png` rejected | M: no Papilot path resolution. latexmk stats the recorded path (A5, A6, K2). |
-| 2 | terminal-event races | K (actor + model test) |
+| Msg | #       | Finding                                                                | Disposition                                                                                 |
+| --- | ------- | ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
+| 8   | 1, 3    | dead actor; acknowledged cancel commits ready                          | K. The job token also guards commits (§1.11).                                               |
+| 8   | 2       | live symlink retarget                                                  | E. F8.                                                                                      |
+| 8   | 4       | root change                                                            | E: root in the stamp, V1, commit root check. F8 (root move with the same filename).         |
+| 8   | 5       | case-insensitive path drops a dependency                               | M: no containment or case logic; paths are opaque. F8 on a case-insensitive volume.         |
+| 8   | 6       | escalation stops on parent close                                       | E: anchor. R1, R3.                                                                          |
+| 8   | —       | mailbox-only mutations; progress fiber; bounded bus; model determinism | K                                                                                           |
+| 9   | 1, 4, 5 | shutdown strands replies; terminal overflow; model determinism         | K                                                                                           |
+| 9   | 2       | first-time detection outside the mailbox                               | E: ensure is one actor step plus the tombstone check. P12.                                  |
+| 9   | 3       | directory-symlink retarget; recorder dedupe                            | E: the walk follows directory links once; D stats follow links. F8.                         |
+| 9   | —       | Windows settles before taskkill exits                                  | E: P7                                                                                       |
+| 9   | —       | POSIX PGID reuse between probes                                        | E: S1/S2. P2.                                                                               |
+| 10  | 1       | `symlink/..`; external link                                            | E: F8 (K2/K3/K4)                                                                            |
+| 10  | 2       | old manifest versions stay valid                                       | E: strict, versioned manifest; a mismatch means no hit. P8.                                 |
+| 10  | 3       | POSIX identity probing                                                 | E: S1–S5. P1, P2.                                                                           |
+| 10  | 4       | Windows deadline semantics                                             | E: P7                                                                                       |
+| 10  | 5       | delayed ensure recreates deleted state                                 | E: tombstone. P12.                                                                          |
+| 10  | 6       | sync FS in production                                                  | E: I16                                                                                      |
+| 10  | 7       | model accepts a wrong payload                                          | K                                                                                           |
+| 11  | 1       | absolute external input                                                | E: in D, hashed. F8.                                                                        |
+| 11  | 2       | symlinked root                                                         | E: canonical cwd in the stamp. F8.                                                          |
+| 11  | 3       | old deletion removes the replacement's PDF                             | M: IDs never reused. Also unique generations and trash rename.                              |
+| 11  | 4       | Windows kill can't settle                                              | E: I12. P7.                                                                                 |
+| 11  | 5       | missing recorder data stays cacheable                                  | E: V6 gives unverifiable, never reused. F17, P8.                                            |
+| 11  | 6       | descendant outlives the leader                                         | E: release kills the group; outcome is honest. R1, R5.                                      |
+| 11  | 7       | cache hits hash large assets on the event loop                         | E: async hashing cached by full stat. P8 asserts no hashing when stats are unchanged.       |
+| 11  | 8       | build-start transition in the model                                    | K                                                                                           |
+| 11  | 9       | drive-relative path treated as absolute                                | E: an unambiguously unresolvable recorded path gives always-rebuild. P8 Windows path cases. |
+| 11  | —       | strict manifest decode                                                 | E: P8                                                                                       |
+| 11  | —       | prune batching                                                         | K                                                                                           |
+| 11  | —       | net line reduction                                                     | E: §7, an honest estimate                                                                   |
 
-**Message 8** (review of `6a2a8093fd`)
+**Messages 12–15**
 
-| # | Finding | Disposition |
-| --- | --- | --- |
-| 1 | dead actor strands callers | K |
-| 2 | live symlink retarget | M (A5) |
-| 3 | acknowledged cancel commits ready | K (cancel check before commit, in the actor) |
-| 4 | root change leaves the wrong document | K |
-| 5 | case-insensitive path drops a dependency | M (no containment logic on dependencies) |
-| 6 | escalation stops when the parent closes | E: the anchor kills the group regardless of the leader (R1) |
-| — | mutations outside the mailbox; progress fiber; unbounded bus; model determinism | K |
+| Msg | #    | Finding                                                               | Disposition                                                                   |
+| --- | ---- | --------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
+| 12  | 1    | fractional-time FDB parse drops `.bib`                                | E: strict FDB parser kept with real fixtures; failure gives unverifiable. P8. |
+| 12  | 2    | distribution exemption drops editable symlinks                        | M: no exemptions; distribution files are hashed like any input                |
+| 12  | 3    | timeout hangs on inherited pipes                                      | E: `result` never waits on `close`. R1.                                       |
+| 12  | 4    | in-flight ensure returns the previous config                          | M: IDs never reused. Also the tombstone.                                      |
+| 12  | 5    | kpsewhich timeout, memoization, identity                              | M: no kpsewhich. The TeX Live database is located from the binary path.       |
+| 12  | 6    | no wall-clock check in escalation                                     | M: no time-based safety                                                       |
+| 12  | —    | mutations: non-canonical PWD; sync trash removal; exempting TEXMFHOME | M; K; M                                                                       |
+| 12  | —    | ctime on chmod causes spurious rebuilds                               | E: ctime only invalidates the stat cache; sha256 decides                      |
+| 13  | 1    | weak recorder validation                                              | E: strict parse (kept) plus manifest digests of the recorder files. F17, P8.  |
+| 13  | 2    | ensure identity: same root, different contents                        | M plus the tombstone                                                          |
+| 13  | 3, 5 | kpsewhich partial caching and its mutations                           | M                                                                             |
+| 13  | 4    | UNC paths in the FDB                                                  | E: parser fixtures; unresolvable paths give always-rebuild. P8.               |
+| 13  | —    | contracts test script                                                 | K                                                                             |
+| 14  | 1    | truncated FDB accepted                                                | E: strict parser plus truncation fixtures; failure gives unverifiable. P8.    |
+| 14  | 2    | concurrent ensures return null                                        | M: no counter                                                                 |
+| 14  | 3    | contracts suite exits 1                                               | K                                                                             |
+| 14  | —    | mutations: header-less FDB; delete-generation bump                    | E (fixture); M                                                                |
+| 15  | 1    | FDB truncated before the producer rule                                | E: fixture, P8                                                                |
+| 15  | 2    | timeout leaves a pipe-holding descendant                              | E: R1                                                                         |
+| 15  | 3    | partial distribution-root memoization                                 | M                                                                             |
+| 15  | —    | mutation between rules                                                | E: fixture                                                                    |
 
-**Message 9** (review of `049198a412`)
+**Latest review** (`dd6c520afb`)
 
-| # | Finding | Disposition |
-| --- | --- | --- |
-| 1 | shutdown strands an acknowledged request | K (owned replies) |
-| 2 | first-time detection writes outside the mailbox | E: ensure is one actor step (§3.2) |
-| 3 | directory-symlink retarget; recorder-path dedupe | M (A6; no recorder walk) |
-| 4 | terminal overflow loses history | K (resync marker) |
-| 5 | model test determinism | K |
-| — | Windows settles before taskkill exits | E (§2.6: `done` only on confirmed exit or a leftover report) |
-| — | POSIX PGID reuse between probes | E: S1/S2 |
+| #   | Finding                                                  | Disposition                                                                                       |
+| --- | -------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| 1   | HIGH: signals a reused process group                     | E: S1/S2/S5. P1, P2.                                                                              |
+| 2   | HIGH: makeindex style via `.latexmkrc` gives a stale PDF | E: `INDEXSTYLE`, plus the `.ilg` style file in D, content-hashed. F4, including a restored mtime. |
+| 3   | MEDIUM: explicit abort waits for cleanup                 | E: I12. P3.                                                                                       |
+| 4   | MEDIUM: descendant test accepts natural exit             | E: R1 (30 s straggler; asserts it's gone within 200 ms)                                           |
+| 5   | LOW: regular file accepted as a distribution dir         | M                                                                                                 |
 
-**Message 10** (review of `39661aee17`)
+Messages 1 and 2 were logistics, not findings.
 
-| # | Finding | Disposition |
-| --- | --- | --- |
-| 1 | `symlink/..` collapsed lexically; external link gives empty deps | M (K2/K3: latexmk keeps raw paths; K4 tracks external inputs) |
-| 2 | old-format manifests stay valid | M: no manifest. The state file has a strict version (§1.10). |
-| 3 | POSIX identity probing; SIGTERM to a replacement | E: S1–S5 |
-| 4 | Windows deadline semantics | E (§2.4/§2.6: one deadline from release, no false success) |
-| 5 | delayed ensure recreates deleted state | E/M: actor step + IDs never reused (§3.1) |
-| 6 | sync FS in production | E: I15 |
-| 7 | model accepts a wrong building payload | K |
+### 5.2 Items the review asked to re-map
 
-**Message 11** (review of `1cd1e5f0a4`)
+| Items                                                  | Revision 1 said             | Revision 2                                                                |
+| ------------------------------------------------------ | --------------------------- | ------------------------------------------------------------------------- |
+| M5.C, M6.1                                             | moot via latexmk            | E: validate-then-publish and C2. F1, F9.                                  |
+| M11.5                                                  | moot (`-g`)                 | E: V6 gives unverifiable. F17.                                            |
+| M12–M15 recorder/FDB items                             | moot                        | E: strict parser, truncation fixtures and recorder digests kept. P8, F17. |
+| M11.7                                                  | moot                        | E: stat-cached async hashing. P8.                                         |
+| M3.6–7, M9–M11 and M15 supervision items, latest 1/3/4 | eliminated, partly untested | E with regressions P1–P7, R1–R6                                           |
 
-| # | Finding | Disposition |
-| --- | --- | --- |
-| 1 | edited absolute external input gives a stale PDF | M (K4: latexmk tracks it; no exemptions) |
-| 2 | symlinked workspace root breaks hits | E: canonical cwd in the stamp, spawn in canonical cwd |
-| 3 | old deletion removes the replacement's PDF | M (IDs never reused) + K (trash rename) |
-| 4 | failed Windows kill can't settle | E: I9 |
-| 5 | missing recorder files still cacheable | M. A missing FDB gives `-g`; latexmk runs without history. |
-| 6 | descendant outlives the leader | E (anchor) |
-| 7 | cache hits hash large assets on the loop | M (no Papilot dependency hashing; the artifact hash is streamed async) |
-| 8 | model missing the build-start transition | K |
-| 9 | drive-relative path treated as absolute | M |
-| — | strict manifest decode | E (strict state-file decode) |
-| — | prune batching | K |
-| — | net line reduction | E (§7) |
+### 5.3 Revision-1 design review (`8d2ae6f193`)
 
-**Message 12** (review of `a19a197724`)
-
-| # | Finding | Disposition |
-| --- | --- | --- |
-| 1 | fractional-time FDB parse drops `.bib` | M (latexmk reads its own FDB; B3/C3) |
-| 2 | distribution exemption drops editable symlinks | M (no exemption) |
-| 3 | timeout hangs on inherited pipes | E: anchor group kill; `result` never waits on `close` |
-| 4 | in-flight ensure returns the previous project's config | M (§3.1) |
-| 5 | kpsewhich hard timeout, memoization, identity | M: no kpsewhich; Node PATH lookup with no subprocess and no memo |
-| 6 | escalation has no wall-clock check | M: safety doesn't depend on time (S1) |
-| — | mutations (non-canonical recorder PWD, sync trash removal, exempting TEXMFHOME) | M / K (trash rename) |
-| — | ctime on chmod causes spurious rebuilds | M (no ctime fingerprints) |
-
-**Message 13** (review of `42f7b29ada`)
-
-| # | Finding | Disposition |
-| --- | --- | --- |
-| 1 | weak recorder validation | M |
-| 2 | ensure identity (same root, different contents) | M (§3.1) |
-| 3 | kpsewhich partial caching | M |
-| 4 | UNC paths in the FDB | M for reuse decisions. The audit treats path strings opaquely, and parse failure gives `-g`. |
-| 5 | kpsewhich test mutations | M |
-| — | `@papilot/contracts` empty test | K |
-
-**Message 14** (review of `cc35a23eb1`)
-
-| # | Finding | Disposition |
-| --- | --- | --- |
-| 1 | truncated FDB accepted | M for Papilot. A truncated latexmk FDB only arises from an interrupted run, which gives `-g` (G7). |
-| 2 | concurrent ensures return null | M (no generation counter) |
-| 3 | contracts suite exits 1 | K |
-| — | mutations (header-less FDB, delete-gen bump) | M |
-
-**Message 15** (review of `dd6c520afb`)
-
-| # | Finding | Disposition |
-| --- | --- | --- |
-| 1 | FDB truncated before the producer rule | M (as M14.1) |
-| 2 | timeout leaves a pipe-holding descendant | E: release gives a group SIGKILL by the anchor; cleanup continues after the caller settles (R1) |
-| 3 | partial distribution-root memoization | M |
-| — | mutation between rules | M |
-
-**Latest review** (`dd6c520afb`, unsent)
-
-| # | Finding | Disposition |
-| --- | --- | --- |
-| 1 | HIGH: signals a reused PG after the leader exits | E: S1/S2/S5. Signals only while the anchor is unreaped; never after the exit is observed (I7). |
-| 2 | HIGH: makeindex style via `.latexmkrc` gives a stale PDF | E: G2. `INDEXSTYLE` + rc-referenced files in the stamp (D3 reproduced; F4 fixture). |
-| 3 | MEDIUM: explicit abort waits for cleanup | E: I9 (§2.3) |
-| 4 | MEDIUM: descendant test accepts natural exit | E: R1 uses a 30 s TERM-ignoring straggler and asserts it's gone ≤ 200 ms after release (§6.3) |
-| 5 | LOW: regular file accepted as a distribution dir | M (no distribution dirs) |
-
-Messages 1 and 2 were install and merge logistics, not findings.
+| #   | Finding                                                                                                    | Revision-2 element                                                                                                                                      | Regression                                                 |
+| --- | ---------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------- |
+| 1   | BLOCKER: discovery race publishes stale; backdated edit defeats the trigger                                | validate-then-publish with full-stat (ctime) equality and racy hashing; retries; `current: false` (§1.10)                                               | F9 asserts the first reply's PDF text, plain and backdated |
+| 2   | BLOCKER: absent-file lookups (`\IfFileExists`, `\openin`, `\input@path`, `\graphicspath` order)            | completeness criterion clause C3 (tree shape); per-engine guarantee table (§1.4–1.5)                                                                    | F10                                                        |
+| 3   | BLOCKER: `-g` can't recover an interrupted dir; no output provenance                                       | seeds are accepted generations only; outputs removed from the clone (§1.6)                                                                              | F14, F1                                                    |
+| 4   | HIGH: metadata hides content changes; `.ist` with restored mtime; opaque `add_cus_dep`; biber over HTTP    | sha256 over D, cached by full stat; `.ilg` styles in D; coverage classification (§1.5)                                                                  | F15, F4, F16, F3b                                          |
+| 5   | HIGH: lock ends before publication; quarantine reuses a writable path                                      | unique generations; stage → hash staged bytes → idempotent install → live commit; row keyed by document with stamp; per-run logs (§1.11)                | P11, F19                                                   |
+| 6   | HIGH: anchor exit ≠ group gone                                                                             | release on every exit; honest outcome; unique generations isolate writers; libuv single-reaper assumption stated; Windows `possibleLeftover` (§2.3–2.7) | R5, R6, P4, P7                                             |
+| 7   | HIGH: root change under the same ID; delete commits before the hook; annotation liveness outside the actor | tombstone checked in every write transaction; live-root check at ensure, commit and read; job tokens (§3.2)                                             | P12, F8                                                    |
+| 8   | MEDIUM: recorder regressions retired too early                                                             | recorder digests in the manifest; truncation fixtures kept; re-mapped (§5.2)                                                                            | F17, P8                                                    |
+| 9   | LOW: line-budget units                                                                                     | physical lines throughout; an estimate, not a promise (§7)                                                                                              | —                                                          |
 
 ---
 
@@ -600,88 +681,124 @@ Messages 1 and 2 were install and merge logistics, not findings.
 
 ### 6.1 Real MacTeX fixtures
 
-These run on POSIX CI where TeX is present and are skipped when `latexmk` is missing. Each goes through `ManuscriptService.compile`, the production path. Assertions cover:
+These run on POSIX CI where TeX is present and are skipped when `latexmk` is missing. Each goes through `ManuscriptService.compile`. They assert:
 
-- whether TeX ran, from the latexmk transcript ("up-to-date" vs `Run number`);
+- whether TeX ran: a hit vs a `Run number` transcript;
 - the artifact key: same or new;
-- PDF text via the existing PDF reader, not `pdftotext`.
+- `current`;
+- the PDF text, via the existing PDF reader.
 
-| ID | Fixture | Assertions |
-| --- | --- | --- |
-| F1 | plain + `\include` from a subdirectory + image | first build succeeds (G6); unrelated edit and unincluded chapter give the same key with no TeX; chapter edit gives a new key and the text; image delete reruns (G1); restore reruns |
-| F2 | BibTeX, two `.bib` files | cited edit gives a new key and the text; uncited edit gives the same key; second-file edit gives a new key |
-| F3 | Biber | `.bib` edit gives a new key and the text |
-| F4 | makeindex with `layout.ist` selected in `.latexmkrc` (`-s layout.ist`) | builds with the external out dir (INDEXSTYLE); style edit gives a fresh work dir and a new index heading |
-| F5 | glossaries (`glossaries_latexmkrc`) | definition edit changes the text |
-| F6 | LuaLaTeX + fontspec + makeindex | edit gives a new key |
-| F7 | small generated thesis (5 chapters × 3 sections, 4 images, bib, index) | cold, then up-to-date (same key), then a section edit with ≤ 2 pdflatex passes |
-| F8 | image symlink retarget; ancestor dir retarget; `alias/../x.tex`; absolute external input | each gives a new key and the right text; root `x.tex` edit gives the same key |
-| F9 | discovery-run edit: first build and a new `\input` | TeX reads `sub.tex`, then loops on `\IfFileExists{go.flag}` under a `\pdfelapsedtime` cap. The test edits `sub.tex`, then creates `go.flag`, so the ordering is deterministic with no sleeps. The next compile runs `-g` and shows the edit. |
-| F10 | shadowing: add `./lipsum.sty`; add `figs/fig.pdf` beside `fig.png` | next compile runs TeX and shows the shadowing file |
-| F11 | sticky failure: missing package fails; the package is then added to the project | rebuild succeeds; after any failure the next run carries `-g` |
-| F12 | abort mid-pass, then recompile | state `incomplete` gives `-g` and a valid PDF; no TeX processes remain (anchor) |
-| F13 | stamp: engine switch, rc edit, rc-referenced file edit, workspace root move | each gives a fresh work dir |
+The fixture project also checks that nothing outside the active generation and `artifacts/` was written.
 
-### 6.2 Deterministic process tests (no TeX)
+| ID  | Fixture                                                                                                                                                                                                                                                                     | Assertions                                                                                                                                                                                                                               |
+| --- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| F1  | plain + `\include` from a subdirectory + image                                                                                                                                                                                                                              | first build succeeds (G6); unrelated **edit** is a hit (no TeX); unrelated **add** rebuilds; chapter edit gives the new text; image delete runs TeX, which errors, and the old PDF is **not** returned as current (R3); restore rebuilds |
+| F2  | BibTeX: two `.bib` files and a local `.bst`                                                                                                                                                                                                                                 | cited edit, uncited edit and `.bst` edit each give correct text                                                                                                                                                                          |
+| F3  | Biber, local data plus `.bbx`/`.cbx`                                                                                                                                                                                                                                        | edits give new text                                                                                                                                                                                                                      |
+| F3b | Biber with an `http://127.0.0.1` data source from an in-test server                                                                                                                                                                                                         | coverage always-rebuild; a changed response appears on the next compile                                                                                                                                                                  |
+| F4  | makeindex with `-s layout.ist` set in `.latexmkrc`                                                                                                                                                                                                                          | builds with the external out dir; a style edit changes the index; a style edit with **mtime restored** also changes it                                                                                                                   |
+| F5  | glossaries recipe (`glossaries_latexmkrc`)                                                                                                                                                                                                                                  | coverage always-rebuild; a definition edit shows up                                                                                                                                                                                      |
+| F6  | LuaLaTeX + fontspec + makeindex; Lua `io.open` of a data file                                                                                                                                                                                                               | a data edit gives the new text                                                                                                                                                                                                           |
+| F7  | small generated thesis                                                                                                                                                                                                                                                      | cold build; hit (same key, no TeX); section edit as one seeded `-g` run; seed generation byte-identical afterwards                                                                                                                       |
+| F8  | paths: image symlink retarget; ancestor dir retarget; `alias/../x.tex`; absolute external input; symlinked workspace root; case-insensitive volume; **root moved to a tree with the same filename** during a build                                                          | correct text each time; a result from the old root is never committed as current                                                                                                                                                         |
+| F9  | discovery race: first build, then a newly added `\input`. TeX reads `sub.tex` and loops on `\IfFileExists{go.flag}` (bounded by `\pdfelapsedtime`); the test edits `sub.tex` OLD→NEW, then creates `go.flag`. Variants: plain edit; edit with mtime restored to 1700000000. | **The first reply** has PDF text NEW, or is `current: false`. It is never OLD and current.                                                                                                                                               |
+| F10 | absent lookups: `\IfFileExists`, `\openin` and `\input@path` targets created later; `\graphicspath{{first/}{second/}}` with `first/fig.pdf` added; local `lipsum.sty` added                                                                                                 | the next compile shows the new file                                                                                                                                                                                                      |
+| F11 | sticky failure: a missing package fails; the package is then added to the project                                                                                                                                                                                           | rebuild succeeds; the failed generation was never a seed                                                                                                                                                                                 |
+| F12 | abort mid-pass, then recompile                                                                                                                                                                                                                                              | new generation from the accepted seed; valid PDF; no TeX processes from the aborted group remain                                                                                                                                         |
+| F13 | stamp: engine switch; rc edit; kpathsea env change; root move; TeX Live database touched (fake TL layout)                                                                                                                                                                   | empty generation each time                                                                                                                                                                                                               |
+| F14 | killed after TeX writes PARTIAL to a generated input and before COMPLETE                                                                                                                                                                                                    | next compile shows COMPLETE                                                                                                                                                                                                              |
+| F15 | same-size edit with mtime restored                                                                                                                                                                                                                                          | rebuild with the new text                                                                                                                                                                                                                |
+| F16 | `add_cus_dep` rule reading a computed aux filename                                                                                                                                                                                                                          | always-rebuild; new content on every compile                                                                                                                                                                                             |
+| F17 | recorder tampering in the accepted generation: delete `main.fls`; remove the `sub.tex` entry from the FDB; then edit `sub.tex`                                                                                                                                              | the next compile rebuilds and shows the edit; seeding falls back to an empty generation                                                                                                                                                  |
+| F18 | seeding guard: an un-rewritten clone of a read-only seed run with `-g`                                                                                                                                                                                                      | the run fails and the seed is unchanged. A rewritten clone leaves the seed byte-identical.                                                                                                                                               |
+| F19 | two runs with identical PDF and SyncTeX bytes but different log output                                                                                                                                                                                                      | same K; two different per-run logs                                                                                                                                                                                                       |
 
-These use an injected fake child, kill and taskkill, plus Effect `TestClock`.
+### 6.2 Deterministic tests (no TeX)
 
-| ID | Test | Kills mutation |
-| --- | --- | --- |
-| P1 | exit event, then every timer fires: zero kill calls | remove the S1 unreaped check |
-| P2 | fake "original group gone, ID reused" (`kill(-pgid,0)` succeeds): zero kill calls after exit, and no probe calls at all | reintroduce probe-based escalation |
-| P3 | `done` never resolves: interrupt, cancel and timeout replies arrive with no clock advance (timeout at the deadline) | caller awaits `done` / `close` |
-| P4 | anchor ignores release: one SIGKILL `-pgid` at D1, `possible-leftover` and quarantine at D2 | no fallback; false `gone`; lock released before `done` |
-| P5 | abort, then compile of the same document: second spawn only after `done`; another document spawns immediately | lock released on abort; global instead of per-document lock |
-| P6 | signal requested from a microtask after another child's exit: deferred to a timer and re-checked | synchronous signalling |
-| P7 | Windows: taskkill never exits; leader alive at deadline gives `possible-leftover`; leader exit + taskkill exit gives `gone`; no taskkill after leader exit | taskkill after exit; false success; waiting on `close` |
-| P8 | decision function (I2/I3): property test over random state, stamp and FDB (truncated, garbage, missing, old version) | any path returning `none` on invalid input; any "skip" |
-| P9 | stamp fields (I16): table-driven | dropping any stamp field |
-| P10 | FDB audit (G3/G4) on committed real latexmk FDBs (G1/G3 outputs) | wrong comparison (`>` vs `≥`), ignoring the from-rule, ignoring `(generated)` |
+These use an injected fake child, kill and taskkill, `TestClock`, fake filesystem stats and a fake host.
 
-### 6.3 Real-process POSIX tests (sh only, Linux and macOS CI)
+| ID  | Test                                                                                                                                                                                                                                                                                           | Kills mutation                                                                                                 |
+| --- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| P1  | exit event, then every timer fires: zero kill calls                                                                                                                                                                                                                                            | drop the S1 unreaped check                                                                                     |
+| P2  | fake "group gone, ID reused" (probe would succeed): no signals after exit and no probe calls                                                                                                                                                                                                   | probe-based escalation                                                                                         |
+| P3  | `outcome` never resolves, yet the interrupt, cancel and timeout replies arrive (timeout at the deadline)                                                                                                                                                                                       | caller awaits `outcome` or `close`                                                                             |
+| P4  | anchor ignores release: one SIGKILL to `-pgid` at D1, `possibleLeftover` at D2. Anchor killed externally: stdin still closed.                                                                                                                                                                  | no fallback; false "gone"; no release after an external kill                                                   |
+| P5  | abort, then compile the same document: new generation starts immediately; the old one is never seeded or reused                                                                                                                                                                                | waiting on cleanup; reusing the work dir                                                                       |
+| P6  | signal requested from a microtask after another child's exit: deferred to a timer and re-checked                                                                                                                                                                                               | synchronous signalling                                                                                         |
+| P7  | Windows: taskkill never exits; leader alive at the deadline gives `possibleLeftover`; leader exit with taskkill failed gives `possibleLeftover`; no taskkill after leader exit                                                                                                                 | taskkill after exit; false success; waiting on `close`                                                         |
+| P8  | criterion and coverage, property-based: random manifests, stamps, recorder files (fractional times, quoted and UNC paths, truncated before and between rules, header-less, garbage), Windows drive-relative paths, walk results over the bound. Also: no hashing when every stat is unchanged. | any hit on invalid input; dropping a C clause; trusting `(size, mtime)` without ctime; hashing unchanged files |
+| P9  | stamp: one case per field                                                                                                                                                                                                                                                                      | dropping any stamp field                                                                                       |
+| P10 | validation V1–V6, property-based: any pre/post difference in stamp, root, tree shape, recorded-file stat or racy hash gives not current; retry count; the third failure gives `current: false` with the accepted generation unchanged                                                          | publishing on a V failure; seeding a retry from a rejected attempt                                             |
+| P11 | publication: the generation's PDF is replaced during staging, and the served bytes still hash to K; install is idempotent; a crash after install and before commit leaves an adoptable artifact that GC removes when it's unreferenced                                                         | hashing before the copy; non-idempotent install                                                                |
+| P12 | lifecycle: commit after delete is refused (tombstone); commit after a root change is refused; annotation create paused across a delete is rejected; ensure for a deleted project returns `null`                                                                                                | missing tombstone check; root not checked at commit                                                            |
+| P13 | retries are bounded: inputs keep changing, so exactly 3 attempts, then `current: false`                                                                                                                                                                                                        | unbounded retries; reporting current                                                                           |
+| P14 | seeding: the rewrite leaves a seed reference, so an empty generation is used; an FDB digest mismatch gives an empty generation; only an `AcceptedGeneration` can seed                                                                                                                          | seeding from unverified or rejected generations                                                                |
 
-| ID | Test | Kills mutation |
-| --- | --- | --- |
-| R1 | job exits 7 leaving a TERM-ignoring grandchild (`sleep 30`) holding stdout: status `7`, grandchild PID gone ≤ 200 ms after status, `close` observed. The test has a 2 s bound, so skipping cleanup fails it rather than waiting 30 s. | skip release/group kill; wait for natural exit |
-| R2 | release at 200 ms of a long job: all members gone ≤ 100 ms | watcher not reading the dup'd stdin (`/dev/null` bug, reproduced in the spike) |
-| R3 | helper Node process starts an anchor and is SIGKILLed: group gone ≤ 500 ms | anchor without parent-death handling |
-| R4 | job SIGTERMs its own group: anchor reports `143` and stays the leader | anchor without `trap ''` |
+### 6.3 Real-process POSIX tests (sh only; Linux and macOS CI)
+
+| ID  | Test                                                                                                                                                                         | Kills mutation                                               |
+| --- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------ |
+| R1  | job exits 7, leaving a TERM-ignoring `sleep 30` grandchild that holds stdout. Status is `7`; the grandchild is gone ≤ 200 ms after the status (2 s test bound).              | skip release; wait for natural exit                          |
+| R2  | release at 200 ms of a long job: all members gone ≤ 100 ms                                                                                                                   | watcher not reading the dup'd stdin                          |
+| R3  | a helper Node process starts an anchor and is SIGKILLed: group gone ≤ 500 ms                                                                                                 | no parent-death handling                                     |
+| R4  | job SIGTERMs its own group: anchor reports `143` and keeps leading                                                                                                           | anchor without `trap ''`                                     |
+| R5  | job starts a `setsid` grandchild and exits 0: outcome has `possibleLeftover: false`, makes **no** claim about the escaped process, and that run's generation is never seeded | outcome claims "group gone"; seeding an abandoned generation |
+| R6  | anchor SIGKILLed from outside while the job runs: Papilot releases, the watcher kills the job, and the outcome reports `possibleLeftover: true`                              | no release after an external kill                            |
 
 ### 6.4 Mutation checklist for the implementation round
 
-Each listed mutation must fail at least one test above. The implementer reports the table. Additional mutations not tied to a single test:
+Each mutation below must fail at least one test. The implementer reports the table.
 
-- drop `$user_deleted_file_treated_as_changed` (F1);
-- drop `INDEXSTYLE` (F4);
-- drop the subdir mirror (F1, F7);
-- drop G3 audit (F9);
-- drop G4 audit (F10);
-- drop "failed gives `-g`" (F11);
-- drop "incomplete gives `-g`" (F12);
-- serve from the work dir (I6 test);
-- publish before the row commit (model test);
-- hash only the PDF and not synctex (I5 test with a synctex-only change).
+| Mutation                                                        | Must be caught by              |
+| --------------------------------------------------------------- | ------------------------------ |
+| drop `INDEXSTYLE`                                               | F4                             |
+| drop `.ilg` style files from D                                  | F4                             |
+| drop the subdirectory mirror                                    | F1, F7                         |
+| drop C3 (tree shape)                                            | F10                            |
+| use `(size, mtime)` in place of full stat                       | F15, F9 backdated              |
+| publish before validation                                       | F9                             |
+| seed from the last generation in place of the last accepted one | F14, F11                       |
+| keep the clone's `main.pdf`                                     | F1                             |
+| skip the FDB rewrite                                            | F18                            |
+| skip read-only on accept                                        | F18                            |
+| hash the generation instead of the staging dir                  | P11                            |
+| commit without the tombstone or root check                      | P12, F8                        |
+| treat `cusdep` as exact                                         | F16                            |
+| treat a URL data source as exact                                | F3b                            |
+| hash only the PDF, not the SyncTeX                              | P11 with a SyncTeX-only change |
 
 ---
 
 ## 7. Simplicity
 
-Non-blank line counts at `dd6c520afb`:
+Physical lines (`wc -l`) throughout. Today compiler.ts has 1,487 and ManuscriptService.ts 3,176, for **4,663** (4,340 non-blank).
 
-| Delete or replace | Lines today | Replacement |
-| --- | --- | --- |
-| `compiler.ts:402-717` (process-tree termination, Windows + POSIX escalation) | 285 | anchor supervisor ~150 (incl. Windows taskkill) |
-| `compiler.ts:786-1226` (recorder collection, kpsewhich, distribution roots, FDB validation) | 407 | FDB audit (G3/G4) ~70 |
-| `compiler.ts:1227-1487` (`compileLatex`) | 232 | `startLatexmk` ~150 |
-| `ManuscriptService.ts:154-551` (manifest schema, stat stamps, canonical resolution, config hash, manifest build and freshness, fresh build key) | 363 | work-dir stamp/state/publish module ~200 (moves to `@papilot/latex`) |
-| `ManuscriptService.ts:1647-1930` (`tryStartPending`: cache check, pre-build manifest, outline snapshot) | 266 | ~120 |
-| `ManuscriptService.ts:2002-2427` (`runner_exited`/`runner_postprocessed`: manifest compare, post-processing fork) | 410 | ~230 (classify, publish, problems) |
-| ensure retry, generation map, trash scan | ~90 | ~30 |
+| Remove or replace                                                            | Physical lines today | Replacement (estimate)                                                                                                                                                                                            |
+| ---------------------------------------------------------------------------- | -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `compiler.ts:402-717` process-tree termination                               | 316                  | supervisor: anchor, POSIX, Windows, outcome. ~190                                                                                                                                                                 |
+| `compiler.ts:786-971` path containment, kpsewhich, distribution roots        | ~186                 | 0                                                                                                                                                                                                                 |
+| `compiler.ts:972-1226` `collectBuildDependencies`                            | ~255                 | recorder: strict FDB parser (kept), `.ilg`, effective config, coverage. ~220                                                                                                                                      |
+| `compiler.ts:1227-1487` `compileLatex`                                       | 261                  | `startLatexmk`: argv, env, classify. ~140                                                                                                                                                                         |
+| (new)                                                                        | —                    | generation seeding (clone, rewrite, verify, drop outputs, mirror, read-only): ~110. Input state (walk, stat cache, racy hashing, criterion, validation): ~220. Stamp (PATH lookup, TeX Live database, env): ~100. |
+| `ManuscriptService.ts:154-551` manifest, stat stamps, config hash, freshness | 398                  | manifest store and hit glue ~120                                                                                                                                                                                  |
+| `ManuscriptService.ts:1226-1282` ensure with retries and identity            | 57                   | ~35                                                                                                                                                                                                               |
+| `ManuscriptService.ts:1647-1930` `tryStartPending`                           | 284                  | compile job (seed → run → validate → retry) ~200                                                                                                                                                                  |
+| `ManuscriptService.ts:2002-2427` runner exit and post-processing             | 426                  | publication (stage, install, commit, retire) ~180                                                                                                                                                                 |
+| lifecycle generation map                                                     | ~25                  | `withLiveProjectTx` ~30                                                                                                                                                                                           |
 
-**Target: compiler.ts + ManuscriptService.ts + the new work-dir/supervisor modules ≤ 3,500 lines, against 4,663 today (−25%).** compiler.ts drops to about 600–650 and ManuscriptService.ts to about 2,450. About 480 lines of ManuscriptService.ts are SyncTeX, anchors and snapshot code outside this scope. Splitting them into their own module is a sensible follow-up but isn't part of this redesign.
+**Estimate:**
 
-Tests shrink as well. The ~1,000 lines of recorder, FDB and kpsewhich tests in `compiler.test.ts` are replaced by the fixtures in §6.1 and the property tests in §6.2. The committed FDB fixtures become audit inputs only.
+| Part                                                        | Lines                                          |
+| ----------------------------------------------------------- | ---------------------------------------------- |
+| latex package: the 469 kept lines of compiler.ts + ~980 new | ~1,450                                         |
+| ManuscriptService.ts: the ~1,986 kept + ~565 new            | ~2,550                                         |
+| **Total**                                                   | **≈ 4,000 physical** (≈ 3,700 non-blank), −14% |
+
+This is an estimate with ±10% uncertainty, not a promise. Revision 1's 3,500 used non-blank removals against a physical total and didn't include validation.
+
+The bigger reduction is in risk surface. These all go: kpsewhich, path canonicalization and containment, the distribution exemption, the 2.5 s escalation window, the generation counter, the ensure retries, and every mutable reused directory. About 1,000 lines of recorder and kpsewhich tests are replaced by §6. The existing FDB fixtures stay as parser inputs.
+
+The ~514 lines of SyncTeX, anchors and snapshot code in ManuscriptService.ts (`:2663-3176`) are outside this scope. Splitting them out is a sensible follow-up.
 
 ---
 
@@ -689,77 +806,74 @@ Tests shrink as well. The ~1,000 lines of recorder, FDB and kpsewhich tests in `
 
 Only questions that change the design are listed.
 
-1. **Shadow audit (G4): ship in Phase 1?** It closes two reproduced stale-PDF flows (a local `.sty` patch; adding `fig.pdf` beside `fig.png`). It's the most heuristic addition (~25 lines, two TeX lookup rules, mtime-gated). **Recommendation: ship it**, since requirement 1 outranks the small heuristic cost. Search-path shadowing outside the doc dir stays a documented residual.
-2. **Always `-g` after a failed run (G5)?** This costs documents with persistent errors their 0.15 s hit; every compile reruns all rules once, about 1.7 s on the thesis. The alternative is "`-g` once per failure", which reintroduces sticky failures after environmental fixes. **Recommendation: always `-g`**, consistent with today's and 0.15's "only clean builds are reused".
-3. **Windows Job Object helper: Phase 1 or later?** Without it, descendants orphaned on Windows can survive an abort, which gets reported and not hidden. **Recommendation: later**, gated on Windows CI, using the existing `native/` build infrastructure. Phase 1 ships taskkill-while-held plus leftover reporting.
-4. **Migration: forward-only `004` or squash before first release?** **Recommendation: forward-only `004`.** It's safe for integrator dev databases. Squash when the Papilot schema first ships, if desired.
-5. **If T3 ever permits project ID reuse** (it doesn't today), `ProjectLifecycleListener.onProjectDeleted` must carry an incarnation token (e.g. `createdAt`), and Papilot rows would record it. **Recommendation:** keep the host test (I13) that fails loudly if that invariant changes; don't build for it now.
+1. **Search-root scope and walk bound.** The workspace root, with a bound of 50,000 entries; above it, results are `current: false`. A T3 project can be a code repository with a `paper/` directory and a large `node_modules`. S9: 11,834 entries take 185–203 ms warm and 5.2 s cold on this disk image. The alternatives:
+   - excluding dependency-cache directories is a heuristic, and violates C3 in principle;
+   - using T3's workspace file index or watcher in place of a walk.
+
+   **Recommendation:** ship the workspace root plus the bound, measure on real T3 projects, and revisit with T3's index.
+
+2. **Cost of the tree-shape clause.** Any add, remove or rename under the roots rebuilds, about 1.7 s on the thesis. Narrowing the clause to the document's directory would miss `../` probes. **Recommendation:** keep the workspace root.
+3. **Glossaries in always-rebuild.** The TeX Live `glossaries_latexmkrc` recipe could be allowlisted once a fixture proves its cus-dep inputs are generated only. **Recommendation:** not in Phase 1.
+4. **Errored results are never accepted.** Documents with persistent errors rebuild on every compile, about 1.7 s on the thesis. **Recommendation:** keep this, consistent with today and with Papilot 0.15.
+5. **Windows.** A Job Object helper is needed for a tree-wide guarantee, and Windows CI must confirm that `ctime` is NTFS ChangeTime. **Recommendation:** gate both on Windows CI. Phase 1 reports `possibleLeftover`.
+6. **Migration:** forward-only `004`, or a squash before first release. **Recommendation:** forward-only.
+7. **`current: false` on the wire.** Add `current: boolean` and `staleReason` to `ManuscriptBuild` in `@papilot/contracts`. Clients show the PDF with a "may be out of date" banner and recompile on the next save. **Recommendation:** yes, in Phase 1.
 
 ---
 
 ## 9. Non-contested areas
 
-This is a static review of the rest of the branch. Nothing was run; spot-checks were done where noted.
+This is a static review of the rest of the branch, unchanged from revision 1 except that annotation liveness moves into §3. Items marked "spot-checked" were confirmed by hand.
 
-**Sound** (earlier fixes still hold):
+**Sound:**
 
-- **Annotations** (`AnnotationService.ts`): `BEGIN IMMEDIATE` read-modify-write, clears via `RETURNING`, whole-patch validation, single-transaction project cleanup.
-- **`ManuscriptEvents`:** bounded per-subscriber queues, progress dropped first, resync marker on overflow, terminal events never silently lost.
-- **Artifact routes:** auth before lookup, correct ranges, 64 KB streaming.
+- **Annotations:** `BEGIN IMMEDIATE` read-modify-write, `RETURNING` clears, whole-patch validation, single-transaction cleanup.
+- **`ManuscriptEvents`:** bounded queues, progress dropped first, resync marker.
+- **Artifact routes:** auth before lookup, ranges, streaming.
 - **Server integration:** inventory failure deletes nothing; the delete hook surfaces errors.
-- **Licensing:** latex and contracts MIT notices; `synctex.wasm.LICENSE` ships with dist, CLI and SEA.
+- **Licensing:** MIT notices; `synctex.wasm.LICENSE` ships with dist, CLI and SEA.
 
 **Needs attention:**
 
-1. **Medium: `NormalizedRect` and SyncTeX `x`/`y` accept non-finite numbers** (`contracts/src/compile.ts:4-9`, spot-checked: plain `Schema.Number`). The value is stored with `JSON.stringify` (NaN becomes `null`) and then fails to decode for the whole project, breaking `annotations.list`, `manuscript.get` and `subscribe`. Use `Schema.Finite` with 0..1 bounds.
-2. **Medium: scope mismatch** (spot-checked). `annotations.list` requires `orchestration:read` (`scopes.ts:75`), but the same annotations come through `manuscript.get`/`subscribe` under `filesystem:read` (`scopes.ts:64-65`). Also, `manuscript.problems`/`log` (`orchestration:read`) expose source-derived text, and the HTTP PDF/SyncTeX routes use `orchestration:read` while the SyncTeX RPCs need `filesystem:read`.
-3. **Medium: snapshot vs deltas.** The snapshot is filtered to one document (`ManuscriptService.ts:2698-2701`, spot-checked), but `annotations_replaced` events carry the whole project. Clients would show other documents' notes after a delta.
-4. **Medium: synchronous work on the server thread outside the compile path:**
-   - `withSynctexIndex` re-reads and re-parses SyncTeX per call, three times per `captureAnchor`;
-   - the outline is rebuilt synchronously per snapshot, with an unmemoized include walk;
-   - `readPdfPageSizes` inflates without `maxOutputLength`;
-   - `listRepositoryDocuments` walks without a bound.
-   The compile-path items go away with this redesign (I15). The rest should move to async or cached work in the implementation round, or be filed separately.
+1. **Medium:** `NormalizedRect` and SyncTeX `x`/`y` accept non-finite numbers (`contracts/src/compile.ts:4-9`, spot-checked). `JSON.stringify` turns them into `null`, which then breaks `annotations.list`, `manuscript.get` and `subscribe` for the whole project. Use `Schema.Finite` with 0..1 bounds.
+2. **Medium: scope mismatch** (spot-checked). `annotations.list` requires `orchestration:read` (`scopes.ts:75`), but `manuscript.get`/`subscribe` return the same annotations under `filesystem:read` (`:64-65`). `problems` and `log` sit under `orchestration:read`. The HTTP PDF/SyncTeX routes use `orchestration:read`, while the SyncTeX RPCs need `filesystem:read`.
+3. **Medium: snapshot vs deltas.** The snapshot is filtered to one document (`ManuscriptService.ts:2698-2701`, spot-checked), but `annotations_replaced` carries the whole project.
+4. **Medium: synchronous work outside the compile path:**
+   - `withSynctexIndex` re-parses on every call, three times per `captureAnchor`;
+   - the outline is rebuilt synchronously per snapshot;
+   - `readPdfPageSizes` inflates without a cap;
+   - `listRepositoryDocuments` is unbounded.
 5. **Low:**
-   - `notifyProjectCreated` runs the synchronous `inspectPaper` walk inside T3's `create`; it should run in the background;
-   - `PapilotSettingsService.updateSettings` reads and writes without a transaction;
-   - two scope registries (`rpcScopes` is never reached for Papilot);
-   - the docs in `phase1-backend-api.md:85,87` are out of date.
+   - `notifyProjectCreated` runs a synchronous inspection inside T3's `create`;
+   - `updateSettings` has no transaction;
+   - there are two scope registries;
+   - `phase1-backend-api.md:85,87` is stale. It still describes `.fls`/`.fdb_latexmk` dependency validation.
 6. **Dead code:**
-   - `latex/src/bib.ts` (1,012 lines; a diverged copy of `library/bib.ts`);
+   - `latex/src/bib.ts` (1,012 lines, a diverged copy);
    - most of `notes.ts`;
    - `parseSynctex`;
-   - `sourceExcerpt`, which has no path check and is a hazard if reused;
-   - several unused contract exports.
-7. **Compile-adjacent bug, also present on the current branch:** `\include{subdir/file}` fails under `-file-line-error` (G6, spike A1). The fix is part of this design.
+   - `sourceExcerpt`, which has no path check;
+   - unused contract exports.
 
 ---
 
 ## Appendix: spike reproduction
 
-The spikes ran in a scratch directory outside the repo; none are committed.
+The spikes ran in a scratch directory outside the repo; none are committed. `gen.py` builds the thesis fixture (§1.9). A helper `lmk OUTDIR [args]` runs latexmk with the production flags, from the fixture directory, with out-dir subdirectories pre-created.
 
-- `lib.sh` wraps latexmk with the production flags.
-- Projects:
-  - **A:** plain + `\include` + image symlinks;
-  - **B:** BibTeX;
-  - **C:** Biber;
-  - **D:** makeindex with `.latexmkrc`;
-  - **E:** glossaries with the TeX Live example `glossaries_latexmkrc`;
-  - **F:** LuaLaTeX;
-  - **G:** mid-run edits, using a `\pdfelapsedtime` busy-wait;
-  - **H:** shadowing;
-  - **I:** kill mid-run;
-  - **K:** `alias/..` and an external input;
-  - **T:** the thesis from `gen.py`.
-- Anchor experiments are `anchor-test.mjs`, `anchor-latexmk.mjs`, `inline.mjs` and `hit.mjs`, against the script in §2.1.
+**Revision 1** (fixtures A–K, T): A1 `\include` subdirectory under `-file-line-error`; A2–A8 tracking and failure stickiness; B BibTeX; C Biber; D makeindex `-s` via rc (D3 untracked style; not found without `INDEXSTYLE`); E glossaries; F LuaLaTeX; G mid-run edits; H shadowing; I kill mid-run; K `alias/..` and external input. Anchor experiments are in §2.1.
 
-The key behaviours can be reproduced in under a minute each, using the commands embedded in the tables above:
+**Revision 2:**
 
-- A7: delete image, then "up-to-date";
-- D3: `.ist` edit, then "up-to-date";
-- G1: discovery-run edit, then stale;
-- H2/H3: shadowing, then "up-to-date";
-- A1: `\include` subdir under `-file-line-error`.
-
-The first anchor draft blocked in `wait` and couldn't be aborted. That is the reason the watcher member exists and why R2 is in the suite.
+| Spike | Steps                                                                                               | Result                                                                                                                                                     |
+| ----- | --------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| S1    | cold build of the thesis in `gA`, then rerun                                                        | 6.5–6.9 s, 4 pdflatex + 3 bibtex + 3 makeindex; rerun up-to-date in 0.13 s                                                                                 |
+| S2    | clone `gA` to `gB` and run with `-outdir=gB`                                                        | `cp -c` 22 ms, `cp` 53 ms; rules embed `gA` paths, so 3.2 s of reruns                                                                                      |
+| S3    | clone and rewrite `gA` to the new path in the FDB                                                   | no change: 0.13 s up-to-date. Section edit: incremental 1.77 s, `-g` 1.70 s. `.bib` edit: 1.57 s / 2.17 s. `gA` stat-identical; no `gA` references remain. |
+| S4    | clone without rewrite + `-g`; clone with the FDB deleted; clone with all latexmk state deleted      | the first two **ran bibtex and makeindex on `gA` paths and modified `gA`**; the third took 3.0 s (2 pdflatex) and left `gA` untouched                      |
+| S5    | seeded clone: rewrite, drop `.fls` and `.log`                                                       | no change, no `-g`: 0.13 s. No change, `-g`: 1.64 s. Section edit, `-g`: 1.66 s with the edit in the PDF.                                                  |
+| S6    | read-only `gA`, un-rewritten clone, `-g`                                                            | exit 12 (writes refused); `gA` not modified                                                                                                                |
+| S7    | same-size edit, then `touch -t 202311141313.20`                                                     | mtime 1699938800; ctime advanced to the edit time                                                                                                          |
+| S8    | LuaLaTeX reads `data.txt` via `io.open`, with no wrapper                                            | `data.txt` in the `.fls`; an edit triggers a rerun with NEW (`luatex-core.lua` calls `kpse.record_input_file`)                                             |
+| S9    | Node walk with lstat; stat and sha256 of the thesis's recorded paths                                | 274 entries: 4.2 ms warm, 11.6 ms cold. 11,834 entries: 185–203 ms warm, 5.2 s cold. 322 recorded paths: stat ≈1 ms; sha256 of 53 MB in 23–49 ms.          |
+| S10   | seeded clone with `main.pdf`, `main.synctex.gz`, `.blg` and `.ilg` also removed, `-g`, section edit | 1.75 s; fresh PDF with the edit, and fresh SyncTeX                                                                                                         |
