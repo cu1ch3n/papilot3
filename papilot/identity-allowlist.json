@@ -364,37 +364,37 @@
       "path": "docs/papilot/rebrand-design.md",
       "token": ".t3-home",
       "reason": "Upstream-sync tooling: rebrand design record quoting the upstream identifiers it inventories",
-      "maxMatches": 16
+      "maxMatches": 18
     },
     {
       "path": "docs/papilot/rebrand-design.md",
       "token": "pingdotgg",
       "reason": "Upstream-sync tooling: rebrand design record quoting the upstream identifiers it inventories",
-      "maxMatches": 8
+      "maxMatches": 7
     },
     {
       "path": "docs/papilot/rebrand-design.md",
       "token": "run-t3",
       "reason": "Upstream-sync tooling: rebrand design record quoting the upstream identifiers it inventories",
-      "maxMatches": 3
+      "maxMatches": 2
     },
     {
       "path": "docs/papilot/rebrand-design.md",
       "token": "T3 Code",
       "reason": "Upstream-sync tooling: rebrand design record quoting the upstream identifiers it inventories",
-      "maxMatches": 11
+      "maxMatches": 10
     },
     {
       "path": "docs/papilot/rebrand-design.md",
       "token": "t3-scheme",
       "reason": "Upstream-sync tooling: rebrand design record quoting the upstream identifiers it inventories",
-      "maxMatches": 2
+      "maxMatches": 3
     },
     {
       "path": "docs/papilot/rebrand-design.md",
       "token": "t3.codes",
       "reason": "Upstream-sync tooling: rebrand design record quoting the upstream identifiers it inventories",
-      "maxMatches": 11
+      "maxMatches": 9
     },
     {
       "path": "docs/papilot/rebrand-design.md",
@@ -406,7 +406,7 @@
       "path": "docs/papilot/rebrand-design.md",
       "token": "t3code",
       "reason": "Upstream-sync tooling: rebrand design record quoting the upstream identifiers it inventories",
-      "maxMatches": 15
+      "maxMatches": 13
     },
     {
       "path": "docs/papilot/rebrand-design.md",
