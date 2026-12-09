@@ -47,7 +47,6 @@ Relay-side configuration (Alchemy stages `prod` and `staging`, mapped from `PAPI
 | `RELAY_API_ZONE_NAME`                                                                                                 | Cloudflare zone for the relay API hostname (`papilot.ai`) and email sending subdomain                                                                                                                                                          |
 | `RELAY_TUNNEL_ZONE_NAME`                                                                                              | Cloudflare zone for managed environment tunnel hostnames (`papilot.app`)                                                                                                                                                                       |
 | `RELAY_PLANETSCALE_CLUSTER_SIZE`, `RELAY_PLANETSCALE_REPLICAS`, `RELAY_PLANETSCALE_REGION`                            | PlanetScale Postgres sizing (`PS_5`, `0`, `ap-northeast`; unset preserves upstream `PS_320`, `2`, `us-west`)                                                                                                                                   |
-| `RELAY_PLANETSCALE_DEDICATED_PGBOUNCER`                                                                               | Route Hyperdrive through PgBouncer on port 6432 (`none` = free built-in local bouncer, other values = dedicated `\|<name>` bouncer; unset preserves upstream's direct origin)                                                                  |
 | `RELAY_PLANETSCALE_STAGE_BRANCH`, `RELAY_PLANETSCALE_LOGICAL_DATABASE`, `RELAY_PLANETSCALE_ISOLATE_LOGICAL_DATABASES` | Set `false` + `relay_staging` on staging (rejects `postgres`/templates on non-prod) and `ISOLATE_LOGICAL_DATABASES=true` on prod to avoid a second billed branch while enforcing per-database `CONNECT` isolation and gated staging migrations |
 | `RELAY_HYPERDRIVE_ORIGIN_CONNECTION_LIMIT`                                                                            | Hyperdrive soft origin connection cap (`10` on `prod`, `5` on `staging` — Cloudflare minimum is `5`; unset preserves upstream `80` on `prod`, `40` elsewhere)                                                                                  |
 | `RELAY_WORKER_PLACEMENT_REGION`                                                                                       | Cloudflare Worker targeted placement (`aws:ap-northeast-1`, co-located with `ap-northeast`; unset preserves `aws:us-west-2`)                                                                                                                   |
@@ -68,16 +67,16 @@ visible to us in Axiom, so they stay unchanged.
 - **PlanetScale Postgres:** **`PS_5` single node (`replicas: 0`)** — **$5/month** (1/16 vCPU,
   512 MiB RAM, 10 GB storage, 10 GB egress included; vs upstream's `PS_320` 3-node HA at
   ~$570/month). First upgrade path if HA is needed later: `PS_5` 3-node HA ($15/month).
-- **PgBouncer & Hyperdrive connection budget:** Use the built-in local PgBouncer on port 6432
-  (`RELAY_PLANETSCALE_DEDICATED_PGBOUNCER=none`, **$0 extra**, avoiding a paid dedicated PgBouncer
-  add-on; leaving the var unset uses upstream's direct Postgres origin). Observed `PS_5` limits on
-  `t3coderelay` are `max_connections = 25` with `superuser_reserved_connections = 3` (**22** usable
-  non-superuser slots). Papilot budgets `prod` at `RELAY_HYPERDRIVE_ORIGIN_CONNECTION_LIMIT=10` and
-  `staging` at `5` (Cloudflare Hyperdrive's API minimum is `5`), totaling **15** across both stages
-  with caching disabled — leaving 7 slots of headroom for migrations, admin checks, and bursts.
-  **Caveat:** Cloudflare Hyperdrive's `origin_connection_limit` is a **soft** cap (not a strict
-  cluster-wide Postgres lock), and PlanetScale's built-in PgBouncer pools client sessions onto
-  Postgres backends; monitor connection pressure if staging and prod experience concurrent spikes.
+- **Hyperdrive connection budget (revised 2026-12-09):** Hyperdrive connects directly to Postgres,
+  as upstream does since `db982ed7f4` (no PgBouncer; Hyperdrive pools connections itself). Direct
+  connections count against `max_connections`, which PlanetScale sets per cluster size. On `PS_5`
+  the `t3coderelay` branch reports `max_connections = 25` with `superuser_reserved_connections = 3`
+  (**22** usable). Upstream's `80`/`40` limits would exceed that, so Papilot budgets `prod` at
+  `RELAY_HYPERDRIVE_ORIGIN_CONNECTION_LIMIT=10` and `staging` at `5` (Cloudflare Hyperdrive's API
+  minimum), **15** in total, leaving 7 slots for migrations, the logical-database provider and
+  admin sessions. Hyperdrive opens every connection the limit allows, so the 15 backends stay open.
+  **Caveat:** `origin_connection_limit` is a **soft** cap; watch connection pressure if both stages
+  spike at once. Re-check `pscale branch parameters list t3coderelay main` before resizing.
 - **Tunnel reaper concurrency:** `RELAY_TUNNEL_CLEANUP_CONCURRENCY=2` (down from upstream's `8`)
   so cron sweeps never starve request handlers on a shared `PS_5` pool.
 - **Region:** **`ap-northeast` (AWS Tokyo, `ap-northeast-1`)** with Worker targeted placement

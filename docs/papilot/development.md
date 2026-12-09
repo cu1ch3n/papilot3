@@ -181,7 +181,6 @@ Deploy `prod` once before creating `staging`: Alchemy's `prod` stage owns the re
 | `PAPILOT_RELAY_PLANETSCALE_CLUSTER_SIZE`              | `RELAY_PLANETSCALE_CLUSTER_SIZE`              | Yes (`PS_5`; enforced by deploy guard)                                                             |
 | `PAPILOT_RELAY_PLANETSCALE_REPLICAS`                  | `RELAY_PLANETSCALE_REPLICAS`                  | Yes (`0`; enforced by deploy guard)                                                                |
 | `PAPILOT_RELAY_PLANETSCALE_REGION`                    | `RELAY_PLANETSCALE_REGION`                    | Yes (`ap-northeast`; enforced by deploy guard)                                                     |
-| `PAPILOT_RELAY_PLANETSCALE_DEDICATED_PGBOUNCER`       | `RELAY_PLANETSCALE_DEDICATED_PGBOUNCER`       | Yes (`none` = built-in local PgBouncer on port 6432; enforced by deploy guard)                     |
 | `PAPILOT_RELAY_PLANETSCALE_STAGE_BRANCH`              | `RELAY_PLANETSCALE_STAGE_BRANCH`              | Yes on `staging` (`false`; unset on `prod`)                                                        |
 | `PAPILOT_RELAY_PLANETSCALE_LOGICAL_DATABASE`          | `RELAY_PLANETSCALE_LOGICAL_DATABASE`          | Yes on `staging` (`relay_staging`; unset on `prod`)                                                |
 | `PAPILOT_RELAY_PLANETSCALE_ISOLATE_LOGICAL_DATABASES` | `RELAY_PLANETSCALE_ISOLATE_LOGICAL_DATABASES` | Yes on `prod` (`true`; optional `true` or unset on `staging`)                                      |

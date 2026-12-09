@@ -121,28 +121,22 @@ export const RelayHyperdrive = Effect.gen(function* () {
   const { stage } = yield* Alchemy.Stack;
   const dbConfig = yield* relayDatabaseConfig(stage).pipe(Effect.orDie);
   const { runtimeRole, logicalDatabase } = yield* PlanetscaleDatabase;
-  // Papilot: RELAY_PLANETSCALE_DEDICATED_PGBOUNCER routes through PgBouncer on port 6432 instead.
-  const origin = !dbConfig.pgbouncer
-    ? runtimeRole.origin
-    : dbConfig.dedicatedPgbouncer === undefined
-      ? runtimeRole.pooledOrigin
-      : Output.map(runtimeRole.pooledOrigin, (value) => ({
-          ...value,
-          user: `${value.user}|${dbConfig.dedicatedPgbouncer}`,
-        }));
   return yield* Cloudflare.Hyperdrive.Connection("RelayHyperdrive", {
     // Hyperdrive pools connections itself, so a PgBouncer in front of Postgres only adds work.
     // Hyperdrive opens every connection the limit allows, and Postgres burns more CPU per query
     // as backends grow: 150 cost ~10 points of CPU, while about 54 were busy at peak.
     origin:
       logicalDatabase !== undefined
-        ? Output.map(Output.all(origin, logicalDatabase.databaseName), ([value, database]) => ({
-            ...value,
-            database,
-          }))
+        ? Output.map(
+            Output.all(runtimeRole.origin, logicalDatabase.databaseName),
+            ([origin, database]) => ({ ...origin, database }),
+          )
         : dbConfig.logicalDatabase !== undefined
-          ? Output.map(origin, (value) => ({ ...value, database: dbConfig.logicalDatabase! }))
-          : origin,
+          ? Output.map(runtimeRole.origin, (origin) => ({
+              ...origin,
+              database: dbConfig.logicalDatabase!,
+            }))
+          : runtimeRole.origin,
     caching: {
       disabled: true,
     },

@@ -29,7 +29,6 @@ describe("relayDatabaseConfig", () => {
         clusterSize: DEFAULT_PLANETSCALE_CLUSTER_SIZE,
         replicas: DEFAULT_PLANETSCALE_REPLICAS,
         region: DEFAULT_PLANETSCALE_REGION,
-        pgbouncer: false,
         dedicatedPgbouncer: undefined,
         originConnectionLimit: 80,
         createStageBranch: true,
@@ -43,7 +42,6 @@ describe("relayDatabaseConfig", () => {
         clusterSize: DEFAULT_PLANETSCALE_CLUSTER_SIZE,
         replicas: DEFAULT_PLANETSCALE_REPLICAS,
         region: DEFAULT_PLANETSCALE_REGION,
-        pgbouncer: false,
         dedicatedPgbouncer: undefined,
         originConnectionLimit: 40,
         createStageBranch: true,
@@ -61,7 +59,6 @@ describe("relayDatabaseConfig", () => {
           RELAY_PLANETSCALE_CLUSTER_SIZE: "PS_5",
           RELAY_PLANETSCALE_REPLICAS: "0",
           RELAY_PLANETSCALE_REGION: "ap-northeast",
-          RELAY_PLANETSCALE_DEDICATED_PGBOUNCER: "none",
           RELAY_HYPERDRIVE_ORIGIN_CONNECTION_LIMIT: "10",
           RELAY_PLANETSCALE_ISOLATE_LOGICAL_DATABASES: "true",
           RELAY_PLANETSCALE_CROSS_STAGE_RUNTIME_ROLES: "pscale_api_stg, pscale_api_dev ",
@@ -71,7 +68,6 @@ describe("relayDatabaseConfig", () => {
         clusterSize: "PS_5",
         replicas: 0,
         region: "ap-northeast",
-        pgbouncer: true,
         dedicatedPgbouncer: undefined,
         originConnectionLimit: 10,
         createStageBranch: true,
@@ -84,7 +80,6 @@ describe("relayDatabaseConfig", () => {
         yield* withEnv(relayDatabaseConfig("staging"), {
           RELAY_PLANETSCALE_STAGE_BRANCH: "false",
           RELAY_PLANETSCALE_LOGICAL_DATABASE: "relay_staging",
-          RELAY_PLANETSCALE_DEDICATED_PGBOUNCER: "none",
           RELAY_HYPERDRIVE_ORIGIN_CONNECTION_LIMIT: "5",
         }),
       ).toEqual({
@@ -92,7 +87,6 @@ describe("relayDatabaseConfig", () => {
         clusterSize: DEFAULT_PLANETSCALE_CLUSTER_SIZE,
         replicas: DEFAULT_PLANETSCALE_REPLICAS,
         region: DEFAULT_PLANETSCALE_REGION,
-        pgbouncer: true,
         dedicatedPgbouncer: undefined,
         originConnectionLimit: 5,
         createStageBranch: false,
@@ -151,7 +145,6 @@ describe("relayDatabaseConfig", () => {
         RELAY_PLANETSCALE_CLUSTER_SIZE: "   ",
         RELAY_PLANETSCALE_REPLICAS: "",
         RELAY_PLANETSCALE_REGION: "",
-        RELAY_PLANETSCALE_DEDICATED_PGBOUNCER: "",
         RELAY_HYPERDRIVE_ORIGIN_CONNECTION_LIMIT: "",
         RELAY_PLANETSCALE_STAGE_BRANCH: "",
         RELAY_PLANETSCALE_ISOLATE_LOGICAL_DATABASES: "",
@@ -159,7 +152,6 @@ describe("relayDatabaseConfig", () => {
       expect(config.clusterSize).toBe(DEFAULT_PLANETSCALE_CLUSTER_SIZE);
       expect(config.replicas).toBe(DEFAULT_PLANETSCALE_REPLICAS);
       expect(config.region).toBe(DEFAULT_PLANETSCALE_REGION);
-      expect(config.pgbouncer).toBe(false);
       expect(config.originConnectionLimit).toBe(80);
       expect(config.createStageBranch).toBe(true);
       expect(config.isolateLogicalDatabases).toBe(false);

@@ -104,8 +104,6 @@ export interface RelayDatabaseConfig {
   readonly clusterSize: string;
   readonly replicas: number;
   readonly region: string;
-  readonly pgbouncer: boolean;
-  readonly dedicatedPgbouncer: string | undefined;
   readonly originConnectionLimit: number;
   readonly createStageBranch: boolean;
   readonly logicalDatabase: string | undefined;
@@ -131,16 +129,6 @@ export const relayDatabaseConfig = Effect.fn("relayDatabaseConfig")(function* (
     yield* optionalTrimmedStringConfig("RELAY_PLANETSCALE_REGION"),
     () => DEFAULT_PLANETSCALE_REGION,
   );
-  const dedicatedPgbouncerRaw = yield* optionalTrimmedStringConfig(
-    "RELAY_PLANETSCALE_DEDICATED_PGBOUNCER",
-  );
-  // Unset keeps upstream's direct origin; `"none"` routes through PlanetScale's built-in local
-  // PgBouncer, and any other value through that dedicated bouncer (`user|<name>`).
-  const pgbouncer = Option.isSome(dedicatedPgbouncerRaw);
-  const dedicatedPgbouncer =
-    Option.isNone(dedicatedPgbouncerRaw) || dedicatedPgbouncerRaw.value.toLowerCase() === "none"
-      ? undefined
-      : dedicatedPgbouncerRaw.value;
   const originConnectionLimitRaw = yield* optionalTrimmedStringConfig(
     "RELAY_HYPERDRIVE_ORIGIN_CONNECTION_LIMIT",
   );
@@ -189,8 +177,6 @@ export const relayDatabaseConfig = Effect.fn("relayDatabaseConfig")(function* (
     clusterSize,
     replicas,
     region,
-    pgbouncer,
-    dedicatedPgbouncer,
     originConnectionLimit,
     createStageBranch,
     logicalDatabase,
