@@ -15,10 +15,12 @@ import * as Option from "effect/Option";
 import { HttpServerResponse } from "effect/http";
 
 import {
+  AnnotationService,
   layerPapilotProjectHooks,
   layerPapilotServices,
   ManuscriptEvents,
   ManuscriptService,
+  PapilotSettingsService,
   PapilotSqlite,
 } from "./index.ts";
 import type { ManuscriptServiceOptions } from "./services/ManuscriptService.ts";
@@ -111,7 +113,11 @@ export function makePapilotTestLayer(
   const baseDeps = Layer.mergeAll(hostLayer, hooksLayer, sqliteLayer);
   const servicesLayer = manuscriptOptions
     ? ManuscriptService.makeLayer(manuscriptOptions).pipe(
-        Layer.provideMerge(ManuscriptEvents.layer),
+        Layer.provideMerge(
+          Layer.mergeAll(AnnotationService.layer, PapilotSettingsService.layer).pipe(
+            Layer.provideMerge(ManuscriptEvents.layer),
+          ),
+        ),
       )
     : layerPapilotServices;
   return Layer.provideMerge(layerPapilotProjectHooks, servicesLayer).pipe(

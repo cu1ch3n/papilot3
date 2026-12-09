@@ -7,7 +7,13 @@ import {
   countProblems,
   MAX_SYNCTEX_LINE,
   MAX_SYNCTEX_LINE_SPAN,
+  MAX_SYNCTEX_PAGE,
   PapilotRpcError,
+  type AnchorCaptureInput,
+  type AnchorCaptureResult,
+  type AnchorResolveInput,
+  type AnchorResolveItem,
+  type AnchorResolveResult,
   type BuildProblem,
   type BuildProblemCounts,
   type BuildProgress,
@@ -36,6 +42,7 @@ import {
   type SynctexInverseInput,
   type SynctexInverseResult,
 } from "@papilot/contracts";
+import { computeRevision, followAnchor, linesOf, opcodesWithin } from "@papilot/latex/anchors";
 import {
   BuildCancelledError,
   BuildError,
@@ -85,6 +92,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 import { PapilotSqlite } from "../persistence/PapilotSqlite.ts";
+import { AnnotationService } from "./AnnotationService.ts";
 import { ManuscriptEvents } from "./ManuscriptEvents.ts";
 
 const PROGRESS_COALESCE_MS = 100;
@@ -564,6 +572,12 @@ export class ManuscriptService extends Context.Service<
     readonly synctexInverse: (
       input: SynctexInverseInput,
     ) => Effect.Effect<SynctexInverseResult, PapilotRpcError>;
+    readonly captureAnchor: (
+      input: AnchorCaptureInput,
+    ) => Effect.Effect<AnchorCaptureResult, PapilotRpcError>;
+    readonly resolveAnchors: (
+      input: AnchorResolveInput,
+    ) => Effect.Effect<AnchorResolveResult, PapilotRpcError>;
     readonly resolveBuildArtifact: (
       projectId: ProjectId,
       buildKey: string,
@@ -584,6 +598,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
 
   const sql = yield* PapilotSqlite;
   const host = yield* ServerExtensions.ServerExtensionHost;
+  const annotations = yield* AnnotationService;
   const events = yield* ManuscriptEvents;
   const clock = yield* Clock.Clock;
   const serviceScope = yield* Effect.scope;
@@ -972,6 +987,9 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
             Effect.all([
               sql`DELETE FROM paper_projects WHERE project_id = ${projectId}`,
               sql`DELETE FROM manuscript_builds WHERE project_id = ${projectId}`,
+              sql`DELETE FROM annotations WHERE project_id = ${projectId}`,
+              sql`DELETE FROM annotation_group_instructions WHERE project_id = ${projectId}`,
+              sql`DELETE FROM anchor_sources WHERE project_id = ${projectId}`,
             ]),
           )
           .pipe(Effect.mapError(mapSqlError("delete project paper state")));
@@ -2201,7 +2219,12 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
           SELECT DISTINCT project_id FROM paper_projects
           UNION
           SELECT DISTINCT project_id FROM manuscript_builds
-
+          UNION
+          SELECT DISTINCT project_id FROM annotations
+          UNION
+          SELECT DISTINCT project_id FROM annotation_group_instructions
+          UNION
+          SELECT DISTINCT project_id FROM anchor_sources
         `.pipe(
         Effect.map((rows) =>
           rows.map((row) => row.project_id as ProjectId).filter((id) => !liveIds.has(id)),
@@ -2272,13 +2295,22 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
     // any event with seq <= sequence is guaranteed present in this snapshot, and
     // any later mutation publishes seq > sequence for subscribers.
     const sequence = yield* events.currentSequence(input.projectId);
-    const { paper, document, buildRow } = yield* sql
+    const { paper, document, buildRow, annotationList } = yield* sql
       .withTransaction(
         Effect.gen(function* () {
           const nextPaper = yield* getPaper(input.projectId);
           const nextDoc = input.document ?? nextPaper?.main;
           const nextBuildRow = yield* readBuildRow(input.projectId, nextDoc);
-          return { paper: nextPaper, document: nextDoc, buildRow: nextBuildRow };
+          const nextAnnotations = yield* annotations.list({
+            projectId: input.projectId,
+            ...(nextDoc ? { document: nextDoc } : {}),
+          });
+          return {
+            paper: nextPaper,
+            document: nextDoc,
+            buildRow: nextBuildRow,
+            annotationList: nextAnnotations,
+          };
         }),
       )
       .pipe(Effect.mapError(mapSqlError("read manuscript snapshot")));
@@ -2296,6 +2328,8 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
       projectId: input.projectId,
       paper,
       build,
+      annotations: annotationList.annotations,
+      groupInstructions: annotationList.groupInstructions,
       problems: build.problems ?? ZERO_PROBLEMS,
       outline,
       sequence,
@@ -2545,6 +2579,175 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
     } satisfies SynctexInverseResult;
   });
 
+  const captureAnchor = Effect.fn("ManuscriptService.captureAnchor")(function* (
+    input: AnchorCaptureInput,
+  ) {
+    if (!Number.isSafeInteger(input.page) || input.page < 0 || input.page > MAX_SYNCTEX_PAGE) {
+      return yield* rpcError(
+        "invalid_input",
+        `Anchor page must be an integer between 0 and ${MAX_SYNCTEX_PAGE}.`,
+      );
+    }
+    const project = yield* requireProject(input.projectId);
+    const [x0, y0, x1, y1] = input.rect;
+    const probes: ReadonlyArray<readonly [number, number]> = [
+      [(x0 + x1) / 2, (y0 + y1) / 2],
+      [x0, (y0 + y1) / 2],
+      [x1, (y0 + y1) / 2],
+    ];
+    const lineHits = new Map<string, number[]>();
+    for (const [x, y] of probes) {
+      const inverse = yield* synctexInverse({
+        projectId: input.projectId,
+        ...(input.buildKey !== undefined ? { buildKey: input.buildKey } : {}),
+        page: input.page,
+        x,
+        y,
+        normalized: true,
+      });
+      const first = inverse.hits[0];
+      if (!first) continue;
+      const list = lineHits.get(first.file) ?? [];
+      list.push(first.line);
+      lineHits.set(first.file, list);
+    }
+
+    const best = [...lineHits.entries()].sort((a, b) => b[1].length - a[1].length)[0];
+    if (!best) return { source: null } satisfies AnchorCaptureResult;
+
+    const [file, hitLines] = best;
+    const resolved = resolveCanonicalFileInside(project.workspaceRoot, file);
+    if (!resolved) return { source: null } satisfies AnchorCaptureResult;
+    const text = yield* Effect.promise(() => NodeFS.promises.readFile(resolved.realPath, "utf8"));
+    const allLines = linesOf(text);
+    const minLine = Math.min(...hitLines);
+    const maxLine = Math.max(...hitLines);
+    if (minLine < 1 || maxLine > allLines.length)
+      return { source: null } satisfies AnchorCaptureResult;
+    const revision = computeRevision(text);
+    yield* annotations.saveAnchorSource(input.projectId, revision, text);
+    const quote = (input.quote ?? "").replace(/‸/g, "").replace(/\s+/g, " ").trim();
+    return {
+      source: {
+        file: resolved.relative,
+        revision,
+        lines: [minLine, maxLine],
+        ...(quote ? { quote } : {}),
+      },
+    } satisfies AnchorCaptureResult;
+  });
+
+  const resolveAnchors = Effect.fn("ManuscriptService.resolveAnchors")(function* (
+    input: AnchorResolveInput,
+  ) {
+    for (const request of input.anchors) {
+      if (
+        !Number.isSafeInteger(request.near) ||
+        request.near < 0 ||
+        request.near > MAX_SYNCTEX_PAGE
+      ) {
+        return yield* rpcError(
+          "invalid_input",
+          `Anchor near page must be an integer between 0 and ${MAX_SYNCTEX_PAGE}.`,
+        );
+      }
+      const [startLine, endLine] = request.source.lines;
+      if (
+        !Number.isSafeInteger(startLine) ||
+        !Number.isSafeInteger(endLine) ||
+        startLine < 1 ||
+        endLine < 1 ||
+        startLine > MAX_SYNCTEX_LINE ||
+        endLine > MAX_SYNCTEX_LINE
+      ) {
+        return yield* rpcError(
+          "invalid_input",
+          `Anchor source lines must be integers between 1 and ${MAX_SYNCTEX_LINE}.`,
+        );
+      }
+    }
+    const project = yield* requireProject(input.projectId);
+    const artifact = yield* resolveBuildArtifact(input.projectId, input.buildKey ?? "latest");
+    if (!artifact) {
+      return {
+        anchors: input.anchors.map((item): AnchorResolveItem => ({ id: item.id, place: null })),
+      } satisfies AnchorResolveResult;
+    }
+
+    const comparisons = new Map<
+      string,
+      { before: string[]; after: string[]; ops: ReturnType<typeof opcodesWithin> } | null
+    >();
+    const results: AnchorResolveItem[] = [];
+
+    for (const request of input.anchors) {
+      const { source } = request;
+      const cacheKey = toJsonString([source.file, source.revision]);
+      if (!comparisons.has(cacheKey)) {
+        const original = yield* annotations.getAnchorSource(input.projectId, source.revision);
+        const resolved = resolveCanonicalFileInside(project.workspaceRoot, source.file);
+        const current = resolved
+          ? yield* Effect.promise(() =>
+              NodeFS.promises.readFile(resolved.realPath, "utf8").catch(() => null),
+            )
+          : null;
+        if (original !== null && current !== null) {
+          const before = linesOf(original);
+          const after = linesOf(current);
+          comparisons.set(cacheKey, { before, after, ops: opcodesWithin(before, after, 1000) });
+        } else {
+          comparisons.set(cacheKey, null);
+        }
+      }
+
+      const comparison = comparisons.get(cacheKey);
+      const followed =
+        comparison && source.lines[1] <= comparison.before.length
+          ? followAnchor(comparison.before, comparison.after, source.lines, comparison.ops)
+          : null;
+
+      if (!followed) {
+        results.push({ id: request.id, place: null });
+        continue;
+      }
+
+      const forward = yield* synctexForward({
+        projectId: input.projectId,
+        buildKey: artifact.buildKey,
+        file: source.file,
+        line: followed[0],
+        endLine: followed[1],
+        nearPage: request.near,
+      });
+
+      let place = forward.place;
+      if (place) {
+        const centerX = (place.rect[0] + place.rect[2]) / 2;
+        const centerY = (place.rect[1] + place.rect[3]) / 2;
+        const check = yield* synctexInverse({
+          projectId: input.projectId,
+          buildKey: artifact.buildKey,
+          page: place.page,
+          x: centerX,
+          y: centerY,
+          normalized: true,
+        });
+        const primary = check.primary;
+        if (
+          !primary ||
+          primary.file !== source.file ||
+          primary.lines[1] < followed[0] - 2 ||
+          primary.lines[0] > followed[1] + 2
+        ) {
+          place = null;
+        }
+      }
+      results.push({ id: request.id, place });
+    }
+
+    return { anchors: results } satisfies AnchorResolveResult;
+  });
+
   return ManuscriptService.of({
     getPaper,
     listPapers,
@@ -2564,6 +2767,8 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
     getOutline,
     synctexForward,
     synctexInverse,
+    captureAnchor,
+    resolveAnchors,
     resolveBuildArtifact,
   });
 });

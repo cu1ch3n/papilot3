@@ -12,16 +12,20 @@ import * as Layer from "effect/Layer";
 import { layerManuscriptRoutes } from "./http/manuscriptRoutes.ts";
 import * as PapilotSqlite from "./persistence/PapilotSqlite.ts";
 import { layerPapilotRpcHandlers } from "./rpc/papilotRpc.ts";
+import * as AnnotationService from "./services/AnnotationService.ts";
 import * as ManuscriptEvents from "./services/ManuscriptEvents.ts";
 import * as ManuscriptService from "./services/ManuscriptService.ts";
+import * as PapilotSettingsService from "./services/PapilotSettingsService.ts";
 
 export { PAPILOT_RPC_SCOPES, PAPILOT_WS_METHODS, PapilotRpcGroup } from "@papilot/contracts";
 export { handleManuscriptArtifactRequest, layerManuscriptRoutes } from "./http/manuscriptRoutes.ts";
 export * as PapilotMigrations from "./persistence/PapilotMigrations.ts";
 export * as PapilotSqlite from "./persistence/PapilotSqlite.ts";
 export { layerPapilotRpcHandlers } from "./rpc/papilotRpc.ts";
+export * as AnnotationService from "./services/AnnotationService.ts";
 export * as ManuscriptEvents from "./services/ManuscriptEvents.ts";
 export * as ManuscriptService from "./services/ManuscriptService.ts";
+export * as PapilotSettingsService from "./services/PapilotSettingsService.ts";
 
 export const PAPILOT_SERVER_PULL_REQUESTS_AND_ISSUES_FLAG = {
   id: PULL_REQUESTS_AND_ISSUES_FLAG_ID,
@@ -71,8 +75,13 @@ export const layerPapilotProjectHooks = Layer.effectDiscard(
   }),
 );
 
+const layerBaseServices = Layer.mergeAll(
+  AnnotationService.layer,
+  PapilotSettingsService.layer,
+).pipe(Layer.provideMerge(ManuscriptEvents.layer));
+
 export const layerPapilotServices = ManuscriptService.layer.pipe(
-  Layer.provideMerge(ManuscriptEvents.layer),
+  Layer.provideMerge(layerBaseServices),
 );
 
 export const layerPapilotRuntime = Layer.provideMerge(

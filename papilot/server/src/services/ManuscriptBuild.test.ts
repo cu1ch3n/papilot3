@@ -32,6 +32,7 @@ import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
 import * as ServerExtensions from "@t3tools/shared/serverExtensions";
+import { layer as annotationServiceLayer } from "./AnnotationService.ts";
 import * as ManuscriptEvents from "./ManuscriptEvents.ts";
 import {
   buildPdfRouteUrl,
@@ -600,7 +601,7 @@ describe("ManuscriptService build pipeline", () => {
           };
         },
         progressCoalesceMs: 0,
-      }).pipe(Layer.provide(baseDeps));
+      }).pipe(Layer.provideMerge(annotationServiceLayer), Layer.provide(baseDeps));
 
       return Effect.gen(function* () {
         const manuscripts = yield* ManuscriptService;
@@ -1144,7 +1145,10 @@ describe("ManuscriptService build pipeline", () => {
           const layer = makeManuscriptLayer({
             compileRunner: async (opts) => makeMockCompiled(opts),
             progressCoalesceMs: 0,
-          }).pipe(Layer.provideMerge(Layer.mergeAll(baseDeps, pausedEventsLayer)));
+          }).pipe(
+            Layer.provideMerge(annotationServiceLayer),
+            Layer.provideMerge(Layer.mergeAll(baseDeps, pausedEventsLayer)),
+          );
 
           const serviceScope = yield* Scope.make();
           const ctx = yield* Layer.buildWithScope(layer, serviceScope);
@@ -1582,7 +1586,7 @@ describe("ManuscriptService build pipeline", () => {
               return Promise.resolve({ buffer, truncated: false });
             },
             progressCoalesceMs: 0,
-          }).pipe(Layer.provideMerge(serviceDeps));
+          }).pipe(Layer.provideMerge(annotationServiceLayer), Layer.provideMerge(serviceDeps));
 
           return yield* Effect.gen(function* () {
             const manuscripts = yield* ManuscriptService;
