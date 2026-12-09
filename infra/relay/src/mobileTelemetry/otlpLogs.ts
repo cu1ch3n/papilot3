@@ -176,3 +176,39 @@ export function markJsFatalCrashes(payload: unknown): number {
   }
   return marked;
 }
+
+const OTLP_RESOURCE_COLLECTIONS = ["resourceSpans", "resourceLogs", "resourceMetrics"] as const;
+
+export type StampDeploymentEnvironmentResult = "stamped" | "empty" | "invalid";
+
+/**
+ * Stamps `deployment.environment` onto every OTLP resource block so shared datasets stay
+ * separable by stage. Returns `"invalid"` if the payload is not a valid OTLP JSON envelope so
+ * callers drop untaggable payloads rather than forwarding them untagged.
+ */
+export function stampDeploymentEnvironment(
+  payload: unknown,
+  deploymentEnvironment: string,
+): StampDeploymentEnvironmentResult {
+  if (!isRecord(payload)) return "invalid";
+  let foundCollection = false;
+  let stampedCount = 0;
+  for (const collectionKey of OTLP_RESOURCE_COLLECTIONS) {
+    if (!(collectionKey in payload)) continue;
+    const entries = payload[collectionKey];
+    if (!Array.isArray(entries)) return "invalid";
+    foundCollection = true;
+    for (const entry of entries) {
+      if (!isRecord(entry)) return "invalid";
+      const resource = isRecord(entry.resource) ? entry.resource : (entry.resource = {});
+      const attributes = Array.isArray(resource.attributes)
+        ? resource.attributes
+        : (resource.attributes = []);
+      setAttribute(attributes, "deployment.environment", deploymentEnvironment);
+      setAttribute(attributes, "deployment.environment.name", deploymentEnvironment);
+      stampedCount += 1;
+    }
+  }
+  if (!foundCollection) return "invalid";
+  return stampedCount > 0 ? "stamped" : "empty";
+}

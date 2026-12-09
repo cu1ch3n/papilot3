@@ -19,6 +19,7 @@ const ENVIRONMENT_ID = EnvironmentId.make("environment-local");
 function makeServerConfig(settings: ServerSettings): ServerConfig {
   return {
     settings,
+    environment: { platform: { os: "darwin", arch: "arm64", machine: "laptop" } },
   } as unknown as ServerConfig;
 }
 
@@ -127,6 +128,9 @@ import { PullRequestContextDetails } from "~/components/PullRequestContextDetail
 import { RightPanelTabs, type RightPanelTabsProps } from "~/components/RightPanelTabs";
 import { ExtensionFeatureFlagsSection } from "~/components/settings/ExtensionFeatureFlagsSection";
 import { pendingScopedWritesAtom } from "~/components/settings/scopedSettings";
+import { DiffsSettingsPanel } from "~/components/settings/SettingsPanels";
+import { SettingsScopeProvider } from "~/components/settings/SettingsScopeContext";
+import { filterAvailableSettingsSearchItems } from "~/components/settings/settingsSearch";
 import {
   isFeatureFlagEnabled,
   PULL_REQUESTS_AND_ISSUES_FLAG_ID,
@@ -314,6 +318,46 @@ describe("extension feature flags and pull-requests/issues gating", () => {
     await expect.element(screen.getByText("#7")).toBeVisible();
     await expect.element(screen.getByText("Pull request")).toBeVisible();
     await expect.element(screen.getByText("Linked items")).toBeVisible();
+  });
+
+  it("keeps the proactive panels switch in Diffs settings and search while off, hiding only PR rows", async () => {
+    using _flag = setupPapilotServerFlag();
+    await using screen = await render(
+      <AppAtomRegistryProvider>
+        <SettingsScopeProvider search={{}} onChange={() => {}}>
+          <DiffsSettingsPanel />
+        </SettingsScopeProvider>
+      </AppAtomRegistryProvider>,
+    );
+
+    await expect
+      .element(
+        screen.getByRole("switch", {
+          name: "Open subagents, pull requests, and changes panels proactively",
+        }),
+      )
+      .toBeVisible();
+    expect(screen.container.querySelector("#pull-requests")).toBeNull();
+
+    const searchIds = filterAvailableSettingsSearchItems({
+      hasCloudPublicConfig: false,
+      hasEnvironment: true,
+      hasProviderSettingsEnvironment: true,
+      canManageLocalBackend: false,
+      isWslSettingsRowVisible: false,
+      hasThreadAutoSettlement: false,
+      pullRequestsAndIssuesEnabled: false,
+    }).map((item) => item.id);
+    expect(searchIds).toContain("proactive-panels");
+    expect(searchIds).not.toContain("pull-request-links-open-in-app");
+
+    await act(() => {
+      pushServerSettings({
+        ...DEFAULT_SERVER_SETTINGS,
+        extensionFeatureFlags: { [PULL_REQUESTS_AND_ISSUES_FLAG_ID]: true },
+      });
+    });
+    await expect.element(screen.getByRole("heading", { name: "Pull requests" })).toBeVisible();
   });
 
   it("hides PullRequestContextDetails when off and renders it when the server enables the flag", async () => {

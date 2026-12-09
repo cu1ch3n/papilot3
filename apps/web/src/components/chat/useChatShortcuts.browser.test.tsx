@@ -219,6 +219,19 @@ it("runs a side chat's composer chords only from its composer, and never thread.
   expect(stops).toEqual([]);
 });
 
+it("closes a side chat's find on Escape from its timeline", async () => {
+  const findCloses: string[] = [];
+  await using screen = await render(
+    <SideChat toggles={[]} stops={[]} findCloses={findCloses} />,
+    options,
+  );
+
+  await userEvent.click(screen.getByLabelText("Side chat timeline"));
+  await userEvent.keyboard("{Escape}");
+
+  expect(findCloses).toEqual(["side"]);
+});
+
 it("steers and edits the side chat's own queue from its pane, not the main chat's", async () => {
   const queued: string[] = [];
   await using screen = await render(

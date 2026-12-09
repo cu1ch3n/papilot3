@@ -379,7 +379,11 @@ const make = Effect.gen(function* () {
             });
           }
         }),
-      { concurrency: MANAGED_ENDPOINT_SWEEP_DELETE_CONCURRENCY, discard: true },
+      {
+        concurrency:
+          config.managedEndpointCleanupConcurrency ?? MANAGED_ENDPOINT_SWEEP_DELETE_CONCURRENCY,
+        discard: true,
+      },
     );
 
     return {
