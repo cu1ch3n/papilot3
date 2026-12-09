@@ -41,6 +41,10 @@ afterEach(async () => {
 describe("build-entry license audit wiring", () => {
   it("behaviourally enforces shipped license audit in real apps/web/vite.config.ts (HIGH 4)", async () => {
     const repoRoot = NodePath.resolve(import.meta.dirname, "..");
+    const realHeicRoot = await NodeFSP.realpath(
+      NodePath.join(repoRoot, "apps/web/node_modules/heic-to"),
+    );
+    const realHeicLicense = await NodeFSP.readFile(NodePath.join(realHeicRoot, "LICENSE"), "utf8");
     const webRoot = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-wire-web-"));
     tempDirectories.push(webRoot);
     const webDist = NodePath.join(webRoot, "dist");
@@ -54,16 +58,15 @@ describe("build-entry license audit wiring", () => {
           kind: "package",
           license: "LGPL-3.0",
           name: "heic-to",
-          noticeText: "GNU LESSER GENERAL PUBLIC LICENSE Version 3",
+          noticeText: realHeicLicense,
           sourceUrl: "https://registry.npmjs.org/heic-to/-/heic-to-1.5.2.tgz",
           version: "1.5.2",
         },
       ],
     });
-    await NodeFSP.writeFile(
+    await NodeFSP.copyFile(
+      NodePath.join(realHeicRoot, "dist/csp/heic-to.js"),
       NodePath.join(webDist, "assets/heic-to-1.5.2.js"),
-      `${"const isHeic = async () => false;\nconst heicTo = async () => null;\n"}${"// line\n".repeat(60)}`,
-      "utf8",
     );
     await NodeFSP.writeFile(
       NodePath.join(webDist, "assets/evil.wasm"),
@@ -176,6 +179,12 @@ describe("build-entry license audit wiring", () => {
           };
         };
 
+        const realHeicRoot = yield* Effect.promise(() =>
+          NodeFSP.realpath(NodePath.join(repoRoot, "apps/web/node_modules/heic-to")),
+        );
+        const realHeicLicense = yield* Effect.promise(() =>
+          NodeFSP.readFile(NodePath.join(realHeicRoot, "LICENSE"), "utf8"),
+        );
         const writeValidWeb = async (dir: string) => {
           await NodeFSP.mkdir(NodePath.join(dir, "assets"), { recursive: true });
           await NodeFSP.writeFile(NodePath.join(dir, "index.html"), "<html></html>", "utf8");
@@ -187,16 +196,15 @@ describe("build-entry license audit wiring", () => {
                 kind: "package",
                 license: "LGPL-3.0",
                 name: "heic-to",
-                noticeText: "GNU LESSER GENERAL PUBLIC LICENSE Version 3",
+                noticeText: realHeicLicense,
                 sourceUrl: "https://registry.npmjs.org/heic-to/-/heic-to-1.5.2.tgz",
                 version: "1.5.2",
               },
             ],
           });
-          await NodeFSP.writeFile(
+          await NodeFSP.copyFile(
+            NodePath.join(realHeicRoot, "dist/csp/heic-to.js"),
             NodePath.join(dir, "assets/heic-to-1.5.2.js"),
-            `${"const isHeic = async () => false;\nconst heicTo = async () => null;\n"}${"// line\n".repeat(60)}`,
-            "utf8",
           );
         };
 
@@ -599,11 +607,36 @@ require(${JSON.stringify(NodePath.join(mobileDir, "metro.config.js"))}).then((cf
     expect(metroProbe.status, `${metroProbe.stdout}\n${metroProbe.stderr}`).toBe(0);
   });
 
-  it("behaviourally enforces mobile license audit in EAS build paths (HIGH 1)", async () => {
+  it("behaviourally enforces mobile license audit across all 6 EAS iOS profiles and executes the eas-local-build action step (HIGH 3 & MEDIUM 7)", async () => {
     const repoRoot = NodePath.resolve(import.meta.dirname, "..");
     const mobileDir = NodePath.join(repoRoot, "apps/mobile");
     const fixtureDir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-wire-eas-"));
     tempDirectories.push(fixtureDir);
+
+    const auditMod = (await import(
+      NodeURL.pathToFileURL(NodePath.join(mobileDir, "scripts/audit-mobile-export.mts")).href
+    )) as {
+      readonly resolveEasBuildProfileConfig: (
+        easConfig: { readonly build?: Readonly<Record<string, unknown>> },
+        profileName: string | undefined,
+      ) => { readonly developmentClient: boolean; readonly env: Readonly<Record<string, string>> };
+      readonly shouldAuditEasEmbeddedBundle: (
+        easConfig: { readonly build?: Readonly<Record<string, unknown>> },
+        profileName: string | undefined,
+      ) => boolean;
+    };
+
+    const easConfig = JSON.parse(
+      await NodeFSP.readFile(NodePath.join(mobileDir, "eas.json"), "utf8"),
+    ) as { readonly build: Record<string, unknown> };
+
+    const mitFile = NodePath.join(fixtureDir, "node_modules/mit-mod/index.js");
+    await writeJson(NodePath.join(fixtureDir, "node_modules/mit-mod/package.json"), {
+      name: "mit-mod",
+      version: "1.0.0",
+      license: "MIT",
+    });
+    await NodeFSP.writeFile(mitFile, "module.exports = 1;\n", "utf8");
 
     const mplFile = NodePath.join(fixtureDir, "node_modules/mpl-mod/index.js");
     await writeJson(NodePath.join(fixtureDir, "node_modules/mpl-mod/package.json"), {
@@ -613,33 +646,103 @@ require(${JSON.stringify(NodePath.join(mobileDir, "metro.config.js"))}).then((cf
     });
     await NodeFSP.writeFile(mplFile, "module.exports = 2;\n", "utf8");
 
-    // REAL apps/mobile/scripts/audit-mobile-export.mts --eas-build behavioural test:
-    // rejects a build source map containing a disallowed copyleft package with non-zero exit.
-    const badEasMap = NodePath.join(fixtureDir, "ios-release.bundle.map");
+    const goodEasMap = NodePath.join(fixtureDir, "ios-good.jsbundle.map");
+    await writeJson(goodEasMap, {
+      version: 3,
+      sources: [mitFile],
+      names: [],
+      mappings: "AAAA",
+    });
+    const badEasMap = NodePath.join(fixtureDir, "ios-bad.jsbundle.map");
     await writeJson(badEasMap, {
       version: 3,
       sources: [mplFile],
       names: [],
       mappings: "AAAA",
     });
-    const easAuditRes = NodeChildProcess.spawnSync(
-      process.execPath,
-      [NodePath.join(mobileDir, "scripts/audit-mobile-export.mts"), "--eas-build"],
-      {
-        cwd: mobileDir,
-        env: {
-          ...process.env,
-          EAS_BUILD_PLATFORM: "ios",
-          EAS_BUILD_ID: "test-build-id",
-          SOURCEMAP_FILE: badEasMap,
-        },
-        encoding: "utf8",
-      },
-    );
-    expect(easAuditRes.status).not.toBe(0);
-    expect(`${easAuditRes.stdout}\n${easAuditRes.stderr}`).toMatch(/Disallowed copyleft.*mpl-mod/i);
 
-    // Verify EAS release hooks wire the failing audit before sourcemap/artifact upload.
+    // 1. Test every iOS profile defined in apps/mobile/eas.json with its resolved environment.
+    const devClientProfiles = ["development", "development-simulator", "preview:dev"] as const;
+    const embeddedBundleProfiles = ["preview", "production", "testflight"] as const;
+    expect(Object.keys(easConfig.build).sort()).toEqual(
+      [...devClientProfiles, ...embeddedBundleProfiles].sort(),
+    );
+
+    for (const profile of devClientProfiles) {
+      const resolved = auditMod.resolveEasBuildProfileConfig(easConfig, profile);
+      expect(resolved.developmentClient, `${profile} must be developmentClient`).toBe(true);
+      expect(auditMod.shouldAuditEasEmbeddedBundle(easConfig, profile), profile).toBe(false);
+      // Dev-client profiles do NOT set SOURCEMAP_FILE; hook must run native-module audit and exit 0.
+      const res = NodeChildProcess.spawnSync(
+        process.execPath,
+        [NodePath.join(mobileDir, "scripts/audit-mobile-export.mts"), "--eas-build"],
+        {
+          cwd: mobileDir,
+          env: {
+            ...process.env,
+            ...resolved.env,
+            SOURCEMAP_FILE: "",
+            EAS_BUILD_PLATFORM: "ios",
+            EAS_BUILD_PROFILE: profile,
+            EAS_BUILD_ID: `test-${profile}`,
+          },
+          encoding: "utf8",
+        },
+      );
+      expect(res.status, `${profile}: ${res.stdout}\n${res.stderr}`).toBe(0);
+      expect(res.stdout).toMatch(/dev-client native license audit passed/i);
+    }
+
+    for (const profile of embeddedBundleProfiles) {
+      const resolved = auditMod.resolveEasBuildProfileConfig(easConfig, profile);
+      expect(resolved.developmentClient, `${profile} must not be developmentClient`).toBe(false);
+      expect(auditMod.shouldAuditEasEmbeddedBundle(easConfig, profile), profile).toBe(true);
+      expect(
+        resolved.env.SOURCEMAP_FILE,
+        `${profile} must declare SOURCEMAP_FILE in apps/mobile/eas.json`,
+      ).toBeTruthy();
+
+      // Must fail on bad MPL source map.
+      const badRes = NodeChildProcess.spawnSync(
+        process.execPath,
+        [NodePath.join(mobileDir, "scripts/audit-mobile-export.mts"), "--eas-build"],
+        {
+          cwd: mobileDir,
+          env: {
+            ...process.env,
+            ...resolved.env,
+            EAS_BUILD_PLATFORM: "ios",
+            EAS_BUILD_PROFILE: profile,
+            EAS_BUILD_ID: `test-${profile}`,
+            SOURCEMAP_FILE: badEasMap,
+          },
+          encoding: "utf8",
+        },
+      );
+      expect(badRes.status, `${profile} bad map`).not.toBe(0);
+      expect(`${badRes.stdout}\n${badRes.stderr}`).toMatch(/Disallowed copyleft.*mpl-mod/i);
+
+      // Must pass on valid source map.
+      const goodRes = NodeChildProcess.spawnSync(
+        process.execPath,
+        [NodePath.join(mobileDir, "scripts/audit-mobile-export.mts"), "--eas-build"],
+        {
+          cwd: mobileDir,
+          env: {
+            ...process.env,
+            ...resolved.env,
+            EAS_BUILD_PLATFORM: "ios",
+            EAS_BUILD_PROFILE: profile,
+            EAS_BUILD_ID: `test-${profile}`,
+            SOURCEMAP_FILE: goodEasMap,
+          },
+          encoding: "utf8",
+        },
+      );
+      expect(goodRes.status, `${profile} good map: ${goodRes.stdout}\n${goodRes.stderr}`).toBe(0);
+    }
+
+    // Verify EAS build-on-success hook wires audit before sourcemap upload.
     const mobilePkg = JSON.parse(
       await NodeFSP.readFile(NodePath.join(mobileDir, "package.json"), "utf8"),
     ) as { scripts?: Record<string, string> };
@@ -647,14 +750,89 @@ require(${JSON.stringify(NodePath.join(mobileDir, "metro.config.js"))}).then((cf
       /audit-mobile-export\.mts\s+--eas-build\s*&&\s*node\s+scripts\/upload-sourcemaps\.mts\s+build/,
     );
 
+    // 2. Behaviourally EXECUTE the real `Audit mobile third-party licenses` step from
+    //    `.github/actions/eas-local-build/action.yml` against a planted failing export fixture.
+    //    Commenting out the audit command in action.yml causes bash to exit 0 and FAILS this test.
     const easLocalAction = await NodeFSP.readFile(
       NodePath.join(repoRoot, ".github/actions/eas-local-build/action.yml"),
       "utf8",
     );
-    expect(easLocalAction).toMatch(/expo export[\s\S]*--source-maps/);
-    expect(easLocalAction).toMatch(/node scripts\/audit-mobile-export\.mts/);
-    expect(easLocalAction.indexOf("audit-mobile-export.mts")).toBeLessThan(
+    const stepMatch =
+      /- name:\s*Audit mobile third-party licenses[\s\S]*?run:\s*\|\n((?:[ \t]+.*\n?)+)/.exec(
+        easLocalAction,
+      );
+    expect(
+      stepMatch,
+      "action.yml must contain an 'Audit mobile third-party licenses' bash step",
+    ).not.toBeNull();
+    const rawBlockLines = stepMatch![1]!.split("\n");
+    const minIndent = Math.min(
+      ...rawBlockLines.filter((l) => l.trim().length > 0).map((l) => /^ */.exec(l)![0].length),
+    );
+    const stepScriptLines: string[] = [];
+    for (const line of rawBlockLines) {
+      if (line.trim().length === 0) {
+        stepScriptLines.push("");
+        continue;
+      }
+      const indent = /^ */.exec(line)![0].length;
+      if (indent < minIndent) break;
+      stepScriptLines.push(line.slice(minIndent));
+    }
+    const extractedRunScript = stepScriptLines.join("\n").trim();
+    expect(extractedRunScript.length).toBeGreaterThan(0);
+    expect(easLocalAction.indexOf("Audit mobile third-party licenses")).toBeLessThan(
       easLocalAction.lastIndexOf("eas build --local"),
     );
+
+    const actionWorkDir = NodePath.join(fixtureDir, "action-mobile");
+    const actionRunnerTemp = NodePath.join(fixtureDir, "runner-temp");
+    await NodeFSP.mkdir(NodePath.join(actionWorkDir, "node_modules/.bin"), { recursive: true });
+    await NodeFSP.mkdir(NodePath.join(actionWorkDir, "scripts"), { recursive: true });
+    await NodeFSP.mkdir(actionRunnerTemp, { recursive: true });
+    await NodeFSP.symlink(
+      NodePath.join(mobileDir, "scripts/audit-mobile-export.mts"),
+      NodePath.join(actionWorkDir, "scripts/audit-mobile-export.mts"),
+    );
+    const stubExpoPath = NodePath.join(actionWorkDir, "node_modules/.bin/expo");
+    await NodeFSP.writeFile(
+      stubExpoPath,
+      `#!${process.execPath}
+const fs = require("node:fs");
+const path = require("node:path");
+const idx = process.argv.indexOf("--output-dir");
+const outDir = idx !== -1 ? process.argv[idx + 1] : "dist";
+const jsDir = path.join(outDir, "_expo/static/js/ios");
+fs.mkdirSync(jsDir, { recursive: true });
+fs.writeFileSync(path.join(jsDir, "entry.hbc"), "bytecode", "utf8");
+fs.writeFileSync(
+  path.join(jsDir, "entry.hbc.map"),
+  JSON.stringify({ version: 3, sources: [${JSON.stringify(mplFile)}], names: [], mappings: "AAAA" }),
+  "utf8",
+);
+`,
+      "utf8",
+    );
+    await NodeFSP.chmod(stubExpoPath, 0o755);
+
+    const actionRes = NodeChildProcess.spawnSync(
+      "bash",
+      ["-euo", "pipefail", "-c", extractedRunScript],
+      {
+        cwd: actionWorkDir,
+        env: {
+          ...process.env,
+          PATH: `${NodePath.dirname(process.execPath)}:${process.env.PATH ?? ""}`,
+          PLATFORM: "ios",
+          RUNNER_TEMP: actionRunnerTemp,
+        },
+        encoding: "utf8",
+      },
+    );
+    expect(
+      actionRes.status,
+      `Executing action.yml audit step on an MPL export must fail (stdout=${actionRes.stdout}, stderr=${actionRes.stderr})`,
+    ).not.toBe(0);
+    expect(`${actionRes.stdout}\n${actionRes.stderr}`).toMatch(/Disallowed copyleft.*mpl-mod/i);
   });
 });

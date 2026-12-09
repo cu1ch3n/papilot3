@@ -13,9 +13,46 @@ import type { Plugin } from "vite-plus";
 
 const execFileAsync = NodeUtil.promisify(NodeChildProcess.execFile);
 
+const PINNED_HEIC_TO_CSP_SHA256: Readonly<Record<string, string>> = {
+  "1.5.2": "c189220a7a1e87559758a48ab4700e55629fb23a4cb57489e1e8970be1b9d018",
+};
+
+const PINNED_HEIC_TO_LICENSE_SHA256: Readonly<Record<string, string>> = {
+  "1.5.2": "dbd7222d8026e5d6ca6991d1e6a205de927f300840433c2e90a60644a9980c75",
+};
+
 const PINNED_LAMEJS_DIST_SHA256: Readonly<Record<string, string>> = {
   "1.2.7": "1c5f944911ccf2f6e29ab36c2e568363210ab16f50c0d76077060f40ecf91d28",
 };
+
+function sha256Hex(data: Uint8Array | string): string {
+  return NodeCrypto.createHash("sha256").update(data).digest("hex");
+}
+
+function normalizeLgplNoticeText(text: string): string {
+  return text.replace(/\r\n?/g, "\n").trim();
+}
+
+/** Deterministic UUIDv4 matching `@expo/metro-config/build/serializer/debugId.js`. */
+export function expoStringToUuid(str: string): string {
+  const md5Hash = NodeCrypto.createHash("md5").update(str).digest("hex");
+  const v4variant = ["8", "9", "a", "b"][md5Hash.charCodeAt(16) % 4]!;
+  return `${md5Hash.slice(0, 8)}-${md5Hash.slice(8, 12)}-4${md5Hash.slice(13, 16)}-${v4variant}${md5Hash.slice(17, 20)}-${md5Hash.slice(20)}`.toLowerCase();
+}
+
+export interface MobileBundleAuditPair {
+  readonly bundlePath: string;
+  readonly bundleSha256: string;
+  readonly mapPath: string;
+  readonly mapSha256: string;
+  readonly debugId: string | null;
+}
+
+export interface MobileBundleAuditManifest {
+  readonly schemaVersion: 1;
+  readonly platform: "ios" | "android" | "all";
+  readonly bundles: ReadonlyArray<MobileBundleAuditPair>;
+}
 
 const THIRD_PARTY_LICENSES_FILE_NAME = "third-party-licenses.json";
 const SPDX_LICENSE_LIST_VERSION = "v3.28.0";
@@ -1958,10 +1995,36 @@ function isKnownWebWasmAsset(
   });
 }
 
+async function resolveInstalledPackageDir(
+  repoRoot: string | undefined,
+  packageName: string,
+  version: string | null,
+  appDirs: ReadonlyArray<string>,
+): Promise<string | null> {
+  if (!repoRoot) return null;
+  const candidates: string[] = [];
+  for (const appDir of appDirs) {
+    candidates.push(NodePath.join(repoRoot, appDir, "node_modules", packageName));
+  }
+  candidates.push(NodePath.join(repoRoot, "node_modules", packageName));
+  for (const candidate of candidates) {
+    if (await fileExists(NodePath.join(candidate, "package.json"))) {
+      const real = await NodeFSP.realpath(candidate).catch(() => candidate);
+      if (version) {
+        const pkg = await readPackageJson(NodePath.join(real, "package.json")).catch(() => null);
+        if (pkg && typeof pkg.version === "string" && pkg.version.trim() !== version) continue;
+      }
+      return real;
+    }
+  }
+  return null;
+}
+
 async function auditWebArtifactDir(
   webDir: string,
   config: ThirdPartyLicensesConfig,
   allowlist: CopyleftAllowlist,
+  repoRoot?: string,
 ): Promise<{
   readonly wasmFiles: ReadonlyArray<string>;
   readonly manifest: ThirdPartyLicenseManifest;
@@ -1982,6 +2045,42 @@ async function auditWebArtifactDir(
     );
   }
 
+  // Verify the shipped LGPL notice for heic-to is non-empty and matches the upstream LICENSE text.
+  const heicNoticeNormalized =
+    typeof heicEntry.noticeText === "string" ? normalizeLgplNoticeText(heicEntry.noticeText) : "";
+  if (heicNoticeNormalized.length === 0) {
+    throw new Error(
+      `Built web third-party-licenses.json has an empty LGPL noticeText for "heic-to@${heicEntry.version}".`,
+    );
+  }
+  const installedHeicDir = await resolveInstalledPackageDir(
+    repoRoot,
+    "heic-to",
+    heicEntry.version,
+    ["apps/web"],
+  );
+  if (installedHeicDir && (await fileExists(NodePath.join(installedHeicDir, "LICENSE")))) {
+    const upstreamLicense = normalizeLgplNoticeText(
+      await NodeFSP.readFile(NodePath.join(installedHeicDir, "LICENSE"), "utf8"),
+    );
+    if (heicNoticeNormalized !== upstreamLicense) {
+      throw new Error(
+        `Built web third-party-licenses.json noticeText for "heic-to@${heicEntry.version}" does not match the upstream heic-to LICENSE text.`,
+      );
+    }
+  } else {
+    const expectedLicenseHash = PINNED_HEIC_TO_LICENSE_SHA256[heicEntry.version];
+    if (
+      !expectedLicenseHash ||
+      (sha256Hex(`${heicNoticeNormalized}\n`) !== expectedLicenseHash &&
+        sha256Hex(heicNoticeNormalized) !== expectedLicenseHash)
+    ) {
+      throw new Error(
+        `Built web third-party-licenses.json noticeText for "heic-to@${heicEntry.version}" failed LGPL notice integrity check.`,
+      );
+    }
+  }
+
   const expectedHeicRel = `assets/heic-to-${heicEntry.version}.js`;
   const expectedHeicMapRel = `${expectedHeicRel}.map`;
   const expectedHeicAsset = NodePath.join(webDir, expectedHeicRel);
@@ -1990,32 +2089,33 @@ async function auditWebArtifactDir(
       `Built web output is missing separate replaceable LGPL asset "${expectedHeicAsset}".`,
     );
   }
-  const heicSource = await NodeFSP.readFile(expectedHeicAsset, "utf8");
-  const lines = heicSource.split("\n").length;
-  if (
-    lines < 50 ||
-    !heicSource.includes("const isHeic = async") ||
-    !heicSource.includes("const heicTo = async")
-  ) {
+  const heicBytes = await NodeFSP.readFile(expectedHeicAsset);
+  const actualHeicHash = sha256Hex(heicBytes);
+  const pinnedHeicHash = PINNED_HEIC_TO_CSP_SHA256[heicEntry.version];
+  if (!pinnedHeicHash) {
     throw new Error(
-      `Built heic-to asset "${expectedHeicAsset}" must be unminified/readable for LGPL replaceability (found ${lines} lines).`,
+      `Built web LGPL asset "heic-to@${heicEntry.version}" has no pinned upstream dist SHA-256.`,
     );
   }
-  const expectedHeicMapPath = NodePath.join(webDir, expectedHeicMapRel);
-  if (await fileExists(expectedHeicMapPath)) {
-    const parsedMap = JSON.parse(await NodeFSP.readFile(expectedHeicMapPath, "utf8")) as {
-      sources?: unknown;
-      sourcesContent?: unknown;
-    };
-    const sources = Array.isArray(parsedMap.sources) ? parsedMap.sources.map(String) : [];
-    const hasIndex = sources.some((s) => s.endsWith("/src/index.js"));
-    const hasLibheif = sources.some((s) => s.endsWith("/src/lib/libheif-without-unsafe-eval.js"));
-    const hasWorker = sources.some((s) => s.endsWith("/src/worker.js"));
-    if (!hasIndex || !hasLibheif || !hasWorker) {
+  let expectedHeicHash = pinnedHeicHash;
+  if (
+    installedHeicDir &&
+    (await fileExists(NodePath.join(installedHeicDir, "dist/csp/heic-to.js")))
+  ) {
+    const upstreamHeicHash = sha256Hex(
+      await NodeFSP.readFile(NodePath.join(installedHeicDir, "dist/csp/heic-to.js")),
+    );
+    if (upstreamHeicHash !== pinnedHeicHash) {
       throw new Error(
-        `Built heic-to source map "${expectedHeicMapPath}" must map index.js, libheif-without-unsafe-eval.js, and worker.js (found: ${sources.join(", ")}).`,
+        `Installed "heic-to@${heicEntry.version}" dist/csp/heic-to.js hash (${upstreamHeicHash}) disagrees with pinned hash (${pinnedHeicHash}).`,
       );
     }
+    expectedHeicHash = upstreamHeicHash;
+  }
+  if (actualHeicHash !== expectedHeicHash) {
+    throw new Error(
+      `Built LGPL asset "${expectedHeicAsset}" failed verbatim integrity check (expected SHA-256 ${expectedHeicHash}, got ${actualHeicHash}); it must match upstream dist/csp/heic-to.js byte-for-byte.`,
+    );
   }
 
   const files = await listFilesRecursive(webDir);
@@ -2085,6 +2185,7 @@ async function auditSingleStagedPackage(
   allowedBundles: ReadonlySet<string>,
   config: ThirdPartyLicensesConfig,
   allowlist: CopyleftAllowlist,
+  repoRoot?: string,
 ): Promise<string | null> {
   const pkgJson = await readPackageJson(NodePath.join(realRoot, "package.json"));
   const name = typeof pkgJson.name === "string" ? pkgJson.name.trim() : null;
@@ -2150,8 +2251,24 @@ async function auditSingleStagedPackage(
         `Staged LGPL package "@breezystack/lamejs@${version ?? "unknown"}" has no pinned readable module SHA-256.`,
       );
     }
+    const installedLameDir = await resolveInstalledPackageDir(
+      repoRoot,
+      "@breezystack/lamejs",
+      version,
+      ["apps/server"],
+    );
+    if (installedLameDir && (await fileExists(NodePath.join(installedLameDir, moduleRel)))) {
+      const upstreamHash = sha256Hex(
+        await NodeFSP.readFile(NodePath.join(installedLameDir, moduleRel)),
+      );
+      if (upstreamHash !== expectedHash) {
+        throw new Error(
+          `Installed "@breezystack/lamejs@${version}" ${moduleRel} hash (${upstreamHash}) disagrees with pinned hash (${expectedHash}).`,
+        );
+      }
+    }
     const moduleBytes = await NodeFSP.readFile(modulePath);
-    const actualHash = NodeCrypto.createHash("sha256").update(moduleBytes).digest("hex");
+    const actualHash = sha256Hex(moduleBytes);
     if (actualHash !== expectedHash) {
       throw new Error(
         `Staged LGPL package "@breezystack/lamejs@${version}" module "${moduleRel}" failed integrity check (expected SHA-256 ${expectedHash}, got ${actualHash}); dist/lamejs.js must match the verified unminified/readable upstream build.`,
@@ -2182,6 +2299,7 @@ async function auditStagedNodeModules(
   allowedBundles: ReadonlySet<string>,
   config: ThirdPartyLicensesConfig,
   allowlist: CopyleftAllowlist,
+  repoRoot?: string,
 ): Promise<{ readonly auditedCount: number; readonly packageNames: ReadonlySet<string> }> {
   if (!(await dirExists(nodeModulesDir))) {
     return { auditedCount: 0, packageNames: new Set() };
@@ -2236,6 +2354,7 @@ async function auditStagedNodeModules(
       allowedBundles,
       config,
       allowlist,
+      repoRoot,
     );
     if (auditedName) {
       auditedCount += 1;
@@ -2360,21 +2479,29 @@ async function auditStagedNodeModules(
   return { auditedCount, packageNames };
 }
 
-async function resolvePackageRootFromSourceMapPath(
-  sourcePath: string,
-  mapDir: string,
-  repoRoot: string,
-  mobileProjectDir: string,
-): Promise<string | null> {
-  const normalized = sourcePath.replace(/^file:\/\//, "").replaceAll("\\", "/");
+/**
+ * Extracts the package name and normalized prefix after the LAST `node_modules` segment,
+ * handling POSIX/Windows separators and nested `.pnpm/.../node_modules/pkg` layouts.
+ */
+export function parseNodeModulesSourceMapPath(sourcePath: string): {
+  readonly normalized: string;
+  readonly pkgName: string;
+  readonly prefixBeforePkg: string;
+  readonly isLeadingSlash: boolean;
+  readonly isDriveAbsolute: boolean;
+} | null {
+  const normalized = sourcePath.replace(/^file:\/\//i, "").replaceAll("\\", "/");
   const nmMarker = "/node_modules/";
   const lastIdx = normalized.lastIndexOf(nmMarker);
   const startsWithNm = normalized.startsWith("node_modules/");
   if (lastIdx === -1 && !startsWithNm) return null;
 
-  const afterNm = startsWithNm
-    ? normalized.slice("node_modules/".length)
-    : normalized.slice(lastIdx + nmMarker.length);
+  // Always slice after the LAST `/node_modules/` when present so relative pnpm paths like
+  // `node_modules/.pnpm/foo@1.0.0/node_modules/foo/index.js` resolve `foo`, not `.pnpm`.
+  const afterNm =
+    lastIdx !== -1
+      ? normalized.slice(lastIdx + nmMarker.length)
+      : normalized.slice("node_modules/".length);
   const segments = afterNm.split("/").filter(Boolean);
   if (segments.length === 0) return null;
   const pkgName =
@@ -2383,20 +2510,36 @@ async function resolvePackageRootFromSourceMapPath(
       : segments[0]!;
   if (pkgName === ".pnpm" || pkgName === ".bin" || pkgName === ".cache") return null;
 
+  const prefixBeforePkg =
+    lastIdx !== -1 ? normalized.slice(0, lastIdx + nmMarker.length) : "node_modules/";
+  const isLeadingSlash = normalized.startsWith("/");
+  const isDriveAbsolute = /^[A-Za-z]:\//.test(normalized);
+  return { normalized, pkgName, prefixBeforePkg, isLeadingSlash, isDriveAbsolute };
+}
+
+async function resolvePackageRootFromSourceMapPath(
+  sourcePath: string,
+  mapDir: string,
+  repoRoot: string,
+  mobileProjectDir: string,
+): Promise<string | null> {
+  const parsed = parseNodeModulesSourceMapPath(sourcePath);
+  if (!parsed) return null;
+  const { normalized, pkgName, prefixBeforePkg, isLeadingSlash, isDriveAbsolute } = parsed;
+  const nmMarker = "/node_modules/";
+
   const candidates: string[] = [];
   // Metro in pnpm workspaces emits project/workspace-root-relative paths like `/node_modules/.pnpm/...`.
-  if (normalized.startsWith("/") && lastIdx !== -1) {
-    const relPrefix = normalized.slice(1, lastIdx + nmMarker.length);
+  if (isLeadingSlash) {
+    const relPrefix = prefixBeforePkg.slice(1);
     candidates.push(NodePath.join(repoRoot, relPrefix, pkgName));
     candidates.push(NodePath.join(mobileProjectDir, relPrefix, pkgName));
-    candidates.push(NodePath.join(normalized.slice(0, lastIdx + nmMarker.length), pkgName));
-  } else if (NodePath.isAbsolute(normalized) && lastIdx !== -1) {
-    candidates.push(NodePath.join(normalized.slice(0, lastIdx + nmMarker.length), pkgName));
-  } else if (startsWithNm) {
-    const relPrefix =
-      lastIdx !== -1 ? normalized.slice(0, lastIdx + nmMarker.length) : "node_modules/";
-    candidates.push(NodePath.join(repoRoot, relPrefix, pkgName));
-    candidates.push(NodePath.join(mobileProjectDir, relPrefix, pkgName));
+    candidates.push(NodePath.join(prefixBeforePkg, pkgName));
+  } else if (isDriveAbsolute || NodePath.isAbsolute(normalized)) {
+    candidates.push(NodePath.join(prefixBeforePkg, pkgName));
+  } else {
+    candidates.push(NodePath.join(repoRoot, prefixBeforePkg, pkgName));
+    candidates.push(NodePath.join(mobileProjectDir, prefixBeforePkg, pkgName));
   }
   const relResolved = NodePath.resolve(mapDir, normalized);
   const relNorm = relResolved.replaceAll("\\", "/");
@@ -2410,6 +2553,111 @@ async function resolvePackageRootFromSourceMapPath(
   for (const candidate of candidates) {
     if (await fileExists(NodePath.join(candidate, "package.json"))) {
       return NodeFSP.realpath(candidate).catch(() => candidate);
+    }
+  }
+  return null;
+}
+
+const VIRTUAL_SOURCE_MAP_PREFIXES = ["__prelude__", "[", "\0", "<", "virtual:"];
+
+async function resolveNonNodeModulesSourcePath(
+  sourcePath: string,
+  mapDir: string,
+  repoRoot: string,
+  mobileProjectDir: string,
+): Promise<string | null> {
+  const normalized = sourcePath.replace(/^file:\/\//i, "").replaceAll("\\", "/");
+  const candidates: string[] = [];
+  if (normalized.startsWith("/")) {
+    const stripped = normalized.slice(1);
+    candidates.push(NodePath.join(repoRoot, stripped));
+    candidates.push(NodePath.join(mobileProjectDir, stripped));
+    candidates.push(normalized);
+  } else if (/^[A-Za-z]:\//.test(normalized) || NodePath.isAbsolute(normalized)) {
+    candidates.push(normalized);
+  } else {
+    candidates.push(NodePath.resolve(mapDir, normalized));
+    candidates.push(NodePath.join(mobileProjectDir, normalized));
+    candidates.push(NodePath.join(repoRoot, normalized));
+  }
+  for (const candidate of candidates) {
+    if (await fileExists(candidate)) return candidate;
+  }
+  return null;
+}
+
+/**
+ * Resolves the JS entrypoint script for `expo-modules-autolinking` so it can be launched
+ * directly with `process.execPath` across POSIX and Windows (avoiding `.cmd` shims).
+ */
+export function resolveExpoAutolinkingEntry(
+  mobileProjectDir: string,
+  pathImpl: Pick<typeof NodePath.posix, "join" | "dirname" | "resolve"> = NodePath,
+  fsImpl: {
+    readonly existsSync: (p: string) => boolean;
+    readonly readFileSync: (p: string, enc: "utf8") => string;
+  } = NodeFS,
+): string | null {
+  const pkgJsonPath = pathImpl.join(mobileProjectDir, "package.json");
+  const readBinFromPackageJson = (autoPkgPath: string): string | null => {
+    try {
+      const parsed = JSON.parse(fsImpl.readFileSync(autoPkgPath, "utf8")) as {
+        bin?: string | Record<string, string>;
+      };
+      const binRel =
+        typeof parsed.bin === "string"
+          ? parsed.bin
+          : parsed.bin && typeof parsed.bin === "object"
+            ? (parsed.bin["expo-modules-autolinking"] ?? Object.values(parsed.bin)[0])
+            : undefined;
+      if (!binRel || !binRel.trim()) return null;
+      const resolvedBin = pathImpl.resolve(pathImpl.dirname(autoPkgPath), binRel.trim());
+      if (/\.cmd$|\.bat$/i.test(resolvedBin)) return null;
+      return fsImpl.existsSync(resolvedBin) ? resolvedBin : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const directPkg = pathImpl.join(
+    mobileProjectDir,
+    "node_modules",
+    "expo-modules-autolinking",
+    "package.json",
+  );
+  if (fsImpl.existsSync(directPkg)) {
+    const directBin = readBinFromPackageJson(directPkg);
+    if (directBin) return directBin;
+  }
+
+  if (fsImpl === NodeFS && fsImpl.existsSync(pkgJsonPath)) {
+    try {
+      const mobilePkg = JSON.parse(fsImpl.readFileSync(pkgJsonPath, "utf8")) as {
+        dependencies?: Record<string, unknown>;
+        devDependencies?: Record<string, unknown>;
+      };
+      const hasExpoDep =
+        Boolean(mobilePkg.dependencies?.expo) ||
+        Boolean(mobilePkg.dependencies?.["expo-modules-autolinking"]) ||
+        Boolean(mobilePkg.devDependencies?.expo) ||
+        Boolean(mobilePkg.devDependencies?.["expo-modules-autolinking"]);
+      if (hasExpoDep) {
+        const reqFromMobile = NodeModule.createRequire(pkgJsonPath);
+        try {
+          const autoPkg = reqFromMobile.resolve("expo-modules-autolinking/package.json");
+          const bin = readBinFromPackageJson(autoPkg);
+          if (bin) return bin;
+        } catch {
+          // Under pnpm strict isolation, resolve via the direct `expo` dependency.
+        }
+        const expoPkg = reqFromMobile.resolve("expo/package.json");
+        const reqFromExpo = NodeModule.createRequire(expoPkg);
+        const autoPkg = reqFromExpo.resolve("expo-modules-autolinking/package.json");
+        const bin = readBinFromPackageJson(autoPkg);
+        if (bin) return bin;
+      }
+    } catch {
+      // Not installed in this project (e.g. minimal unit-test fixtures).
     }
   }
   return null;
@@ -2482,15 +2730,10 @@ async function discoverMobileNativePackageRoots(
 ): Promise<ReadonlySet<string>> {
   const nativeRoots = new Set<string>();
 
-  // 1. Run Expo autolinking resolvers (Expo modules + React Native community modules) when available
-  //    so all transitive native modules (including pods/Gradle projects) are audited.
-  const autolinkingBin = NodePath.join(
-    mobileProjectDir,
-    "node_modules",
-    ".bin",
-    NodePath.sep === "\\" ? "expo-modules-autolinking.cmd" : "expo-modules-autolinking",
-  );
-  if (await fileExists(autolinkingBin)) {
+  // 1. Run Expo autolinking JS entrypoint via Node (`process.execPath`) so it works identically
+  //    on POSIX and Windows without executing `.cmd` shims, auditing all transitive native modules.
+  const autolinkingEntry = resolveExpoAutolinkingEntry(mobileProjectDir);
+  if (autolinkingEntry) {
     const queries = platforms.flatMap((platform) => [
       { kind: "expo" as const, platform, args: ["resolve", "--json", "--platform", platform] },
       {
@@ -2501,11 +2744,15 @@ async function discoverMobileNativePackageRoots(
     ]);
     const results = await Promise.all(
       queries.map(async (query) => {
-        const { stdout } = await execFileAsync(autolinkingBin, query.args, {
-          cwd: mobileProjectDir,
-          encoding: "utf8",
-          maxBuffer: 16 * 1024 * 1024,
-        });
+        const { stdout } = await execFileAsync(
+          process.execPath,
+          [autolinkingEntry, ...query.args],
+          {
+            cwd: mobileProjectDir,
+            encoding: "utf8",
+            maxBuffer: 16 * 1024 * 1024,
+          },
+        );
         const trimmed = stdout.trim();
         const jsonStart = trimmed.indexOf("{");
         if (jsonStart === -1) {
@@ -2614,6 +2861,74 @@ async function discoverMobileNativePackageRoots(
   return nativeRoots;
 }
 
+const HERMES_BYTECODE_MAGIC = Uint8Array.from([0xc6, 0x1f, 0xbc, 0x03, 0xc1, 0x03, 0x19, 0x1f]);
+
+function isHermesBytecode(bytes: Uint8Array): boolean {
+  if (bytes.length < HERMES_BYTECODE_MAGIC.length) return false;
+  for (let i = 0; i < HERMES_BYTECODE_MAGIC.length; i++) {
+    if (bytes[i] !== HERMES_BYTECODE_MAGIC[i]) return false;
+  }
+  return true;
+}
+
+function extractBundlePairingMetadata(
+  bundleFile: string,
+  bundleBytes: Uint8Array,
+): {
+  readonly embeddedDebugId: string | null;
+  readonly expectedStemDebugId: string | null;
+  readonly sourceMappingUrl: string | null;
+  readonly hermes: boolean;
+} {
+  const hermes = isHermesBytecode(bundleBytes);
+  const latin1 = Buffer.from(
+    bundleBytes.buffer,
+    bundleBytes.byteOffset,
+    bundleBytes.byteLength,
+  ).toString("latin1");
+  const debugIdMatch =
+    /\/\/#\s*debugId=([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})/.exec(
+      latin1,
+    );
+  const mapUrlMatch = !hermes ? /\/\/#\s*sourceMappingURL=([^\r\n\s]+)/.exec(latin1) : null;
+  const stem = NodePath.basename(bundleFile, NodePath.extname(bundleFile));
+  // Expo content-hashed exports use `<entry>-<hexHash>.(hbc|js)` and derive debugId via stringToUUID(stem).
+  const expectedStemDebugId = /^.+-[0-9a-f]{16,}$/i.test(stem) ? expoStringToUuid(stem) : null;
+  return {
+    embeddedDebugId: debugIdMatch ? debugIdMatch[1]!.toLowerCase() : null,
+    expectedStemDebugId,
+    sourceMappingUrl: mapUrlMatch ? mapUrlMatch[1]!.trim() : null,
+    hermes,
+  };
+}
+
+function validateSourceMapMappings(
+  parsed: { readonly mappings?: unknown; readonly sections?: unknown },
+  label: string,
+): { readonly hasSections: boolean; readonly sectionMaps: ReadonlyArray<Record<string, unknown>> } {
+  if (Array.isArray(parsed.sections) && parsed.sections.length > 0) {
+    const sectionMaps: Array<Record<string, unknown>> = [];
+    for (const section of parsed.sections) {
+      if (!isRecord(section) || !isRecord(section.map)) {
+        throw new Error(`Mobile bundle source map "${label}" has an invalid indexed section.`);
+      }
+      sectionMaps.push(section.map);
+    }
+    return { hasSections: true, sectionMaps };
+  }
+  if (typeof parsed.mappings !== "string" || parsed.mappings.trim().length === 0) {
+    throw new Error(
+      `Mobile bundle source map "${label}" has empty or missing VLQ mappings; cannot verify bundle coverage.`,
+    );
+  }
+  if (!/[A-Za-z0-9+/]/.test(parsed.mappings)) {
+    throw new Error(
+      `Mobile bundle source map "${label}" contains no VLQ mapping segments; cannot verify bundle coverage.`,
+    );
+  }
+  return { hasSections: false, sectionMaps: [] };
+}
+
 async function auditMobileSourceMapFile(
   mapFile: string,
   label: string,
@@ -2623,39 +2938,260 @@ async function auditMobileSourceMapFile(
   auditedPkgRoots: Set<string>,
   config: ThirdPartyLicensesConfig,
   allowlist: CopyleftAllowlist,
-): Promise<void> {
-  const parsed = JSON.parse(await NodeFSP.readFile(mapFile, "utf8")) as {
+  bundleFile?: string,
+): Promise<{
+  readonly mapSha256: string;
+  readonly bundleSha256: string | null;
+  readonly debugId: string | null;
+}> {
+  const mapBytes = await NodeFSP.readFile(mapFile);
+  const mapSha256 = sha256Hex(mapBytes);
+  const parsed = JSON.parse(mapBytes.toString("utf8")) as {
+    version?: unknown;
+    file?: unknown;
+    debugId?: unknown;
+    debug_id?: unknown;
     sources?: unknown;
+    mappings?: unknown;
+    sections?: unknown;
   };
-  if (!Array.isArray(parsed.sources) || parsed.sources.length === 0) {
+  if (parsed.version !== 3) {
     throw new Error(
-      `Mobile bundle source map "${label}" has no source entries; cannot verify bundled modules.`,
+      `Mobile bundle source map "${label}" must be a Source Map v3 JSON object (got version ${String(parsed.version)}).`,
     );
   }
-  const sources = parsed.sources.map(String).filter((s) => s.trim().length > 0);
-  if (sources.length === 0) {
-    throw new Error(
-      `Mobile bundle source map "${label}" has no valid source entries; cannot verify bundled modules.`,
-    );
+
+  const hasSections = Array.isArray(parsed.sections) && parsed.sections.length > 0;
+  const mapsToValidate: Array<Record<string, unknown>> = [];
+  if (hasSections) {
+    for (const section of parsed.sections as ReadonlyArray<unknown>) {
+      if (!isRecord(section) || !isRecord(section.map)) {
+        throw new Error(`Mobile bundle source map "${label}" has an invalid indexed section.`);
+      }
+      mapsToValidate.push(section.map);
+    }
+  } else {
+    mapsToValidate.push(parsed as Record<string, unknown>);
   }
+
   const mapDir = NodePath.dirname(mapFile);
-  for (const sourcePath of sources) {
-    if (!sourcePath.includes("node_modules")) continue;
-    const pkgRoot = await resolvePackageRootFromSourceMapPath(
-      sourcePath,
-      mapDir,
-      repoRoot,
-      mobileProjectDir,
-    );
-    if (!pkgRoot) {
+  let resolvedRealSources = 0;
+
+  for (const mapObj of mapsToValidate) {
+    if (!Array.isArray(mapObj.sources) || mapObj.sources.length === 0) {
       throw new Error(
-        `Mobile bundle source map "${label}" references unresolvable node_modules source "${sourcePath}".`,
+        `Mobile bundle source map "${label}" has no source entries; cannot verify bundled modules.`,
       );
     }
-    if (auditedPkgRoots.has(pkgRoot)) continue;
-    await auditSingleStagedPackage(pkgRoot, mapFile, mobileBundles, config, allowlist);
-    auditedPkgRoots.add(pkgRoot);
+    validateSourceMapMappings(mapObj, label);
+    for (let idx = 0; idx < mapObj.sources.length; idx++) {
+      const rawEntry = mapObj.sources[idx];
+      if (typeof rawEntry !== "string" || rawEntry.trim().length === 0) {
+        throw new Error(
+          `Mobile bundle source map "${label}" contains invalid non-string or empty source entry at index ${idx} (${String(rawEntry)}).`,
+        );
+      }
+      const sourcePath = rawEntry.trim();
+      if (/(?:^|[/\\])node_modules[/\\]/.test(sourcePath)) {
+        const pkgRoot = await resolvePackageRootFromSourceMapPath(
+          sourcePath,
+          mapDir,
+          repoRoot,
+          mobileProjectDir,
+        );
+        if (!pkgRoot) {
+          throw new Error(
+            `Mobile bundle source map "${label}" references unresolvable node_modules source "${sourcePath}".`,
+          );
+        }
+        resolvedRealSources += 1;
+        if (auditedPkgRoots.has(pkgRoot)) continue;
+        await auditSingleStagedPackage(
+          pkgRoot,
+          mapFile,
+          mobileBundles,
+          config,
+          allowlist,
+          repoRoot,
+        );
+        auditedPkgRoots.add(pkgRoot);
+      } else {
+        const isVirtual = VIRTUAL_SOURCE_MAP_PREFIXES.some((prefix) =>
+          sourcePath.startsWith(prefix),
+        );
+        if (isVirtual) continue;
+        const resolvedFile = await resolveNonNodeModulesSourcePath(
+          sourcePath,
+          mapDir,
+          repoRoot,
+          mobileProjectDir,
+        );
+        if (!resolvedFile) {
+          throw new Error(
+            `Mobile bundle source map "${label}" references unresolvable source "${sourcePath}".`,
+          );
+        }
+        resolvedRealSources += 1;
+      }
+    }
   }
+
+  if (resolvedRealSources === 0) {
+    throw new Error(
+      `Mobile bundle source map "${label}" resolved zero real source files; cannot verify bundle coverage.`,
+    );
+  }
+
+  const rawDebugId =
+    typeof parsed.debugId === "string"
+      ? parsed.debugId.trim()
+      : typeof parsed.debug_id === "string"
+        ? parsed.debug_id.trim()
+        : "";
+  const mapDebugId = rawDebugId.length > 0 ? rawDebugId.toLowerCase() : null;
+
+  let bundleSha256: string | null = null;
+  if (bundleFile) {
+    const bundleBytes = await NodeFSP.readFile(bundleFile);
+    if (bundleBytes.length === 0) {
+      throw new Error(`Mobile bundle "${bundleFile}" is empty.`);
+    }
+    bundleSha256 = sha256Hex(bundleBytes);
+    const bundleMeta = extractBundlePairingMetadata(bundleFile, bundleBytes);
+
+    if (bundleMeta.embeddedDebugId) {
+      if (!mapDebugId || mapDebugId !== bundleMeta.embeddedDebugId) {
+        throw new Error(
+          `Mobile source map "${label}" debugId (${mapDebugId ?? "missing"}) does not match bundle "${NodePath.basename(bundleFile)}" embedded debugId (${bundleMeta.embeddedDebugId}).`,
+        );
+      }
+    }
+    if (bundleMeta.expectedStemDebugId) {
+      if (!mapDebugId || mapDebugId !== bundleMeta.expectedStemDebugId) {
+        throw new Error(
+          `Mobile source map "${label}" debugId (${mapDebugId ?? "missing"}) does not match bundle "${NodePath.basename(bundleFile)}" expected debugId (${bundleMeta.expectedStemDebugId}).`,
+        );
+      }
+    } else if (mapDebugId && bundleMeta.hermes) {
+      const stemUuid = expoStringToUuid(
+        NodePath.basename(bundleFile, NodePath.extname(bundleFile)),
+      );
+      const latin1 = Buffer.from(
+        bundleBytes.buffer,
+        bundleBytes.byteOffset,
+        bundleBytes.byteLength,
+      ).toString("latin1");
+      if (mapDebugId !== stemUuid && !latin1.toLowerCase().includes(mapDebugId)) {
+        throw new Error(
+          `Mobile source map "${label}" debugId (${mapDebugId}) does not match Hermes bundle "${NodePath.basename(bundleFile)}".`,
+        );
+      }
+    }
+    if (bundleMeta.sourceMappingUrl) {
+      const expectedMapBase = NodePath.basename(bundleMeta.sourceMappingUrl.split("?")[0]!);
+      if (expectedMapBase !== NodePath.basename(mapFile)) {
+        throw new Error(
+          `Mobile bundle "${NodePath.basename(bundleFile)}" sourceMappingURL "${expectedMapBase}" does not match "${NodePath.basename(mapFile)}".`,
+        );
+      }
+    }
+    if (typeof parsed.file === "string" && parsed.file.trim().length > 0) {
+      const mapFileBase = NodePath.basename(parsed.file.trim());
+      const bundleBase = NodePath.basename(bundleFile);
+      const jsCounterpart = bundleBase.replace(/\.hbc$/i, ".js");
+      if (mapFileBase !== bundleBase && mapFileBase !== jsCounterpart) {
+        throw new Error(
+          `Mobile source map "${label}" file field "${mapFileBase}" does not match bundle "${bundleBase}".`,
+        );
+      }
+    }
+  }
+
+  return { mapSha256, bundleSha256, debugId: mapDebugId };
+}
+
+export async function writeMobileBundleAuditManifest(
+  manifestPath: string,
+  manifest: MobileBundleAuditManifest,
+): Promise<void> {
+  await NodeFSP.mkdir(NodePath.dirname(manifestPath), { recursive: true });
+  await NodeFSP.writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
+}
+
+export async function verifyMobileBundleAuditManifest(options: {
+  readonly manifestPath: string;
+  readonly exportDir: string;
+}): Promise<MobileBundleAuditManifest> {
+  if (!(await fileExists(options.manifestPath))) {
+    throw new Error(`Mobile bundle audit manifest does not exist: ${options.manifestPath}`);
+  }
+  const manifest = JSON.parse(
+    await NodeFSP.readFile(options.manifestPath, "utf8"),
+  ) as MobileBundleAuditManifest;
+  if (
+    manifest.schemaVersion !== 1 ||
+    !Array.isArray(manifest.bundles) ||
+    manifest.bundles.length === 0
+  ) {
+    throw new Error(`Invalid or empty mobile bundle audit manifest: ${options.manifestPath}`);
+  }
+
+  const expectedBundleRels = new Set<string>();
+  for (const entry of manifest.bundles) {
+    expectedBundleRels.add(entry.bundlePath);
+    const bundleAbs = NodePath.join(options.exportDir, entry.bundlePath);
+    const mapAbs = NodePath.join(options.exportDir, entry.mapPath);
+    if (!(await fileExists(bundleAbs))) {
+      throw new Error(`Audited mobile bundle "${entry.bundlePath}" is missing before upload.`);
+    }
+    if (!(await fileExists(mapAbs))) {
+      throw new Error(`Audited mobile source map "${entry.mapPath}" is missing before upload.`);
+    }
+    const actualBundleSha = sha256Hex(await NodeFSP.readFile(bundleAbs));
+    if (actualBundleSha !== entry.bundleSha256) {
+      throw new Error(
+        `Mobile bundle "${entry.bundlePath}" digest changed since audit (expected ${entry.bundleSha256}, got ${actualBundleSha}).`,
+      );
+    }
+    const actualMapBytes = await NodeFSP.readFile(mapAbs);
+    const actualMapSha = sha256Hex(actualMapBytes);
+    if (actualMapSha !== entry.mapSha256) {
+      throw new Error(
+        `Mobile source map "${entry.mapPath}" digest changed since audit (expected ${entry.mapSha256}, got ${actualMapSha}).`,
+      );
+    }
+    if (entry.debugId) {
+      const parsedMap = JSON.parse(actualMapBytes.toString("utf8")) as {
+        debugId?: unknown;
+        debug_id?: unknown;
+      };
+      const mapDebugId = (
+        typeof parsedMap.debugId === "string"
+          ? parsedMap.debugId
+          : typeof parsedMap.debug_id === "string"
+            ? parsedMap.debug_id
+            : ""
+      )
+        .trim()
+        .toLowerCase();
+      if (mapDebugId !== entry.debugId.toLowerCase()) {
+        throw new Error(
+          `Mobile source map "${entry.mapPath}" debugId changed since audit (expected ${entry.debugId}, got ${mapDebugId || "missing"}).`,
+        );
+      }
+    }
+  }
+
+  const allFiles = await listFilesRecursive(options.exportDir);
+  for (const file of allFiles) {
+    if (!/\.(?:m?js|cjs|hbc)$/i.test(file)) continue;
+    const rel = NodePath.relative(options.exportDir, file).replaceAll("\\", "/");
+    if (!expectedBundleRels.has(rel)) {
+      throw new Error(`Unaudited mobile bundle "${rel}" found in export before upload.`);
+    }
+  }
+
+  return manifest;
 }
 
 async function auditMobileNativeAndLocalModules(
@@ -2671,7 +3207,14 @@ async function auditMobileNativeAndLocalModules(
   const nativeRoots = await discoverMobileNativePackageRoots(mobileProjectDir, repoRoot, platforms);
   for (const realRoot of nativeRoots) {
     if (auditedPkgRoots.has(realRoot)) continue;
-    await auditSingleStagedPackage(realRoot, mobilePkgPath, mobileBundles, config, allowlist);
+    await auditSingleStagedPackage(
+      realRoot,
+      mobilePkgPath,
+      mobileBundles,
+      config,
+      allowlist,
+      repoRoot,
+    );
     auditedPkgRoots.add(realRoot);
   }
 
@@ -2705,7 +3248,10 @@ async function auditMobileExportDir(
   config: ThirdPartyLicensesConfig,
   allowlist: CopyleftAllowlist,
   platform?: "ios" | "android",
-): Promise<ReadonlyArray<string>> {
+): Promise<{
+  readonly wasmFiles: ReadonlyArray<string>;
+  readonly bundlePairs: ReadonlyArray<MobileBundleAuditPair>;
+}> {
   const allFiles = await listFilesRecursive(exportDir);
   if (allFiles.length === 0) {
     throw new Error(`Mobile export artifact directory "${exportDir}" is empty.`);
@@ -2725,8 +3271,9 @@ async function auditMobileExportDir(
   const mobileBundles = new Set(["mobile"]);
   const auditedPkgRoots = new Set<string>();
   const auditedMaps = new Set<string>();
+  const bundlePairs: MobileBundleAuditPair[] = [];
 
-  // 1. Require a 1:1 companion `.map` for every emitted bundle file, and audit all source maps.
+  // 1. Require a 1:1 verified companion `.map` for every emitted bundle file, and audit all maps.
   for (const bundleFile of bundleFiles) {
     const companionMap = `${bundleFile}.map`;
     if (!(await fileExists(companionMap))) {
@@ -2734,7 +3281,7 @@ async function auditMobileExportDir(
         `Mobile bundle "${NodePath.relative(exportDir, bundleFile)}" is missing its companion source map "${NodePath.basename(companionMap)}".`,
       );
     }
-    await auditMobileSourceMapFile(
+    const pairResult = await auditMobileSourceMapFile(
       companionMap,
       NodePath.relative(exportDir, companionMap),
       repoRoot,
@@ -2743,7 +3290,15 @@ async function auditMobileExportDir(
       auditedPkgRoots,
       config,
       allowlist,
+      bundleFile,
     );
+    bundlePairs.push({
+      bundlePath: NodePath.relative(exportDir, bundleFile).replaceAll("\\", "/"),
+      bundleSha256: pairResult.bundleSha256!,
+      mapPath: NodePath.relative(exportDir, companionMap).replaceAll("\\", "/"),
+      mapSha256: pairResult.mapSha256,
+      debugId: pairResult.debugId,
+    });
     auditedMaps.add(NodePath.resolve(companionMap));
   }
   for (const mapFile of mapFiles) {
@@ -2828,15 +3383,14 @@ async function auditMobileExportDir(
     }
   }
 
-  return wasmFiles;
+  return { wasmFiles, bundlePairs };
 }
 
 /**
- * Audits a single EAS Build emitted source map plus all autolinked native modules and local
- * mobile modules. Used by `eas-build-on-success` before sourcemap/artifact upload.
+ * Audits autolinked native modules and local mobile modules only (for EAS development-client
+ * builds that do not embed a JS bundle).
  */
-export async function auditMobileBuildSourceMap(options: {
-  readonly mapPath: string;
+export async function auditMobileNativeModulesOnly(options: {
   readonly repoRoot: string;
   readonly mobileProjectDir?: string;
   readonly platform?: "ios" | "android";
@@ -2852,22 +3406,8 @@ export async function auditMobileBuildSourceMap(options: {
   const allowlist = await readCopyleftAllowlist(allowlistFile);
   const mobileProjectDir =
     options.mobileProjectDir ?? NodePath.join(options.repoRoot, "apps/mobile");
-  if (!(await fileExists(options.mapPath))) {
-    throw new Error(`Mobile build source map does not exist: ${options.mapPath}`);
-  }
-
   const mobileBundles = new Set(["mobile"]);
   const auditedPkgRoots = new Set<string>();
-  await auditMobileSourceMapFile(
-    options.mapPath,
-    options.mapPath,
-    options.repoRoot,
-    mobileProjectDir,
-    mobileBundles,
-    auditedPkgRoots,
-    config,
-    allowlist,
-  );
   const platforms: ReadonlyArray<"ios" | "android"> = options.platform
     ? [options.platform]
     : ["ios", "android"];
@@ -2881,6 +3421,70 @@ export async function auditMobileBuildSourceMap(options: {
     allowlist,
   );
   return { auditedPackages: auditedPkgRoots.size };
+}
+
+/**
+ * Audits a single EAS Build emitted source map plus all autolinked native modules and local
+ * mobile modules. Used by `eas-build-on-success` before sourcemap/artifact upload.
+ */
+export async function auditMobileBuildSourceMap(options: {
+  readonly mapPath: string;
+  readonly bundlePath?: string;
+  readonly repoRoot: string;
+  readonly mobileProjectDir?: string;
+  readonly platform?: "ios" | "android";
+  readonly configFile?: string | URL;
+  readonly copyleftAllowlistFile?: string | URL;
+}): Promise<{
+  readonly auditedPackages: number;
+  readonly mapSha256: string;
+  readonly bundleSha256: string | null;
+  readonly debugId: string | null;
+}> {
+  const configFile =
+    options.configFile ?? NodePath.join(options.repoRoot, "third-party-licenses.config.json");
+  const allowlistFile =
+    options.copyleftAllowlistFile ??
+    NodePath.join(options.repoRoot, "third-party-copyleft-allowlist.json");
+  const { config } = await readConfig(configFile);
+  const allowlist = await readCopyleftAllowlist(allowlistFile);
+  const mobileProjectDir =
+    options.mobileProjectDir ?? NodePath.join(options.repoRoot, "apps/mobile");
+  if (!(await fileExists(options.mapPath))) {
+    throw new Error(`Mobile build source map does not exist: ${options.mapPath}`);
+  }
+
+  const mobileBundles = new Set(["mobile"]);
+  const auditedPkgRoots = new Set<string>();
+  const pairResult = await auditMobileSourceMapFile(
+    options.mapPath,
+    options.mapPath,
+    options.repoRoot,
+    mobileProjectDir,
+    mobileBundles,
+    auditedPkgRoots,
+    config,
+    allowlist,
+    options.bundlePath,
+  );
+  const platforms: ReadonlyArray<"ios" | "android"> = options.platform
+    ? [options.platform]
+    : ["ios", "android"];
+  await auditMobileNativeAndLocalModules(
+    mobileProjectDir,
+    options.repoRoot,
+    platforms,
+    mobileBundles,
+    auditedPkgRoots,
+    config,
+    allowlist,
+  );
+  return {
+    auditedPackages: auditedPkgRoots.size,
+    mapSha256: pairResult.mapSha256,
+    bundleSha256: pairResult.bundleSha256,
+    debugId: pairResult.debugId,
+  };
 }
 
 /**
@@ -3002,6 +3606,7 @@ export async function createMobileBundleLicenseGuard(options: {
  */
 export async function auditShippedArtifactDir(options: AuditShippedArtifactOptions): Promise<{
   readonly wasmFiles: ReadonlyArray<string>;
+  readonly bundlePairs?: ReadonlyArray<MobileBundleAuditPair>;
 }> {
   const configFile =
     options.configFile ?? NodePath.join(options.repoRoot, "third-party-licenses.config.json");
@@ -3016,14 +3621,19 @@ export async function auditShippedArtifactDir(options: AuditShippedArtifactOptio
   }
 
   if (options.bundle === "web") {
-    const { wasmFiles } = await auditWebArtifactDir(options.artifactDir, config, allowlist);
+    const { wasmFiles } = await auditWebArtifactDir(
+      options.artifactDir,
+      config,
+      allowlist,
+      options.repoRoot,
+    );
     return { wasmFiles };
   }
 
   if (options.bundle === "mobile") {
     const mobileProjectDir =
       options.mobileProjectDir ?? NodePath.join(options.repoRoot, "apps/mobile");
-    const wasmFiles = await auditMobileExportDir(
+    const { wasmFiles, bundlePairs } = await auditMobileExportDir(
       options.artifactDir,
       options.repoRoot,
       mobileProjectDir,
@@ -3031,7 +3641,7 @@ export async function auditShippedArtifactDir(options: AuditShippedArtifactOptio
       allowlist,
       options.platform,
     );
-    return { wasmFiles };
+    return { wasmFiles, bundlePairs };
   }
 
   const allFiles = await listFilesRecursive(options.artifactDir);
@@ -3058,7 +3668,7 @@ export async function auditShippedArtifactDir(options: AuditShippedArtifactOptio
   ];
   for (const candidate of webSubdirCandidates) {
     if (await dirExists(candidate)) {
-      const webAudit = await auditWebArtifactDir(candidate, config, allowlist);
+      const webAudit = await auditWebArtifactDir(candidate, config, allowlist, options.repoRoot);
       wasmFiles.push(...webAudit.wasmFiles);
       auditedWebManifests.push(webAudit.manifest);
       skipPrefixes.push(`${NodePath.resolve(candidate)}${NodePath.sep}`);
@@ -3074,32 +3684,52 @@ export async function auditShippedArtifactDir(options: AuditShippedArtifactOptio
     NodePath.join(options.artifactDir, "apps/server/node_modules"),
   ]) {
     if (await dirExists(nmCandidate)) {
-      const nmAudit = await auditStagedNodeModules(nmCandidate, allowedBundles, config, allowlist);
+      const nmAudit = await auditStagedNodeModules(
+        nmCandidate,
+        allowedBundles,
+        config,
+        allowlist,
+        options.repoRoot,
+      );
       auditedNodeModulePackages += nmAudit.auditedCount;
       for (const pkgName of nmAudit.packageNames) stagedPackageNames.add(pkgName);
       skipPrefixes.push(`${NodePath.resolve(nmCandidate)}${NodePath.sep}`);
     }
   }
 
-  // Verify shipped LGPL notice accompanies staged @breezystack/lamejs in packaged outputs.
+  // Verify shipped LGPL notice accompanies staged @breezystack/lamejs and matches scripts/licenses/lamejs.LICENSE.
   if (
     stagedPackageNames.has("@breezystack/lamejs") &&
     (options.bundle === "cli-archive" ||
       options.bundle === "desktop" ||
       auditedWebManifests.length > 0)
   ) {
+    const expectedLameNoticePath = NodePath.join(
+      options.repoRoot,
+      "scripts/licenses/lamejs.LICENSE",
+    );
+    const expectedLameNotice = (await fileExists(expectedLameNoticePath))
+      ? normalizeLgplNoticeText(await NodeFSP.readFile(expectedLameNoticePath, "utf8"))
+      : null;
     const hasLameNotice = auditedWebManifests.some((manifest) =>
-      manifest.entries.some(
-        (entry) =>
-          entry.kind === "package" &&
-          entry.name === "@breezystack/lamejs" &&
-          entry.license.toLowerCase() === "lgpl-3.0" &&
-          /GNU LESSER GENERAL PUBLIC LICENSE/i.test(entry.noticeText),
-      ),
+      manifest.entries.some((entry) => {
+        if (
+          entry.kind !== "package" ||
+          entry.name !== "@breezystack/lamejs" ||
+          entry.license.toLowerCase() !== "lgpl-3.0"
+        ) {
+          return false;
+        }
+        const normalizedNotice = normalizeLgplNoticeText(entry.noticeText ?? "");
+        if (normalizedNotice.length === 0) return false;
+        return expectedLameNotice
+          ? normalizedNotice === expectedLameNotice
+          : /GNU LESSER GENERAL PUBLIC LICENSE/i.test(normalizedNotice);
+      }),
     );
     if (!hasLameNotice) {
       throw new Error(
-        `Shipped ${options.bundle} artifact stages "@breezystack/lamejs" without an LGPL-3.0 notice entry in third-party-licenses.json.`,
+        `Shipped ${options.bundle} artifact stages "@breezystack/lamejs" without an LGPL-3.0 notice entry matching scripts/licenses/lamejs.LICENSE in third-party-licenses.json.`,
       );
     }
   }
@@ -3231,6 +3861,15 @@ export async function auditShippedArtifactDir(options: AuditShippedArtifactOptio
       if (/node_modules\/mupdf\/|from\s+["']mupdf["']|require\(["']mupdf["']\)/.test(code)) {
         throw new Error(
           `Built ${options.bundle} chunk "${rel}" references disallowed AGPL package "mupdf".`,
+        );
+      }
+      if (
+        code.includes("LameInternalFlags") &&
+        code.includes("BitStream") &&
+        code.includes("Mp3Encoder")
+      ) {
+        throw new Error(
+          `Built ${options.bundle} chunk "${rel}" bundles LGPL package "@breezystack/lamejs" inline; it must stay external as its verbatim upstream dist file.`,
         );
       }
     }

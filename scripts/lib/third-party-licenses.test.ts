@@ -8,14 +8,20 @@ import * as NodePath from "node:path";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 
 import {
+  auditMobileNativeModulesOnly,
   auditShippedArtifactDir,
   auditShippedLicenses,
   classifySpdxLicenseExpression,
   createMobileBundleLicenseGuard,
+  expoStringToUuid,
   generateThirdPartyLicenseManifest,
   isCopyleftLicenseExpression,
   isPinnedLgplSourceUrl,
+  parseNodeModulesSourceMapPath,
   readCopyleftAllowlist,
+  resolveExpoAutolinkingEntry,
+  verifyMobileBundleAuditManifest,
+  writeMobileBundleAuditManifest,
 } from "./third-party-licenses.js";
 import { isRuntimeExternalCliDependency } from "./cli-external-packages.js";
 
@@ -518,6 +524,11 @@ describe("third-party license generation", () => {
   it("rejects an unlisted copyleft WASM planted in web, server, SEA, CLI archive, and desktop artifact paths (HIGH 1)", async () => {
     const repoRoot = NodePath.resolve(import.meta.dirname, "../..");
 
+    const realHeicRoot = await NodeFSP.realpath(
+      NodePath.join(repoRoot, "apps/web/node_modules/heic-to"),
+    );
+    const realHeicLicense = await NodeFSP.readFile(NodePath.join(realHeicRoot, "LICENSE"), "utf8");
+
     const makeValidWebDir = async (dir: string) => {
       await NodeFSP.mkdir(NodePath.join(dir, "assets"), { recursive: true });
       await writeJson(NodePath.join(dir, "third-party-licenses.json"), {
@@ -528,29 +539,16 @@ describe("third-party license generation", () => {
             kind: "package",
             license: "LGPL-3.0",
             name: "heic-to",
-            noticeText: "GNU LESSER GENERAL PUBLIC LICENSE Version 3",
+            noticeText: realHeicLicense,
             sourceUrl: "https://registry.npmjs.org/heic-to/-/heic-to-1.5.2.tgz",
             version: "1.5.2",
           },
         ],
       });
-      await NodeFSP.writeFile(
+      await NodeFSP.copyFile(
+        NodePath.join(realHeicRoot, "dist/csp/heic-to.js"),
         NodePath.join(dir, "assets/heic-to-1.5.2.js"),
-        `${"const isHeic = async () => false;\nconst heicTo = async () => null;\n"}${"// readable line\n".repeat(60)}`,
-        "utf8",
       );
-      await writeJson(NodePath.join(dir, "assets/heic-to-1.5.2.js.map"), {
-        version: 3,
-        file: "heic-to-1.5.2.js",
-        sources: [
-          "heic-to@1.5.2/src/index.js",
-          "heic-to@1.5.2/src/lib/libheif-without-unsafe-eval.js",
-          "heic-to@1.5.2/src/worker.js",
-        ],
-        sourcesContent: ["a", "b", "c"],
-        names: [],
-        mappings: "AAAA",
-      });
     };
 
     const plantUnlistedCopyleftWasm = async (dir: string) => {
@@ -1067,6 +1065,10 @@ describe("third-party license generation", () => {
     const realLameRoot = await NodeFSP.realpath(
       NodePath.join(repoRoot, "apps/server/node_modules/@breezystack/lamejs"),
     );
+    const realHeicRoot = await NodeFSP.realpath(
+      NodePath.join(repoRoot, "apps/web/node_modules/heic-to"),
+    );
+    const realHeicLicense = await NodeFSP.readFile(NodePath.join(realHeicRoot, "LICENSE"), "utf8");
     const lameStage = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-lame-read-"));
     tempDirectories.push(lameStage);
     await NodeFSP.mkdir(NodePath.join(lameStage, "client/assets"), { recursive: true });
@@ -1076,7 +1078,7 @@ describe("third-party license generation", () => {
         kind: "package",
         license: "LGPL-3.0",
         name: "heic-to",
-        noticeText: "GNU LESSER GENERAL PUBLIC LICENSE Version 3",
+        noticeText: realHeicLicense,
         sourceUrl: "https://registry.npmjs.org/heic-to/-/heic-to-1.5.2.tgz",
         version: "1.5.2",
       },
@@ -1085,10 +1087,9 @@ describe("third-party license generation", () => {
       schemaVersion: 1,
       entries: baseClientEntries,
     });
-    await NodeFSP.writeFile(
+    await NodeFSP.copyFile(
+      NodePath.join(realHeicRoot, "dist/csp/heic-to.js"),
       NodePath.join(lameStage, "client/assets/heic-to-1.5.2.js"),
-      `${"const isHeic = async () => false;\nconst heicTo = async () => null;\n"}${"// line\n".repeat(60)}`,
-      "utf8",
     );
     await NodeFSP.writeFile(NodePath.join(lameStage, "t3"), "#!/bin/sh\n", "utf8");
     const lameDir = NodePath.join(lameStage, "node_modules/@breezystack/lamejs");
@@ -1149,12 +1150,127 @@ describe("third-party license generation", () => {
     ).resolves.toBeDefined();
   });
 
-  it("rejects duplicate minified heic-to worker copies and incomplete source maps (HIGH 5)", async () => {
+  it("enforces verbatim LGPL dist integrity, exact upstream notices, and zero duplicate or inlined copies for heic-to and lamejs (HIGH 2)", async () => {
     const repoRoot = NodePath.resolve(import.meta.dirname, "../..");
-    const webDir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-heic-dup-"));
+    const realHeicRoot = await NodeFSP.realpath(
+      NodePath.join(repoRoot, "apps/web/node_modules/heic-to"),
+    );
+    const realHeicLicense = await NodeFSP.readFile(NodePath.join(realHeicRoot, "LICENSE"), "utf8");
+    const webDir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-heic-integrity-"));
     tempDirectories.push(webDir);
     await NodeFSP.mkdir(NodePath.join(webDir, "assets"), { recursive: true });
-    await writeJson(NodePath.join(webDir, "third-party-licenses.json"), {
+
+    const writeWebManifest = async (noticeText: string) => {
+      await writeJson(NodePath.join(webDir, "third-party-licenses.json"), {
+        schemaVersion: 1,
+        entries: [
+          {
+            bundles: ["web"],
+            kind: "package",
+            license: "LGPL-3.0",
+            name: "heic-to",
+            noticeText,
+            sourceUrl: "https://registry.npmjs.org/heic-to/-/heic-to-1.5.2.tgz",
+            version: "1.5.2",
+          },
+        ],
+      });
+    };
+
+    // 1. Replacing heic-to with two stub functions MUST FAIL verbatim SHA-256 check.
+    await writeWebManifest(realHeicLicense);
+    await NodeFSP.writeFile(
+      NodePath.join(webDir, "assets/heic-to-1.5.2.js"),
+      `${"export const isHeic = async () => false;\nexport const heicTo = async () => null;\n"}${"// stub\n".repeat(60)}`,
+      "utf8",
+    );
+    await expect(
+      auditShippedArtifactDir({ artifactDir: webDir, bundle: "web", repoRoot }),
+    ).rejects.toThrow(/failed verbatim integrity check|SHA-256/i);
+
+    // 2. Emptying or truncating heic-to noticeText MUST FAIL even when the JS file is verbatim.
+    await NodeFSP.copyFile(
+      NodePath.join(realHeicRoot, "dist/csp/heic-to.js"),
+      NodePath.join(webDir, "assets/heic-to-1.5.2.js"),
+    );
+    await writeWebManifest("");
+    await expect(
+      auditShippedArtifactDir({ artifactDir: webDir, bundle: "web", repoRoot }),
+    ).rejects.toThrow(/empty LGPL noticeText/i);
+
+    await writeWebManifest("GNU LESSER GENERAL PUBLIC LICENSE Version 3");
+    await expect(
+      auditShippedArtifactDir({ artifactDir: webDir, bundle: "web", repoRoot }),
+    ).rejects.toThrow(/does not match the upstream heic-to LICENSE/i);
+
+    // 3. Verbatim dist/csp/heic-to.js + exact upstream LICENSE text PASSES.
+    await writeWebManifest(realHeicLicense);
+    await expect(
+      auditShippedArtifactDir({ artifactDir: webDir, bundle: "web", repoRoot }),
+    ).resolves.toBeDefined();
+
+    // 4. Duplicate heic-to copy in web output MUST FAIL.
+    await NodeFSP.writeFile(
+      NodePath.join(webDir, "assets/heic-to-deadbeef.js"),
+      "/* second copy */\n",
+      "utf8",
+    );
+    await expect(
+      auditShippedArtifactDir({ artifactDir: webDir, bundle: "web", repoRoot }),
+    ).rejects.toThrow(/Duplicate heic-to asset/);
+
+    // 5. Server/SEA output that bundles @breezystack/lamejs inline MUST FAIL.
+    const serverDir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-lame-inline-"));
+    tempDirectories.push(serverDir);
+    for (const wasm of ["pdfium.wasm", "synctex.wasm"]) {
+      await NodeFSP.writeFile(
+        NodePath.join(serverDir, wasm),
+        Uint8Array.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]),
+      );
+      await NodeFSP.writeFile(
+        NodePath.join(serverDir, `${wasm}.LICENSE`),
+        "SPDX-License-Identifier: MIT\nMIT License\n",
+        "utf8",
+      );
+    }
+    await NodeFSP.writeFile(
+      NodePath.join(serverDir, "bin.mjs"),
+      "function LameInternalFlags() {}\nfunction BitStream() {}\nfunction Mp3Encoder() {}\n",
+      "utf8",
+    );
+    await expect(
+      auditShippedArtifactDir({ artifactDir: serverDir, bundle: "server", repoRoot }),
+    ).rejects.toThrow(/bundles LGPL package "@breezystack\/lamejs" inline/i);
+
+    // 6. CLI archive with stub/emptied @breezystack/lamejs noticeText MUST FAIL.
+    const realLameRoot = await NodeFSP.realpath(
+      NodePath.join(repoRoot, "apps/server/node_modules/@breezystack/lamejs"),
+    );
+    const lameNoticeStage = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-lame-not-"));
+    tempDirectories.push(lameNoticeStage);
+    await NodeFSP.mkdir(NodePath.join(lameNoticeStage, "client/assets"), { recursive: true });
+    await NodeFSP.copyFile(
+      NodePath.join(realHeicRoot, "dist/csp/heic-to.js"),
+      NodePath.join(lameNoticeStage, "client/assets/heic-to-1.5.2.js"),
+    );
+    await NodeFSP.writeFile(NodePath.join(lameNoticeStage, "t3"), "#!/bin/sh\n", "utf8");
+    const lamePkgDir = NodePath.join(lameNoticeStage, "node_modules/@breezystack/lamejs");
+    await NodeFSP.mkdir(NodePath.join(lamePkgDir, "dist"), { recursive: true });
+    await writeJson(NodePath.join(lamePkgDir, "package.json"), {
+      name: "@breezystack/lamejs",
+      version: "1.2.7",
+      license: "LGPL-3.0",
+      module: "dist/lamejs.js",
+    });
+    await NodeFSP.copyFile(
+      NodePath.join(realLameRoot, "dist/lamejs.js"),
+      NodePath.join(lamePkgDir, "dist/lamejs.js"),
+    );
+    await NodeFSP.copyFile(
+      NodePath.join(realLameRoot, "LICENSE"),
+      NodePath.join(lamePkgDir, "LICENSE"),
+    );
+    await writeJson(NodePath.join(lameNoticeStage, "client/third-party-licenses.json"), {
       schemaVersion: 1,
       entries: [
         {
@@ -1162,57 +1278,332 @@ describe("third-party license generation", () => {
           kind: "package",
           license: "LGPL-3.0",
           name: "heic-to",
-          noticeText: "GNU LESSER GENERAL PUBLIC LICENSE Version 3",
+          noticeText: realHeicLicense,
           sourceUrl: "https://registry.npmjs.org/heic-to/-/heic-to-1.5.2.tgz",
           version: "1.5.2",
         },
+        {
+          bundles: ["server"],
+          kind: "package",
+          license: "LGPL-3.0",
+          name: "@breezystack/lamejs",
+          noticeText: "LGPL-3.0 short stub",
+          sourceUrl:
+            "https://github.com/shijinyu/lamejs/tree/1fb0ef5fa177413107e2e107d054a9b994e3f79c/src/js",
+          version: "1.2.7",
+        },
       ],
     });
-    await NodeFSP.writeFile(
-      NodePath.join(webDir, "assets/heic-to-1.5.2.js"),
-      `${"const isHeic = async () => false;\nconst heicTo = async () => null;\n"}${"// line\n".repeat(60)}`,
-      "utf8",
-    );
-    // Incomplete map containing only src/index.js (missing libheif glue & worker.js) must fail.
-    await writeJson(NodePath.join(webDir, "assets/heic-to-1.5.2.js.map"), {
-      version: 3,
-      file: "heic-to-1.5.2.js",
-      sources: ["heic-to@1.5.2/src/index.js"],
-      sourcesContent: ["index"],
-      names: [],
-      mappings: "AAAA",
-    });
     await expect(
-      auditShippedArtifactDir({ artifactDir: webDir, bundle: "web", repoRoot }),
-    ).rejects.toThrow(/libheif-without-unsafe-eval\.js/);
+      auditShippedArtifactDir({ artifactDir: lameNoticeStage, bundle: "cli-archive", repoRoot }),
+    ).rejects.toThrow(/matching scripts\/licenses\/lamejs\.LICENSE/i);
 
-    // Fix the source map, then add a duplicate minified worker copy -> must fail!
-    await writeJson(NodePath.join(webDir, "assets/heic-to-1.5.2.js.map"), {
-      version: 3,
-      file: "heic-to-1.5.2.js",
-      sources: [
-        "heic-to@1.5.2/src/index.js",
-        "heic-to@1.5.2/src/lib/libheif-without-unsafe-eval.js",
-        "heic-to@1.5.2/src/worker.js",
-      ],
-      sourcesContent: ["index", "libheif", "worker"],
-      names: [],
-      mappings: "AAAA",
-    });
-    await NodeFSP.writeFile(
-      NodePath.join(webDir, "assets/heic-to-deadbeef.js"),
-      "/* second minified copy */\n",
-      "utf8",
-    );
-    await expect(
-      auditShippedArtifactDir({ artifactDir: webDir, bundle: "web", repoRoot }),
-    ).rejects.toThrow(/Duplicate heic-to asset/);
-
-    // Verify apps/web/vite.config.ts includes unminifiedHeicToAssetPlugin in worker.plugins.
+    // Verify apps/web/vite.config.ts wires unminifiedHeicToAssetPlugin into both main and worker graphs.
     const webViteConfig = await NodeFSP.readFile(
       NodePath.join(repoRoot, "apps/web/vite.config.ts"),
       "utf8",
     );
     expect(webViteConfig).toMatch(/worker:\s*\{[\s\S]*unminifiedHeicToAssetPlugin/);
+  });
+
+  it("blocks mobile source-map spoofing (cross-platform debugId, null sources, empty mappings) and verifies export manifests (HIGH 1)", async () => {
+    const repoRoot = NodePath.resolve(import.meta.dirname, "../..");
+    const fixture = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-mobile-spoof-"));
+    tempDirectories.push(fixture);
+
+    const mobileProj = NodePath.join(fixture, "mobile-proj");
+    await writeJson(NodePath.join(mobileProj, "package.json"), {
+      name: "fixture-mobile-spoof",
+      dependencies: { "mit-runtime-ui": "1.0.0" },
+    });
+    await writeJson(NodePath.join(mobileProj, "node_modules/mit-runtime-ui/package.json"), {
+      name: "mit-runtime-ui",
+      version: "1.0.0",
+      license: "MIT",
+    });
+    const mitSource = NodePath.join(mobileProj, "node_modules/mit-runtime-ui/index.js");
+    await NodeFSP.writeFile(mitSource, "export const ui = 1;\n", "utf8");
+
+    const exportDir = NodePath.join(fixture, "dist");
+    const iosDir = NodePath.join(exportDir, "_expo/static/js/ios");
+    await NodeFSP.mkdir(iosDir, { recursive: true });
+    const iosStem = "entry-0123456789abcdef0123456789abcdef";
+    const androidStem = "entry-fedcba9876543210fedcba9876543210";
+    const iosDebugId = expoStringToUuid(iosStem);
+    const androidDebugId = expoStringToUuid(androidStem);
+    const hermesHeader = Uint8Array.from([
+      0xc6, 0x1f, 0xbc, 0x03, 0xc1, 0x03, 0x19, 0x1f, 0x60, 0x00, 0x00, 0x00,
+    ]);
+    const bundlePath = NodePath.join(iosDir, `${iosStem}.hbc`);
+    const mapPath = `${bundlePath}.map`;
+    await NodeFSP.writeFile(bundlePath, hermesHeader);
+
+    // 1. Pairing an iOS bundle with an Android map (different debugId) MUST FAIL.
+    await writeJson(mapPath, {
+      version: 3,
+      debugId: androidDebugId,
+      sources: [mitSource],
+      names: [],
+      mappings: "AAAA",
+    });
+    await expect(
+      auditShippedArtifactDir({
+        artifactDir: exportDir,
+        bundle: "mobile",
+        repoRoot,
+        mobileProjectDir: mobileProj,
+      }),
+    ).rejects.toThrow(/debugId.*does not match/i);
+
+    // 2. Null source entry in sources array MUST FAIL.
+    await writeJson(mapPath, {
+      version: 3,
+      debugId: iosDebugId,
+      sources: [null],
+      names: [],
+      mappings: "AAAA",
+    });
+    await expect(
+      auditShippedArtifactDir({
+        artifactDir: exportDir,
+        bundle: "mobile",
+        repoRoot,
+        mobileProjectDir: mobileProj,
+      }),
+    ).rejects.toThrow(/invalid non-string or empty source entry/i);
+
+    // 3. Empty mappings ("" or ";;;") MUST FAIL.
+    for (const emptyMappings of ["", ";;;"]) {
+      await writeJson(mapPath, {
+        version: 3,
+        debugId: iosDebugId,
+        sources: [mitSource],
+        names: [],
+        mappings: emptyMappings,
+      });
+      await expect(
+        auditShippedArtifactDir({
+          artifactDir: exportDir,
+          bundle: "mobile",
+          repoRoot,
+          mobileProjectDir: mobileProj,
+        }),
+      ).rejects.toThrow(/empty or missing VLQ mappings|no VLQ mapping segments/i);
+    }
+
+    // 4. Matching debugId + real source + non-empty mappings PASSES and produces verifiable manifest.
+    await writeJson(mapPath, {
+      version: 3,
+      debugId: iosDebugId,
+      sources: [mitSource],
+      names: [],
+      mappings: "AAAA",
+    });
+    const auditResult = await auditShippedArtifactDir({
+      artifactDir: exportDir,
+      bundle: "mobile",
+      repoRoot,
+      mobileProjectDir: mobileProj,
+    });
+    expect(auditResult.bundlePairs).toHaveLength(1);
+    expect(auditResult.bundlePairs![0]!.debugId).toBe(iosDebugId);
+
+    const manifestPath = NodePath.join(fixture, "audit-manifest.json");
+    await writeMobileBundleAuditManifest(manifestPath, {
+      schemaVersion: 1,
+      platform: "ios",
+      bundles: auditResult.bundlePairs!,
+    });
+    await expect(
+      verifyMobileBundleAuditManifest({ manifestPath, exportDir }),
+    ).resolves.toBeDefined();
+
+    // 5. Swapping the bundle bytes after audit MUST FAIL pre-upload manifest verification.
+    await NodeFSP.writeFile(bundlePath, Uint8Array.from([...hermesHeader, 0xde, 0xad, 0xbe, 0xef]));
+    await expect(verifyMobileBundleAuditManifest({ manifestPath, exportDir })).rejects.toThrow(
+      /digest changed since audit/i,
+    );
+  });
+
+  it("handles relative POSIX/Windows .pnpm source-map paths and resolves autolinker JS entrypoint without .cmd shims (MEDIUM 6)", async () => {
+    const repoRoot = NodePath.resolve(import.meta.dirname, "../..");
+
+    // 1. Relative pnpm paths with BOTH slash styles extract the package after the LAST node_modules.
+    expect(
+      parseNodeModulesSourceMapPath(
+        "node_modules/.pnpm/scheduler@0.27.0/node_modules/scheduler/index.js",
+      )?.pkgName,
+    ).toBe("scheduler");
+    expect(
+      parseNodeModulesSourceMapPath(
+        "node_modules\\.pnpm\\scheduler@0.27.0\\node_modules\\scheduler\\index.js",
+      )?.pkgName,
+    ).toBe("scheduler");
+    expect(
+      parseNodeModulesSourceMapPath(
+        "node_modules\\.pnpm\\@expo+dom-webview@1.0.0\\node_modules\\@expo\\dom-webview\\index.js",
+      )?.pkgName,
+    ).toBe("@expo/dom-webview");
+
+    // End-to-end audit with relative POSIX and Windows pnpm paths in a source map.
+    const pnpmEntries = await NodeFSP.readdir(NodePath.join(repoRoot, "node_modules/.pnpm"));
+    const schedulerPnpmDir = pnpmEntries.find((entry) => entry.startsWith("scheduler@"));
+    expect(schedulerPnpmDir).toBeDefined();
+    const relFixture = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-rel-pnpm-"));
+    tempDirectories.push(relFixture);
+    const relJsDir = NodePath.join(relFixture, "_expo/static/js/ios");
+    await NodeFSP.mkdir(relJsDir, { recursive: true });
+    await NodeFSP.writeFile(NodePath.join(relJsDir, "entry-rel.hbc"), "bytecode", "utf8");
+    await writeJson(NodePath.join(relJsDir, "entry-rel.hbc.map"), {
+      version: 3,
+      sources: [
+        `node_modules/.pnpm/${schedulerPnpmDir}/node_modules/scheduler/index.js`,
+        `node_modules\\.pnpm\\${schedulerPnpmDir}\\node_modules\\scheduler\\index.js`,
+      ],
+      names: [],
+      mappings: "AAAA",
+    });
+    await expect(
+      auditShippedArtifactDir({
+        artifactDir: relFixture,
+        bundle: "mobile",
+        repoRoot,
+        mobileProjectDir: NodePath.join(repoRoot, "apps/mobile"),
+        platform: "ios",
+      }),
+    ).resolves.toBeDefined();
+
+    // 2. Real apps/mobile autolinker resolves to a JS script, NEVER a .cmd/.bat shim.
+    const realAutoEntry = resolveExpoAutolinkingEntry(NodePath.join(repoRoot, "apps/mobile"));
+    expect(realAutoEntry).not.toBeNull();
+    expect(realAutoEntry).toMatch(/\.m?js$/i);
+    expect(realAutoEntry).not.toMatch(/\.cmd$|\.bat$/i);
+
+    // 3. Windows path.win32 unit test: resolves JS bin with Windows drive/backslash paths and rejects .cmd shims.
+    const winFiles = new Map<string, string>([
+      ["C:\\repo\\apps\\mobile\\node_modules\\.bin\\expo-modules-autolinking.cmd", "@echo off\r\n"],
+      [
+        "C:\\repo\\apps\\mobile\\node_modules\\expo-modules-autolinking\\package.json",
+        JSON.stringify({
+          name: "expo-modules-autolinking",
+          version: "1.0.0",
+          bin: { "expo-modules-autolinking": "./bin/expo-modules-autolinking.js" },
+        }),
+      ],
+      [
+        "C:\\repo\\apps\\mobile\\node_modules\\expo-modules-autolinking\\bin\\expo-modules-autolinking.js",
+        "#!/usr/bin/env node\n",
+      ],
+      [
+        "C:\\repo\\apps\\mobile\\node_modules\\expo-modules-autolinking\\bin\\shim.cmd",
+        "@echo off\r\n",
+      ],
+    ]);
+    const winFs = {
+      existsSync: (p: string) => winFiles.has(p),
+      readFileSync: (p: string) => {
+        const val = winFiles.get(p);
+        if (val === undefined) throw new Error(`ENOENT: ${p}`);
+        return val;
+      },
+    };
+    const resolvedWin = resolveExpoAutolinkingEntry(
+      "C:\\repo\\apps\\mobile",
+      NodePath.win32,
+      winFs,
+    );
+    expect(resolvedWin).toBe(
+      "C:\\repo\\apps\\mobile\\node_modules\\expo-modules-autolinking\\bin\\expo-modules-autolinking.js",
+    );
+
+    // If a package.json points bin at a .cmd shim, resolveExpoAutolinkingEntry MUST reject it.
+    winFiles.set(
+      "C:\\repo\\apps\\mobile\\node_modules\\expo-modules-autolinking\\package.json",
+      JSON.stringify({
+        name: "expo-modules-autolinking",
+        version: "1.0.0",
+        bin: { "expo-modules-autolinking": "./bin/shim.cmd" },
+      }),
+    );
+    expect(resolveExpoAutolinkingEntry("C:\\repo\\apps\\mobile", NodePath.win32, winFs)).toBeNull();
+  });
+
+  it("fails when an MPL native module appears ONLY in Expo autolinking resolver output (MEDIUM 7)", async () => {
+    const repoRoot = NodePath.resolve(import.meta.dirname, "../..");
+    const fixture = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-resolver-only-"));
+    tempDirectories.push(fixture);
+
+    // Place the MPL native package COMPLETELY OUTSIDE mobileProj/package.json and mobileProj/node_modules
+    // so the fallback dependency-graph walker CANNOT see it; only the Expo native resolver reports it.
+    const externalMplDir = NodePath.join(fixture, "external-native-store/mpl-resolver-only");
+    await NodeFSP.mkdir(NodePath.join(externalMplDir, "ios"), { recursive: true });
+    await writeJson(NodePath.join(externalMplDir, "package.json"), {
+      name: "mpl-resolver-only",
+      version: "1.0.0",
+      license: "MPL-2.0",
+    });
+
+    const mobileProj = NodePath.join(fixture, "mobile-proj");
+    await writeJson(NodePath.join(mobileProj, "package.json"), {
+      name: "resolver-only-mobile",
+      dependencies: { "mit-js-only": "1.0.0" },
+    });
+    await writeJson(NodePath.join(mobileProj, "node_modules/mit-js-only/package.json"), {
+      name: "mit-js-only",
+      version: "1.0.0",
+      license: "MIT",
+    });
+    const mitFile = NodePath.join(mobileProj, "node_modules/mit-js-only/index.js");
+    await NodeFSP.writeFile(mitFile, "export const ok = true;\n", "utf8");
+
+    // Provide a stub expo-modules-autolinking JS entrypoint whose resolve output includes externalMplDir.
+    const autoPkgDir = NodePath.join(mobileProj, "node_modules/expo-modules-autolinking");
+    await NodeFSP.mkdir(NodePath.join(autoPkgDir, "bin"), { recursive: true });
+    await writeJson(NodePath.join(autoPkgDir, "package.json"), {
+      name: "expo-modules-autolinking",
+      version: "1.0.0",
+      bin: { "expo-modules-autolinking": "bin/expo-modules-autolinking.js" },
+    });
+    await NodeFSP.writeFile(
+      NodePath.join(autoPkgDir, "bin/expo-modules-autolinking.js"),
+      `const args = process.argv.slice(2);
+if (args[0] === "resolve") {
+  process.stdout.write(JSON.stringify({
+    modules: [{ packageName: "mpl-resolver-only", pods: [{ podspecDir: ${JSON.stringify(NodePath.join(externalMplDir, "ios"))} }] }]
+  }));
+} else {
+  process.stdout.write(JSON.stringify({ dependencies: {} }));
+}\n`,
+      "utf8",
+    );
+
+    const exportDir = NodePath.join(fixture, "dist");
+    const jsDir = NodePath.join(exportDir, "_expo/static/js/ios");
+    await NodeFSP.mkdir(jsDir, { recursive: true });
+    await NodeFSP.writeFile(NodePath.join(jsDir, "entry.hbc"), "bytecode", "utf8");
+    await writeJson(NodePath.join(jsDir, "entry.hbc.map"), {
+      version: 3,
+      sources: [mitFile],
+      names: [],
+      mappings: "AAAA",
+    });
+
+    await expect(
+      auditShippedArtifactDir({
+        artifactDir: exportDir,
+        bundle: "mobile",
+        repoRoot,
+        mobileProjectDir: mobileProj,
+        platform: "ios",
+      }),
+    ).rejects.toThrow(/Disallowed copyleft.*mpl-resolver-only/i);
+
+    await expect(
+      auditMobileNativeModulesOnly({
+        repoRoot,
+        mobileProjectDir: mobileProj,
+        platform: "ios",
+      }),
+    ).rejects.toThrow(/Disallowed copyleft.*mpl-resolver-only/i);
   });
 });

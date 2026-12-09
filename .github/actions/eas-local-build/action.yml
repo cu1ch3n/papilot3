@@ -168,10 +168,12 @@ runs:
         PLATFORM: ${{ inputs.platform }}
       run: |
         audit_dir="$RUNNER_TEMP/mobile-license-audit-$PLATFORM"
-        rm -rf "$audit_dir"
+        audit_manifest="$RUNNER_TEMP/mobile-license-audit-$PLATFORM.json"
+        rm -rf "$audit_dir" "$audit_manifest"
         ./node_modules/.bin/expo export --platform "$PLATFORM" --source-maps --output-dir "$audit_dir"
-        node scripts/audit-mobile-export.mts "$audit_dir" --platform "$PLATFORM"
-        rm -rf "$audit_dir"
+        node scripts/audit-mobile-export.mts "$audit_dir" --platform "$PLATFORM" --write-manifest "$audit_manifest"
+        node scripts/audit-mobile-export.mts --verify-manifest "$audit_manifest" "$audit_dir"
+        rm -rf "$audit_dir" "$audit_manifest"
 
     - name: Build
       shell: bash

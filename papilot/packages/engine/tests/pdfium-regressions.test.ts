@@ -1006,15 +1006,18 @@ end`;
     expect(missingPagesMeta.allUnicodesAmbiguous).toBe(true);
     expect(missingPagesMeta.hasBlendModes).toBe(true);
 
-    // An unresolved /Kids entry must fail closed (page 0 must NOT silently inherit kid 1's metadata).
-    const brokenKidPdf = buildRawPdf([
-      `1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj`,
-      `2 0 obj << /Type /Pages /Kids [99 0 R 3 0 R] /Count 2 >> endobj`,
-      `3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >> endobj`,
-    ]);
-    const brokenKidMeta = new PdfInspector(brokenKidPdf).inspectPage(0);
-    expect(brokenKidMeta.allUnicodesAmbiguous).toBe(true);
-    expect(brokenKidMeta.hasBlendModes).toBe(true);
+    // An unresolved /Kids entry must fail closed for the whole document regardless of sibling order
+    // (both [99 0 R 3 0 R] and [3 0 R 99 0 R] must fail closed on page 0).
+    for (const kidsOrder of ["[99 0 R 3 0 R]", "[3 0 R 99 0 R]"]) {
+      const brokenKidPdf = buildRawPdf([
+        `1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj`,
+        `2 0 obj << /Type /Pages /Kids ${kidsOrder} /Count 2 >> endobj`,
+        `3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >> endobj`,
+      ]);
+      const brokenKidMeta = new PdfInspector(brokenKidPdf).inspectPage(0);
+      expect(brokenKidMeta.allUnicodesAmbiguous, kidsOrder).toBe(true);
+      expect(brokenKidMeta.hasBlendModes, kidsOrder).toBe(true);
+    }
   });
 
   it("charges all filter stages to budget, bounds CMap ranges, rejects truncated PNG predictors, enforces deadlines, and survives fuzzing (HIGH 3)", () => {
@@ -1084,15 +1087,31 @@ end`;
     expect(timedOut.hasBlendModes).toBe(true);
 
     // Wall-clock deadline check with high maxSteps using an injectable deterministic clock.
-    let virtualClockMs = 0;
-    const clockTimedOut = new PdfInspector(simplePdf, {
+    // Advances the clock past the deadline ONLY AFTER the first successful tick check (call 2 returns
+    // 10ms <= 50ms; call 3+ returns 200ms > 50ms), so checking the clock only on tick 1 fails this test.
+    const multiFontObjs: string[] = [
+      `1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj`,
+      `2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj`,
+      `3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /Font << ${Array.from({ length: 24 }, (_, idx) => `/F${idx} ${idx + 4} 0 R`).join(" ")} >> >> >> endobj`,
+      ...Array.from(
+        { length: 24 },
+        (_, idx) =>
+          `${idx + 4} 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj`,
+      ),
+    ];
+    const multiFontPdf = buildRawPdf(multiFontObjs);
+    let clockCalls = 0;
+    const clockTimedOut = new PdfInspector(multiFontPdf, {
       maxSteps: 100_000,
       maxInspectMs: 50,
       now: () => {
-        virtualClockMs += 100;
-        return virtualClockMs;
+        clockCalls += 1;
+        if (clockCalls === 1) return 0; // deadline setup: deadlineAt = 50
+        if (clockCalls === 2) return 10; // first tick check succeeds (10 <= 50)
+        return 200; // subsequent periodic tick check exceeds deadline (200 > 50)
       },
     }).inspectPage(0);
+    expect(clockCalls).toBeGreaterThanOrEqual(3);
     expect(clockTimedOut.allUnicodesAmbiguous).toBe(true);
     expect(clockTimedOut.hasBlendModes).toBe(true);
 
@@ -1466,5 +1485,35 @@ end`;
     const threeColTightPage = threeColTightDoc.page(0);
     expect(threeColTightPage.twoColumns).toBe(false);
     expect(threeColTightPage.lines.length).toBe(12);
+
+    // 4. Genuine 2-column page with shortened right-column prose (~162pt vs 246pt left column,
+    //    ratio ~1.52 > 1.35) while 8 of 12 left-column rows contain a 15pt-gutter table:
+    //    must STILL classify twoColumns === true and preserve 24 column-ordered lines (MEDIUM 4).
+    const shortRightColDoc = buildPdfFixture((builder) => {
+      const mono = builder.standardFont("Courier");
+      const ops: string[] = [];
+      for (let row = 0; row < 12; row++) {
+        const y = 700 - row * 16;
+        // Left column spans x=50..296 (246pt); right column has 27 chars (162pt) at x=313..475.
+        if (row >= 2 && row < 10) {
+          ops.push(
+            `BT /F1 10 Tf 50 ${y} Td (Metric name row 0${row}) Tj 123 0 Td (Score value 9${row}.1 pct) Tj 140 0 Td (Short right prose line 000${row}) Tj ET`,
+          );
+        } else {
+          ops.push(
+            `BT /F1 10 Tf 50 ${y} Td (Left column prose discusses the setup row) Tj 263 0 Td (Short right prose line 000${row}) Tj ET`,
+          );
+        }
+      }
+      builder.addPage({
+        bounds: [0, 0, 612, 792],
+        resources: { Font: { F1: mono } },
+        content: ops.join("\n"),
+      });
+    });
+    docs.push(shortRightColDoc);
+    const shortRightPage = shortRightColDoc.page(0);
+    expect(shortRightPage.twoColumns).toBe(true);
+    expect(shortRightPage.lines.length).toBe(24);
   });
 });

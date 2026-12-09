@@ -388,8 +388,11 @@ function isTwoColumnLayout(
   );
 }
 
-function hasAlignedInternalGutter(gaps: ReadonlyArray<LineSpanGap>, minRows: number): boolean {
-  if (gaps.length < minRows) return false;
+function findAlignedInternalGutterX(
+  gaps: ReadonlyArray<LineSpanGap>,
+  minRows: number,
+): number | null {
+  if (gaps.length < minRows) return null;
   for (const cand of gaps) {
     const x = (cand.gapStart + cand.gapEnd) / 2;
     const rows = new Set<number>();
@@ -398,9 +401,9 @@ function hasAlignedInternalGutter(gaps: ReadonlyArray<LineSpanGap>, minRows: num
         rows.add(Math.round(other.yMid / 3));
       }
     }
-    if (rows.size >= minRows) return true;
+    if (rows.size >= minRows) return x;
   }
-  return false;
+  return null;
 }
 
 // Split merged two-column prose lines using column-scale evidence so single-column tables stay intact.
@@ -517,8 +520,8 @@ function splitLinesByAlignedGutters(
     const matchingLineIndices = new Set(matching.map((c) => c.lineIndex));
 
     // Reject 4+-column tables (both halves have aligned internal gutters) and 3-column layouts
-    // (the wider ~2/3 side has an aligned internal gutter), while keeping genuine 2-column pages
-    // where only one column contains a local table alongside continuous prose in the other column.
+    // (a pair of aligned gutters straddling the page center), without requiring similar left/right
+    // text widths so genuine 2-column pages with short prose lines opposite a local table still split.
     const internalMinRows = Math.max(3, Math.ceil(distinctRows.size * 0.5));
     const isTableGutterGap = (g: LineSpanGap): boolean => {
       const wordGap = lineMedianWordGap.get(g.lineIndex) ?? 0;
@@ -531,21 +534,13 @@ function splitLinesByAlignedGutters(
       (g) =>
         matchingLineIndices.has(g.lineIndex) && g.gapStart > bandRight + 4 && isTableGutterGap(g),
     );
-    const hasLeftInternal = hasAlignedInternalGutter(leftInternalGaps, internalMinRows);
-    const hasRightInternal = hasAlignedInternalGutter(rightInternalGaps, internalMinRows);
-    const leftSpans = matching
-      .map((c) => c.gapStart - rawLines[c.lineIndex]!.rect[0])
-      .sort((a, b) => a - b);
-    const rightSpans = matching
-      .map((c) => rawLines[c.lineIndex]!.rect[2] - c.gapEnd)
-      .sort((a, b) => a - b);
-    const medianLeftSpan = leftSpans[Math.floor(leftSpans.length / 2)]!;
-    const medianRightSpan = rightSpans[Math.floor(rightSpans.length / 2)]!;
-    if (
-      (hasLeftInternal && hasRightInternal) ||
-      (hasLeftInternal && medianLeftSpan > medianRightSpan * 1.35) ||
-      (hasRightInternal && medianRightSpan > medianLeftSpan * 1.35)
-    ) {
+    const leftInternalX = findAlignedInternalGutterX(leftInternalGaps, internalMinRows);
+    const rightInternalX = findAlignedInternalGutterX(rightInternalGaps, internalMinRows);
+    const isFourPlusColumnTable = leftInternalX !== null && rightInternalX !== null;
+    const isThreeColumnStraddle =
+      (leftInternalX !== null && leftInternalX < pageWidth * 0.45 && gx > pageWidth * 0.55) ||
+      (rightInternalX !== null && gx < pageWidth * 0.45 && rightInternalX > pageWidth * 0.55);
+    if (isFourPlusColumnTable || isThreeColumnStraddle) {
       continue;
     }
 

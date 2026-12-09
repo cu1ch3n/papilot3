@@ -989,6 +989,12 @@ export class PdfInspector {
   private readonly cmapCache = new Map<number, CachedCMapResult>();
   private readonly pageCache = new Map<number, PagePdfMetadata>();
   private pagesRootRef: PdfRef | null = null;
+  private pageTreeValidated = false;
+  private pageTreeValid = false;
+  private readonly pageEntries: Array<{
+    readonly pageDict: Map<string, string>;
+    readonly inheritedResources: string | undefined;
+  }> = [];
   /** Number of streams decoded; exposed for performance/regression tests. */
   decodedStreamCount = 0;
 
@@ -1316,73 +1322,67 @@ export class PdfInspector {
     return this.readStreamAtOffset(entry.offsetOrObjStm);
   }
 
-  private resolvePageDict(pageIndex: number): {
-    readonly pageDict: Map<string, string>;
-    readonly inheritedResources: string | undefined;
-  } | null {
+  private ensurePageTree(): boolean {
+    if (this.pageTreeValidated) return this.pageTreeValid;
+    this.pageTreeValidated = true;
+
     if (!this.pagesRootRef) {
-      if (!this.rootRef) return null;
+      if (!this.rootRef) return false;
       const catalog = this.readObjectDict(`${this.rootRef.objNum} ${this.rootRef.genNum} R`);
       this.pagesRootRef = parseRef(catalog?.get("Pages"));
     }
-    if (!this.pagesRootRef) return null;
+    if (!this.pagesRootRef) return false;
 
-    let currentRef: PdfRef = this.pagesRootRef;
-    let remaining = pageIndex;
-    let inheritedResources: string | undefined;
     const visited = new Set<number>();
+    const walk = (
+      ref: PdfRef,
+      inheritedResources: string | undefined,
+      depth: number,
+    ): number | null => {
+      if (depth >= 64 || !tickGuard(this.activeGuard, 1)) return null;
+      if (visited.has(ref.objNum)) return null;
+      visited.add(ref.objNum);
 
-    for (let depth = 0; depth < 64; depth++) {
-      if (!tickGuard(this.activeGuard, 1)) return null;
-      if (visited.has(currentRef.objNum)) return null;
-      visited.add(currentRef.objNum);
-      const node = this.readObjectDict(`${currentRef.objNum} ${currentRef.genNum} R`);
+      const node = this.readObjectDict(`${ref.objNum} ${ref.genNum} R`);
       if (!node) return null;
-      const res = node.get("Resources");
-      if (res) inheritedResources = res;
-
+      const nextResources = node.get("Resources") ?? inheritedResources;
       const nodeType = decodePdfName(node.get("Type") ?? "");
-      if (nodeType === "Page") {
-        return remaining === 0 ? { pageDict: node, inheritedResources } : null;
-      }
 
+      if (nodeType === "Page") {
+        this.pageEntries.push({ pageDict: node, inheritedResources: nextResources });
+        return 1;
+      }
+      if (nodeType !== "Pages") return null;
+
+      const declaredCount = parseIntValue(node.get("Count"));
+      if (declaredCount === null || declaredCount < 0) return null;
       const kidsRaw = node.get("Kids");
-      if (!kidsRaw) return null;
+      if (!kidsRaw) return declaredCount === 0 ? 0 : null;
       const kids = parseArrayItems(kidsRaw);
-      let advanced = false;
+      let leafTotal = 0;
       for (const kidStr of kids) {
         if (!tickGuard(this.activeGuard, 1)) return null;
         const kidRef = parseRef(kidStr);
         if (!kidRef) return null;
-        const kidDict = this.readObjectDict(kidStr);
-        if (!kidDict) return null;
-        const kidType = decodePdfName(kidDict.get("Type") ?? "");
-        let count: number;
-        if (kidType === "Page") {
-          count = 1;
-        } else if (kidType === "Pages") {
-          const parsedCount = parseIntValue(kidDict.get("Count"));
-          if (parsedCount === null || parsedCount < 0) return null;
-          count = parsedCount;
-        } else {
-          return null;
-        }
-        if (remaining < count) {
-          if (kidType === "Page") {
-            return {
-              pageDict: kidDict,
-              inheritedResources: kidDict.get("Resources") ?? inheritedResources,
-            };
-          }
-          currentRef = kidRef;
-          advanced = true;
-          break;
-        }
-        remaining -= count;
+        const subCount = walk(kidRef, nextResources, depth + 1);
+        if (subCount === null) return null;
+        leafTotal += subCount;
       }
-      if (!advanced) return null;
-    }
-    return null;
+      return leafTotal;
+    };
+
+    const total = walk(this.pagesRootRef, undefined, 0);
+    this.pageTreeValid = total !== null && !this.activeGuard?.exceeded;
+    return this.pageTreeValid;
+  }
+
+  private resolvePageDict(pageIndex: number): {
+    readonly pageDict: Map<string, string>;
+    readonly inheritedResources: string | undefined;
+  } | null {
+    if (!this.ensurePageTree()) return null;
+    if (pageIndex < 0 || pageIndex >= this.pageEntries.length) return null;
+    return this.pageEntries[pageIndex] ?? null;
   }
 
   private resolveStreamDecodeParms(dict: Map<string, string>): Map<string, string> {

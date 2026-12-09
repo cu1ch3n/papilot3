@@ -341,41 +341,20 @@ function dropUnreferencedAssetsPlugin(): Plugin {
   };
 }
 
-const VLQ_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-function encodeVlqNumber(value: number): string {
-  let vlq = value < 0 ? (-value << 1) + 1 : value << 1;
-  let encoded = "";
-  do {
-    let digit = vlq & 31;
-    vlq >>>= 5;
-    if (vlq > 0) digit |= 32;
-    encoded += VLQ_CHARS[digit]!;
-  } while (vlq > 0);
-  return encoded;
-}
-
-function escapeTemplateLiteral(text: string): string {
-  return text.replace(/\\/g, "\\\\").replace(/`/g, "\\`").replace(/\$\{/g, "\\${");
-}
-
-// Emit LGPL-licensed heic-to/csp as a single, unminified, replaceable asset assembled directly
-// from the unmodified upstream package's src/ files (for both main and worker graphs) with a
-// faithful v3 source map covering index.js, libheif-without-unsafe-eval.js, and worker.js.
-function unminifiedHeicToAssetPlugin(sourcemap: boolean | "hidden"): Plugin {
+// Emit LGPL-licensed heic-to/csp verbatim from the lockfile-pinned upstream dist file as a single,
+// separate, replaceable asset loaded dynamically via URL in both main and worker graphs.
+function unminifiedHeicToAssetPlugin(): Plugin {
   const virtualId = "\0t3code:heic-to-csp-url";
   const requireFromWeb = NodeModule.createRequire(import.meta.url);
   let isServe = false;
   let cached:
     | {
         readonly fileName: string;
-        readonly mapFileName: string;
-        readonly source: string;
-        readonly map: string;
+        readonly bytes: Uint8Array;
       }
     | undefined;
 
-  const buildAsset = () => {
+  const loadVerbatimAsset = () => {
     if (cached) return cached;
     const entryPath = requireFromWeb.resolve("heic-to");
     let pkgDir = NodePath.dirname(entryPath);
@@ -388,86 +367,8 @@ function unminifiedHeicToAssetPlugin(sourcemap: boolean | "hidden"): Plugin {
     ) as { version?: string };
     const version = typeof heicPkg.version === "string" ? heicPkg.version : "0.0.0";
     const fileName = `assets/heic-to-${version}.js`;
-    const mapFileName = `${fileName}.map`;
-
-    const indexSource = NodeFS.readFileSync(NodePath.join(pkgDir, "src/index.js"), "utf8");
-    const workerSource = NodeFS.readFileSync(NodePath.join(pkgDir, "src/worker.js"), "utf8");
-    const libheifSource = NodeFS.readFileSync(
-      NodePath.join(pkgDir, "src/lib/libheif-without-unsafe-eval.js"),
-      "utf8",
-    );
-
-    const indexLines = indexSource.split("\n");
-    const libheifLines = libheifSource.split("\n");
-    const workerLines = workerSource.split("\n");
-
-    const outputLines: string[] = [];
-    const lineMappings: Array<{ readonly src: number; readonly line: number }> = [];
-
-    for (let i = 0; i < indexLines.length; i++) {
-      const line = indexLines[i]!;
-      const markerIdx = line.indexOf("WORKER_FILE_CONTENT");
-      if (markerIdx === -1) {
-        outputLines.push(line);
-        lineMappings.push({ src: 0, line: i });
-        continue;
-      }
-      const prefix = line.slice(0, markerIdx);
-      const suffix = line.slice(markerIdx + "WORKER_FILE_CONTENT".length);
-      outputLines.push(`${prefix}\``);
-      lineMappings.push({ src: 0, line: i });
-
-      for (let li = 0; li < libheifLines.length; li++) {
-        const rawLine = libheifLines[li]!;
-        if (/^\s*export\s+default\s+buildLibheif\s*;?\s*$/.test(rawLine)) continue;
-        outputLines.push(escapeTemplateLiteral(rawLine));
-        lineMappings.push({ src: 1, line: li });
-      }
-      for (let wi = 0; wi < workerLines.length; wi++) {
-        const rawLine = workerLines[wi]!;
-        if (/^\s*import\s+buildLibheif\s+from\s+LIB_HEIF_PATH;?\s*$/.test(rawLine)) continue;
-        outputLines.push(escapeTemplateLiteral(rawLine));
-        lineMappings.push({ src: 2, line: wi });
-      }
-
-      outputLines.push(`\`${suffix}`);
-      lineMappings.push({ src: 0, line: i });
-    }
-
-    const assembled = outputLines.join("\n");
-    const withMapComment =
-      sourcemap === true
-        ? `${assembled}\n//# sourceMappingURL=${NodePath.basename(mapFileName)}\n`
-        : `${assembled}\n`;
-
-    let prevSrc = 0;
-    let prevLine = 0;
-    const mappings = lineMappings
-      .map((entry) => {
-        const seg =
-          encodeVlqNumber(0) +
-          encodeVlqNumber(entry.src - prevSrc) +
-          encodeVlqNumber(entry.line - prevLine) +
-          encodeVlqNumber(0);
-        prevSrc = entry.src;
-        prevLine = entry.line;
-        return seg;
-      })
-      .join(";");
-
-    const map = JSON.stringify({
-      version: 3,
-      file: NodePath.basename(fileName),
-      sources: [
-        `heic-to@${version}/src/index.js`,
-        `heic-to@${version}/src/lib/libheif-without-unsafe-eval.js`,
-        `heic-to@${version}/src/worker.js`,
-      ],
-      sourcesContent: [indexSource, libheifSource, workerSource],
-      names: [],
-      mappings,
-    });
-    cached = { fileName, mapFileName, source: withMapComment, map };
+    const bytes = new Uint8Array(NodeFS.readFileSync(NodePath.join(pkgDir, "dist/csp/heic-to.js")));
+    cached = { fileName, bytes };
     return cached;
   };
 
@@ -478,17 +379,12 @@ function unminifiedHeicToAssetPlugin(sourcemap: boolean | "hidden"): Plugin {
       isServe = config.command === "serve";
     },
     configureServer(server) {
-      const asset = buildAsset();
+      const asset = loadVerbatimAsset();
       server.middlewares.use((req, res, next) => {
         const pathname = req.url?.split("?")[0];
         if (pathname === `/${asset.fileName}`) {
           res.setHeader("Content-Type", "application/javascript; charset=utf-8");
-          res.end(asset.source);
-          return;
-        }
-        if (sourcemap !== false && pathname === `/${asset.mapFileName}`) {
-          res.setHeader("Content-Type", "application/json; charset=utf-8");
-          res.end(asset.map);
+          res.end(asset.bytes);
           return;
         }
         next();
@@ -500,22 +396,15 @@ function unminifiedHeicToAssetPlugin(sourcemap: boolean | "hidden"): Plugin {
     },
     load(id) {
       if (id !== virtualId) return null;
-      const asset = buildAsset();
+      const asset = loadVerbatimAsset();
       if (isServe) {
         return `export default ${JSON.stringify(`/${asset.fileName}`)};`;
       }
       const refId = this.emitFile({
         type: "asset",
         fileName: asset.fileName,
-        source: asset.source,
+        source: asset.bytes,
       });
-      if (sourcemap !== false) {
-        this.emitFile({
-          type: "asset",
-          fileName: asset.mapFileName,
-          source: asset.map,
-        });
-      }
       return `export default import.meta.ROLLUP_FILE_URL_${refId};`;
     },
   };
@@ -738,7 +627,7 @@ export default defineConfig(({ command, mode }) => {
       devCompressionPlugin(),
       chunkCycleGuardPlugin(),
       dropUnreferencedAssetsPlugin(),
-      unminifiedHeicToAssetPlugin(buildSourcemap),
+      unminifiedHeicToAssetPlugin(),
       wholeCjkFontsOnlyPlugin(),
       builtDev
         ? undefined
@@ -871,7 +760,7 @@ export default defineConfig(({ command, mode }) => {
     },
     worker: {
       format: "es",
-      plugins: () => [unminifiedHeicToAssetPlugin(buildSourcemap), wholeCjkFontsOnlyPlugin()],
+      plugins: () => [unminifiedHeicToAssetPlugin(), wholeCjkFontsOnlyPlugin()],
     },
     test: {
       projects: [
