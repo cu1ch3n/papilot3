@@ -13,7 +13,7 @@ export interface SpawnPdfProbeOptions extends PdfProbeOptions {
   readonly executablePath?: string | undefined;
   /**
    * Script that dispatches the probe subcommand, ignored for SEA executables. Defaults to the
-   * running script, so a server started as `node bin.mjs` re-invokes itself like a SEA does.
+   * entry registered with `registerPdfProbeEntry`; without one, callers must pass it.
    */
   readonly entryPath?: string | undefined;
   /** Whether executablePath is a standalone SEA binary (omit entryPath). */
@@ -31,6 +31,20 @@ export interface SpawnPdfProbeResponse {
   readonly wallTimeMs: number;
   readonly command: string;
   readonly args: ReadonlyArray<string>;
+}
+
+let registeredEntryPath: string | undefined;
+
+/**
+ * Registers the script that dispatches the probe subcommand. The Papilot server bootstrap
+ * registers the server entry; the probe never falls back to `process.argv[1]`, which may be a
+ * wrapper that would relaunch its own startup.
+ */
+export function registerPdfProbeEntry(entryPath: string): () => void {
+  registeredEntryPath = entryPath;
+  return () => {
+    if (registeredEntryPath === entryPath) registeredEntryPath = undefined;
+  };
 }
 
 export async function spawnPdfProbe(options: SpawnPdfProbeOptions): Promise<SpawnPdfProbeResponse> {
@@ -57,10 +71,10 @@ export async function spawnPdfProbe(options: SpawnPdfProbeOptions): Promise<Spaw
   }
   if (options.skipSynctex) subcommandArgs.push("--skip-synctex");
 
-  const entryPath = isExecutable ? undefined : (options.entryPath ?? process.argv[1]);
+  const entryPath = isExecutable ? undefined : (options.entryPath ?? registeredEntryPath);
   if (!isExecutable && !entryPath) {
     throw new Error(
-      `spawnPdfProbe needs an entryPath that dispatches ${PAPILOT_PDF_PROBE_SUBCOMMAND}.`,
+      `spawnPdfProbe needs an entryPath, or a registered entry, that dispatches ${PAPILOT_PDF_PROBE_SUBCOMMAND}.`,
     );
   }
   const args = [...(entryPath ? [entryPath] : []), PAPILOT_PDF_PROBE_SUBCOMMAND, ...subcommandArgs];

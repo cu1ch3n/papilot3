@@ -8,18 +8,22 @@ import spdxDeprecatedLicenseIds from "spdx-license-ids/deprecated.json" with { t
 
 export type LicenseClass = "permissive" | "weak-copyleft" | "unknown" | "strong-copyleft";
 
+export interface LicenseException {
+  readonly name: string;
+  readonly version: string;
+  readonly license: string;
+  readonly reason: string;
+}
+
 export interface ProductionPackage {
   readonly name: string;
   readonly version: string;
   readonly license: string;
-}
-
-export interface LicenseException extends ProductionPackage {
-  readonly reason: string;
+  readonly installed: boolean;
 }
 
 export interface LicenseViolation extends ProductionPackage {
-  readonly licenseClass: LicenseClass;
+  readonly problem: LicenseClass | "not installed";
 }
 
 export const LICENSE_CHECK_TARGETS = [
@@ -38,6 +42,7 @@ const PERMISSIVE = new Set([
   "BSD-2-CLAUSE",
   "BSD-3-CLAUSE",
   "BSL-1.0",
+  "CC-BY-3.0",
   "CC-BY-4.0",
   "CC0-1.0",
   "ISC",
@@ -101,17 +106,31 @@ export function classifyLicense(expression: string): LicenseClass {
   }
 }
 
-/** Flattens `pnpm licenses list --json` output, skipping first-party packages. */
-export function parsePnpmLicenses(json: string): ProductionPackage[] {
+/**
+ * Flattens `pnpm licenses list --json` output, skipping first-party packages. pnpm also lists a
+ * package it skipped installing (as `Unknown`, at a path that does not exist), so each version
+ * records whether its path exists.
+ */
+export function parsePnpmLicenses(
+  json: string,
+  exists: (path: string) => boolean = NodeFS.existsSync,
+): ProductionPackage[] {
   const byLicense = JSON.parse(json) as Record<
     string,
-    ReadonlyArray<{ readonly name: string; readonly versions: ReadonlyArray<string> }>
+    ReadonlyArray<{
+      readonly name: string;
+      readonly versions: ReadonlyArray<string>;
+      readonly paths?: ReadonlyArray<string>;
+    }>
   >;
   return Object.entries(byLicense).flatMap(([license, entries]) =>
     entries
       .filter((entry) => !FIRST_PARTY_PREFIXES.some((prefix) => entry.name.startsWith(prefix)))
       .flatMap((entry) =>
-        entry.versions.map((version) => ({ name: entry.name, version, license })),
+        entry.versions.map((version, index) => {
+          const path = entry.paths?.[index];
+          return { name: entry.name, version, license, installed: !!path && exists(path) };
+        }),
       ),
   );
 }
@@ -134,11 +153,13 @@ export function findLicenseViolations(
   exceptions: ReadonlyArray<LicenseException>,
 ): LicenseViolation[] {
   const excepted = new Set(exceptions.map((entry) => `${entry.name}@${entry.version}`));
-  return packages.flatMap((pkg) => {
+  return packages.flatMap((pkg): LicenseViolation[] => {
+    // An exception vouches for a package's files, so it never covers one that is not there.
+    if (!pkg.installed) return [{ ...pkg, problem: "not installed" }];
     const licenseClass = classifyLicense(pkg.license);
     if (licenseClass === "permissive" || licenseClass === "weak-copyleft") return [];
     if (excepted.has(`${pkg.name}@${pkg.version}`)) return [];
-    return [{ ...pkg, licenseClass }];
+    return [{ ...pkg, problem: licenseClass }];
   });
 }
 
@@ -178,13 +199,13 @@ if (import.meta.main) {
     console.error(`License check failed for ${target.name}:`);
     for (const violation of violations) {
       console.error(
-        `  - ${violation.name}@${violation.version}: ${violation.license} (${violation.licenseClass})`,
+        `  - ${violation.name}@${violation.version}: ${violation.license} (${violation.problem})`,
       );
     }
   }
   if (failed) {
     console.error(
-      `Strong copyleft and unknown licenses cannot ship. If the metadata is wrong or the license is acceptable after review, add an exact name and version entry to ${EXCEPTIONS_PATH}.`,
+      `Strong copyleft and unknown licenses cannot ship. If the metadata is wrong or the license is acceptable after review, add an exact name and version entry to ${EXCEPTIONS_PATH}. A package that is not installed was skipped by the install, so fix the install; exceptions do not apply.`,
     );
     process.exitCode = 1;
   }

@@ -9,7 +9,7 @@ import {
   runPdfProbe,
   type PdfProbeResult,
 } from "../src/probe/pdfProbeWorker.ts";
-import { spawnPdfProbe } from "../src/probe/spawnPdfProbe.ts";
+import { registerPdfProbeEntry, spawnPdfProbe } from "../src/probe/spawnPdfProbe.ts";
 import { PAPILOT_ENGINE_RUNTIME_ASSETS } from "../src/render/runtimeAssets.ts";
 
 const tempDirs: string[] = [];
@@ -216,27 +216,24 @@ describe("PDF probe assertions", () => {
     ).toThrow(/Phrase Not In Pdf/);
   });
 
-  it("runs the probe through the unpackaged server entry by default", async () => {
+  it("spawns only an explicit or registered entry, never process.argv[1]", async () => {
     const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-probe-test-"));
     tempDirs.push(dir);
-    const pdfPath = NodePath.join(dir, "sample.pdf");
-    NodeFS.writeFileSync(pdfPath, createMinimalPdfBytes("Unpackaged Probe"));
-    // Stand in for `node apps/server/src/bin.ts`, the plain-Node dev server.
-    const serverEntry = NodePath.resolve(import.meta.dirname, "../../../../apps/server/src/bin.ts");
-    const runningScript = process.argv.splice(1, 1, serverEntry);
+    const entryPath = NodePath.join(dir, "probe-entry.mjs");
+    NodeFS.writeFileSync(entryPath, "console.log(JSON.stringify({ ok: true, pageCount: 1 }));\n");
+    const probe = () =>
+      spawnPdfProbe({ pdfPath: NodePath.join(dir, "missing.pdf"), isExecutable: false });
+
+    await expect(probe()).rejects.toThrow(/needs an entryPath, or a registered entry/);
+    const unregister = registerPdfProbeEntry(entryPath);
     try {
-      const { args, result } = await spawnPdfProbe({
-        pdfPath,
-        isExecutable: false,
-        skipSynctex: true,
-        expectText: "Unpackaged Probe",
-      });
-      expect(args[0]).toBe(serverEntry);
+      const { args, result } = await probe();
+      expect(args[0]).toBe(entryPath);
       expect(result.ok).toBe(true);
-      expect(result.pageCount).toBe(1);
     } finally {
-      process.argv.splice(1, 1, ...runningScript);
+      unregister();
     }
+    await expect(probe()).rejects.toThrow(/needs an entryPath, or a registered entry/);
   });
 
   it("kills a worker that overruns its time budget, even one that ignores SIGTERM", async () => {

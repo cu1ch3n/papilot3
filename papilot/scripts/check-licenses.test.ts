@@ -12,12 +12,19 @@ import {
   type LicenseException,
 } from "./check-licenses.ts";
 
+const installPath = (id: string) => `/repo/node_modules/.pnpm/${id}`;
+
 const pnpmOutput = (byLicense: Record<string, ReadonlyArray<[string, ...string[]]>>) =>
   JSON.stringify(
     Object.fromEntries(
       Object.entries(byLicense).map(([license, packages]) => [
         license,
-        packages.map(([name, ...versions]) => ({ name, versions, license, paths: [] })),
+        packages.map(([name, ...versions]) => ({
+          name,
+          versions,
+          license,
+          paths: versions.map((version) => installPath(`${name}@${version}`)),
+        })),
       ]),
     ),
   );
@@ -25,10 +32,14 @@ const pnpmOutput = (byLicense: Record<string, ReadonlyArray<[string, ...string[]
 const violationsFor = (
   byLicense: Record<string, ReadonlyArray<[string, ...string[]]>>,
   exceptions: ReadonlyArray<LicenseException> = [],
-) =>
-  findLicenseViolations(parsePnpmLicenses(pnpmOutput(byLicense)), exceptions).map(
-    (violation) => `${violation.name}@${violation.version}:${violation.licenseClass}`,
+  notInstalled: ReadonlyArray<string> = [],
+) => {
+  const missingPaths = new Set(notInstalled.map(installPath));
+  const packages = parsePnpmLicenses(pnpmOutput(byLicense), (path) => !missingPaths.has(path));
+  return findLicenseViolations(packages, exceptions).map(
+    (violation) => `${violation.name}@${violation.version}:${violation.problem}`,
   );
+};
 
 describe("check-licenses", () => {
   it("fails a planted GPL production dependency and passes LGPL and MPL ones", () => {
@@ -74,6 +85,9 @@ describe("check-licenses", () => {
     expect(classifyLicense("MIT AND GPL-2.0-only")).toBe("strong-copyleft");
     expect(classifyLicense("GPL-2.0-only WITH Classpath-exception-2.0")).toBe("strong-copyleft");
     expect(classifyLicense("apache-2.0")).toBe("permissive");
+    expect(classifyLicense("CC-BY-3.0")).toBe("permissive");
+    expect(classifyLicense("CC-BY-SA-4.0")).toBe("unknown");
+    expect(classifyLicense("CC-BY-NC-4.0")).toBe("unknown");
     expect(classifyLicense("(MIT")).toBe("unknown");
     expect(classifyLicense("MIT WITH")).toBe("unknown");
   });
@@ -97,6 +111,36 @@ describe("check-licenses", () => {
         exceptions,
       ),
     ).toEqual(["jsbi@2.0.6:unknown", "jsbi-fork@2.0.5:unknown"]);
+  });
+
+  it("fails a listed package that is not installed, even with an exception", () => {
+    const exceptions: LicenseException[] = [
+      {
+        name: "@cursor/sdk-win32-x64",
+        version: "1.5.5",
+        license: "LicenseRef-Cursor-SDK",
+        reason: "x",
+      },
+      {
+        name: "@cursor/sdk-linux-x64",
+        version: "1.5.5",
+        license: "LicenseRef-Cursor-SDK",
+        reason: "x",
+      },
+    ];
+    expect(
+      violationsFor(
+        {
+          MIT: [["left-pad", "1.3.0"]],
+          Unknown: [
+            ["@cursor/sdk-win32-x64", "1.5.5"],
+            ["@cursor/sdk-linux-x64", "1.5.5"],
+          ],
+        },
+        exceptions,
+        ["left-pad@1.3.0", "@cursor/sdk-win32-x64@1.5.5"],
+      ),
+    ).toEqual(["left-pad@1.3.0:not installed", "@cursor/sdk-win32-x64@1.5.5:not installed"]);
   });
 
   it("keeps the checked-in exceptions file well formed and pinned to exact versions", () => {

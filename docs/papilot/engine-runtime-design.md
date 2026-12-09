@@ -26,8 +26,10 @@ values.
 
 pnpm lists only the platform packages it is configured to install. The `licenses` job sets
 `pnpm_config_supported_architectures` to every shipping target (macOS, Linux and Windows on arm64
-and x64), so it installs and lists every platform's binaries; a target package that is missing lists
-as `Unknown` and fails. A local run checks only the host platform.
+and x64), so it installs and lists every platform's binaries. pnpm also lists a target package it
+skipped installing, as `Unknown` at a path that does not exist, so the check fails any listed
+package that is not installed before it applies exceptions. A local run checks only the host
+platform.
 
 ## Exceptions
 
@@ -58,6 +60,7 @@ An entry matches only its exact name and version, so an upgrade needs a fresh re
     cycles and duplicate kids, and requires the walked page list to match PDFium's page object
     numbers. Otherwise page metadata fails closed.
   - Time budgets: the inspector gives each page a step and wall-clock budget. The PDF probe runs as
-    a worker subprocess (`__papilot-pdf-probe`) that re-invokes the running server entry (the SEA
-    binary, or `bin.mjs`/`bin.ts` under plain Node) and is killed with SIGKILL when its job budget
-    (`timeoutMs`) runs out.
+    a worker subprocess (`__papilot-pdf-probe`) that re-invokes the server: the SEA binary, or the
+    `bin.mjs`/`bin.ts` entry that the `@papilot/server` bootstrap registers. Other callers pass
+    `entryPath`; the probe never falls back to `process.argv[1]`. The worker is killed with SIGKILL
+    when its job budget (`timeoutMs`) runs out.

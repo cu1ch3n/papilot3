@@ -338,15 +338,6 @@ export class BuildCommandFailedError extends Schema.TaggedError<BuildCommandFail
   }
 }
 
-export class StageLockfileDriftError extends Schema.TaggedError<StageLockfileDriftError>()(
-  "StageLockfileDriftError",
-  { stageDir: Schema.String, packages: Schema.Array(Schema.String) },
-) {
-  override get message(): string {
-    return `The stage in ${this.stageDir} resolved packages that pnpm-lock.yaml does not pin: ${this.packages.join(", ")}`;
-  }
-}
-
 export const LINUX_DESKTOP_BUILD_PREREQUISITES = [
   { id: "cargo", description: "Rust compiler and Cargo", packages: ["cargo", "rustc"] },
   { id: "rust-target", description: "Requested Rust standard library", packages: [] },
@@ -991,77 +982,9 @@ interface StagePackageJson {
   };
 }
 
-// Deriving the stage lockfile rewrites the seed, which CI's default frozen mode refuses.
-const STAGE_LOCKFILE_ARGS = ["install", "--lockfile-only", "--no-frozen-lockfile"] as const;
-const STAGE_INSTALL_ARGS = ["install", "--prod", "--frozen-lockfile"] as const;
-
-const LockfileDocument = Schema.Struct({
-  packages: Schema.optional(
-    Schema.Record(Schema.String, Schema.Struct({ resolution: Schema.Unknown })),
-  ),
-});
-const decodeLockfileDocument = Schema.decodeEffect(fromYaml(LockfileDocument));
-
-/** Maps each `name@version` in a lockfile to its resolution (integrity or tarball). */
-const readLockfilePackages = Effect.fn("readLockfilePackages")(function* (lockfileYaml: string) {
-  const packages = new Map<string, string>();
-  // pnpm writes its own packageManager pin as a separate leading YAML document.
-  for (const document of lockfileYaml.split(/^---$/mu).filter((text) => text.trim())) {
-    const { packages: entries = {} } = yield* decodeLockfileDocument(document);
-    for (const [key, entry] of Object.entries(entries)) {
-      packages.set(key, yield* encodeJsonString(entry.resolution));
-    }
-  }
-  return packages;
-});
-
-function findUnpinnedStagePackages(
-  workspacePackages: ReadonlyMap<string, string>,
-  stagePackages: ReadonlyMap<string, string>,
-): ReadonlyArray<string> {
-  return [...stagePackages]
-    .filter(([key, resolution]) => workspacePackages.get(key) !== resolution)
-    .map(([key]) => key);
-}
-
-/**
- * Installs a stage with exactly the versions the workspace lockfile pins: the workspace lockfile
- * seeds the stage lockfile, the stage may drop packages from it but never add or change one, and
- * the install then runs frozen from it.
- */
-export const installPinnedStage = Effect.fn("installPinnedStage")(function* <E, R>(input: {
-  readonly repoRoot: string;
-  readonly stageDir: string;
-  readonly label: string;
-  readonly run: (command: ChildProcess.Command, label: string) => Effect.Effect<void, E, R>;
-}) {
-  const fs = yield* FileSystem.FileSystem;
-  const path = yield* Path.Path;
-  const workspaceLockfile = path.join(input.repoRoot, "pnpm-lock.yaml");
-  const stageLockfile = path.join(input.stageDir, "pnpm-lock.yaml");
-  const vp = Effect.fn("installPinnedStage.vp")(function* (args: ReadonlyArray<string>) {
-    const command = yield* resolveSpawnCommand("vp", [...args]);
-    yield* input.run(
-      ChildProcess.make(command.command, command.args, {
-        cwd: input.stageDir,
-        shell: command.shell,
-      }),
-      `vp ${args.join(" ")} (${input.label})`,
-    );
-  });
-
-  yield* fs.copyFile(workspaceLockfile, stageLockfile);
-  yield* vp(STAGE_LOCKFILE_ARGS);
-  const unpinned = findUnpinnedStagePackages(
-    yield* readLockfilePackages(yield* fs.readFileString(workspaceLockfile)),
-    yield* readLockfilePackages(yield* fs.readFileString(stageLockfile)),
-  );
-  if (unpinned.length > 0) {
-    return yield* new StageLockfileDriftError({ stageDir: input.stageDir, packages: unpinned });
-  }
-  yield* vp(STAGE_INSTALL_ARGS);
-});
-
+// Stages carry no lockfile by design, so a frozen-lockfile setting from CI or the
+// environment must not reach their install.
+export const STAGE_INSTALL_ARGS = ["install", "--prod", "--no-frozen-lockfile"] as const;
 export const DESKTOP_ELECTRON_LANGUAGES = ["en-US"] as const;
 export const DESKTOP_FILE_EXCLUSIONS = [
   // Cursor walks from argv[1] to platform assets; helpers and native addons need real paths outside ASAR.
@@ -3341,12 +3264,14 @@ export const stageWindowsServerSidecar = Effect.fn("stageWindowsServerSidecar")(
   }
 
   yield* Effect.log("[desktop-artifact] Installing server sidecar runtime externals...");
-  yield* installPinnedStage({
-    repoRoot: input.repoRoot,
-    stageDir: serverStageDir,
-    label: "server sidecar",
-    run: (command, label) => runCommand(command, { label, verbose: input.verbose }),
-  });
+  const installCommand = yield* resolveSpawnCommand("vp", [...STAGE_INSTALL_ARGS]);
+  yield* runCommand(
+    ChildProcess.make(installCommand.command, installCommand.args, {
+      cwd: serverStageDir,
+      shell: installCommand.shell,
+    }),
+    { label: "vp install --prod (server sidecar)", verbose: input.verbose },
+  );
 
   yield* Effect.log("[desktop-artifact] Packing server.asar...");
   yield* fs.makeDirectory(path.dirname(input.asarPath), { recursive: true });
@@ -4267,12 +4192,14 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
   }
 
   yield* Effect.log("[desktop-artifact] Installing staged production dependencies...");
-  yield* installPinnedStage({
-    repoRoot,
-    stageDir: stageAppDir,
-    label: "desktop stage",
-    run: (command, label) => runCommand(command, { label, verbose: options.verbose }),
-  });
+  const installCommand = yield* resolveSpawnCommand("vp", [...STAGE_INSTALL_ARGS]);
+  yield* runCommand(
+    ChildProcess.make(installCommand.command, installCommand.args, {
+      cwd: stageAppDir,
+      shell: installCommand.shell,
+    }),
+    { label: "vp install --prod", verbose: options.verbose },
+  );
   yield* stageClerkPasskeyNativeBinaries(stageAppDir, options.platform, options.arch);
   yield* stageKeyringNativeBinaries(stageAppDir, options.platform, options.arch);
 

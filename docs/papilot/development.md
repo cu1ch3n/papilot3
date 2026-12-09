@@ -197,6 +197,13 @@ reviewer accepts the license, add the exact package name and version to
 `papilot/license-exceptions.json`. See
 [engine-runtime-design.md](./engine-runtime-design.md) for details.
 
+## Packaging
+
+Desktop and CLI packaging install each stage's production dependencies without a lockfile, as
+upstream does, so stage installs are unpinned and resolve within the declared ranges at build time.
+Papilot's only change is `--no-frozen-lockfile`, so a frozen-lockfile setting from CI or the
+environment cannot fail that install. Pinning stage installs is a candidate to propose upstream.
+
 ## Platform caveats
 
 - **Windows:** latexmk's process tree is killed with `taskkill /PID <pid> /T /F`, awaited, and a failure is reported to the caller. `/T` finds descendants through the leader, so the kill only runs while latexmk itself is still alive. This is unit-tested with a fake `taskkill` only, and is unverified on native Windows until Windows CI covers it.

@@ -29,7 +29,7 @@
       "default": "./src/render/runtimeAssets.ts"
     },
     "./probe/spawn": {
-      "types": "./src/probe/spawnPdfProbe.ts",
+      "types": "./src/probe/spawnPdfProbe.d.ts",
       "default": "./src/probe/spawnPdfProbe.ts"
     }
   },
