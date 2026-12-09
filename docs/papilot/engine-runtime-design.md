@@ -2,7 +2,7 @@
 
 This is a design document only; no fixes are implemented. Line references are to `5cb00cd755` unless they say `main` (origin/main at `aff49c9054`) or name a package version.
 
-Revision 3 narrows the design to a first slice, **Phase A**, as the review of `ecceb78222` asked. The review closed four items, and they stay as revision 2 wrote them:
+Revision 3 narrows the design to a first slice, **Phase A**, as the review of `ecceb78222` asked. It also folds in the maintainer's license-policy decision, taken after the Electron finding (§3.4). The review closed four items, and they stay as revision 2 wrote them:
 
 - the LGPL contract (D4);
 - page identity (D7);
@@ -11,15 +11,22 @@ Revision 3 narrows the design to a first slice, **Phase A**, as the review of `e
 
 Everything outside Phase A is condensed into §6 with its known requirements, so nothing is lost.
 
-The following policy is decided and not reopened:
+**License policy** (maintainer decision, replacing the 4-entry allowlist):
 
-- **No copyleft in shipped artifacts**, except exactly four allowlisted entries: `heic-to` (LGPL), `@breezystack/lamejs` (LGPL), `libatomic` and `libffmpeg`.
-- **Build-time-only tools** pass by classification.
-- **LGPL modules** ship verbatim and un-bundled.
+- **Strong copyleft is denied:** GPL, AGPL, SSPL and similar. A strong-copyleft license with a runtime or linking exception is allowed only through an explicit declaration that names the exception. libatomic's `GPL-3.0-or-later WITH GCC-exception-3.1` is the known case.
+- **Weak copyleft is allowed with compliance:** LGPL-2.0, LGPL-2.1, LGPL-3.0, MPL-2.0, and EPL-2.0 if it comes up.
+  - The obligations are an exact notice, and a source pointer at the exact version.
+  - LGPL modules that we distribute as JS packages (heic-to, lamejs) must also stay verbatim, un-bundled and replaceable: the D4 contract.
+- **The Electron runtime is one declared component**, pinned by Electron version and platform archive digest.
+  - It ships Electron's `LICENSE` and `LICENSES.chromium.html` unmodified, with a source pointer to the matching Electron and Chromium release.
+  - libffmpeg folds into it.
+  - Policy needs no per-component Chromium audit. It does need proof that no strong-copyleft component without an exception is compiled into the darwin-arm64 archive (§3).
+- **Unknown licenses fail** (deny by default).
 - **MuPDF** stays out, and the PDF backend stays behind the engine's PDF adapter.
+- **Build-time-only tools** pass by classification.
 - **The engine LICENSE** keeps "Copyright (c) 2026 Cui Chen" above "Copyright (c) 2026 Papilot contributors".
 
-**Policy decision pending (§3.4).** Preliminary evidence from the Electron 44.10.1 darwin-arm64 archive indicates that the desktop app ships copyleft code beyond libffmpeg: Blink's LGPL-2 files, which Electron's `LICENSES.chromium.html` lists under "WebKit". Milestone 1 proves or refutes this, together with the MPL-2.0 candidates. If it is confirmed, no Electron build can pass the 4-entry policy, and the maintainer must decide before the desktop part of Phase A is implemented. This revision doesn't design around it.
+`docs/papilot/development.md` is brought in line with this policy during implementation, not in this revision.
 
 ## 0. Summary
 
@@ -36,14 +43,22 @@ The following policy is decided and not reopened:
    - Branding sources must be reviewed first-party files, identified by real location; a `file:` or `link:` dependency never qualifies.
    - Notarization and stapling move into the sign hook, so they are recorded at their actual position.
 5. **Ledgers travel with build outputs across release jobs.** The vite-manifest copy and restore, and the branding overwrite, are recorded transforms.
-6. **Milestone 1 is the Electron/Chromium component inventory**, keyed to the exact archive digest and backed by evidence of what is compiled in. It is reported to the maintainer before any implementation.
-7. **Engine.**
+6. **`decide()` is class-based** (§2.8). Every license expression is classified as permissive, weak-copyleft, strong-copyleft-with-exception, strong-copyleft or unknown.
+   - Weak copyleft passes only when its compliance record is present.
+   - An exception passes only with a declaration that names it.
+   - Strong copyleft and unknown fail.
+   - The old allowlist becomes a small declared-components file for things that have no npm metadata. It is not a copyleft exemption list.
+7. **Milestone 1** delivers three things for the exact darwin-arm64 archive, documented in this doc:
+   - the Electron runtime's declared-component record;
+   - evidence that no strong-copyleft component without an exception is compiled in;
+   - licenses for Mantle and ReactiveObjC.
+8. **Engine.**
    - A third-column rule, with the 240/150/45 pt fixture and its mirror.
    - A job-level monotonic deadline, checked in the parser and inflate loops.
    - The parent cancels a job by terminating its worker.
    - Xref and page-tree allocations at open are charged to the budget.
    - A real cancellation test.
-8. **pnpm.** One identical frozen, offline command is recorded for both trees, and §5 contains an issue draft. Branch acceptance requires a verified macOS result from the gate.
+9. **pnpm.** One identical frozen, offline command is recorded for both trees, and §5 contains an issue draft. Branch acceptance requires a verified macOS result from the gate.
 
 ## 1. Phase A scope
 
@@ -81,7 +96,7 @@ Phase A may publish exactly these files:
 
 **Placement.**
 
-- **`release` job:** the check runs after "Resolve release asset list" (release.yml:925) and before "Publish release" and "Publish first release" (`:990`, `:1007`). The inherited asset list includes CLI archives, `SHA256SUMS`, Linux, Windows and x64 artifacts, and an optional APK, so every release fails until the workflow is scoped to gated targets (Q2).
+- **`release` job:** the check runs after "Resolve release asset list" (release.yml:925) and before "Publish release" and "Publish first release" (`:990`, `:1007`). The inherited asset list includes CLI archives, `SHA256SUMS`, Linux, Windows and x64 artifacts, and an optional APK, so every release fails until the workflow is scoped to gated targets (Q3).
 - **Every other publication step** runs the same check with no gated target, so each one is rejected:
   - `update_feed`;
   - `publish_cli` (the npm launcher fetches CLI archives);
@@ -92,31 +107,31 @@ Phase A may publish exactly these files:
 
 ### 1.3 Desktop parts (macOS arm64)
 
-| Part                     | Location in the `.app`                                                                                                                                                                                         | Producer                                                                                                                                                    |
-| ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `desktop-shell`          | `app.asar` → `apps/desktop/dist-electron/**`                                                                                                                                                                   | The seven Rolldown pack entries (`apps/desktop/vite.config.ts:90–194`)                                                                                      |
-| `server-tree`            | `app.asar` → `apps/server/dist/**`, plus the unpacked fonts and `.glb` files under `app.asar.unpacked/`                                                                                                        | Nested target                                                                                                                                               |
-| `server-runtime-deps`    | `app.asar` → `node_modules/**`, and `app.asar.unpacked/node_modules/**`                                                                                                                                        | The desktop stage's pnpm graph, captured before any cleanup                                                                                                 |
-| `cursor-sdk-platform`    | `Resources/node_modules/@cursor/**`                                                                                                                                                                            | Relocated stage packages (`build-desktop-artifact.ts:1461`)                                                                                                 |
-| `electron-runtime`       | Everything that comes from the Electron dist zip, after renames, the plist rewrite and locale pruning. This includes `libffmpeg.dylib`, the helper apps, and the Squirrel, Mantle and ReactiveObjC frameworks. | The verified Electron zip, plus the milestone 1 inventory                                                                                                   |
-| `resource-monitor`       | `Resources/resource-monitor/**`                                                                                                                                                                                | Cargo ledger                                                                                                                                                |
-| `apple-speech`           | The Swift helper under `Resources/`                                                                                                                                                                            | First-party source. Its dynamic dependencies must be on a pinned list of system libraries.                                                                  |
-| `compile-cache`          | What `generatePreparedServerCache` writes under `Resources/`                                                                                                                                                   | The afterPack hook. The output is generated; its inputs are the verified server chunks and the packaged Electron binary.                                    |
-| `app-metadata`           | `Info.plist` files, `icon.icns`, `PkgInfo`, `app-update.yml`                                                                                                                                                   | electron-builder transforms, from first-party configuration                                                                                                 |
-| `signature`              | `**/_CodeSignature/CodeResources`, `Contents/CodeResources` (the staple), `embedded.provisionprofile`                                                                                                          | The sign hook, or the ad hoc fuse reset on the unsigned path                                                                                                |
-| `dmg-wrapper` (DMG only) | `.background/*`, `.DS_Store`, `.VolumeIcon.icns`, and `Applications → /Applications`                                                                                                                           | A first-party background, rendered by `sips` from the staged SVG (`build-desktop-artifact.ts:2611`), placed by electron-builder's DMG layout (`:2987–3006`) |
+| Part                     | Location in the `.app`                                                                                                                                                                                                                                                                                                                | Producer                                                                                                                                                    |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `desktop-shell`          | `app.asar` → `apps/desktop/dist-electron/**`                                                                                                                                                                                                                                                                                          | The seven Rolldown pack entries (`apps/desktop/vite.config.ts:90–194`)                                                                                      |
+| `server-tree`            | `app.asar` → `apps/server/dist/**`, plus the unpacked fonts and `.glb` files under `app.asar.unpacked/`                                                                                                                                                                                                                               | Nested target                                                                                                                                               |
+| `server-runtime-deps`    | `app.asar` → `node_modules/**`, and `app.asar.unpacked/node_modules/**`                                                                                                                                                                                                                                                               | The desktop stage's pnpm graph, captured before any cleanup                                                                                                 |
+| `cursor-sdk-platform`    | `Resources/node_modules/@cursor/**`                                                                                                                                                                                                                                                                                                   | Relocated stage packages (`build-desktop-artifact.ts:1461`)                                                                                                 |
+| `electron-runtime`       | Everything that comes from the Electron dist zip, after renames, the plist rewrite and locale pruning. This includes `libffmpeg.dylib`, the helper apps, the Squirrel, Mantle and ReactiveObjC frameworks, and `Resources/LICENSE.electron.txt` and `Resources/LICENSES.chromium.html`, which electron-builder moves into the bundle. | The verified Electron zip, as one declared component (§2.8)                                                                                                 |
+| `resource-monitor`       | `Resources/resource-monitor/**`                                                                                                                                                                                                                                                                                                       | Cargo ledger                                                                                                                                                |
+| `apple-speech`           | The Swift helper under `Resources/`                                                                                                                                                                                                                                                                                                   | First-party source. Its dynamic dependencies must be on a pinned list of system libraries.                                                                  |
+| `compile-cache`          | What `generatePreparedServerCache` writes under `Resources/`                                                                                                                                                                                                                                                                          | The afterPack hook. The output is generated; its inputs are the verified server chunks and the packaged Electron binary.                                    |
+| `app-metadata`           | `Info.plist` files, `icon.icns`, `PkgInfo`, `app-update.yml`                                                                                                                                                                                                                                                                          | electron-builder transforms, from first-party configuration                                                                                                 |
+| `signature`              | `**/_CodeSignature/CodeResources`, `Contents/CodeResources` (the staple), `embedded.provisionprofile`                                                                                                                                                                                                                                 | The sign hook, or the ad hoc fuse reset on the unsigned path                                                                                                |
+| `dmg-wrapper` (DMG only) | `.background/*`, `.DS_Store`, `.VolumeIcon.icns`, and `Applications → /Applications`                                                                                                                                                                                                                                                  | A first-party background, rendered by `sips` from the staged SVG (`build-desktop-artifact.ts:2611`), placed by electron-builder's DMG layout (`:2987–3006`) |
 
 **Required members**:
 
-| Part                | Required members                                                                                                                                           |
-| ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| web-client          | `index.html`, `third-party-licenses.json`, `assets/heic-to-1.5.2.js`                                                                                       |
-| server-bundle       | the `bin` entry chunk, `third-party-licenses.json`                                                                                                         |
-| runtime-assets      | `pdfium.wasm`, `synctex.wasm`, and their `.LICENSE` files                                                                                                  |
-| server-runtime-deps | `@breezystack/lamejs`, `node-pty`, the darwin-arm64 fff package                                                                                            |
-| electron-runtime    | `libffmpeg.dylib` under `Electron Framework.framework/Versions/A/Libraries/`; notice entries for Electron and for every inventory component marked shipped |
-| compile-cache       | The hook reports `ran` (not `skipped`) on release builds                                                                                                   |
-| resource-monitor    | the binary and its crate notices                                                                                                                           |
+| Part                | Required members                                                                                                                                                                                                |
+| ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| web-client          | `index.html`, `third-party-licenses.json`, `assets/heic-to-1.5.2.js`                                                                                                                                            |
+| server-bundle       | the `bin` entry chunk, `third-party-licenses.json`                                                                                                                                                              |
+| runtime-assets      | `pdfium.wasm`, `synctex.wasm`, and their `.LICENSE` files                                                                                                                                                       |
+| server-runtime-deps | `@breezystack/lamejs`, `node-pty`, the darwin-arm64 fff package                                                                                                                                                 |
+| electron-runtime    | `Resources/LICENSE.electron.txt` and `Resources/LICENSES.chromium.html`, byte-identical to the archive's `LICENSE` and `LICENSES.chromium.html`; Mantle and ReactiveObjC entries in the desktop notice manifest |
+| compile-cache       | The hook reports `ran` (not `skipped`) on release builds                                                                                                                                                        |
+| resource-monitor    | the binary and its crate notices                                                                                                                                                                                |
 
 ## 2. Verifier, ledgers and transforms
 
@@ -183,7 +198,7 @@ interface LedgerRecord {
 - **Matching.**
   - Every member matches exactly one record, by path and final digest.
   - Every required part and required member is present.
-  - Every owner passes `decide(owner, part)`.
+  - Every owner passes `decide()` (§2.8).
 - **Reason codes:** `unclaimed-file`, `digest-mismatch`, `conflicting-owner`, `missing-part`, `missing-member`, `stale-ledger`.
 
 ### 2.3 Transforms
@@ -192,17 +207,17 @@ interface LedgerRecord {
 
 Some transforms run inside electron-builder, where they can't be instrumented. Those are bracketed: the hook before them records the inputs, and the check after them enforces the output contract.
 
-| Transform                                                                                                 | Runs in                                                                                                                            | Input check before                                                                                                                                                                                                                            | Output contract after                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| --------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `transport`: the vite-manifest copy and restore                                                           | `build_bundle`, then the desktop job                                                                                               | The ledger is written after the copy is staged                                                                                                                                                                                                | After "Restore web asset manifest", the tree equals the ledger: `client/.vite/manifest.json` is present with its recorded digest, and `vite-manifest.release.json` is gone                                                                                                                                                                                                                                                                                                                                                                                |
-| `brand-overwrite`                                                                                         | `applyWebBrandAssets` (`build-desktop-artifact.ts:4100`), and release-desktop.yml's "Apply web client branding" step (`:324–330`)  | The target's current digest equals the ledger. The source's realpath lies inside `policy.brandingRoots`: repo-relative, first-party, under no pnpm-reported package root and no `file:` or `link:` root, with no symlink hop out of the root. | The new bytes equal the source bytes. Records `{source, before, after}`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| `stage-assembly`                                                                                          | The driver                                                                                                                         | Producer ledgers are verified when mounted                                                                                                                                                                                                    | Writes the stage ledger. The stage gate runs before electron-builder starts.                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| electron-builder pack: ASAR pack, Electron copy, renames, plist rewrite, locale pruning, `extraResources` | electron-builder                                                                                                                   | The stage gate                                                                                                                                                                                                                                | Verified in the afterPack hook                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
-| `compile-cache`                                                                                           | The afterPack hook                                                                                                                 | The pre-hook tree equals the stage ledgers plus the Electron zip, with electron-builder's recorded transforms. The hook executes the packaged binary, so this check runs first.                                                               | Outputs only under the declared cache directory, recorded as generated. The hook takes the **afterPack snapshot** last; nothing writes between the snapshot and the fuse step.                                                                                                                                                                                                                                                                                                                                                                            |
-| `electron-fuses`                                                                                          | app-builder-lib `doAddElectronFuses`                                                                                               | The afterPack snapshot                                                                                                                                                                                                                        | Only `Electron Framework` changes, and the changed bytes lie inside the fuse wire. The wire is the `dL7pKGdnNz796PbbjQWNKmHXBZaB9tsX` sentinel, then a version byte (unchanged), a length byte, and `length` fuse bytes, with one sentinel per slice. Every new byte is `0`, `1` or `r`, and a fuse already in state `r` (removed) stays unchanged. On the unsigned path, the ad hoc re-signature (`resetAdHocDarwinSignature`, which runs `codesign --sign - --force` on the `.app`) may also change signature regions, under the Mach-O contract below. |
-| `codesign`                                                                                                | The sign hook `scripts/sign-macos.ts`, which electron-builder calls only on the signed path                                        | The tree equals the afterPack snapshot plus the fuse delta                                                                                                                                                                                    | Non-Mach-O bytes are unchanged, and every Mach-O passes the signature-only proof. The only additions allowed are `_CodeSignature/CodeResources` at bundle roots, and an `embedded.provisionprofile` equal to the declared profile. Then `codesign --verify --deep --strict --verbose=2` must pass, and the identity must match: the leaf `TeamIdentifier` equals `policy.release.teamId`, with the chain Developer ID Application → Developer ID Certification Authority → Apple Root CA.                                                                 |
-| `notarize` and `staple`                                                                                   | The sign hook, after the codesign checks. `mac.notarize` is set to `false`, so electron-builder's `notarizeIfProvided` is skipped. | The tree equals the post-sign record                                                                                                                                                                                                          | `xcrun stapler validate` passes, and `spctl --assess --type execute` reports a notarized Developer ID. The staple adds only `Contents/CodeResources`. The submission ID is recorded.                                                                                                                                                                                                                                                                                                                                                                      |
-| `dmg` and `zip`                                                                                           | electron-builder targets                                                                                                           | n/a                                                                                                                                                                                                                                           | The driver gate: the members equal the verified `.app`, plus the wrapper for the DMG                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| Transform                                                                                                                        | Runs in                                                                                                                            | Input check before                                                                                                                                                                                                                            | Output contract after                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| -------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `transport`: the vite-manifest copy and restore                                                                                  | `build_bundle`, then the desktop job                                                                                               | The ledger is written after the copy is staged                                                                                                                                                                                                | After "Restore web asset manifest", the tree equals the ledger: `client/.vite/manifest.json` is present with its recorded digest, and `vite-manifest.release.json` is gone                                                                                                                                                                                                                                                                                                                                                                                |
+| `brand-overwrite`                                                                                                                | `applyWebBrandAssets` (`build-desktop-artifact.ts:4100`), and release-desktop.yml's "Apply web client branding" step (`:324–330`)  | The target's current digest equals the ledger. The source's realpath lies inside `policy.brandingRoots`: repo-relative, first-party, under no pnpm-reported package root and no `file:` or `link:` root, with no symlink hop out of the root. | The new bytes equal the source bytes. Records `{source, before, after}`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `stage-assembly`                                                                                                                 | The driver                                                                                                                         | Producer ledgers are verified when mounted                                                                                                                                                                                                    | Writes the stage ledger. The stage gate runs before electron-builder starts.                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| electron-builder pack: ASAR pack, Electron copy, renames, plist rewrite, locale pruning, the license-file move, `extraResources` | electron-builder                                                                                                                   | The stage gate                                                                                                                                                                                                                                | Verified in the afterPack hook                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `compile-cache`                                                                                                                  | The afterPack hook                                                                                                                 | The pre-hook tree equals the stage ledgers plus the Electron zip, with electron-builder's recorded transforms. The hook executes the packaged binary, so this check runs first.                                                               | Outputs only under the declared cache directory, recorded as generated. The hook takes the **afterPack snapshot** last; nothing writes between the snapshot and the fuse step.                                                                                                                                                                                                                                                                                                                                                                            |
+| `electron-fuses`                                                                                                                 | app-builder-lib `doAddElectronFuses`                                                                                               | The afterPack snapshot                                                                                                                                                                                                                        | Only `Electron Framework` changes, and the changed bytes lie inside the fuse wire. The wire is the `dL7pKGdnNz796PbbjQWNKmHXBZaB9tsX` sentinel, then a version byte (unchanged), a length byte, and `length` fuse bytes, with one sentinel per slice. Every new byte is `0`, `1` or `r`, and a fuse already in state `r` (removed) stays unchanged. On the unsigned path, the ad hoc re-signature (`resetAdHocDarwinSignature`, which runs `codesign --sign - --force` on the `.app`) may also change signature regions, under the Mach-O contract below. |
+| `codesign`                                                                                                                       | The sign hook `scripts/sign-macos.ts`, which electron-builder calls only on the signed path                                        | The tree equals the afterPack snapshot plus the fuse delta                                                                                                                                                                                    | Non-Mach-O bytes are unchanged, and every Mach-O passes the signature-only proof. The only additions allowed are `_CodeSignature/CodeResources` at bundle roots, and an `embedded.provisionprofile` equal to the declared profile. Then `codesign --verify --deep --strict --verbose=2` must pass, and the identity must match: the leaf `TeamIdentifier` equals `policy.release.teamId`, with the chain Developer ID Application → Developer ID Certification Authority → Apple Root CA.                                                                 |
+| `notarize` and `staple`                                                                                                          | The sign hook, after the codesign checks. `mac.notarize` is set to `false`, so electron-builder's `notarizeIfProvided` is skipped. | The tree equals the post-sign record                                                                                                                                                                                                          | `xcrun stapler validate` passes, and `spctl --assess --type execute` reports a notarized Developer ID. The staple adds only `Contents/CodeResources`. The submission ID is recorded.                                                                                                                                                                                                                                                                                                                                                                      |
+| `dmg` and `zip`                                                                                                                  | electron-builder targets                                                                                                           | n/a                                                                                                                                                                                                                                           | The driver gate: the members equal the verified `.app`, plus the wrapper for the DMG                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 
 **Signature-only proof**, applied to each Mach-O file and each fat slice:
 
@@ -237,7 +252,7 @@ Some transforms run inside electron-builder, where they can't be instrumented. T
       - `target`, `commit` and `policyDigest`;
       - `appTreeSha256` and the member list;
       - `signing`: `{mode, teamId, notarized, stapled}`;
-      - `electron`: `{version, zipSha256, inventoryDigest}`;
+      - `electron`: `{version, zipSha256, evidenceDigest}`;
       - the ledger digests;
       - `artifacts`: `{name, sha256, sha512, size}` for the DMG, the ZIP and both blockmaps.
 7. **Upload and publish.** The record is uploaded with the artifacts, and the release job's publish check (§1.2) consumes it.
@@ -260,132 +275,220 @@ The existing `validateMacPackagedPayload` (`:4415`) stays. It checks the payload
 | Desktop stage pnpm graph                                                                          | `pnpm list --prod --json --depth Infinity` plus the lockfile integrities, captured before cleanup. The stage lockfile is traversed from the stage importer, including optional and workspace edges.                                                                      |
 | Cargo (`resource-monitor`)                                                                        | `cargo metadata --locked --format-version 1 --filter-platform aarch64-apple-darwin`, restricted to normal, non-proc-macro dependencies                                                                                                                                   |
 | Swift (`apple-speech`)                                                                            | First-party source. `otool -L` must list only libraries on the pinned system list.                                                                                                                                                                                       |
-| Electron dist zip                                                                                 | The zip digest, verified against Electron's `SHASUMS256.txt`. Each runtime member matches a zip entry by digest, or a recorded transform. Components come from the milestone 1 inventory.                                                                                |
+| Electron dist zip                                                                                 | The zip digest, verified against Electron's `SHASUMS256.txt`. Each runtime member matches a zip entry by digest, or a recorded transform. The whole archive is one declared component, and the milestone 1 evidence is bound to its digest.                              |
 | Compile cache                                                                                     | Generated by the afterPack hook (§2.3)                                                                                                                                                                                                                                   |
 | DMG background                                                                                    | Rendered with `sips` from the staged first-party SVG; generated                                                                                                                                                                                                          |
 
-### 2.7 Ownership and policy
+### 2.7 Ownership
 
-Revision 2's §1.6–1.7 rules apply unchanged, restricted to the Phase A parts:
+Revision 2's §1.6 rules apply unchanged, restricted to the Phase A parts:
 
 - **npm owner:** the deepest pnpm-reported package root. A file under an unreported `node_modules` segment is unowned.
 - **First-party owner:** a workspace root, or the real root of a `file:` or `link:` dependency in the lockfile. That counts for ownership only, never as a branding source.
-- **Binaries** need exact-version `nativePackages` declarations. The Phase A set:
-  - `node-pty`;
-  - the darwin-arm64 fff package;
-  - the `@transcribe-cpp` darwin dylibs;
-  - `@cursor/sdk` for darwin-arm64;
-  - the keyring and Clerk natives;
-  - `@embedpdf/pdfium`'s WASM.
-- **Policy:** `decide()` with strict SPDX parsing and exact allowlist matching, scoped by part:
-  - heic-to for `web-client`;
-  - lamejs for `server-runtime-deps`;
-  - libffmpeg for `electron-runtime`, with its version equal to the verified zip's.
-
-  libatomic has no Phase A part.
-
-- **MuPDF:** `mupdf` must be absent from the stage lockfile and from every ledger.
+- **Binaries:** a binary inside an npm package needs a declared-components entry for that exact package version, stating the license of what the binary embeds (§2.8). The npm license field describes only the JS wrapper.
 - **Marker scan:** first-party sources that a producer includes are scanned for third-party license markers.
+- **MuPDF:** `mupdf` must be absent from the stage lockfile and from every ledger.
 
-### 2.8 LGPL (closed in revision 2)
+### 2.8 Policy
 
-Revision 2's §1.8 applies unchanged to heic-to (in `web-client`) and to lamejs (in `server-runtime-deps`, inside the desktop app):
+```ts
+type LicenseClass =
+  | "permissive"
+  | "weak-copyleft"
+  | "strong-copyleft-with-exception"
+  | "strong-copyleft"
+  | "unknown";
 
-- the tarball is acquired and verified against the lockfile SRI before extraction;
-- the full file manifest is pinned, including both lamejs dist variants;
-- the exact emitted notice (after the generator's `.trim()`) and the exact `sourceUrl` are pinned;
-- every notice manifest has exactly one entry per `name@version`;
-- no LGPL component owns bundled code;
-- the runtime loading tests stay.
+interface ComplianceRecord {
+  // papilot/licenses/compliance/<id>@<version>.json, reviewed and committed
+  readonly component: `npm:${string}` | `declared:${string}`;
+  readonly version: string; // exact
+  readonly license: string; // the weak-copyleft expression this record covers
+  readonly notice: { readonly sha256: string; readonly bytes: number }; // the exact emitted notice text
+  readonly source: {
+    readonly kind: "npm-tarball" | "git-commit" | "release";
+    readonly url: string; // exact string, never a pattern
+    readonly commit?: string; // 40-hex; required for git-commit and release
+  };
+  readonly form?: "verbatim-package" | "verbatim-asset"; // required for LGPL JS we distribute (D4)
+}
 
-The mobile absence contract moves to §6.
+type DeclaredComponent =
+  // papilot/licenses/declared-components.json: things without npm metadata
+  | {
+      readonly kind: "single";
+      readonly id: string; // e.g. "libatomic", "mantle", "reactiveobjc", "npm:node-pty#binary"
+      readonly version: string;
+      readonly license: string; // SPDX, classified like any other expression
+      readonly exception?: string; // must name the exact SPDX exception in `license`, e.g. "GCC-exception-3.1"
+      readonly binding: ReadonlyArray<{ readonly path: string; readonly sha256: string }>;
+    }
+  | {
+      readonly kind: "aggregate"; // the Electron runtime
+      readonly id: "electron-runtime";
+      readonly version: string; // "44.10.1"
+      readonly platform: string; // "darwin-arm64"
+      readonly archiveSha256: string; // verified against Electron's SHASUMS256.txt
+      readonly notices: ReadonlyArray<{ readonly path: string; readonly sha256: string }>; // LICENSE and LICENSES.chromium.html, unmodified
+      readonly highestClass: "permissive" | "weak-copyleft";
+      readonly evidence: string; // path of the milestone 1 evidence file, bound to archiveSha256
+    };
+```
 
-### 2.9 Notices
+**Classification.** Expressions are parsed strictly, as SPDX 2.3, against SPDX license list v3.28.0. Exceptions must be valid SPDX exception ids. Identifiers are classified from explicit lists in `policy.ts`; any identifier not on a list is `unknown`.
 
-Every component in a target's ledgers needs an entry in that target's notice manifest(s). For the desktop target, that covers:
+| Class                          | Identifiers                                                                                                                                                                                                                                                                                                           |
+| ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| permissive                     | MIT, MIT-0, BSD-2-Clause, BSD-3-Clause, ISC, Apache-2.0, Zlib, 0BSD, BSL-1.0, CC0-1.0, Unlicense, BlueOak-1.0.0, Python-2.0, X11, and others on the reviewed list. A `WITH` exception on a permissive license (e.g. `Apache-2.0 WITH LLVM-exception`) stays permissive, because such exceptions only add permissions. |
+| weak-copyleft                  | LGPL-2.0-only/-or-later, LGPL-2.1-only/-or-later, LGPL-3.0-only/-or-later, MPL-2.0, MPL-2.0-no-copyleft-exception, EPL-2.0                                                                                                                                                                                            |
+| strong-copyleft                | GPL-1.0/2.0/3.0 (-only and -or-later), AGPL-1.0/3.0 (-only and -or-later), SSPL-1.0, EUPL-1.1/1.2, OSL-3.0, RPL-1.1/1.5, Sleepycat                                                                                                                                                                                    |
+| strong-copyleft-with-exception | `<strong-copyleft> WITH <exception>`                                                                                                                                                                                                                                                                                  |
+| unknown                        | Everything else: `LicenseRef-*`, missing or unparsable expressions, and identifiers not on a list (for example MPL-1.1, OFL-1.1, CDDL, EPL-1.0, CC-BY-SA; see Q1)                                                                                                                                                     |
 
-- Electron, and every component the inventory marks shipped;
+**`decide(component, expression)`:**
+
+1. **Leaves.**
+   - A permissive leaf passes.
+   - A weak-copyleft leaf passes only if a compliance record exists for that exact component, version and license, and that record passes the checks in §2.9.
+   - A strong-copyleft-with-exception leaf passes only if a declared component for that exact component and version names the same exception id.
+   - strong-copyleft and unknown leaves fail, with reason `strong-copyleft` or `unknown`.
+2. **`OR`** passes if any branch passes. The verdict records the branch taken: the least restrictive branch that passes, so `MIT OR GPL-3.0-only` resolves to MIT and needs no record.
+3. **`AND`** passes only if every operand passes. Its class is that of its most restrictive operand.
+4. **The aggregate Electron runtime** passes only if all of these hold:
+   - `highestClass` is permissive or weak-copyleft;
+   - its evidence file exists and names the same `archiveSha256`;
+   - every `notices` file in the `.app` is byte-identical to the archive's;
+   - a compliance record exists, with the Electron and Chromium release pointers.
+5. **Build-time-only** packages fail everywhere except the lockfile closure.
+6. **Verdict reasons:** `strong-copyleft`, `unknown`, `weak-without-record`, `record-mismatch`, `exception-undeclared`, `lgpl-not-verbatim`, `aggregate-evidence`, `parse-error`.
+
+**The declared-components file** holds only things that have no npm metadata:
+
+- in Phase A: the Electron runtime aggregate, Mantle and ReactiveObjC (bound to their framework paths inside the archive), and the binaries embedded in npm packages. That last group covers `node-pty`, the darwin-arm64 fff package, the `@transcribe-cpp` dylibs, `@cursor/sdk` for darwin-arm64, the keyring and Clerk natives, and `@embedpdf/pdfium`'s WASM.
+- in later phases: libatomic, the Node runtime, and native embeds on other platforms.
+
+Every declared component's license still goes through `decide()`; a declaration never exempts a component.
+
+### 2.9 Weak-copyleft compliance
+
+Every weak-copyleft component that ships needs a `ComplianceRecord`, and the record's checks run against every target where the component ships:
+
+- **Notice.** The `notice` digest equals the exact text the notice generator emits, after its `.trim()` (main `third-party-licenses.ts:868`), in every notice representation of the target, with exactly one entry per `name@version`.
+- **Source pointer.** It must be exact for the version, and its form is checked:
+  - `npm-tarball`: the URL equals the canonical registry tarball URL for that exact version; the tarball's sha512 matches the lockfile SRI when acquired; and the tarball contains the source form. Minified-only tarballs need `git-commit` instead.
+  - `git-commit`: a repository URL plus a 40-hex commit.
+  - `release`: an upstream release tag plus the commit it pointed to when it was pinned.
+- **LGPL JS that we distribute.** Any npm component under an LGPL license (today heic-to and lamejs) also needs the D4 contract from revision 2's §1.8:
+  - the tarball is acquired and verified against the SRI;
+  - every shipped file is pinned, including both lamejs dist variants;
+  - it owns no module inside any chunk;
+  - it is loaded at runtime as a separate, replaceable file;
+  - the runtime loading tests stay.
+
+  Without it, the component fails with `lgpl-not-verbatim`.
+
+- **MPL-2.0 and EPL-2.0.** These are file-level copyleft, so their files may be bundled into chunks; the notice and the source pointer are the obligations.
+- **The Electron runtime.**
+  - The notices are `LICENSE.electron.txt` and `LICENSES.chromium.html`, unmodified.
+  - The source pointer is the `electron/electron` tag `v44.10.1` with its commit, plus the Chromium tag that Electron pins at that commit, with its commit.
+
+### 2.10 Notices
+
+Every component in a target's ledgers needs an entry in that target's notice manifest(s); a superset is allowed. For the desktop target, that means:
+
+- Electron's two unmodified files;
+- Mantle and ReactiveObjC, whose license texts come from the upstream `LICENSE` at the pinned commits (§3.3);
 - the `resource-monitor` crates;
-- the components embedded in `nativePackages` binaries.
+- the components embedded in npm-package binaries.
 
-### 2.10 Tests
+### 2.11 Tests
 
 **(a) Unit checks.** Each fixture plants exactly one fault, and each check has a named mutation it must kill.
 
-| Check           | Single-fault fixtures                                                                                                                                                                                                                                                                                                         | Mutation to kill                                              |
-| --------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------- |
-| Ledger          | An unclaimed member; a claimed file replaced; a whole part omitted; conflicting owners; empty owners; an escaping symlink; an unknown virtual id; a stale ledger                                                                                                                                                              | `skip-unclaimed`, `trust-path-only`, `missing-part-as-empty`  |
-| Readers         | zip: an escaping symlink, a `..` entry, a duplicate entry. asar: an `unpacked` flag with no file, an integrity mismatch. dmg: an extra top-level file                                                                                                                                                                         | `zip-ignore-mode`, `asar-skip-unpacked`                       |
-| Transforms      | A fuse delta outside the wire; a fuse byte outside {`0`, `1`, `r`}; codesign changing a non-Mach-O file; Mach-O bytes changed outside the signature; an addition outside the allowed set; a branding source under a `file:` root; a branding source reached by a symlink out of `brandingRoots`; the manifest restore missing | `unchecked-transform`, `fuse-any-byte`, `branding-any-source` |
-| Publish check   | A file with no record; a digest mismatch; an unsigned record; a policy digest mismatch; a `latest-mac.yml` entry naming x64; a blockmap from another run; a CLI archive in the list                                                                                                                                           | `publish-by-name`, `allow-adhoc`                              |
-| Policy and LGPL | As in revision 2 (§1.11 there)                                                                                                                                                                                                                                                                                                | As in revision 2                                              |
+| Check              | Single-fault fixtures                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | Mutation to kill                                                                                                   |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------ |
+| Classification     | Malformed SPDX (`GPL-3.0-only OR`, `MIT) AND GPL-3.0-only`); an invalid `WITH` exception; `LicenseRef-x`; an unlisted id (`OFL-1.1`); `Apache-2.0 WITH LLVM-exception` (must classify as permissive)                                                                                                                                                                                                                                                                                                                                                                                                         | `unknown-as-permissive`, `with-always-exception`                                                                   |
+| `decide()`         | `GPL-3.0-only`, `AGPL-3.0-only` and `SSPL-1.0` each fail. `MPL-2.0` fails without a record and passes with one. A record for another version fails. A record whose notice digest differs from the emitted notice fails. A record whose source URL isn't version-exact (an untagged repository, `latest`) fails. `LGPL-3.0-only` with a record but no D4 pin fails. `GPL-2.0-only WITH Classpath-exception-2.0` fails undeclared, fails when the declaration names another exception, and passes when correctly declared. `MIT OR GPL-3.0-only` passes as MIT without a record. `MIT AND GPL-3.0-only` fails. | `weak-without-record`, `record-any-version`, `exception-without-declaration`, `or-first-branch`, `and-any-operand` |
+| Electron aggregate | Evidence missing; evidence bound to another digest; `LICENSES.chromium.html` changed by one byte; `highestClass: "strong-copyleft"`; no compliance record                                                                                                                                                                                                                                                                                                                                                                                                                                                    | `aggregate-skip-evidence`, `notice-by-name`                                                                        |
+| Ledger             | An unclaimed member; a claimed file replaced; a whole part omitted; conflicting owners; empty owners; an escaping symlink; an unknown virtual id; a stale ledger                                                                                                                                                                                                                                                                                                                                                                                                                                             | `skip-unclaimed`, `trust-path-only`, `missing-part-as-empty`                                                       |
+| Readers            | zip: an escaping symlink, a `..` entry, a duplicate entry. asar: an `unpacked` flag with no file, an integrity mismatch. dmg: an extra top-level file                                                                                                                                                                                                                                                                                                                                                                                                                                                        | `zip-ignore-mode`, `asar-skip-unpacked`                                                                            |
+| Transforms         | A fuse delta outside the wire; a fuse byte outside {`0`, `1`, `r`}; codesign changing a non-Mach-O file; Mach-O bytes changed outside the signature; an addition outside the allowed set; a branding source under a `file:` root; a branding source reached by a symlink out of `brandingRoots`; the manifest restore missing                                                                                                                                                                                                                                                                                | `unchecked-transform`, `fuse-any-byte`, `branding-any-source`                                                      |
+| Publish check      | A file with no record; a digest mismatch; an unsigned record; a policy digest mismatch; a `latest-mac.yml` entry naming x64; a blockmap from another run; a CLI archive in the list                                                                                                                                                                                                                                                                                                                                                                                                                          | `publish-by-name`, `allow-adhoc`                                                                                   |
 
 **(b) Real-entry fault runs.** Each run applies one fault patch in a scratch worktree and runs the real entry point. The desktop rows run on a macOS runner.
 
-| Entry                                                                                                                                           | Fault                                                                                                                                                                                                                         | Expected reason                                            |
-| ----------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------- |
-| Driver, unsigned                                                                                                                                | The afterPack hook rewrites one `app.asar` member with `@electron/asar`, without recording it                                                                                                                                 | `digest-mismatch`, and the ASAR integrity check also fails |
-| Driver, signed with an ephemeral self-signed identity in a temporary keychain (the policy identity for this test is that certificate's SHA-256) | The sign hook replaces a helper app's Mach-O with a different Mach-O, then signs                                                                                                                                              | `signature-only`                                           |
-| Driver, unsigned                                                                                                                                | A branding override whose source lies in a local `file:` dependency                                                                                                                                                           | `branding-source`                                          |
-| Driver, unsigned                                                                                                                                | An undeclared binary in `extraResources`                                                                                                                                                                                      | `unclaimed-file`                                           |
-| Driver, unsigned                                                                                                                                | `server-runtime-deps` missing                                                                                                                                                                                                 | `missing-part`                                             |
-| Driver, unsigned                                                                                                                                | An Electron zip whose digest doesn't match `SHASUMS256.txt`                                                                                                                                                                   | `electron-dist`                                            |
-| Web build                                                                                                                                       | Each in its own run: an MPL dependency imported from main, worker-only, or through `new URL`; a GPL `.wasm` in `public/`; an overwrite after the ledger was written; heic stubbed, its notice truncated, or the asset bundled | The named reason for each                                  |
-| Server build                                                                                                                                    | The web dist missing                                                                                                                                                                                                          | `missing-part`                                             |
-| Release job (Linux)                                                                                                                             | The publish check given a CLI archive, an x64 DMG, a modified ZIP, or an unsigned record                                                                                                                                      | `ungated-target`, `digest-mismatch`, `unsigned`            |
+| Entry                                                                                                                                           | Fault                                                                                                                                                                                                                                                                             | Expected reason                                                                       |
+| ----------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| Driver, unsigned                                                                                                                                | The afterPack hook rewrites one `app.asar` member with `@electron/asar`, without recording it                                                                                                                                                                                     | `digest-mismatch`, and the ASAR integrity check also fails                            |
+| Driver, signed with an ephemeral self-signed identity in a temporary keychain (the policy identity for this test is that certificate's SHA-256) | The sign hook replaces a helper app's Mach-O with a different Mach-O, then signs                                                                                                                                                                                                  | `signature-only`                                                                      |
+| Driver, unsigned                                                                                                                                | A branding override whose source lies in a local `file:` dependency                                                                                                                                                                                                               | `branding-source`                                                                     |
+| Driver, unsigned                                                                                                                                | An undeclared binary in `extraResources`                                                                                                                                                                                                                                          | `unclaimed-file`                                                                      |
+| Driver, unsigned                                                                                                                                | `server-runtime-deps` missing                                                                                                                                                                                                                                                     | `missing-part`                                                                        |
+| Driver, unsigned                                                                                                                                | An Electron zip whose digest doesn't match `SHASUMS256.txt`                                                                                                                                                                                                                       | `electron-dist`                                                                       |
+| Driver, unsigned                                                                                                                                | `LICENSES.chromium.html` removed from `Resources/` by the afterPack hook                                                                                                                                                                                                          | `missing-member`                                                                      |
+| Web build                                                                                                                                       | Each in its own run: a GPL-3.0 dependency imported from main, worker-only, or through `new URL`; an MPL-2.0 dependency with no compliance record; a GPL `.wasm` in `public/`; an overwrite after the ledger was written; heic stubbed, its notice truncated, or the asset bundled | `strong-copyleft`, `weak-without-record`, `digest-mismatch`, or the named LGPL reason |
+| Server build                                                                                                                                    | The web dist missing                                                                                                                                                                                                                                                              | `missing-part`                                                                        |
+| Release job (Linux)                                                                                                                             | The publish check given a CLI archive, an x64 DMG, a modified ZIP, or an unsigned record                                                                                                                                                                                          | `ungated-target`, `digest-mismatch`, `unsigned`                                       |
 
 Notarization isn't exercised in fault runs, because it needs Apple credentials. The publish check refuses records that aren't notarized and stapled, and the first real signed release run is part of acceptance.
 
-## 3. Milestone 1: Electron/Chromium component inventory
+## 3. Milestone 1: Electron runtime evidence
 
 ### 3.1 Goal
 
-Produce a reviewed list of the components that ship in the exact Electron archive the build uses, with licenses and evidence, keyed to the archive digest. Then apply `decide()` to it and **report the result to the maintainer before any Phase A implementation.**
+Milestone 1 no longer needs a per-component policy audit. For the exact Electron archive the build uses, it produces three things and documents them in §3.4:
+
+1. **The declared-component record** for the Electron runtime: version, platform, the archive digest verified against `SHASUMS256.txt`, both notice files, and the Electron and Chromium source pointers.
+2. **Evidence** that no strong-copyleft component without an exception is compiled into the archive.
+3. **Licenses** for Mantle and ReactiveObjC, which ship in the archive but have no entry in `LICENSES.chromium.html`.
 
 ### 3.2 Inputs
 
 - **The archive:** `electron-v44.10.1-darwin-arm64.zip`, verified against Electron's `SHASUMS256.txt` for v44.10.1. The copy cached on the development machine has sha256 `687f922034f1e991ab34ed7f47c4cb4e5c5e85e974b0ce155c22ce6d6f699aa3`, which still has to be verified against that file.
 - **Its license files:** `LICENSES.chromium.html` (779 entries) and `LICENSE`.
 - **Symbols:** the matching symbols archive from the same release, either Breakpad `-symbols.zip` or `-dsym.zip`, verified against the same `SHASUMS256.txt`.
-- **README.chromium files** for the candidate directories, fetched read-only from chromium.googlesource.com at the Chromium tag that Electron 44.10.1 is built on.
+- **README.chromium files** for the candidate directories only, fetched read-only from chromium.googlesource.com at the Chromium tag that Electron 44.10.1 pins.
 
 ### 3.3 Method
 
-1. **Members.** Every member of the zip must be attributed to Electron itself, to a credits entry, or to a declared entry. Preliminary finding: `Mantle.framework` and `ReactiveObjC.framework` ship, but no credits entry carries either name.
-2. **Entries to source directories.** Each credits entry is mapped to its Chromium directory through the README.chromium `Name:` and `License File:` fields, which are what the credits are generated from.
-3. **Compile evidence for native code.** The Breakpad `FILE` records of every Mach-O in the archive list the source files compiled into it. That covers `Electron Framework`, the helpers, `libffmpeg`, `libvk_swiftshader`, `chrome_crashpad_handler` and `app_shim_loader`. An entry is `compiled` when any record lies under its directory.
-4. **Resource evidence for JS and data.** Some components ship as data rather than code: the DevTools front end, Lighthouse, axe-core, hyphenation patterns and dictionaries. For these, `resources.pak` and `chrome_*_percent.pak` are decoded (their entries are gzip- or brotli-compressed), and the ICU and locale data are searched, for each candidate's license header and version string.
-5. **A status for each entry**:
-   - `compiled`;
-   - `resource`;
-   - `not-shipped`: no file records and no resource hits, supported by README.chromium `Shipped: no` or a platform-only directory;
-   - `unknown`, which fails closed.
-6. **A license for each shipped entry**, as a strict SPDX expression derived from its license text. Where an entry offers a choice, the inventory records the option taken; JSZip, for example, ships under MIT.
-7. **Output.** `decide()` runs against the allowlist. The result is written to `papilot/licenses/electron/44.10.1-darwin-arm64.json`, keyed to the zip digest, together with the report.
+1. **Identity and source pointers.**
+   - Record the archive's digest and the Electron version and platform.
+   - Record the `electron/electron` tag `v44.10.1` and its commit, plus the Chromium version and commit that Electron pins at that tag.
+2. **Candidates.** Normalize whitespace in each entry's license text, then remove LGPL references and MPL-2.0's "Secondary License" definition. Entries that still contain strong-copyleft text are candidates. The first preliminary scan was whitespace-sensitive and over-matched MPL boilerplate; the normalized scan finds **48** candidates.
+3. **A disposition for each candidate**, with evidence:
+   - `option`: the entry offers a choice that isn't strong copyleft (a dual or tri licence). The licence text is quoted.
+   - `exception`: GPL with a named exception. The exception is named.
+   - `mention`: the text names a strong-copyleft piece that this build doesn't compile, for example ffmpeg's GPL-only parts, which Electron's configure excludes. The piece is named, and compile evidence shows it is absent.
+   - `not-compiled`: no Breakpad `FILE` record lies under the candidate's directories in any Mach-O of the archive, and decoded `resources.pak` and `chrome_*_percent.pak` have no hit for it.
+   - `shipped-strong`: stop, and report to the maintainer.
+4. **Compile evidence.** It comes from the Breakpad `FILE` records of every Mach-O in the archive: `Electron Framework`, the helpers, `libffmpeg`, `libvk_swiftshader`, `chrome_crashpad_handler` and `app_shim_loader`. Resource evidence comes from the decoded `.pak` files.
+5. **Mantle and ReactiveObjC.**
+   - Identify the upstream sources that Squirrel.Mac vendors: `Mantle/Mantle` and `ReactiveCocoa/ReactiveObjC`.
+   - Pin the exact commits that Electron's Squirrel.Mac dependency uses at v44.10.1.
+   - Take each `LICENSE` text at those commits, and declare both as single components bound to their framework paths and digests.
+   - Their bundle metadata names `com.electron.mantle` 1.0 and `com.electron.reactive` 3.1.0 ("Copyright © 2014 GitHub"). The Squirrel entry in the credits (MIT) mentions neither.
+6. **Output.**
+   - `papilot/licenses/electron/44.10.1-darwin-arm64.evidence.json`, keyed to the archive digest;
+   - the declared-component entries;
+   - a compliance record;
+   - a result table in §3.4, which replaces the preliminary triage below.
 
-### 3.4 Preliminary evidence (not the milestone deliverable)
+### 3.4 Decision and preliminary triage
 
-A read-only keyword scan of the cached archive's `LICENSES.chromium.html` found **68 of 779 entries** containing copyleft-family license text. These are candidates, not verdicts. Many are platform-only, such as the Android `play-services-*` entries, Windows `ISimpleDOM`, Linux `gtk`, `glibc` and `libsecret`, and NSS/NSPR. Others offer a permissive option, such as JSZip (MIT or GPL-3.0).
+**Decision (maintainer).** LGPL is acceptable with compliance, and the Electron runtime is one declared component (see the policy at the top). This unblocks the desktop part of Phase A. If milestone 1 finds a `shipped-strong` component, desktop work stops again for a decision.
 
-| Candidate                                             | License text                                                            | Shipped on darwin-arm64?                                                                                                     |
-| ----------------------------------------------------- | ----------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
-| WebKit                                                | BSD, plus the GNU Library General Public License 2 (Blink's LGPL files) | **Almost certainly.** Blink is the renderer and is compiled into every Electron build; milestone 1 confirms it from symbols. |
-| ffmpeg                                                | LGPL-2.1 build                                                          | Yes; this is allowlisted as libffmpeg.                                                                                       |
-| AXE-CORE Accessibility Audit                          | MPL-2.0                                                                 | Unknown. Lighthouse and Devtools-Frontend are also listed.                                                                   |
-| Eigen                                                 | MPL-2.0                                                                 | Unknown (header-only; used for on-device ML)                                                                                 |
-| `symphonia-*` (8 crates)                              | MPL-2.0                                                                 | Unknown (Rust audio decoders)                                                                                                |
-| hunspell, hunspell dictionaries, hyphenation-patterns | MPL-1.1, GPL and LGPL tri-licence                                       | Unknown (macOS spellcheck uses the native checker)                                                                           |
-| url_parse                                             | MPL-1.1, GPL and LGPL tri-licence                                       | Unknown                                                                                                                      |
-| Braille Translation Library (liblouis)                | LGPL-3.0                                                                | Unknown                                                                                                                      |
-| EasyList                                              | GPL-3.0 or CC BY-SA 3.0                                                 | Unknown                                                                                                                      |
+**Preliminary triage.** This is a read-only scan of the cached archive, not the milestone deliverable. It groups the 48 strong-copyleft candidates as follows:
 
-**Consequence.** If Blink's LGPL code is confirmed, as expected, the desktop target fails the 4-entry policy for every Electron version. The maintainer's options, listed without a recommendation:
+| Group                                      | Entries                                                                                                                                             | Preliminary disposition                                                                                | Evidence still needed                                                                                                                                 |
+| ------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Android only (26)                          | `play-services-*` (18), `common`, `core-common`, `feature-delivery`, `genai-common`, `genai-prompt`, `googleid`, `review`, Checker Qual             | `not-compiled`: their homepages are Android Maven artifacts                                            | No `FILE` records and no resource hits                                                                                                                |
+| Windows only (3)                           | DirectX-Shader-Compiler, ISimpleDOM COM interfaces, Mozilla Windows Cert code                                                                       | `not-compiled`                                                                                         | Symbols                                                                                                                                               |
+| Linux or ChromeOS only (9)                 | glibc, gtk, libsecret, libbrlapi, plasma-wayland-protocols, Speech Dispatcher, v4l-utils, Mozilla Personal Security Manager (NSS), ScreenAI Library | `not-compiled`                                                                                         | Symbols; for ScreenAI, also its download path                                                                                                         |
+| Choice in the licence text (4)             | JSZip (MIT or GPL-3.0), url_parse (MPL-1.1, GPL-2.0 or LGPL-2.1), hunspell dictionaries (mixed), EasyList (GPL-3.0 or CC BY-SA 3.0)                 | `option`, if they ship at all                                                                          | Read the texts. Check whether each ships; EasyList and the dictionaries are likely runtime downloads.                                                 |
+| Shipped; text mentions strong copyleft (4) | WebKit (Blink: BSD plus LGPL-2), ffmpeg (an LGPL-2.1 build), icu, Node.js                                                                           | `mention`: these licence files aggregate notices, and the compiled code is permissive or weak-copyleft | Name each strong-copyleft piece in the text and show it isn't compiled: ffmpeg from Electron's ffmpeg configuration, ICU and Node from `FILE` records |
+| Unclear (2)                                | hyphenation-patterns, libusbx                                                                                                                       | unknown                                                                                                | Symbols and resources                                                                                                                                 |
 
-- **(a)** add allowlist entries for each proven Electron-runtime LGPL component, version-bound to the verified archive;
-- **(b)** treat the verified Electron archive as one declared component, with its inventory reviewed for each Electron version;
-- **(c)** don't ship the desktop target.
-
-Implementation of the desktop part of Phase A waits for this decision. The web and server work and the verifier don't depend on it.
+The MPL-2.0 entries (AXE-CORE, Eigen, the `symphonia` crates) are weak copyleft and need nothing beyond the aggregate's notices and source pointer.
 
 ## 4. Engine
 
@@ -567,35 +670,37 @@ For each tree, record:
 
 ## 6. Later phases (release-blocked until gated)
 
-These targets stay in the product, but the publish check rejects them. Each entry lists the requirements known so far; revision 2 (`ecceb78222`, §1) has the fuller drafts.
+These targets stay in the product, but the publish check rejects them. Each entry lists the requirements known so far; revision 2 (`ecceb78222`, §1) has the fuller drafts. The class-based policy and compliance records (§2.8–2.9) apply to all of them.
 
 - **SEA executable.**
   - The gate covers the bootstrap graph plus the actual embedded asset map.
   - **Embedded key-set verification:** the SEA blob (`NODE_SEA_BLOB`) is read back out of the built executable, and its keys and bytes are compared with the recorded `cliAssets` map.
   - **Positive control:** a `.txt` file in `cliAssetDir` isn't embedded, because the filter keeps only `.mjs`, `.wasm` and `.LICENSE`, so it must pass. An extra `.mjs` _is_ embedded, so it must fail without a binding.
   - **Node byte provenance:** the Node binary's digest equals the entry in nodejs.org's `SHASUMS256.txt` for `engines.node` and the platform.
-  - A notice for the Node runtime is needed.
+  - The Node runtime becomes a declared component with its notice.
 - **Standalone CLI archive and npm launcher.**
   - Members are checked after signing.
   - The stage graph is captured before the cleanup at `build-cli-archive.ts:218`.
   - The `resource-monitor/` directory gets a Cargo ledger.
-  - **libatomic byte provenance:** the `.deb`'s digest is checked against the Ubuntu archive index, the extracted `libatomic.so.1` against the package's `md5sums`, and the dpkg version and source are recorded.
+  - **libatomic** is declared as `GPL-3.0-or-later WITH GCC-exception-3.1`, with byte provenance: the `.deb`'s digest is checked against the Ubuntu archive index, the extracted `libatomic.so.1` against the package's `md5sums`, and the dpkg version and source are recorded.
   - `SHA256SUMS` is covered.
   - The npm launcher publishes only once the archives it fetches are gated.
 - **Windows.**
   - The NSIS installer wrapper;
   - the `server.asar` sidecar;
   - the `jsign` transform, with a proof that only the Authenticode signature changed;
-  - the nested WSL CLI archive.
+  - the nested WSL CLI archive;
+  - an Electron declared component for the win32 archives.
 - **Linux.**
   - The AppImage runtime (1.0.3) and the deb control files, as declared wrapper parts;
   - `linux-after-pack.ts`;
   - the Cargo capture helpers;
   - `browser-secret` (C);
   - the GNOME extension;
-  - patchelf.
+  - patchelf;
+  - an Electron declared component for the linux archives.
 - **macOS x64.**
-  - The same checks as arm64, with an x64 Electron inventory.
+  - The same checks as arm64, with its own Electron declared component and evidence.
   - It's built on arm64 runners, so the compile cache is skipped, and the required-part rule for `compile-cache` has to account for that.
 - **Mobile native**, in both embedded and dev-client profiles.
   - The Metro guard runs at both resolution and serialization, with a success-only cache scoped per build and policy.
@@ -607,32 +712,31 @@ These targets stay in the product, but the publish check rejects them. Each entr
   - **Receipts per OS:** the Gradle task's receipt on Android and the Xcode phase's receipt on iOS, each tied to the build ID and the policy digest.
   - Forced rebundling.
   - Mobile notices that include native components (R8.5c).
-  - **LGPL absence:** importing heic-to or lamejs fails, both in app JS and through the WebView producer.
+  - **LGPL absence**, which now follows from the D4 rule: Metro bundles every module, so an LGPL JS component can't stay un-bundled. Importing heic-to or lamejs fails with `lgpl-not-verbatim`, both in app JS and through the WebView producer.
   - The EAS `post-install` hook placement.
 - **Mobile OTA (EAS Update).** A Metro guard receipt from the export, plus a publish check on the exact digests of the update bundle.
-- **Hosted web.** Either build with `vercel build` and deploy with `vercel deploy --prebuilt` from the verified web dist, or keep it blocked (Q4).
+- **Hosted web.** Either build with `vercel build` and deploy with `vercel deploy --prebuilt` from the verified web dist, or keep it blocked (Q5).
 - **Installer wrappers beyond DMG** (revision 2's Q4).
 
 ## 7. Findings map
 
 **Review of revision 2:**
 
-| Finding                           | Where                                                                     |
-| --------------------------------- | ------------------------------------------------------------------------- |
-| S1 Scope                          | §1, §6                                                                    |
-| S2 Unconditional desktop gate     | §2.3–2.5; the unsigned changed-ASAR fault run in §2.10 (b)                |
-| S3 Transforms can't launder bytes | §2.3; the Mach-O replacement and `file:` branding fault runs in §2.10 (b) |
-| S4 Electron inventory             | §3; preliminary evidence in §3.4; decision Q1                             |
-| S5 Engine                         | §4.1 (E, E′), §4.3                                                        |
-| S6 pnpm                           | §5                                                                        |
+| Finding                           | Where                                                                                 |
+| --------------------------------- | ------------------------------------------------------------------------------------- |
+| S1 Scope                          | §1, §6                                                                                |
+| S2 Unconditional desktop gate     | §2.3–2.5; the unsigned changed-ASAR fault run in §2.11 (b)                            |
+| S3 Transforms can't launder bytes | §2.3; the Mach-O replacement and `file:` branding fault runs in §2.11 (b)             |
+| S4 Electron inventory             | Maintainer decision: the policy at the top, §2.8–2.9, §3.4. Milestone 1 evidence: §3. |
+| S5 Engine                         | §4.1 (E, E′), §4.3                                                                    |
+| S6 pnpm                           | §5                                                                                    |
 
-**Earlier findings.** Revision 2's map (`ecceb78222`, §2) still holds, with its dispositions closed as D10. Rows are assigned to phases as follows:
+**Earlier findings.** Revision 2's map (`ecceb78222`, §2) still holds, with its dispositions closed as D10, except that **R6 ("exactly four entries") is superseded** by the class-based policy. Rows are assigned to phases as follows:
 
 - **Phase A:**
   - R1.1–R1.7;
   - R4.5 and R4.7;
   - R5.5a, R5.5c–h, R5.6, R5.7;
-  - R6;
   - R7.1 (web, server and desktop), R7.2's budget part, R7.5–R7.7;
   - R8.1a–e (desktop stage), R8.2b, R8.3's budget part, R8.6, R8.7;
   - R9.2a, R9.3, R9.4a–b, R9.5–R9.9;
@@ -648,32 +752,34 @@ These targets stay in the product, but the publish check rejects them. Each entr
 
 ## 8. Open questions
 
-| #   | Question                                                                                                                                                          | Recommendation                                                                                                                                                                                                             |
-| --- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Q1  | If milestone 1 confirms that Blink's LGPL code, or any MPL entry, ships: which policy applies?                                                                    | **Maintainer decision** (options in §3.4). It blocks implementation of the desktop part of Phase A, but not the verifier or the web and server work.                                                                       |
-| Q2  | The inherited `release.yml` builds and publishes every platform, so the publish check fails every run. How should only gated targets be released?                 | **Add a Papilot release workflow** that calls `release-desktop.yml` for macOS arm64 only and runs the publish check before publishing. Leave upstream's `release.yml` untouched for merges. The maintainer decides timing. |
-| Q3  | How should the frozen stage lockfile be derived (revision 2's Q5)?                                                                                                | **Spike (a):** a committed stage importer deployed with `pnpm deploy --prod`. **Fallback (b):** a projection of the root lockfile.                                                                                         |
-| Q4  | Hosted web: gate it in Phase A by switching to `vercel deploy --prebuilt` from the verified dist, or leave it blocked?                                            | **Leave it blocked in Phase A**, since that's the smallest change. Revisit once the web target is gated.                                                                                                                   |
-| Q5  | Which Developer ID Team ID does `policy.release.teamId` pin? Is notarization meant to use the App Store Connect API key already wired into `release-desktop.yml`? | **Confirm both.**                                                                                                                                                                                                          |
+| #   | Question                                                                                                                                                                                                                                | Recommendation                                                                                                                                                                                                              |
+| --- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Q1  | How should licenses outside the maintainer's lists be classified when they come up? Candidates: OFL-1.1 (likely, for bundled web fonts), MPL-1.1, CDDL-1.0/1.1, EPL-1.0, CC-BY-SA (data). Until classified they are `unknown` and fail. | **Classify OFL-1.1, MPL-1.1, CDDL and EPL-1.0 as weak copyleft**, with the same compliance obligations; they are file- or font-level copyleft. **Leave CC-BY-SA `unknown`** until a real case appears. Maintainer decision. |
+| Q2  | LGPL code inside a native binary other than the Electron runtime (for example statically linked into a `.node` addon) can't be replaced by the user. Is it allowed?                                                                     | **Allow it only as a separate dynamic library** whose path its declaration records; fail static embeds. Maintainer decision.                                                                                                |
+| Q3  | The inherited `release.yml` builds and publishes every platform, so the publish check fails every run. How should only gated targets be released?                                                                                       | **Add a Papilot release workflow** that calls `release-desktop.yml` for macOS arm64 only and runs the publish check before publishing. Leave upstream's `release.yml` untouched for merges. The maintainer decides timing.  |
+| Q4  | How should the frozen stage lockfile be derived (revision 2's Q5)?                                                                                                                                                                      | **Spike (a):** a committed stage importer deployed with `pnpm deploy --prod`. **Fallback (b):** a projection of the root lockfile.                                                                                          |
+| Q5  | Hosted web: gate it in Phase A by switching to `vercel deploy --prebuilt` from the verified dist, or leave it blocked?                                                                                                                  | **Leave it blocked in Phase A**, since that's the smallest change. Revisit once the web target is gated.                                                                                                                    |
+| Q6  | Which Developer ID Team ID does `policy.release.teamId` pin? Is notarization meant to use the App Store Connect API key already wired into `release-desktop.yml`?                                                                       | **Confirm both.**                                                                                                                                                                                                           |
 
 ## 9. Milestones and acceptance (Phase A)
 
 **Order:**
 
-1. **M1:** the Electron inventory and its report (§3). Stop for the maintainer's decision.
-2. **M2:** the verifier (readers and ledger matching), the policy, the Rolldown producer, the web target end to end, and the publish check. Line counts and seam sizes are measured here.
+1. **M1:** the Electron runtime evidence, the declared-component record, and the Mantle and ReactiveObjC licenses, documented in §3.4. A `shipped-strong` finding stops desktop work and goes to the maintainer.
+2. **M2:** the verifier (readers and ledger matching), the class-based policy with compliance records, the Rolldown producer, the web target end to end, and the publish check. Line counts and seam sizes are measured here.
 3. **M3:** the server tree, and ledger transport across jobs.
 4. **M4:** macOS arm64 desktop: stage capture (which needs §5 fixed), the afterPack and sign hooks, the driver gate, and the verification record.
 5. **E:** the engine work in §4, in parallel with M2–M4.
+6. **During implementation:** `docs/papilot/development.md` is updated to the class-based policy.
 
 **Acceptance:**
 
-1. The M1 report is delivered, and the maintainer's policy decision is recorded in the policy file.
+1. M1's evidence is in §3.4 and shows no shipped strong copyleft without an exception. The declared-components file and the compliance records exist and are reviewed.
 2. Desktop end to end:
    - a clean macOS arm64 build through the real driver produces a verified record on the unsigned path;
    - a release-CI run produces a signed, notarized and stapled record;
    - the publish check accepts exactly the DMG, the ZIP, their blockmaps and the arm64 `latest-mac.yml` entries, and rejects every other asset.
-3. Every fault run in §2.10 (b) fails with its reason.
+3. Every fault run in §2.11 (b) fails with its reason.
 4. The unit checks kill every named mutation.
 5. Engine:
    - A–E′, F-RO, F-PT and the E3 tests, including real cancellation, are green;
@@ -688,6 +794,7 @@ Revision 2's Appendix A still holds. In addition, at `5cb00cd755`:
   - `doSignAfterPack` calls `emitAfterSign` only when `signApp` returned true; otherwise it warns that `afterSign` was skipped (`out/platformPackager.js:337–343`).
   - The order inside `pack` is: copy the app files, compute ASAR integrity, `beforeCopyExtraFiles`, `extraResources` and `extraFiles`, `afterPack`, the sanity check, fuses ("MUST be flipped right before signing"), then signing (`:220–258`).
   - On macOS, `sign()` returns false when it finds no identity, and after signing it notarizes unless `mac.notarize === false` (`out/macPackager.js:322–349`, `out/mac/MacTargetHelper.js:256–268`).
+  - On macOS, `retainElectronLicenseFiles` moves the dist's `LICENSE` to `Contents/Resources/LICENSE.electron.txt` and `LICENSES.chromium.html` to `Contents/Resources/LICENSES.chromium.html`. A missing source file is tolerated silently, which is why both are required members (`out/electron/ElectronFramework.js:234–253`).
 - **@electron/fuses 1.8.0:**
   - the sentinel is `dL7pKGdnNz796PbbjQWNKmHXBZaB9tsX`;
   - the wire is a version byte and a length byte followed by the fuse bytes, whose states are 0x30, 0x31 and 0x72;
@@ -706,12 +813,16 @@ Revision 2's Appendix A still holds. In addition, at `5cb00cd755`:
   - `release-desktop.yml` downloads and restores that bundle (`:278–291`), and applies the web branding for the CLI archive (`:324–330`).
   - The `release` job publishes the DMG, ZIP, AppImage, deb and exe files, the blockmaps and yml files, the CLI tarballs, an optional APK, and `SHA256SUMS` (`:925–945`).
   - `build_web` re-resolves the lockfile (`:1240`), and Vercel builds the web app from source (`:1268`).
-- **The Electron 44.10.1 darwin-arm64 zip** (cached copy sha256 `687f9220…6f699aa3`) contains:
-  - `Electron Framework` (203,655,824 bytes);
-  - `libffmpeg.dylib` and `libvk_swiftshader.dylib`;
-  - `chrome_crashpad_handler` and `app_shim_loader`;
-  - four helper apps;
-  - the Squirrel, Mantle and ReactiveObjC frameworks;
-  - `resources.pak` and `default_app.asar`;
-  - `LICENSE` and `LICENSES.chromium.html` (779 entries).
+- **The Electron 44.10.1 darwin-arm64 zip** (cached copy sha256 `687f9220…6f699aa3`):
+  - It contains:
+    - `Electron Framework` (203,655,824 bytes);
+    - `libffmpeg.dylib` and `libvk_swiftshader.dylib`;
+    - `chrome_crashpad_handler` and `app_shim_loader`;
+    - four helper apps;
+    - the Squirrel, Mantle and ReactiveObjC frameworks;
+    - `resources.pak` and `default_app.asar`;
+    - `LICENSE` ("Copyright (c) Electron contributors", "Copyright (c) 2013-2020 GitHub Inc.");
+    - `LICENSES.chromium.html` (779 entries).
+  - The framework bundles report `com.electron.mantle` 1.0, `com.electron.reactive` 3.1.0 and `com.github.Squirrel` 1.0.
+  - The Squirrel credits entry is MIT, with homepage `github.com/Squirrel/Squirrel.Mac`, and doesn't mention Mantle or ReactiveObjC.
 - **The engine** has no worker around compare jobs; the only child process in `src/` is the probe.
