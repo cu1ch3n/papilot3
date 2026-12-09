@@ -1818,7 +1818,6 @@ export function useSearchableSetting() {
 
 const PULL_REQUEST_AND_ISSUE_SETTINGS_IDS: ReadonlySet<string> = new Set([
   "keep-threads-with-pull-requests",
-  "proactive-panels",
   "pull-request-links-open-in-app",
   "pull-request-merge-method",
   "issue-trackers",
