@@ -528,8 +528,22 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
       // Test names keep the repo-relative path.
       name: (file: string) => file,
       compiled: (file: string) =>
-        /\.tsx?$/.test(file) && !/\.(test|browser)\.tsx?$/.test(file) && !file.endsWith(".gen.ts"),
+        /\.tsx?$/.test(file) &&
+        !/\.(test|browser)\.tsx?$/.test(file) &&
+        !file.endsWith(".gen.ts") &&
+        !file.endsWith(".d.ts"),
       // Web has only per-file cases.
+      always: [],
+    },
+    {
+      test: "apps/web/src/reactCompilerCoverage.test.ts",
+      root: "papilot/web/src/",
+      name: (file: string) => file,
+      compiled: (file: string) =>
+        /\.tsx?$/.test(file) &&
+        !/\.(test|browser)\.tsx?$/.test(file) &&
+        !file.endsWith(".gen.ts") &&
+        !file.endsWith(".d.ts"),
       always: [],
     },
     {
