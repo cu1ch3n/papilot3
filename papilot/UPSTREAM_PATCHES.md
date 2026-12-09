@@ -12,16 +12,17 @@ against the merge base with `upstream/main`.
 
 ## Workspace and extension wiring
 
-| File                                  | Seam                                                 | Why                                                                                    |
-| ------------------------------------- | ---------------------------------------------------- | -------------------------------------------------------------------------------------- |
-| `pnpm-workspace.yaml`                 | Workspace glob (`papilot/*`)                         | Include `@papilot/*` packages in pnpm workspace resolution, typecheck, lint, and tests |
-| `pnpm-lock.yaml`                      | Workspace lockfile                                   | Record workspace links for `@papilot/web` and `@papilot/server`                        |
-| `package.json`                        | Root scripts (`check:upstream-diff`, `check:parity`) | Expose the upstream-diff guard and the parity coverage checker as repo scripts         |
-| `apps/web/package.json`               | `@papilot/web` workspace dependency                  | Allow the web app entry point to import Papilot's web registrations                    |
-| `apps/web/src/main.tsx`               | Extension entry import                               | Load `@papilot/web` registrations before app boot                                      |
-| `apps/web/src/i18n/initializeI18n.ts` | Extension translation loader merge                   | Merge registered extension locale catalogs into `gt-react`'s `loadTranslations`        |
-| `apps/server/package.json`            | `@papilot/server` workspace dependency               | Allow the server CLI entry point to import Papilot's server registrations              |
-| `apps/server/src/binCli.ts`           | Extension entry import                               | Load `@papilot/server` registrations before server commands start                      |
+| File                                  | Seam                                                 | Why                                                                                            |
+| ------------------------------------- | ---------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| `pnpm-workspace.yaml`                 | Workspace glob (`papilot/*`)                         | Include `@papilot/*` packages in pnpm workspace resolution, typecheck, lint, and tests         |
+| `pnpm-lock.yaml`                      | Workspace lockfile                                   | Record workspace links for `@papilot/web` and `@papilot/server`                                |
+| `package.json`                        | Root scripts (`check:upstream-diff`, `check:parity`) | Expose the upstream-diff guard and the parity coverage checker as repo scripts                 |
+| `apps/web/package.json`               | `@papilot/web` workspace dependency                  | Allow the web app entry point to import Papilot's web registrations                            |
+| `apps/web/src/main.tsx`               | Extension entry import                               | Load `@papilot/web` registrations before app boot                                              |
+| `apps/web/src/index.css`              | Extension Tailwind `@source` directive               | Scan `papilot/web/src` inside the single Tailwind v4 utility layer without cascade duplication |
+| `apps/web/src/i18n/initializeI18n.ts` | Extension translation loader merge                   | Merge registered extension locale catalogs into `gt-react`'s `loadTranslations`                |
+| `apps/server/package.json`            | `@papilot/server` workspace dependency               | Allow the server CLI entry point to import Papilot's server registrations                      |
+| `apps/server/src/binCli.ts`           | Extension entry import                               | Load `@papilot/server` registrations before server commands start                              |
 
 ## Generic feature-flag seam
 
@@ -197,3 +198,22 @@ against the merge base with `upstream/main`.
 | `apps/server/src/environment/ServerEnvironment.ts`                                  | Capability gate for npm release lookup       | Expose `npmReleaseLookup` only when `getAppBranding().urls.npmPackageName !== null`                                                                               |
 | `packages/shared/src/cliRelease.ts`                                                 | Branded CLI release repository               | Read `desktopReleaseRepository` from `getAppBranding()` for release download and index URLs                                                                       |
 | `packages/shared/src/providerAuthReturnUrl.ts`                                      | Branded OAuth return URL schemes and origin  | Allow registered `urlScheme`/`devUrlScheme` and optional `defaultHostedAppUrl` instead of hardcoded T3 origins                                                    |
+
+## Thread layout extension seam (Seam W9)
+
+| File                                                                    | Seam                                                   | Why                                                                                                                                                        |
+| ----------------------------------------------------------------------- | ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `apps/web/src/extensions/threadLayout.ts`                               | Generic `ThreadLayoutResolver` registry                | Let extensions claim a thread via snapshot-versioned `useThreadLayout` (React Compiler-safe live toggles) and hand off `chatInstanceKey`                   |
+| `apps/web/src/extensions/threadLayout.test.ts`                          | Unit tests for `threadLayout` seam                     | Verify thread-layout registration, precedence, notifications, unregister, and empty default                                                                |
+| `apps/web/src/components/ThreadRouteView.tsx`                           | Seam W9 `useThreadLayout` integration                  | Wrap `ChatView` with the claiming extension's layout, retain `chatInstanceKey` and `projectId` across draft promotion, and fall back when unclaimed        |
+| `apps/web/src/components/ThreadRouteView.threadLayout.browser.test.tsx` | Generic browser tests for Seam W9 route + ChatView     | Verify live layout toggling, body-focused sibling key yields, `chat.find` routing, hidden-chat paste/key gating, and draft promotion with stub layout      |
+| `apps/web/src/components/ChatView.tsx`                                  | `docked?: boolean` layout prop & background paste gate | Let `ChatView` fill a docked column, route `chat.find` to focused docked chat, gate `usePasteToFocusComposer` on `!backgroundThread`, keep restore visible |
+| `apps/web/src/components/chat/composerFocusRedirect.ts`                 | Active visible sibling surface key shortcut yield      | Yield `data-active-surface-keyshortcuts` when focus is on `document.body` outside docked chat so visible sibling surfaces own their tool keys              |
+| `apps/web/src/components/chat/useChatShortcuts.ts`                      | Gate Escape Find dismissal on `input.enabled`          | Prevent a mounted background/hidden chat from closing its Find bar and focusing its composer when Escape is pressed over a visible sibling surface         |
+| `apps/web/src/components/chat/ChatRightPanel.tsx`                       | `inlineLayoutControls` prop for inline panel           | Forward `layoutControls` and disable desktop title-bar ownership (`ownsDesktopTitleBar: false`) when docked inline                                         |
+| `apps/web/src/components/chat/ChatRightPanel.browser.test.tsx`          | Browser test for docked inline panel controls          | Verify docked inline maximize/restore reachability and Electron title-bar ownership gating while keeping upstream defaults unchanged                       |
+| `apps/web/src/components/RightPanelTabs.tsx`                            | Optional `ownsDesktopTitleBar` and inline inset guard  | Gate Electron title-bar drag/inset/exclusion on `ownsDesktopTitleBar` (defaulting to `isElectron && mode === "inline"`) and skip root sidebar inset        |
+| `apps/web/test/fakeEnvironment.ts`                                      | Optional `threadFind` and `addFakeThread` test helpers | Allow browser integration tests to enable `serverConfig.threadFind` and publish a promoted server thread shell mid-test                                    |
+| `apps/web/src/reactCompilerCoverage.test.ts`                            | Include `papilot/web/src` in compiler checks           | Verify zero React Compiler bailouts across extension web components alongside `apps/web/src`                                                               |
+| `scripts/check-changed.ts`                                              | Run compiler coverage for `papilot/web/src`            | Trigger React Compiler coverage checks in `check:changed` when `papilot/web/src` source files change                                                       |
+| `vite.config.ts`                                                        | Register `papilot/web` test project config             | Route `papilot/web` unit and Playwright browser tests to `papilot/web/vite.config.ts`                                                                      |

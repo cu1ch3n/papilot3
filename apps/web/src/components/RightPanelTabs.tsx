@@ -149,6 +149,7 @@ export interface RightPanelTabsProps {
   defaultWidth?: number;
   inlineSize?: PreviewPanelInlineSize;
   layoutControls?: ReactNode;
+  ownsDesktopTitleBar?: boolean;
   selectionScope?: string | null;
   surfaces: readonly RightPanelSurface[];
   environmentId: EnvironmentId | null;
@@ -1248,7 +1249,7 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
     : props.surfaces.filter((surface) => !isPullRequestOrIssueSurface(surface));
   const focusedSurface = visibleSurfaces.find((surface) => surface.id === props.activeSurfaceId);
   const effectiveActiveSurfaceId = focusedSurface ? props.activeSurfaceId : null;
-  const ownsDesktopTitleBar = isElectron && props.mode === "inline";
+  const ownsDesktopTitleBar = props.ownsDesktopTitleBar ?? (isElectron && props.mode === "inline");
   const browserProfiles = useBrowserDefaults().profiles;
   const { resolvedTheme } = useTheme();
   const tabListRef = useRef<HTMLDivElement>(null);
@@ -1687,7 +1688,10 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
           props.mode === "inline" && !props.layoutControls ? "pr-28" : "pr-3",
           ownsDesktopTitleBar && "drag-region",
           ownsDesktopTitleBar && "wco:pr-(--workspace-native-controls-inset)",
-          props.mode === "inline" && props.maximized && COLLAPSED_SIDEBAR_TITLEBAR_INSET_CLASS,
+          props.mode === "inline" &&
+            props.maximized &&
+            !props.layoutControls &&
+            COLLAPSED_SIDEBAR_TITLEBAR_INSET_CLASS,
         )}
         data-right-panel-tabbar
       >

@@ -2,7 +2,7 @@ import { useAtomValue } from "@effect/atom-react";
 import { parseScopedThreadKey, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { parseThreadKey, threadKey } from "@t3tools/client-runtime/state/entities";
 import { threadErrorText, visibilityParentKey } from "@t3tools/client-runtime/state/threads";
-import type { ScopedThreadRef } from "@t3tools/contracts";
+import type { ProjectId, ScopedThreadRef } from "@t3tools/contracts";
 import * as Option from "effect/Option";
 import { Link, Navigate, useNavigate, useRouterState } from "@tanstack/react-router";
 import { T, useMessages } from "gt-react";
@@ -10,6 +10,7 @@ import { useEffect, useState } from "react";
 
 import ChatView from "./ChatView";
 import { BackgroundThreadContext, HiddenThreadContext } from "./chat/backgroundThread";
+import { useThreadLayout } from "../extensions/threadLayout";
 import { Button } from "./ui/button";
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle } from "./ui/empty";
 import { SidebarInset } from "./ui/sidebar";
@@ -106,22 +107,6 @@ export function ThreadRouteView({
   const serverThreadDraftId = useComposerDraftStore((store) =>
     serverThreadRef ? store.getDraftIdByRef(serverThreadRef) : null,
   );
-  // The ChatView that carried a draft keeps its key through the redirect to its thread, and only
-  // until the route leaves that thread, so later visits reuse the shared unkeyed ChatView.
-  const [handoffKey, setHandoffKey] = useState<{ threadKey: string; key: string } | null>(null);
-  const nextHandoffKey =
-    draftId !== null && draftSession === null && draftRedirect
-      ? handoffKey?.key === draftId
-        ? handoffKey
-        : { threadKey: scopedThreadKey(draftRedirect), key: draftId }
-      : serverThreadRef && handoffKey?.threadKey === scopedThreadKey(serverThreadRef)
-        ? handoffKey
-        : serverThreadRef && serverThreadDraftId
-          ? { threadKey: scopedThreadKey(serverThreadRef), key: serverThreadDraftId }
-          : null;
-  if (nextHandoffKey !== handoffKey) {
-    setHandoffKey(nextHandoffKey);
-  }
   // Until the shell lists the thread, its own load (HTTP, then the socket)
   // decides whether it exists. Read only then: once listed, ChatView keeps
   // this stream open and its updates need not re-render the route.
@@ -145,6 +130,77 @@ export function ThreadRouteView({
   );
   const hidingAnywhere = useAnyEnvironmentHiding();
   const draftRedirectShell = useQuietThreadShell(draftRedirect ?? null);
+  // The ChatView that carried a draft keeps its key and project identity through promotion and
+  // redirect until the route leaves that thread, so project-scoped layouts never unwrap mid-flight.
+  const [handoffKey, setHandoffKey] = useState<{
+    readonly draftId: string | null;
+    readonly threadKey: string;
+    readonly key: string;
+    readonly projectId: ProjectId | null;
+  } | null>(null);
+  const serverThreadKey = serverThreadRef ? scopedThreadKey(serverThreadRef) : null;
+  const serverResolvedProjectId =
+    serverThreadShell?.projectId ?? draftThread?.projectId ?? unlistedThread?.projectId ?? null;
+  let nextHandoffKey = handoffKey;
+  if (draftId !== null && draftSession !== null) {
+    const draftThreadKey = scopedThreadKey(draftSession);
+    nextHandoffKey =
+      handoffKey !== null &&
+      handoffKey.draftId === draftId &&
+      handoffKey.threadKey === draftThreadKey &&
+      handoffKey.key === draftId &&
+      handoffKey.projectId === draftSession.projectId
+        ? handoffKey
+        : {
+            draftId,
+            threadKey: draftThreadKey,
+            key: draftId,
+            projectId: draftSession.projectId,
+          };
+  } else if (draftId !== null && draftSession === null && draftRedirect !== null) {
+    const redirectThreadKey = scopedThreadKey(draftRedirect);
+    const redirectProjectId =
+      draftRedirectShell?.projectId ??
+      (handoffKey?.draftId === draftId ? handoffKey.projectId : null);
+    nextHandoffKey =
+      handoffKey !== null &&
+      handoffKey.draftId === draftId &&
+      handoffKey.threadKey === redirectThreadKey &&
+      handoffKey.key === draftId &&
+      handoffKey.projectId === redirectProjectId
+        ? handoffKey
+        : {
+            draftId,
+            threadKey: redirectThreadKey,
+            key: draftId,
+            projectId: redirectProjectId,
+          };
+  } else if (serverThreadKey !== null && handoffKey?.threadKey === serverThreadKey) {
+    const carriedProjectId = serverResolvedProjectId ?? handoffKey.projectId;
+    nextHandoffKey =
+      handoffKey.projectId === carriedProjectId
+        ? handoffKey
+        : { ...handoffKey, projectId: carriedProjectId };
+  } else if (serverThreadKey !== null && serverThreadDraftId !== null) {
+    nextHandoffKey =
+      handoffKey !== null &&
+      handoffKey.draftId === serverThreadDraftId &&
+      handoffKey.threadKey === serverThreadKey &&
+      handoffKey.key === serverThreadDraftId &&
+      handoffKey.projectId === serverResolvedProjectId
+        ? handoffKey
+        : {
+            draftId: serverThreadDraftId,
+            threadKey: serverThreadKey,
+            key: serverThreadDraftId,
+            projectId: serverResolvedProjectId,
+          };
+  } else {
+    nextHandoffKey = null;
+  }
+  if (nextHandoffKey !== handoffKey) {
+    setHandoffKey(nextHandoffKey);
+  }
   const hiddenByTagFilter = serverThreadRef !== null && hiddenKeys.has(threadKey(serverThreadRef));
   // Cached detail can predate a tag or an archive, so while hiding an off-shell thread opens only
   // as the child of a loaded, visible parent (lineage never changes); anything else stays closed.
@@ -185,7 +241,26 @@ export function ThreadRouteView({
     }
   }, [background, bootstrapComplete, navigate, navigating, renderState, target]);
 
+  const activeProjectId =
+    target.kind === "draft"
+      ? (draftSession?.projectId ??
+        draftRedirectShell?.projectId ??
+        (nextHandoffKey?.draftId === target.draftId ? nextHandoffKey.projectId : null))
+      : (serverResolvedProjectId ??
+        (nextHandoffKey?.threadKey === serverThreadKey ? nextHandoffKey.projectId : null));
+  const activeThreadTitle =
+    target.kind === "draft"
+      ? (draftRedirectShell?.title ?? null)
+      : (serverThreadShell?.title ?? unlistedThread?.title ?? null);
+  const renderExtensionLayout = useThreadLayout({
+    target,
+    projectId: activeProjectId,
+    threadTitle: activeThreadTitle,
+  });
+  const docked = renderExtensionLayout !== null;
+
   let view: React.ReactNode = null;
+  let chatView: React.ReactNode = null;
   let redirect: React.ReactNode = null;
   if (target.kind === "draft") {
     if (
@@ -197,7 +272,7 @@ export function ThreadRouteView({
       // A draft whose thread is already live and hidden (mid-promotion): never mount it.
       redirect = <Navigate to="/" replace />;
     } else if (draftSession) {
-      view = (
+      chatView = (
         <ChatView
           key={target.draftId}
           draftId={target.draftId}
@@ -205,6 +280,7 @@ export function ThreadRouteView({
           threadId={draftSession.threadId}
           routeKind="draft"
           forceExpandedMobileComposer
+          {...(docked ? { docked: true } : {})}
         />
       );
     } else if (draftRedirect && hiddenKeys.has(threadKey(draftRedirect))) {
@@ -221,12 +297,13 @@ export function ThreadRouteView({
       );
     } else if (draftRedirect) {
       // Same slot and key as the server route renders, so the swap keeps this instance.
-      view = (
+      chatView = (
         <ChatView
           key={target.draftId}
           environmentId={draftRedirect.environmentId}
           threadId={draftRedirect.threadId}
           routeKind="server"
+          {...(docked ? { docked: true } : {})}
         />
       );
       redirect = (
@@ -248,15 +325,35 @@ export function ThreadRouteView({
   } else if (offShellBlocked) {
     // Before the shell bootstraps, a listed visible thread can still look off-shell.
     if (bootstrapComplete && unlistedThread !== null) redirect = <Navigate to="/" replace />;
-  } else if (renderState === "ready" || (renderState === "loading" && serverThreadShell !== null)) {
-    view = (
+  } else if (
+    renderState === "ready" ||
+    (renderState === "loading" && (serverThreadShell !== null || nextHandoffKey !== null))
+  ) {
+    chatView = (
       <ChatView
         key={nextHandoffKey?.key}
         environmentId={target.threadRef.environmentId}
         threadId={target.threadRef.threadId}
         routeKind="server"
+        {...(docked ? { docked: true } : {})}
       />
     );
+  }
+
+  const chatInstanceKey =
+    target.kind === "draft" ? target.draftId : (nextHandoffKey?.key ?? target.threadRef.threadId);
+
+  if (chatView !== null) {
+    view =
+      renderExtensionLayout === null
+        ? chatView
+        : renderExtensionLayout({
+            chat: chatView,
+            target,
+            projectId: activeProjectId,
+            threadTitle: activeThreadTitle,
+            chatInstanceKey,
+          });
   }
 
   return (

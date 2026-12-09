@@ -112,6 +112,7 @@ const makeServerConfig = (
   supportsIssues = false,
   settings: Record<string, unknown> = {},
   scratchWorkspaceRoot?: string,
+  threadFind?: boolean,
 ): ServerConfig => ({
   ...decodeServerConfig({
     environment: {
@@ -136,6 +137,7 @@ const makeServerConfig = (
     threadSnapshotPagination: true,
     threadResumeCompletionMarker: true,
     shellResumeCompletionMarker: true,
+    ...(threadFind !== undefined ? { threadFind } : {}),
   }),
   keybindings: DEFAULT_RESOLVED_KEYBINDINGS,
 });
@@ -612,6 +614,7 @@ export function installFakeEnvironment(
     readonly providers?: ReadonlyArray<unknown>;
     readonly settings?: Record<string, unknown>;
     readonly scratchWorkspaceRoot?: string;
+    readonly threadFind?: boolean;
   },
 ): Disposable {
   threads = fixtures;
@@ -621,6 +624,7 @@ export function installFakeEnvironment(
       fixtures.some((thread) => (thread.issues?.length ?? 0) > 0),
       options?.settings,
       options?.scratchWorkspaceRoot,
+      options?.threadFind,
     ),
     keybindings: options?.keybindings ?? DEFAULT_RESOLVED_KEYBINDINGS,
   };
@@ -702,6 +706,12 @@ export function answerRpc(method: string, handler: (input: never) => unknown): D
       else delete handlers[method];
     },
   };
+}
+
+/** Publishes a newly created thread into the live environment shell snapshot. */
+export function addFakeThread(thread: FakeThread): void {
+  threads = [...threads.filter((candidate) => candidate.id !== thread.id), thread];
+  publishSnapshots();
 }
 
 /** Delivers one domain event, such as a run or turn-item update, to the thread's subscription. */
