@@ -1211,13 +1211,13 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
       function* () {
         yield* sql
           .withTransaction(
-            Effect.gen(function* () {
-              yield* sql`DELETE FROM paper_projects WHERE project_id = ${projectId}`;
-              yield* sql`DELETE FROM manuscript_builds WHERE project_id = ${projectId}`;
-              yield* sql`DELETE FROM annotations WHERE project_id = ${projectId}`;
-              yield* sql`DELETE FROM annotation_group_instructions WHERE project_id = ${projectId}`;
-              yield* sql`DELETE FROM anchor_sources WHERE project_id = ${projectId}`;
-            }),
+            Effect.all([
+              sql`DELETE FROM paper_projects WHERE project_id = ${projectId}`,
+              sql`DELETE FROM manuscript_builds WHERE project_id = ${projectId}`,
+              sql`DELETE FROM annotations WHERE project_id = ${projectId}`,
+              sql`DELETE FROM annotation_group_instructions WHERE project_id = ${projectId}`,
+              sql`DELETE FROM anchor_sources WHERE project_id = ${projectId}`,
+            ]),
           )
           .pipe(Effect.mapError(mapSqlError("delete project paper state")));
       },
@@ -2435,13 +2435,10 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
     projectId: ProjectId,
     command: ProjectActorCommand,
   ) {
-    if (serviceClosed) return null;
     for (let attempt = 0; attempt < 4; attempt++) {
       if (serviceClosed) return null;
       const actor = yield* getOrStartActor(projectId);
-      if (Queue.offerUnsafe(actor.mailbox, command)) {
-        return actor;
-      }
+      if (Queue.offerUnsafe(actor.mailbox, command)) return actor;
       yield* Deferred.await(actor.exited).pipe(Effect.ignore);
     }
     return null;
@@ -2469,14 +2466,14 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
   const ensurePaperForProject = Effect.fn("ManuscriptService.ensurePaperForProject")(function* (
     project: ServerExtensions.ServerExtensionProject,
   ) {
-    bumpProjectLifecycleGen(project.projectId);
-    const existing = yield* getPaper(project.projectId);
-    if (existing) return existing;
-    return yield* dispatchActorRequest<PaperProject | null>(project.projectId, (reply) => ({
-      _tag: "ensure_paper",
-      project,
-      reply,
-    }));
+    return (
+      (yield* getPaper(project.projectId)) ??
+      (yield* dispatchActorRequest<PaperProject | null>(project.projectId, (reply) => ({
+        _tag: "ensure_paper",
+        project,
+        reply,
+      })))
+    );
   });
 
   const configurePaper = Effect.fn("ManuscriptService.configurePaper")(function* (
@@ -2494,9 +2491,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
     const project = yield* requireProject(projectId);
     const inspected = yield* Effect.sync(() => inspectPaperImpl(project.workspaceRoot));
     let paper = yield* getPaper(projectId);
-    if (!paper && inspected.main) {
-      paper = yield* ensurePaperForProject(project);
-    }
+    if (!paper && inspected.main) paper = yield* ensurePaperForProject(project);
     return {
       main: inspected.main,
       engine: inspected.engine,
@@ -2509,9 +2504,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
     projectId: ProjectId,
   ) {
     const actor = projectActors.get(projectId);
-    if (!actor || serviceClosed) {
-      return { cancelled: false };
-    }
+    if (!actor || serviceClosed) return { cancelled: false };
     const replyDeferred = yield* Deferred.make<{ readonly cancelled: boolean }, PapilotRpcError>();
     const reply = registerOwnedReply(projectId, replyDeferred, () =>
       Deferred.succeed(replyDeferred, { cancelled: false }).pipe(Effect.ignore),
@@ -2548,10 +2541,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
       settled,
     };
 
-    const actor = yield* enqueueCommand(input.projectId, {
-      _tag: "compile",
-      job,
-    });
+    const actor = yield* enqueueCommand(input.projectId, { _tag: "compile", job });
     if (!actor) {
       yield* failJob(job, makeConflictError("Compilation was cancelled."));
       return yield* Deferred.await(replyDeferred);
@@ -2560,13 +2550,8 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
     return yield* Deferred.await(replyDeferred).pipe(
       Effect.onInterrupt(() =>
         Effect.gen(function* () {
-          const actor = projectActors.get(input.projectId);
-          if (actor) {
-            Queue.offerUnsafe(actor.mailbox, {
-              _tag: "interrupt_job",
-              jobId: job.id,
-            });
-          }
+          const active = projectActors.get(input.projectId);
+          if (active) Queue.offerUnsafe(active.mailbox, { _tag: "interrupt_job", jobId: job.id });
           yield* Deferred.await(settledDeferred).pipe(Effect.ignore);
         }),
       ),
@@ -2750,8 +2735,6 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
   ): Stream.Stream<ManuscriptStreamEvent, PapilotRpcError> =>
     Stream.unwrap(
       Effect.gen(function* () {
-        // Subscribe first inside the stream's Scope so every delta emitted while
-        // taking the snapshot is buffered and never lost.
         const live = yield* events.openSubscription(input.projectId);
         const snapshot = yield* getSnapshot(input);
         const initial: ManuscriptStreamEvent = {
@@ -2764,22 +2747,18 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
           Stream.flatMap((event): Stream.Stream<ManuscriptStreamEvent, PapilotRpcError> => {
             if (event.type === "resync") {
               return Stream.unwrap(
-                Effect.gen(function* () {
-                  const fresh = yield* getSnapshot(input);
-                  minSequence = Math.max(minSequence, fresh.sequence);
-                  const freshEvent: ManuscriptStreamEvent = {
-                    type: "snapshot",
-                    sequence: fresh.sequence,
-                    snapshot: fresh,
-                  };
-                  return Stream.fromArray<ManuscriptStreamEvent>([event, freshEvent]);
-                }),
+                getSnapshot(input).pipe(
+                  Effect.map((fresh) => {
+                    minSequence = Math.max(minSequence, fresh.sequence);
+                    return Stream.fromArray<ManuscriptStreamEvent>([
+                      event,
+                      { type: "snapshot", sequence: fresh.sequence, snapshot: fresh },
+                    ]);
+                  }),
+                ),
               );
             }
-            if (event.sequence <= minSequence) {
-              return Stream.empty;
-            }
-            return Stream.make(event);
+            return event.sequence <= minSequence ? Stream.empty : Stream.make(event);
           }),
         );
         return Stream.concat(Stream.make(initial), liveWithResync);

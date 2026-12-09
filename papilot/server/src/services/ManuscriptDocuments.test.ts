@@ -809,7 +809,9 @@ describe("ManuscriptService documents & project lifecycle hook", () => {
         expect(ensured?.main).toBe("two.tex");
         expect(persisted?.main).toBe("two.tex");
 
-        // Case 2: Recreate with same ID, same root, AND same filename (`two.tex`) but different engine via lifecycle delete+ensure.
+        // Case 2: Pause ensure across a deletePaperForProject where the same filename (`two.tex`)
+        // remains at the same root (engine changed to xelatex) and verify ensure's result BEFORE
+        // any other ensure runs (kills removing the delete-generation bump).
         yield* manuscripts.deletePaperForProject(oldProject.projectId);
         pauseNextGetCompiler = true;
         pausedGate = new Promise<void>((resolve) => {
@@ -820,20 +822,108 @@ describe("ManuscriptService documents & project lifecycle hook", () => {
           .pipe(Effect.forkChild);
         yield* Effect.promise(() => pausedGate);
 
+        const deleteAcrossEnsure = yield* manuscripts
+          .deletePaperForProject(oldProject.projectId)
+          .pipe(Effect.forkChild);
+        yield* Effect.yieldNow;
+
         NodeFS.writeFileSync(
           NodePath.join(sameRoot, "two.tex"),
           "% !TEX program = xelatex\n\\documentclass{article}\n\\begin{document}\nXeLaTeX.\n\\end{document}\n",
         );
-        const recreatedEnsure = yield* manuscripts
-          .ensurePaperForProject(oldProject)
-          .pipe(Effect.forkChild);
-        yield* Effect.yieldNow;
 
         releaseGetCompiler?.();
-        const firstRes = yield* Fiber.join(secondEnsure);
-        const secondRes = yield* Fiber.join(recreatedEnsure);
-        expect(firstRes?.engine).toBe("xelatex");
-        expect(secondRes?.engine).toBe("xelatex");
+        const ensuredAfterDelete = yield* Fiber.join(secondEnsure);
+        expect(ensuredAfterDelete?.engine).toBe("xelatex");
+        yield* Fiber.join(deleteAcrossEnsure);
+      }).pipe(Effect.provide(fullLayer), Effect.ensuring(Effect.sync(() => workspace.cleanup())));
+    },
+  );
+
+  it.live(
+    "returns the detected paper to all three concurrent ensurePaperForProject callers on an unchanged project",
+    () => {
+      const workspace = createTestWorkspace("papilot-ensure-concurrent-3-");
+      const paperDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "paper"), {
+        "main.tex": "\\documentclass{article}\n\\begin{document}\nUnchanged.\n\\end{document}\n",
+      });
+      const project = workspace.addProject("proj-ensure-3", paperDir, "Concurrent Paper");
+
+      const hostLayer = makeTestHostLayer(workspace);
+      const sqliteLayer = PapilotSqliteModule.layerMemory;
+      const eventsLayer = manuscriptEventsLayer;
+      const baseDeps = Layer.mergeAll(hostLayer, sqliteLayer, eventsLayer);
+      const baseSettingsLayer = papilotSettingsLayer.pipe(Layer.provide(baseDeps));
+      const annotationsLayer = annotationServiceLayer.pipe(Layer.provide(baseDeps));
+
+      let getCompilerCalls = 0;
+      const pause1 = Deferred.makeUnsafe<void>();
+      const release1 = Deferred.makeUnsafe<void>();
+      const pause2 = Deferred.makeUnsafe<void>();
+      const release2 = Deferred.makeUnsafe<void>();
+
+      const pausedSettingsLayer = Layer.effect(
+        PapilotSettingsService,
+        Effect.gen(function* () {
+          const base = yield* PapilotSettingsService;
+          return PapilotSettingsService.of({
+            ...base,
+            getCompiler: () =>
+              Effect.gen(function* () {
+                getCompilerCalls += 1;
+                if (getCompilerCalls === 1) {
+                  yield* Deferred.succeed(pause1, undefined);
+                  yield* Deferred.await(release1);
+                } else if (getCompilerCalls === 2) {
+                  yield* Deferred.succeed(pause2, undefined);
+                  yield* Deferred.await(release2);
+                }
+                return yield* base.getCompiler();
+              }),
+          });
+        }),
+      ).pipe(Layer.provide(baseSettingsLayer));
+
+      const manuscriptsLayer = manuscriptServiceLayer.pipe(
+        Layer.provide(Layer.mergeAll(baseDeps, annotationsLayer, pausedSettingsLayer)),
+      );
+      const fullLayer = Layer.mergeAll(
+        baseDeps,
+        pausedSettingsLayer,
+        annotationsLayer,
+        manuscriptsLayer,
+      );
+
+      return Effect.gen(function* () {
+        const manuscripts = yield* ManuscriptService;
+
+        // Caller 1 pauses inside getCompiler (attempt 0); caller 2 arrives concurrently.
+        const caller1 = yield* manuscripts.ensurePaperForProject(project).pipe(Effect.forkChild);
+        yield* Deferred.await(pause1);
+
+        const caller2 = yield* manuscripts.ensurePaperForProject(project).pipe(Effect.forkChild);
+        yield* Effect.yieldNow;
+        yield* Deferred.succeed(release1, undefined);
+
+        // If a buggy ensure bumped generation and entered a retry (pause2), spawn caller 3 during
+        // attempt 1 so the retry budget exhausts and caller 1 returns null; otherwise spawn caller 3 immediately.
+        const raceOutcome = yield* Effect.race(
+          Fiber.join(caller1).pipe(Effect.map((paper) => ({ kind: "done" as const, paper }))),
+          Deferred.await(pause2).pipe(Effect.as({ kind: "retried" as const })),
+        );
+
+        const caller3 = yield* manuscripts.ensurePaperForProject(project).pipe(Effect.forkChild);
+        yield* Effect.yieldNow;
+        if (raceOutcome.kind === "retried") {
+          yield* Deferred.succeed(release2, undefined);
+        }
+
+        const r1 = raceOutcome.kind === "done" ? raceOutcome.paper : yield* Fiber.join(caller1);
+        const [r2, r3] = yield* Effect.all([Fiber.join(caller2), Fiber.join(caller3)]);
+        expect(r1?.main).toBe("main.tex");
+        expect(r2?.main).toBe("main.tex");
+        expect(r3?.main).toBe("main.tex");
+        expect(getCompilerCalls).toBe(1);
       }).pipe(Effect.provide(fullLayer), Effect.ensuring(Effect.sync(() => workspace.cleanup())));
     },
   );

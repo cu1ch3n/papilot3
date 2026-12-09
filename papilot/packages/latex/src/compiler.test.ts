@@ -1362,6 +1362,93 @@ describe("@papilot/latex compiler", () => {
     }
   });
 
+  it("rejects truncated FDB prefixes and headerless FDB files using real latexmk BibTeX fixture output", async () => {
+    const temp = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-trunc-fdb-"));
+    const workspace = NodePath.join(temp, "workspace");
+    const outDir = NodePath.join(workspace, "out");
+    const fakeTexRoot = NodePath.join(temp, "texlive");
+    NodeFS.mkdirSync(NodePath.join(workspace, "sub dir"), { recursive: true });
+    NodeFS.mkdirSync(outDir, { recursive: true });
+    try {
+      NodeFS.writeFileSync(NodePath.join(workspace, "main.tex"), "\\documentclass{article}\n");
+      NodeFS.writeFileSync(NodePath.join(workspace, "refs.bib"), "@article{a, title={Alpha}}\n");
+      NodeFS.writeFileSync(NodePath.join(workspace, "sub dir", "extra.tex"), "Extra\n");
+
+      const fixturePath = NodePath.join(
+        import.meta.dirname,
+        "__fixtures__",
+        "real-bibtex.fdb_latexmk",
+      );
+      const completeFdb = NodeFS.readFileSync(fixturePath, "utf8").replaceAll(
+        "/usr/local/texlive/2026",
+        fakeTexRoot,
+      );
+      for (const match of completeFdb.matchAll(/^\s*"([^"]+)"\s+-?\d/gm)) {
+        const p = match[1]!;
+        if (p.startsWith(fakeTexRoot)) {
+          NodeFS.mkdirSync(NodePath.dirname(p), { recursive: true });
+          NodeFS.writeFileSync(p, "dist\n");
+        }
+      }
+
+      const flsPath = NodePath.join(outDir, "main.fls");
+      NodeFS.writeFileSync(flsPath, [`PWD ${workspace}`, "INPUT ./main.tex", ""].join("\n"));
+
+      const collectWithFdb = (name: string, content: string) => {
+        const fdbPath = NodePath.join(outDir, name);
+        NodeFS.writeFileSync(fdbPath, content);
+        return collectBuildDependencies({
+          flsPath,
+          fdbPath,
+          cwd: workspace,
+          workspaceRoot: workspace,
+          outDir,
+          exemptRoots: [fakeTexRoot],
+        });
+      };
+
+      // Control: full real fixture is cacheable.
+      expect((await collectWithFdb("full.fdb_latexmk", completeFdb)).cacheable).toBe(true);
+
+      // 1. Exact 3-line prefix truncation (version + bibtex rule header + first bib line only).
+      const lines = completeFdb.split("\n");
+      const firstThreeLines = `${lines.slice(0, 3).join("\n")}\n`;
+      expect((await collectWithFdb("prefix3.fdb_latexmk", firstThreeLines)).cacheable).toBe(false);
+
+      // 2. Truncated after `(generated)` before `(rewritten before read)` (including inside the final pdflatex rule).
+      const beforeRewritten = `${lines.slice(0, lines.indexOf("  (rewritten before read)")).join("\n")}\n`;
+      expect((await collectWithFdb("no-rewritten.fdb_latexmk", beforeRewritten)).cacheable).toBe(
+        false,
+      );
+      const pdflatexIdx = lines.findIndex((l) => l.startsWith('["pdflatex"]'));
+      const truncatedPdflatexSources = `${lines.slice(0, pdflatexIdx + 2).join("\n")}\n`;
+      expect(
+        (await collectWithFdb("trunc-pdflatex.fdb_latexmk", truncatedPdflatexSources)).cacheable,
+      ).toBe(false);
+      const lastRewrittenIdx = lines.lastIndexOf("  (rewritten before read)");
+      const truncatedPdflatexBeforeRewritten = `${lines.slice(0, lastRewrittenIdx).join("\n")}\n`;
+      expect(
+        (await collectWithFdb("trunc-pdflatex-gen.fdb_latexmk", truncatedPdflatexBeforeRewritten))
+          .cacheable,
+      ).toBe(false);
+
+      // 3. Truncated between bibtex rule and pdflatex rule (missing primary TeX rule).
+      const bibtexOnly = `${lines.slice(0, pdflatexIdx).join("\n")}\n`;
+      expect((await collectWithFdb("bibtex-only.fdb_latexmk", bibtexOnly)).cacheable).toBe(false);
+
+      // 4. Truncated mid-line (no trailing newline).
+      expect(
+        (await collectWithFdb("no-eof-nl.fdb_latexmk", completeFdb.replace(/\n+$/, ""))).cacheable,
+      ).toBe(false);
+
+      // 5. Complete FDB with ONLY the `# Fdb version 4` header line removed MUST fail closed.
+      const headerlessFdb = lines.slice(1).join("\n");
+      expect((await collectWithFdb("headerless.fdb_latexmk", headerlessFdb)).cacheable).toBe(false);
+    } finally {
+      NodeFS.rmSync(temp, { recursive: true, force: true });
+    }
+  });
+
   it("preserves Windows UNC paths verbatim in .fdb_latexmk without stripping leading backslashes", async () => {
     const temp = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-unc-fdb-"));
     const workspace = NodePath.join(temp, "workspace");

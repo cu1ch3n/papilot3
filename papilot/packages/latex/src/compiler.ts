@@ -965,11 +965,13 @@ export async function getTexDistributionRoots(
   return (await getTexDistributionInfo(env, options)).roots;
 }
 
-const FDB_VERSION_RE = /^\s*# Fdb version \d+\s*$/;
+const FDB_VERSION_RE = /^\s*# Fdb version (\d+)\s*$/;
 const FDB_RULE_RE =
-  /^\s*\["[^"]+"\]\s+-?\d+(?:\.\d+)?\s+"[^"]*"\s+"[^"]*"\s+"[^"]*"\s+-?\d+(?:\.\d+)?\s+-?\d+\s*$/;
-const FDB_SECTION_GENERATED_RE = /^\s*\((?:generated|rewritten before read)\)\s*$/;
-const FDB_SECTION_SOURCE_RE = /^\s*\(source\)\s*$/;
+  /^\s*\["([^"]+)"\]\s+-?\d+(?:\.\d+)?\s+"[^"]*"\s+"[^"]*"\s+"[^"]*"\s+-?\d+(?:\.\d+)?\s+-?\d+\s*$/;
+const FDB_TEX_RULE_RE = /^(?:pdf|xe|lua|dvilua)?latex(?:\s|$)/i;
+const FDB_GENERATED_HEADER_RE = /^\s*\(generated\)\s*$/;
+const FDB_REWRITTEN_HEADER_RE = /^\s*\(rewritten before read\)\s*$/;
+const FDB_SOURCE_HEADER_RE = /^\s*\(source\)\s*$/;
 const FDB_SOURCE_ENTRY_RE = /^\s*"([^"]+)"\s+-?\d+(?:\.\d+)?\s+-?\d+(?:\s+\S+)?(?:\s+"[^"]*")?\s*$/;
 const FDB_GENERATED_ENTRY_RE = /^\s*"[^"]+"\s*$/;
 
@@ -1027,15 +1029,22 @@ export async function collectBuildDependencies(options: {
   }
 
   if (fdbRead.text !== null) {
-    let section: "none" | "source" | "generated" = "none";
-    let sawVersion = false;
+    let fdbVersion: number | null = null;
+    let section: "none" | "source" | "generated" | "rewritten" = "none";
     let ruleCount = 0;
     let ruleSources = 0;
+    let sawGenerated = false;
+    let sawRewritten = false;
+    let sawTexRule = false;
+    const isRuleComplete = () =>
+      ruleSources > 0 && sawGenerated && (fdbVersion === 3 || sawRewritten);
+    if (!fdbRead.text.endsWith("\n")) fdbParseError = true;
     for (const line of fdbRead.text.split(/\r?\n/)) {
       const trimmed = line.trim();
       if (!trimmed) continue;
-      if (!sawVersion) {
-        if (FDB_VERSION_RE.test(line)) sawVersion = true;
+      if (fdbVersion === null) {
+        const num = Number(FDB_VERSION_RE.exec(line)?.[1]);
+        if (num === 3 || num === 4) fdbVersion = num;
         else {
           fdbParseError = true;
           break;
@@ -1043,16 +1052,25 @@ export async function collectBuildDependencies(options: {
         continue;
       }
       if (trimmed.startsWith("#")) continue;
-      if (FDB_RULE_RE.test(line)) {
-        if (ruleCount > 0 && ruleSources === 0) fdbParseError = true;
+      const ruleMatch = FDB_RULE_RE.exec(line);
+      if (ruleMatch) {
+        if (ruleCount > 0 && !isRuleComplete()) fdbParseError = true;
+        if (FDB_TEX_RULE_RE.test(ruleMatch[1]!)) sawTexRule = true;
         ruleCount++;
         ruleSources = 0;
+        sawGenerated = false;
+        sawRewritten = false;
         section = "source";
-      } else if (FDB_SECTION_GENERATED_RE.test(line)) {
-        if (ruleCount === 0) fdbParseError = true;
+      } else if (FDB_GENERATED_HEADER_RE.test(line)) {
+        if (ruleCount === 0 || sawGenerated) fdbParseError = true;
+        sawGenerated = true;
         section = "generated";
-      } else if (FDB_SECTION_SOURCE_RE.test(line)) {
-        if (ruleCount === 0) fdbParseError = true;
+      } else if (FDB_REWRITTEN_HEADER_RE.test(line)) {
+        if (ruleCount === 0 || !sawGenerated || sawRewritten) fdbParseError = true;
+        sawRewritten = true;
+        section = "rewritten";
+      } else if (FDB_SOURCE_HEADER_RE.test(line)) {
+        if (ruleCount === 0 || sawGenerated) fdbParseError = true;
         section = "source";
       } else if (section === "source") {
         const value = FDB_SOURCE_ENTRY_RE.exec(line)?.[1];
@@ -1060,11 +1078,13 @@ export async function collectBuildDependencies(options: {
           rawPaths.add(value);
           ruleSources++;
         } else fdbParseError = true;
-      } else if (section === "generated") {
+      } else if (section === "generated" || section === "rewritten") {
         if (!FDB_GENERATED_ENTRY_RE.test(line)) fdbParseError = true;
       } else fdbParseError = true;
     }
-    if (!sawVersion || ruleCount === 0 || ruleSources === 0) fdbParseError = true;
+    if (fdbVersion === null || ruleCount === 0 || !sawTexRule || !isRuleComplete()) {
+      fdbParseError = true;
+    }
   }
 
   const [realRoot, realOutDir, realRecorderPwd, exemptInfo] = await Promise.all([
