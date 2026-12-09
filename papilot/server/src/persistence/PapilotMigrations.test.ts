@@ -20,13 +20,7 @@ describe("PapilotSqlite & PapilotMigrations", () => {
       `;
       const tables = rows.map((row) => row.name);
 
-      expect(tables).toContain("paper_projects");
-      expect(tables).toContain("manuscript_builds");
-      expect(tables).toContain("annotations");
-      expect(tables).toContain("annotation_group_instructions");
-      expect(tables).toContain("anchor_sources");
-      expect(tables).toContain("papilot_settings");
-      expect(tables).toContain("effect_sql_migrations");
+      expect(tables).toEqual(["effect_sql_migrations", "manuscript_builds", "paper_projects"]);
     }).pipe(Effect.provide(layerMemory)),
   );
 
@@ -40,8 +34,8 @@ describe("PapilotSqlite & PapilotMigrations", () => {
         yield* Effect.gen(function* () {
           const sql = yield* PapilotSqlite;
           yield* sql`
-            INSERT INTO papilot_settings (key, data, updated_at)
-            VALUES ('probe', '{"ok":true}', 123)
+            INSERT INTO paper_projects (project_id, main, engine, created_at, updated_at)
+            VALUES ('probe', 'main.tex', 'pdflatex', 1, 1)
           `;
         }).pipe(Effect.provide(diskLayer));
 
@@ -49,13 +43,13 @@ describe("PapilotSqlite & PapilotMigrations", () => {
 
         const loaded = yield* Effect.gen(function* () {
           const sql = yield* PapilotSqlite;
-          const rows = yield* sql<{ readonly data: string }>`
-            SELECT data FROM papilot_settings WHERE key = 'probe'
+          const rows = yield* sql<{ readonly main: string }>`
+            SELECT main FROM paper_projects WHERE project_id = 'probe'
           `;
-          return rows[0]?.data;
+          return rows[0]?.main;
         }).pipe(Effect.provide(diskLayer));
 
-        expect(loaded).toBe('{"ok":true}');
+        expect(loaded).toBe("main.tex");
         expect(typeof runPapilotMigrations).toBe("function");
       }).pipe(
         Effect.ensuring(Effect.sync(() => NodeFS.rmSync(dir, { recursive: true, force: true }))),

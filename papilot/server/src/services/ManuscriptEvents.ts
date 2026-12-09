@@ -19,10 +19,7 @@ export type ManuscriptEventPayload =
   | Omit<Extract<ManuscriptStreamEvent, { type: "build_updated" }>, "sequence">
   | Omit<Extract<ManuscriptStreamEvent, { type: "build_progress" }>, "sequence">
   | Omit<Extract<ManuscriptStreamEvent, { type: "problems_updated" }>, "sequence">
-  | Omit<Extract<ManuscriptStreamEvent, { type: "outline_updated" }>, "sequence">
-  | Omit<Extract<ManuscriptStreamEvent, { type: "annotation_upserted" }>, "sequence">
-  | Omit<Extract<ManuscriptStreamEvent, { type: "annotation_removed" }>, "sequence">
-  | Omit<Extract<ManuscriptStreamEvent, { type: "annotations_replaced" }>, "sequence">;
+  | Omit<Extract<ManuscriptStreamEvent, { type: "outline_updated" }>, "sequence">;
 
 interface SubscriberChannel {
   readonly buffer: ManuscriptStreamEvent[];

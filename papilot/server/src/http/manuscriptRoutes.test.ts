@@ -48,10 +48,10 @@ describe("manuscriptRoutes authenticated PDF & SyncTeX serving", () => {
         const sql = yield* PapilotSqlite;
         yield* sql`
           INSERT INTO paper_projects (
-            project_id, main, engine, compiler, source_dir, halt_on_error, latexmkrc, created_at, updated_at
+            project_id, main, engine, source_dir, halt_on_error, latexmkrc, created_at, updated_at
           )
           VALUES (
-            'proj-http', 'main.tex', 'pdflatex', 'latexmk', '', 0, NULL, 1000, 1000
+            'proj-http', 'main.tex', 'pdflatex', '', 0, NULL, 1000, 1000
           )
         `;
         yield* sql`

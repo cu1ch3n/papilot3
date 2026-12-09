@@ -5,15 +5,10 @@ export const LATEX_ENGINES = ["pdflatex", "xelatex", "lualatex"] as const;
 export const LatexEngine = Schema.Literals(LATEX_ENGINES);
 export type LatexEngine = typeof LatexEngine.Type;
 
-export const LATEX_COMPILERS = ["latexmk", "phitex"] as const;
-export const LatexCompiler = Schema.Literals(LATEX_COMPILERS);
-export type LatexCompiler = typeof LatexCompiler.Type;
-
 export const PaperProject = Schema.Struct({
   projectId: ProjectId,
   main: Schema.String,
   engine: LatexEngine,
-  compiler: LatexCompiler,
   sourceDir: Schema.String,
   haltOnError: Schema.Boolean,
   latexmkrc: Schema.NullOr(Schema.String),
@@ -41,7 +36,6 @@ export const PaperProjectConfigureInput = Schema.Struct({
   projectId: ProjectId,
   main: Schema.optionalKey(Schema.String),
   engine: Schema.optionalKey(LatexEngine),
-  compiler: Schema.optionalKey(LatexCompiler),
   sourceDir: Schema.optionalKey(Schema.String),
   haltOnError: Schema.optionalKey(Schema.Boolean),
   latexmkrc: Schema.optionalKey(Schema.NullOr(Schema.String)),
@@ -88,26 +82,3 @@ export const SystemRequirements = Schema.Struct({
   checks: Schema.Array(SystemRequirementCheck),
 });
 export type SystemRequirements = typeof SystemRequirements.Type;
-
-export const LatexDistribution = Schema.Literals(["MacTeX", "BasicTeX", "TeX Live", "MiKTeX"]);
-export type LatexDistribution = typeof LatexDistribution.Type;
-
-export const LatexInstallation = Schema.Struct({
-  distribution: Schema.NullOr(LatexDistribution),
-  version: Schema.NullOr(Schema.String),
-  path: Schema.String,
-});
-export type LatexInstallation = typeof LatexInstallation.Type;
-
-export const LatexDetectResult = Schema.Struct({
-  installation: Schema.NullOr(LatexInstallation),
-  compiler: LatexCompiler,
-  phitex: Schema.NullOr(Schema.String),
-});
-export type LatexDetectResult = typeof LatexDetectResult.Type;
-
-export const CompilerChoice = Schema.Struct({
-  compiler: LatexCompiler,
-  phitex: Schema.NullOr(Schema.String),
-});
-export type CompilerChoice = typeof CompilerChoice.Type;

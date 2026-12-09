@@ -3,17 +3,7 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
-import type {
-  LatexInstallation,
-  SystemRequirementCheck,
-  SystemRequirements,
-} from "@papilot/contracts";
-
-export type CommandProbe = (
-  file: string,
-  args: string[],
-  env: NodeJS.ProcessEnv,
-) => Promise<string | null>;
+import type { SystemRequirementCheck, SystemRequirements } from "@papilot/contracts";
 
 export type ToolProbe = (
   file: string,
@@ -26,26 +16,6 @@ const defaultPlatform = (): NodeJS.Platform => {
   // oxlint-disable-next-line t3code/no-global-process-runtime -- Pure non-Effect package; platform is injectable via parameter.
   return process.platform;
 };
-
-const runCommandProbe: CommandProbe = (file, args, env) =>
-  new Promise((resolve) => {
-    const child = NodeChildProcess.execFile(
-      file,
-      args,
-      {
-        env,
-        cwd: NodeOS.homedir(),
-        windowsHide: true,
-        timeout: 5_000,
-        killSignal: "SIGKILL",
-        maxBuffer: 128 * 1024,
-      },
-      (error, stdout) => {
-        resolve(error ? null : stdout.trim());
-      },
-    );
-    child.stdin?.end();
-  });
 
 export const probeRequiredTool: ToolProbe = (file, args, env, timeout) =>
   new Promise((resolve) => {
@@ -68,19 +38,6 @@ export const probeRequiredTool: ToolProbe = (file, args, env, timeout) =>
     );
     child.stdin?.end();
   });
-
-function texDirectories(env: NodeJS.ProcessEnv): string[] {
-  const home = env.HOME || NodeOS.homedir();
-  const localAppData = env.LOCALAPPDATA || NodePath.join(home, "AppData", "Local");
-  const programFiles = env.ProgramFiles || "C:\\Program Files";
-  const programFilesX86 = env["ProgramFiles(x86)"] || "C:\\Program Files (x86)";
-  return [
-    NodePath.join(programFiles, "MiKTeX", "bin", "x64"),
-    NodePath.join(programFilesX86, "MiKTeX", "bin"),
-    NodePath.join(localAppData, "Programs", "MiKTeX", "bin", "x64"),
-    NodePath.join(programFiles, "texlive"),
-  ];
-}
 
 function findExecutable(
   name: string,
@@ -126,63 +83,6 @@ export function whichExecutable(
   platform: NodeJS.Platform = defaultPlatform(),
 ): string | null {
   return findExecutable(name, env, platform) ?? null;
-}
-
-export async function detectPhitex(
-  env: NodeJS.ProcessEnv = process.env,
-  platform: NodeJS.Platform = defaultPlatform(),
-  probe: CommandProbe = runCommandProbe,
-): Promise<string | null> {
-  const file = findExecutable("phitex", env, platform);
-  const banner = file ? await probe(file, ["--version"], env) : null;
-  return banner?.match(/^phitex (\S+)/m)?.[1] ?? null;
-}
-
-export async function detectLatex(
-  env: NodeJS.ProcessEnv = process.env,
-  platform: NodeJS.Platform = defaultPlatform(),
-  probe: CommandProbe = runCommandProbe,
-): Promise<LatexInstallation | null> {
-  const suffix = platform === "win32" ? ".exe" : "";
-  const extraDirs = platform === "win32" ? texDirectories(env) : [];
-  let found = false;
-  for (const engine of ["pdflatex", "xelatex", "lualatex"]) {
-    const file = findExecutable(engine, env, platform, extraDirs);
-    if (!file) continue;
-    found = true;
-    const banner = await probe(file, ["--version"], env);
-    if (!banner) continue;
-    const texlive = banner.match(/\bTeX Live (\d{4})\b/i);
-    const miktex = banner.match(/\bMiKTeX[ \t]+([\d.]+)/i);
-    let distribution: LatexInstallation["distribution"] = texlive
-      ? "TeX Live"
-      : /\bMiKTeX\b/i.test(banner)
-        ? "MiKTeX"
-        : null;
-    const resolved = NodeFS.realpathSync(file);
-    const root = await probe(
-      NodePath.join(NodePath.dirname(file), `kpsewhich${suffix}`),
-      ["-var-value=TEXMFROOT"],
-      env,
-    );
-    const location =
-      root && NodePath.isAbsolute(root) && !/[\r\n]/.test(root) ? root : NodePath.dirname(resolved);
-    if (platform === "darwin" && texlive) {
-      const receipt = await probe("/usr/sbin/pkgutil", ["--file-info", resolved], env);
-      const ids = [...(receipt || "").matchAll(/^pkgid:\s*(\S+)/gm)].map((match) => match[1] ?? "");
-      if (ids.some((id) => /^org\.tug\.mactex\.basictex\d*$/i.test(id))) distribution = "BasicTeX";
-      else if (ids.some((id) => /^org\.tug\.mactex\.texlive\d*$/i.test(id))) {
-        distribution = "MacTeX";
-      }
-    }
-    return {
-      distribution,
-      version: texlive?.[1] || miktex?.[1] || null,
-      path: location,
-    };
-  }
-  if (found) throw new Error("Could not read the LaTeX installation.");
-  return null;
 }
 
 type CheckResult = Omit<SystemRequirementCheck, "id">;

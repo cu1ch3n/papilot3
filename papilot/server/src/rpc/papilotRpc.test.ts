@@ -3,12 +3,7 @@ import * as NodePath from "node:path";
 
 import { describe, expect, it } from "@effect/vitest";
 import {
-  AnchorCaptureInput,
-  AnchorResolveRequest,
-  Annotation,
-  AnnotationCreateInput,
   MAX_SYNCTEX_LINE,
-  MAX_SYNCTEX_PAGE,
   PAPILOT_RPC_SCOPES,
   PAPILOT_WS_METHODS,
   PapilotRpcGroup,
@@ -19,7 +14,6 @@ import {
   AuthDiagnosticsReadScope,
   AuthFilesystemReadScope,
   AuthOrchestrationOperateScope,
-  AuthSettingsWriteScope,
   clientRpcRequiredScopes,
   RpcScopeAuthorization,
 } from "@t3tools/contracts";
@@ -72,13 +66,10 @@ describe("PapilotRpcGroup & ServerExtension registration", () => {
         expect(ServerExtensions.getExtensionRpcScope(PAPILOT_WS_METHODS.outlineGet)).toBe(
           AuthFilesystemReadScope,
         );
-        expect(ServerExtensions.getExtensionRpcScope(PAPILOT_WS_METHODS.annotationsCreate)).toBe(
+        expect(ServerExtensions.getExtensionRpcScope(PAPILOT_WS_METHODS.manuscriptCompile)).toBe(
           AuthOrchestrationOperateScope,
         );
-        expect(ServerExtensions.getExtensionRpcScope(PAPILOT_WS_METHODS.settingsUpdate)).toBe(
-          AuthSettingsWriteScope,
-        );
-        expect(ServerExtensions.getExtensionRpcScope(PAPILOT_WS_METHODS.latexDetect)).toBe(
+        expect(ServerExtensions.getExtensionRpcScope(PAPILOT_WS_METHODS.systemRequirements)).toBe(
           AuthDiagnosticsReadScope,
         );
         expect(clientRpcRequiredScopes(PAPILOT_WS_METHODS.manuscriptCompile, {})).toEqual([
@@ -116,114 +107,6 @@ describe("PapilotRpcGroup & ServerExtension registration", () => {
           ),
         ).toBe(true);
 
-        // Item D: Anchor capture, anchor spans, near page, and annotations accept valid base fixtures
-        // and reject ONLY when a numeric line/page field is out of bounds.
-        const decodeCapture = Schema.decodeUnknownEffect(AnchorCaptureInput);
-        const validCapture = {
-          projectId: project.projectId,
-          page: 0,
-          rect: [0.1, 0.1, 0.2, 0.2] as const,
-          quote: "pelicans",
-        };
-        expect(Result.isSuccess(yield* decodeCapture(validCapture).pipe(Effect.result))).toBe(true);
-        expect(
-          Result.isFailure(yield* decodeCapture({ ...validCapture, page: -1 }).pipe(Effect.result)),
-        ).toBe(true);
-        expect(
-          Result.isFailure(
-            yield* decodeCapture({ ...validCapture, page: 1.5 }).pipe(Effect.result),
-          ),
-        ).toBe(true);
-        expect(
-          Result.isFailure(
-            yield* decodeCapture({ ...validCapture, page: MAX_SYNCTEX_PAGE + 1 }).pipe(
-              Effect.result,
-            ),
-          ),
-        ).toBe(true);
-
-        const decodeResolveReq = Schema.decodeUnknownEffect(AnchorResolveRequest);
-        const validResolveReq = {
-          id: "a1",
-          near: 0,
-          source: { file: "main.tex", revision: "r", lines: [1, 2] as const, quote: "pelicans" },
-        };
-        expect(Result.isSuccess(yield* decodeResolveReq(validResolveReq).pipe(Effect.result))).toBe(
-          true,
-        );
-        expect(
-          Result.isFailure(
-            yield* decodeResolveReq({ ...validResolveReq, near: -1 }).pipe(Effect.result),
-          ),
-        ).toBe(true);
-        expect(
-          Result.isFailure(
-            yield* decodeResolveReq({
-              ...validResolveReq,
-              source: { ...validResolveReq.source, lines: [1, MAX_SYNCTEX_LINE + 1] },
-            }).pipe(Effect.result),
-          ),
-        ).toBe(true);
-
-        const decodeAnnCreate = Schema.decodeUnknownEffect(AnnotationCreateInput);
-        const validAnnCreate = {
-          projectId: project.projectId,
-          key: "k1",
-          kind: "text" as const,
-          page: 0,
-          rect: [0.1, 0.1, 0.2, 0.2] as const,
-          comment: "valid comment",
-          quote: "pelicans",
-          source: { file: "main.tex", lines: [1, 2] as const },
-        };
-        expect(Result.isSuccess(yield* decodeAnnCreate(validAnnCreate).pipe(Effect.result))).toBe(
-          true,
-        );
-        expect(
-          Result.isFailure(
-            yield* decodeAnnCreate({ ...validAnnCreate, page: MAX_SYNCTEX_PAGE + 1 }).pipe(
-              Effect.result,
-            ),
-          ),
-        ).toBe(true);
-        expect(
-          Result.isFailure(
-            yield* decodeAnnCreate({
-              ...validAnnCreate,
-              source: { file: "main.tex", lines: [0, 2] },
-            }).pipe(Effect.result),
-          ),
-        ).toBe(true);
-
-        const decodeAnn = Schema.decodeUnknownEffect(Annotation);
-        const validAnn = {
-          id: "ann-1",
-          projectId: project.projectId,
-          key: "k1",
-          kind: "text" as const,
-          page: 0,
-          rect: [0.1, 0.1, 0.2, 0.2] as const,
-          comment: "valid comment",
-          quote: "pelicans",
-          source: { file: "main.tex", lines: [1, 2] as const },
-          createdAt: 1,
-          updatedAt: 1,
-        };
-        expect(Result.isSuccess(yield* decodeAnn(validAnn).pipe(Effect.result))).toBe(true);
-        expect(
-          Result.isFailure(
-            yield* decodeAnn({ ...validAnn, page: MAX_SYNCTEX_PAGE + 1 }).pipe(Effect.result),
-          ),
-        ).toBe(true);
-        expect(
-          Result.isFailure(
-            yield* decodeAnn({
-              ...validAnn,
-              source: { file: "main.tex", lines: [0, 2] },
-            }).pipe(Effect.result),
-          ),
-        ).toBe(true);
-
         const client = yield* RpcTest.makeClient(PapilotRpcGroup);
 
         const detected = yield* client[PAPILOT_WS_METHODS.paperDetect]({
@@ -237,22 +120,11 @@ describe("PapilotRpcGroup & ServerExtension registration", () => {
         });
         expect(outline.nodes.map((node) => node.title)).toEqual(["Introduction"]);
 
-        const created = yield* client[PAPILOT_WS_METHODS.annotationsCreate]({
-          projectId: project.projectId,
-          key: "build-rpc",
-          kind: "text",
-          page: 0,
-          rect: [0.1, 0.2, 0.4, 0.25],
-          comment: "Check phrasing",
-          quote: "pelicans",
-        });
-        expect(created.comment).toBe("Check phrasing");
-
         const snapshot = yield* client[PAPILOT_WS_METHODS.manuscriptGet]({
           projectId: project.projectId,
         });
-        expect(snapshot.annotations).toHaveLength(1);
         expect(snapshot.paper?.main).toBe("main.tex");
+        expect(snapshot.build.status).toBe("idle");
       }).pipe(
         Effect.scoped,
         Effect.provide(handlersLayer),

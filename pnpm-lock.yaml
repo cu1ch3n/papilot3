@@ -2947,9 +2947,6 @@ importers:
       '@papilot/contracts':
         specifier: workspace:*
         version: link:../contracts
-      diff:
-        specifier: 8.0.3
-        version: 8.0.3
     devDependencies:
       '@types/node':
         specifier: 24.12.4

@@ -26,7 +26,6 @@ describe("@papilot/contracts schemas", () => {
       projectId,
       main: "main.tex",
       engine: "pdflatex" as const,
-      compiler: "latexmk" as const,
       sourceDir: "",
       haltOnError: false,
       latexmkrc: null,

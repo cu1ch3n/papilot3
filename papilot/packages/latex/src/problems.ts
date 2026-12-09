@@ -452,6 +452,44 @@ export function collectProblems(
   return output;
 }
 
+/**
+ * BibTeX or biber diagnostics from `<job>.blg`. Undefined-citation warnings are left out: the TeX
+ * log already reports them.
+ */
+export function parseBibliographyLog(text: string): BuildProblem[] {
+  const problems: BuildProblem[] = [];
+  for (const line of text.split(/\r?\n/u)) {
+    const bibtexError = /^(.+?)---line (\d+) of file (.+?)\s*$/u.exec(line);
+    if (bibtexError) {
+      problems.push({
+        kind: "error",
+        severity: "error",
+        message: bibtexError[1]!.trim(),
+        file: bibtexError[3]!,
+        line: Number(bibtexError[2]),
+      });
+      continue;
+    }
+    const bibtexWarning = /^Warning--(.+)$/u.exec(line)?.[1]?.trim();
+    if (bibtexWarning) {
+      if (!bibtexWarning.startsWith("I didn't find a database entry")) {
+        problems.push({ kind: "other", severity: "warning", message: bibtexWarning });
+      }
+      continue;
+    }
+    const biber = /\b(ERROR|FATAL|WARN) - (.+)$/u.exec(line);
+    if (biber) {
+      const warning = biber[1] === "WARN";
+      problems.push({
+        kind: warning ? "other" : "error",
+        severity: warning ? "warning" : "error",
+        message: biber[2]!.trim(),
+      });
+    }
+  }
+  return problems;
+}
+
 export function placementOrder(
   problems: ReadonlyArray<Pick<BuildProblem, "severity">>,
   limit = LOCATE_LIMIT,

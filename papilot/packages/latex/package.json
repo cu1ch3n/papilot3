@@ -36,10 +36,6 @@
       "types": "./src/synctex.ts",
       "import": "./src/synctex.ts"
     },
-    "./anchors": {
-      "types": "./src/anchors.ts",
-      "import": "./src/anchors.ts"
-    },
     "./bib": {
       "types": "./src/bib.ts",
       "import": "./src/bib.ts"
@@ -52,10 +48,6 @@
       "types": "./src/installation.ts",
       "import": "./src/installation.ts"
     },
-    "./notes": {
-      "types": "./src/notes.ts",
-      "import": "./src/notes.ts"
-    },
     "./pdfPages": {
       "types": "./src/pdfPages.ts",
       "import": "./src/pdfPages.ts"
@@ -66,8 +58,7 @@
     "test": "vp test run --config ../../../vite.config.ts --dir ."
   },
   "dependencies": {
-    "@papilot/contracts": "workspace:*",
-    "diff": "8.0.3"
+    "@papilot/contracts": "workspace:*"
   },
   "devDependencies": {
     "@types/node": "catalog:",

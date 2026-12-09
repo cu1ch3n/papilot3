@@ -22,10 +22,43 @@ import {
   makeTestHostLayer,
   writeDisposablePaper,
 } from "../testHelpers.ts";
-import { layer as annotationServiceLayer } from "./AnnotationService.ts";
 import { layer as manuscriptEventsLayer } from "./ManuscriptEvents.ts";
 import { ManuscriptService, layer as manuscriptServiceLayer } from "./ManuscriptService.ts";
-import { PapilotSettingsService, layer as papilotSettingsLayer } from "./PapilotSettingsService.ts";
+
+/** A test host whose `getProject` pauses once, after skipping `skip` calls, until released. */
+function makeGatedHostLayer(workspace: ReturnType<typeof createTestWorkspace>) {
+  const gate: {
+    skip: number;
+    paused: Deferred.Deferred<void> | null;
+    release: Deferred.Deferred<void> | null;
+  } = { skip: -1, paused: null, release: null };
+  const layer = Layer.effect(
+    ServerExtensions.ServerExtensionHost,
+    Effect.gen(function* () {
+      const base = yield* ServerExtensions.ServerExtensionHost;
+      return ServerExtensions.ServerExtensionHost.of({
+        ...base,
+        getProject: (projectId) =>
+          Effect.gen(function* () {
+            if (gate.skip >= 0 && gate.skip-- === 0 && gate.paused && gate.release) {
+              yield* Deferred.succeed(gate.paused, undefined);
+              yield* Deferred.await(gate.release);
+            }
+            return yield* base.getProject(projectId);
+          }),
+      });
+    }),
+  ).pipe(Layer.provide(makeTestHostLayer(workspace)));
+  const arm = Effect.fn("GatedHost.arm")(function* (skip: number) {
+    const paused = yield* Deferred.make<void>();
+    const release = yield* Deferred.make<void>();
+    gate.paused = paused;
+    gate.release = release;
+    gate.skip = skip;
+    return { paused, release };
+  });
+  return { layer, arm };
+}
 
 describe("ManuscriptService documents & project lifecycle hook", () => {
   it.effect(
@@ -164,12 +197,8 @@ describe("ManuscriptService documents & project lifecycle hook", () => {
         // Item 12: Orphaned DB rows & build directories are cleaned up by reconcileOrphanedProjects.
         yield* manuscripts.configurePaper({ projectId: project.projectId, main: "main.tex" });
         yield* sql`
-          INSERT INTO paper_projects (project_id, main, engine, compiler, source_dir, halt_on_error, latexmkrc, created_at, updated_at)
-          VALUES (${orphanId}, 'main.tex', 'pdflatex', 'latexmk', '', 0, NULL, 1, 1)
-        `;
-        yield* sql`
-          INSERT INTO annotations (id, project_id, document, build_key, data, created_at, updated_at)
-          VALUES ('orphan-note', ${orphanId}, 'main.tex', 'k', '{}', 1, 1)
+          INSERT INTO paper_projects (project_id, main, engine, source_dir, halt_on_error, latexmkrc, created_at, updated_at)
+          VALUES (${orphanId}, 'main.tex', 'pdflatex', '', 0, NULL, 1, 1)
         `;
 
         // Startup already cleaned the orphan dir; re-create it to prove reconcileOrphanedProjects removes both rows & dirs.
@@ -277,15 +306,7 @@ describe("ManuscriptService documents & project lifecycle hook", () => {
         manuscriptEventsLayer,
       ).pipe(Layer.provide(NodeServices.layer));
 
-      const diskLayer = manuscriptServiceLayer.pipe(
-        Layer.provide(
-          Layer.mergeAll(
-            baseDeps,
-            papilotSettingsLayer.pipe(Layer.provide(baseDeps)),
-            annotationServiceLayer.pipe(Layer.provide(baseDeps)),
-          ),
-        ),
-      );
+      const diskLayer = manuscriptServiceLayer.pipe(Layer.provide(baseDeps));
 
       return Effect.gen(function* () {
         const manuscripts = yield* ManuscriptService;
@@ -325,53 +346,26 @@ describe("ManuscriptService documents & project lifecycle hook", () => {
       const project = workspace.addProject("proj-ensure-race", paperDir, "Ensure Race Paper");
 
       return Effect.gen(function* () {
-        const compilerPaused = yield* Deferred.make<void>();
-        const releaseCompiler = yield* Deferred.make<void>();
-        let pausedOnce = false;
-
-        const baseDeps = Layer.mergeAll(
-          makeTestHostLayer(workspace),
-          ServerExtensions.layerProjectLifecycleHooks,
-          PapilotSqliteModule.layerMemory,
-          manuscriptEventsLayer,
-        );
-        const pausingSettingsLayer = Layer.effect(
-          PapilotSettingsService,
-          Effect.gen(function* () {
-            const real = yield* PapilotSettingsService;
-            return PapilotSettingsService.of({
-              ...real,
-              getCompiler: () =>
-                Effect.gen(function* () {
-                  if (!pausedOnce) {
-                    pausedOnce = true;
-                    yield* Deferred.succeed(compilerPaused, undefined);
-                    yield* Deferred.await(releaseCompiler);
-                  }
-                  return yield* real.getCompiler();
-                }),
-            });
-          }),
-        ).pipe(Layer.provide(papilotSettingsLayer.pipe(Layer.provide(baseDeps))));
-
+        const host = makeGatedHostLayer(workspace);
         const raceLayer = manuscriptServiceLayer.pipe(
           Layer.provide(
             Layer.mergeAll(
-              baseDeps,
-              pausingSettingsLayer,
-              annotationServiceLayer.pipe(Layer.provide(baseDeps)),
+              host.layer,
+              ServerExtensions.layerProjectLifecycleHooks,
+              PapilotSqliteModule.layerMemory,
+              manuscriptEventsLayer,
             ),
           ),
         );
-
+        // Pauses ensure at its in-transaction liveness check, after it inspected the project.
+        const gate = yield* host.arm(1);
         yield* Effect.gen(function* () {
           const manuscripts = yield* ManuscriptService;
 
-          // Start first-time auto-detection; it pauses inside getCompiler after seeing no paper row.
           const ensureFiber = yield* manuscripts
             .ensurePaperForProject(project)
             .pipe(Effect.forkChild);
-          yield* Deferred.await(compilerPaused);
+          yield* Deferred.await(gate.paused);
 
           // Queue explicit configurePaper({ main: "two.tex" }) while auto-detect is paused.
           const configFiber = yield* manuscripts
@@ -383,7 +377,7 @@ describe("ManuscriptService documents & project lifecycle hook", () => {
           }
 
           // Release the paused auto-detect and join both fibers.
-          yield* Deferred.succeed(releaseCompiler, undefined);
+          yield* Deferred.succeed(gate.release, undefined);
           yield* Fiber.join(ensureFiber);
           const configured = yield* Fiber.join(configFiber);
           expect(configured.main).toBe("two.tex");
@@ -397,7 +391,7 @@ describe("ManuscriptService documents & project lifecycle hook", () => {
   );
 
   it.effect(
-    "routes deletion through the actor with generation and host re-validation so a delayed ensurePaperForProject cannot recreate deleted state",
+    "routes deletion through the actor with host re-validation so a delayed ensurePaperForProject cannot recreate deleted state",
     () => {
       const workspace = createTestWorkspace("papilot-ensure-delete-race-");
       const paperDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "paper"), {
@@ -406,43 +400,14 @@ describe("ManuscriptService documents & project lifecycle hook", () => {
       const project = workspace.addProject("proj-ensure-del", paperDir, "Ensure Delete Paper");
 
       return Effect.gen(function* () {
-        let compilerPaused = yield* Deferred.make<void>();
-        let releaseCompiler = yield* Deferred.make<void>();
-        let pauseNextCompiler = true;
-
-        const baseDeps = Layer.mergeAll(
-          makeTestHostLayer(workspace),
-          ServerExtensions.layerProjectLifecycleHooks,
-          PapilotSqliteModule.layerMemory,
-          manuscriptEventsLayer,
-        );
-        const pausingSettingsLayer = Layer.effect(
-          PapilotSettingsService,
-          Effect.gen(function* () {
-            const real = yield* PapilotSettingsService;
-            return PapilotSettingsService.of({
-              ...real,
-              getCompiler: () =>
-                Effect.gen(function* () {
-                  if (pauseNextCompiler) {
-                    pauseNextCompiler = false;
-                    const paused = compilerPaused;
-                    const release = releaseCompiler;
-                    yield* Deferred.succeed(paused, undefined);
-                    yield* Deferred.await(release);
-                  }
-                  return yield* real.getCompiler();
-                }),
-            });
-          }),
-        ).pipe(Layer.provide(papilotSettingsLayer.pipe(Layer.provide(baseDeps))));
-
+        const host = makeGatedHostLayer(workspace);
         const raceLayer = manuscriptServiceLayer.pipe(
           Layer.provide(
             Layer.mergeAll(
-              baseDeps,
-              pausingSettingsLayer,
-              annotationServiceLayer.pipe(Layer.provide(baseDeps)),
+              host.layer,
+              ServerExtensions.layerProjectLifecycleHooks,
+              PapilotSqliteModule.layerMemory,
+              manuscriptEventsLayer,
             ),
           ),
         );
@@ -450,11 +415,12 @@ describe("ManuscriptService documents & project lifecycle hook", () => {
         yield* Effect.gen(function* () {
           const manuscripts = yield* ManuscriptService;
 
-          // 1. Start ensurePaperForProject and pause it mid-flight (before SQLite insert).
+          // 1. Start ensurePaperForProject and pause it at its in-transaction liveness check.
+          const gate = yield* host.arm(1);
           const ensureFiber = yield* manuscripts
             .ensurePaperForProject(project)
             .pipe(Effect.forkChild);
-          yield* Deferred.await(compilerPaused);
+          yield* Deferred.await(gate.paused);
 
           // 2. Delete the project from host inventory and run deletePaperForProject while ensure is paused.
           workspace.projects.delete(project.projectId);
@@ -466,7 +432,7 @@ describe("ManuscriptService documents & project lifecycle hook", () => {
           }
 
           // 3. Release the delayed ensure; both fibers settle and zero rows may be resurrected.
-          yield* Deferred.succeed(releaseCompiler, undefined);
+          yield* Deferred.succeed(gate.release, undefined);
           const ensured = yield* Fiber.join(ensureFiber);
           yield* Fiber.join(deleteFiber);
           expect(ensured).toBeNull();
@@ -479,20 +445,18 @@ describe("ManuscriptService documents & project lifecycle hook", () => {
 
           // 5. Mailbox ordering guarantees a queued delete_project clears anything inserted by a concurrent ensure.
           const project2 = workspace.addProject("proj-ensure-seq", paperDir, "Ensure Seq Paper");
-          compilerPaused = yield* Deferred.make<void>();
-          releaseCompiler = yield* Deferred.make<void>();
-          pauseNextCompiler = true;
+          const seqGate = yield* host.arm(1);
           const seqEnsure = yield* manuscripts
             .ensurePaperForProject(project2)
             .pipe(Effect.forkChild);
-          yield* Deferred.await(compilerPaused);
+          yield* Deferred.await(seqGate.paused);
           const seqDelete = yield* manuscripts
             .deletePaperForProject(project2.projectId)
             .pipe(Effect.forkChild);
           for (let i = 0; i < 10; i++) {
             yield* Effect.yieldNow;
           }
-          yield* Deferred.succeed(releaseCompiler, undefined);
+          yield* Deferred.succeed(seqGate.release, undefined);
           yield* Fiber.join(seqEnsure);
           yield* Fiber.join(seqDelete);
           expect(yield* manuscripts.getPaper(project2.projectId)).toBeNull();
@@ -551,7 +515,15 @@ describe("ManuscriptService documents & project lifecycle hook", () => {
               .slice(0, 24);
             stagedPdfExistedAtRemoveStart =
               expectedFirstBuildKey !== "" &&
-              NodeFS.existsSync(NodePath.join(targetDir, documentSegment, "published", "main.pdf"));
+              NodeFS.existsSync(
+                NodePath.join(
+                  targetDir,
+                  documentSegment,
+                  "published",
+                  expectedFirstBuildKey,
+                  "main.pdf",
+                ),
+              );
             signalDeletePaused?.();
             await new Promise<void>((resolve) => {
               releaseDelete = resolve;
@@ -654,81 +626,32 @@ describe("ManuscriptService documents & project lifecycle hook", () => {
       });
       const project = workspace.addProject("proj-ensure-3", paperDir, "Concurrent Paper");
 
-      const hostLayer = makeTestHostLayer(workspace);
-      const sqliteLayer = PapilotSqliteModule.layerMemory;
-      const eventsLayer = manuscriptEventsLayer;
-      const baseDeps = Layer.mergeAll(hostLayer, sqliteLayer, eventsLayer);
-      const baseSettingsLayer = papilotSettingsLayer.pipe(Layer.provide(baseDeps));
-      const annotationsLayer = annotationServiceLayer.pipe(Layer.provide(baseDeps));
-
-      let getCompilerCalls = 0;
-      const pause1 = Deferred.makeUnsafe<void>();
-      const release1 = Deferred.makeUnsafe<void>();
-      const pause2 = Deferred.makeUnsafe<void>();
-      const release2 = Deferred.makeUnsafe<void>();
-
-      const pausedSettingsLayer = Layer.effect(
-        PapilotSettingsService,
-        Effect.gen(function* () {
-          const base = yield* PapilotSettingsService;
-          return PapilotSettingsService.of({
-            ...base,
-            getCompiler: () =>
-              Effect.gen(function* () {
-                getCompilerCalls += 1;
-                if (getCompilerCalls === 1) {
-                  yield* Deferred.succeed(pause1, undefined);
-                  yield* Deferred.await(release1);
-                } else if (getCompilerCalls === 2) {
-                  yield* Deferred.succeed(pause2, undefined);
-                  yield* Deferred.await(release2);
-                }
-                return yield* base.getCompiler();
-              }),
-          });
-        }),
-      ).pipe(Layer.provide(baseSettingsLayer));
-
-      const manuscriptsLayer = manuscriptServiceLayer.pipe(
-        Layer.provide(Layer.mergeAll(baseDeps, annotationsLayer, pausedSettingsLayer)),
-      );
-      const fullLayer = Layer.mergeAll(
-        baseDeps,
-        pausedSettingsLayer,
-        annotationsLayer,
-        manuscriptsLayer,
+      const host = makeGatedHostLayer(workspace);
+      const fullLayer = manuscriptServiceLayer.pipe(
+        Layer.provideMerge(
+          Layer.mergeAll(host.layer, PapilotSqliteModule.layerMemory, manuscriptEventsLayer),
+        ),
       );
 
       return Effect.gen(function* () {
         const manuscripts = yield* ManuscriptService;
 
-        // Caller 1 pauses inside getCompiler (attempt 0); caller 2 arrives concurrently.
+        // Caller 1 pauses mid-ensure; callers 2 and 3 arrive while it holds the actor.
+        const gate = yield* host.arm(1);
         const caller1 = yield* manuscripts.ensurePaperForProject(project).pipe(Effect.forkChild);
-        yield* Deferred.await(pause1);
-
+        yield* Deferred.await(gate.paused);
         const caller2 = yield* manuscripts.ensurePaperForProject(project).pipe(Effect.forkChild);
-        yield* Effect.yieldNow;
-        yield* Deferred.succeed(release1, undefined);
-
-        // If a buggy ensure bumped generation and entered a retry (pause2), spawn caller 3 during
-        // attempt 1 so the retry budget exhausts and caller 1 returns null; otherwise spawn caller 3 immediately.
-        const raceOutcome = yield* Effect.race(
-          Fiber.join(caller1).pipe(Effect.map((paper) => ({ kind: "done" as const, paper }))),
-          Deferred.await(pause2).pipe(Effect.as({ kind: "retried" as const })),
-        );
-
         const caller3 = yield* manuscripts.ensurePaperForProject(project).pipe(Effect.forkChild);
-        yield* Effect.yieldNow;
-        if (raceOutcome.kind === "retried") {
-          yield* Deferred.succeed(release2, undefined);
-        }
+        yield* Deferred.succeed(gate.release, undefined);
 
-        const r1 = raceOutcome.kind === "done" ? raceOutcome.paper : yield* Fiber.join(caller1);
-        const [r2, r3] = yield* Effect.all([Fiber.join(caller2), Fiber.join(caller3)]);
+        const [r1, r2, r3] = yield* Effect.all([
+          Fiber.join(caller1),
+          Fiber.join(caller2),
+          Fiber.join(caller3),
+        ]);
         expect(r1?.main).toBe("main.tex");
         expect(r2?.main).toBe("main.tex");
         expect(r3?.main).toBe("main.tex");
-        expect(getCompilerCalls).toBe(1);
       }).pipe(Effect.provide(fullLayer), Effect.ensuring(Effect.sync(() => workspace.cleanup())));
     },
   );

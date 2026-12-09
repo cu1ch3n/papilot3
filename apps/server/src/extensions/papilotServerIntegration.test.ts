@@ -9,7 +9,6 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import { cliAssets } from "../../../../scripts/lib/cli-assets.ts";
 import {
-  AnnotationService,
   layerPapilotProjectHooks,
   layerPapilotRpcHandlers,
   layerPapilotServices,
@@ -17,7 +16,6 @@ import {
   ManuscriptService,
   PAPILOT_WS_METHODS,
   PapilotRpcGroup,
-  PapilotSettingsService,
   PapilotSqlite,
   registerPapilotServer,
 } from "@papilot/server";
@@ -26,7 +24,6 @@ import {
   AuthFilesystemReadScope,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
-  AuthSettingsWriteScope,
   CommandId,
   ProjectId,
 } from "@t3tools/contracts";
@@ -108,7 +105,7 @@ const layerProjectServiceWithHooks = ProjectService.layer.pipe(
 
 describe("Papilot production RPC authorization & ProjectService lifecycle integration", () => {
   it.effect(
-    "enforces real RpcAuthorization scopes consistently across outline.get, manuscript.get, manuscript.subscribe, annotations.create, and settings.update",
+    "enforces real RpcAuthorization scopes consistently across outline.get, manuscript.get, manuscript.subscribe, and manuscript.compile",
     () => {
       ServerExtensions.resetServerExtensionsForTests();
       const unregister = registerPapilotServer();
@@ -184,7 +181,7 @@ describe("Papilot production RPC authorization & ProjectService lifecycle integr
         );
 
         // Token with filesystem:read + orchestration:read succeeds on outline/manuscript reads & subscribe,
-        // but is denied write RPCs requiring orchestration:operate or settings:write.
+        // but is denied RPCs requiring orchestration:operate.
         yield* Effect.gen(function* () {
           const readerClient = yield* RpcTest.makeClient(PapilotRpcGroup);
 
@@ -199,25 +196,12 @@ describe("Papilot production RPC authorization & ProjectService lifecycle integr
           }).pipe(Stream.take(1), Stream.runCollect);
           expect([...firstStreamItem][0]?.type).toBe("snapshot");
 
-          const createDenied = yield* readerClient[PAPILOT_WS_METHODS.annotationsCreate]({
+          const compileDenied = yield* readerClient[PAPILOT_WS_METHODS.manuscriptCompile]({
             projectId,
-            key: "k1",
-            kind: "text",
-            page: 0,
-            rect: [0.1, 0.1, 0.2, 0.2],
-            comment: "Denied",
           }).pipe(Effect.flip);
-          expect(createDenied).toMatchObject({
+          expect(compileDenied).toMatchObject({
             _tag: "EnvironmentAuthorizationError",
             requiredPermission: AuthOrchestrationOperateScope,
-          });
-
-          const settingsDenied = yield* readerClient[PAPILOT_WS_METHODS.settingsUpdate]({
-            indirectChanges: true,
-          }).pipe(Effect.flip);
-          expect(settingsDenied).toMatchObject({
-            _tag: "EnvironmentAuthorizationError",
-            requiredPermission: AuthSettingsWriteScope,
           });
         }).pipe(
           Effect.scoped,
@@ -327,15 +311,7 @@ describe("Papilot production RPC authorization & ProjectService lifecycle integr
           }
           await NodeFS.promises.rm(targetDir, { recursive: true, force: true });
         },
-      }).pipe(
-        Layer.provide(
-          Layer.mergeAll(
-            basePapilotDeps,
-            PapilotSettingsService.layer.pipe(Layer.provide(basePapilotDeps)),
-            AnnotationService.layer.pipe(Layer.provide(basePapilotDeps)),
-          ),
-        ),
-      );
+      }).pipe(Layer.provide(basePapilotDeps));
       const productionHooksLayer = layerPapilotProjectHooks.pipe(
         Layer.provide(Layer.mergeAll(hooksLayer, manuscriptLayer)),
       );

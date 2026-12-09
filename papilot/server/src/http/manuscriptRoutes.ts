@@ -7,6 +7,7 @@ import * as ServerExtensions from "@t3tools/shared/serverExtensions";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Result from "effect/Result";
+import * as Stream from "effect/Stream";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 
 import { ManuscriptService } from "../services/ManuscriptService.ts";
@@ -90,19 +91,24 @@ function parseRequestPathname(rawUrl: string): string | null {
   }
 }
 
+// Streams from the handle that was stat'ed, so size and bytes always come from the same file.
 function streamFileSlice(
-  filePath: string,
+  handle: NodeFS.promises.FileHandle,
   range?: { readonly start: number; readonly end: number },
 ) {
   return NodeStream.fromReadable<Uint8Array, Error>({
     evaluate: () =>
-      NodeFS.createReadStream(filePath, {
+      handle.createReadStream({
+        autoClose: false,
         highWaterMark: ARTIFACT_STREAM_CHUNK_BYTES,
         ...(range !== undefined ? { start: range.start, end: range.end } : {}),
       }),
     onError: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
-  });
+  }).pipe(Stream.ensuring(closeHandle(handle)));
 }
+
+const closeHandle = (handle: NodeFS.promises.FileHandle) =>
+  Effect.promise(() => handle.close().catch(() => undefined));
 
 export const handleManuscriptArtifactRequest = Effect.fn(
   "PapilotHttp.handleManuscriptArtifactRequest",
@@ -149,8 +155,13 @@ export const handleManuscriptArtifactRequest = Effect.fn(
     return HttpServerResponse.text("Not Found", { status: 404 });
   }
 
-  const stat = yield* Effect.promise(() => NodeFS.promises.stat(filePath).catch(() => null));
+  const handle = yield* Effect.promise(() => NodeFS.promises.open(filePath, "r").catch(() => null));
+  if (!handle) {
+    return HttpServerResponse.text("Not Found", { status: 404 });
+  }
+  const stat = yield* Effect.promise(() => handle.stat().catch(() => null));
   if (!stat || !stat.isFile()) {
+    yield* closeHandle(handle);
     return HttpServerResponse.text("Not Found", { status: 404 });
   }
 
@@ -173,6 +184,7 @@ export const handleManuscriptArtifactRequest = Effect.fn(
   };
 
   if (matchesIfNoneMatch(request.headers["if-none-match"], etag)) {
+    yield* closeHandle(handle);
     return HttpServerResponse.empty({
       status: 304,
       headers: baseHeaders,
@@ -180,6 +192,7 @@ export const handleManuscriptArtifactRequest = Effect.fn(
   }
 
   if (request.method === "HEAD") {
+    yield* closeHandle(handle);
     return HttpServerResponse.empty({
       status: 200,
       headers: {
@@ -194,6 +207,7 @@ export const handleManuscriptArtifactRequest = Effect.fn(
   if (rangeHeader) {
     const parsed = parseByteRange(rangeHeader, stat.size);
     if (parsed?._tag === "Unsatisfiable") {
+      yield* closeHandle(handle);
       return HttpServerResponse.empty({
         status: 416,
         headers: {
@@ -205,7 +219,7 @@ export const handleManuscriptArtifactRequest = Effect.fn(
     if (parsed?._tag === "Range") {
       const length = parsed.end - parsed.start + 1;
       return HttpServerResponse.stream(
-        streamFileSlice(filePath, { start: parsed.start, end: parsed.end }),
+        streamFileSlice(handle, { start: parsed.start, end: parsed.end }),
         {
           status: 206,
           contentType,
@@ -219,7 +233,7 @@ export const handleManuscriptArtifactRequest = Effect.fn(
     }
   }
 
-  return HttpServerResponse.stream(streamFileSlice(filePath), {
+  return HttpServerResponse.stream(streamFileSlice(handle), {
     status: 200,
     contentType,
     contentLength: stat.size,

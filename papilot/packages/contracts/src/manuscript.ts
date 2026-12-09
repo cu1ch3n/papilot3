@@ -1,7 +1,6 @@
 import { ProjectId } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 
-import { Annotation } from "./annotations.ts";
 import { BuildProblemCounts, BuildProgress, ManuscriptBuild } from "./compile.ts";
 import { OutlineResult } from "./outline.ts";
 import { PaperProject } from "./paper.ts";
@@ -16,8 +15,6 @@ export const ManuscriptSnapshot = Schema.Struct({
   projectId: ProjectId,
   paper: Schema.NullOr(PaperProject),
   build: ManuscriptBuild,
-  annotations: Schema.Array(Annotation),
-  groupInstructions: Schema.Record(Schema.String, Schema.String),
   problems: BuildProblemCounts,
   outline: Schema.NullOr(OutlineResult),
   sequence: Schema.Number,
@@ -59,22 +56,6 @@ export const ManuscriptStreamEvent = Schema.Union([
     type: Schema.Literal("outline_updated"),
     sequence: Schema.Number,
     outline: Schema.NullOr(OutlineResult),
-  }),
-  Schema.Struct({
-    type: Schema.Literal("annotation_upserted"),
-    sequence: Schema.Number,
-    annotation: Annotation,
-  }),
-  Schema.Struct({
-    type: Schema.Literal("annotation_removed"),
-    sequence: Schema.Number,
-    annotationId: Schema.String,
-  }),
-  Schema.Struct({
-    type: Schema.Literal("annotations_replaced"),
-    sequence: Schema.Number,
-    annotations: Schema.Array(Annotation),
-    groupInstructions: Schema.Record(Schema.String, Schema.String),
   }),
 ]);
 export type ManuscriptStreamEvent = typeof ManuscriptStreamEvent.Type;

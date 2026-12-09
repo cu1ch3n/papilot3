@@ -32,7 +32,6 @@ import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
 import * as ServerExtensions from "@t3tools/shared/serverExtensions";
-import { AnnotationService, layer as annotationServiceLayer } from "./AnnotationService.ts";
 import * as ManuscriptEvents from "./ManuscriptEvents.ts";
 import {
   buildPdfRouteUrl,
@@ -40,7 +39,6 @@ import {
   ManuscriptService,
   makeLayer as makeManuscriptLayer,
 } from "./ManuscriptService.ts";
-import { PapilotSettingsService, layer as papilotSettingsLayer } from "./PapilotSettingsService.ts";
 import * as PapilotSqlite from "../persistence/PapilotSqlite.ts";
 import {
   createTestWorkspace,
@@ -189,7 +187,7 @@ describe("ManuscriptService build pipeline", () => {
   );
 
   it.live(
-    "wipes the build directory after a kill, a timeout or a crash and for Clean rebuild, but not after a TeX error",
+    "wipes the build directory only for Clean rebuild, never after a TeX error, a cancel or a timeout",
     () => {
       const workspace = createTestWorkspace("papilot-build-wipe-");
       const paperDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "paper"));
@@ -199,13 +197,11 @@ describe("ManuscriptService build pipeline", () => {
       const steps: Step[] = [];
       const sawLeftover: boolean[] = [];
       const started = { next: Promise.withResolvers<void>() };
-      let markerPath = "";
 
       const compileRunner = async (opts: CompileOptions): Promise<CompileResult> => {
         const leftover = NodePath.join(opts.outDir, "main.aux");
         sawLeftover.push(NodeFS.existsSync(leftover));
         NodeFS.writeFileSync(leftover, "\\relax\n");
-        markerPath = NodePath.join(NodePath.dirname(opts.outDir), "compiling");
         const step = steps.shift() ?? "ok";
         started.next.resolve();
         if (step === "tex-error")
@@ -237,7 +233,6 @@ describe("ManuscriptService build pipeline", () => {
         yield* compileStep("ok"); // latexmk keeps its aux files between compiles
         yield* compileStep("tex-error");
         yield* compileStep("ok"); // a TeX error doesn't wipe
-        expect(NodeFS.existsSync(markerPath)).toBe(false);
 
         started.next = Promise.withResolvers<void>();
         steps.push("hang");
@@ -245,30 +240,78 @@ describe("ManuscriptService build pipeline", () => {
         yield* Effect.promise(() => started.next.promise);
         expect((yield* manuscripts.cancelCompile(projectId)).cancelled).toBe(true);
         expect(Result.isFailure(yield* Fiber.join(hung).pipe(Effect.result))).toBe(true);
-        expect(NodeFS.existsSync(markerPath)).toBe(true);
-        yield* compileStep("ok"); // after a kill
+        yield* compileStep("ok"); // a cancel doesn't wipe
 
         yield* compileStep("timeout");
-        yield* compileStep("ok"); // after a timeout
-
-        NodeFS.writeFileSync(markerPath, ""); // the server died mid-compile
-        yield* compileStep("ok"); // after a crash
+        yield* compileStep("ok"); // a timeout doesn't wipe
 
         const rebuilt = yield* compileStep("ok", { force: true }); // Clean rebuild
         expect(Result.isSuccess(rebuilt) && rebuilt.success.status).toBe("ready");
 
-        expect(sawLeftover).toEqual([
-          false,
-          true,
-          true,
-          true,
-          true,
-          false,
-          true,
-          false,
-          false,
-          false,
-        ]);
+        expect(sawLeftover).toEqual([false, true, true, true, true, true, true, true, false]);
+      }).pipe(
+        Effect.provide(makePapilotTestLayer(workspace, { compileRunner, progressCoalesceMs: 0 })),
+        Effect.ensuring(Effect.sync(() => workspace.cleanup())),
+      );
+    },
+  );
+
+  it.live(
+    "publishes each build into its own directory keyed by PDF and SyncTeX content, switches only on commit, and prunes superseded keys",
+    () => {
+      const workspace = createTestWorkspace("papilot-build-publish-");
+      const paperDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "paper"));
+      const project = workspace.addProject("proj-publish", paperDir, "Publish Paper");
+      const outputs: Array<{ readonly synctex: string | null }> = [];
+
+      const compileRunner = async (opts: CompileOptions): Promise<CompileResult> => {
+        const result = stubCompileResult(opts.outDir, "main.tex", "identical PDF bytes");
+        const next = outputs.shift() ?? { synctex: "A" };
+        const synctexPath = NodePath.join(opts.outDir, "main.synctex.gz");
+        if (next.synctex === null) {
+          NodeFS.rmSync(synctexPath, { force: true });
+          // The runner reports a SyncTeX file that can't be copied, so staging fails midway.
+          return { ...result, synctexPath };
+        }
+        NodeFS.writeFileSync(synctexPath, next.synctex);
+        return { ...result, synctexPath };
+      };
+
+      return Effect.gen(function* () {
+        const manuscripts = yield* ManuscriptService;
+        const projectId = project.projectId;
+        const publishedRoot = NodePath.join(
+          workspace.stateDir,
+          "papilot",
+          "builds",
+          NodeCrypto.createHash("sha256").update(projectId).digest("hex").slice(0, 24),
+          NodeCrypto.createHash("sha256").update("main.tex").digest("hex").slice(0, 24),
+          "published",
+        );
+
+        outputs.push({ synctex: "A" });
+        const first = yield* manuscripts.compile({ projectId });
+        const firstArtifact = yield* manuscripts.resolveBuildArtifact(projectId, first.key!);
+        expect(NodePath.basename(NodePath.dirname(firstArtifact!.pdfPath))).toBe(first.key);
+        expect(NodeFS.readFileSync(firstArtifact!.synctexPath!, "utf8")).toBe("A");
+
+        // Same PDF bytes, different SyncTeX: a different key, so cached SyncTeX URLs stay correct.
+        outputs.push({ synctex: "B" });
+        const second = yield* manuscripts.compile({ projectId });
+        expect(second.key).not.toBe(first.key);
+        const secondArtifact = yield* manuscripts.resolveBuildArtifact(projectId, second.key!);
+        expect(NodeFS.readFileSync(secondArtifact!.synctexPath!, "utf8")).toBe("B");
+        expect(yield* manuscripts.resolveBuildArtifact(projectId, first.key!)).toBeNull();
+        expect(NodeFS.readdirSync(publishedRoot)).toEqual([second.key]);
+
+        // Staging fails after the PDF was copied: the served build doesn't change at all.
+        outputs.push({ synctex: null });
+        const failed = yield* manuscripts.compile({ projectId }).pipe(Effect.result);
+        expect(Result.isFailure(failed)).toBe(true);
+        const still = yield* manuscripts.resolveBuildArtifact(projectId, "latest");
+        expect(still?.buildKey).toBe(second.key);
+        expect(NodeFS.readFileSync(still!.synctexPath!, "utf8")).toBe("B");
+        expect(NodeFS.readdirSync(publishedRoot)).toEqual([second.key]);
       }).pipe(
         Effect.provide(makePapilotTestLayer(workspace, { compileRunner, progressCoalesceMs: 0 })),
         Effect.ensuring(Effect.sync(() => workspace.cleanup())),
@@ -333,6 +376,7 @@ describe("ManuscriptService build pipeline", () => {
       let mode: "gated" | "progress-cancel" = "gated";
       let gate = Promise.withResolvers<void>();
       let gateStarted = Promise.withResolvers<void>();
+      let secondStarted = Promise.withResolvers<void>();
       const progressStarted = Promise.withResolvers<void>();
       const abortedRuns: boolean[] = [];
 
@@ -352,6 +396,7 @@ describe("ManuscriptService build pipeline", () => {
           gateStarted.resolve();
           await gate.promise;
         }
+        if (id === 2) secondStarted.resolve();
         abortedRuns.push(Boolean(opts.signal?.aborted));
         return stubCompileResult(opts.outDir, "main.tex", `run ${id}`);
       };
@@ -359,6 +404,7 @@ describe("ManuscriptService build pipeline", () => {
         calls = 0;
         gate = Promise.withResolvers<void>();
         gateStarted = Promise.withResolvers<void>();
+        secondStarted = Promise.withResolvers<void>();
       };
       // Lets forked compile requests reach the project actor's mailbox.
       const settle = Effect.gen(function* () {
@@ -369,7 +415,6 @@ describe("ManuscriptService build pipeline", () => {
 
       return Effect.gen(function* () {
         const manuscripts = yield* ManuscriptService;
-        const annotations = yield* AnnotationService;
         const projectId = project.projectId;
 
         // Three requests during a compile, plus one that is interrupted, coalesce into one
@@ -409,6 +454,23 @@ describe("ManuscriptService build pipeline", () => {
         expect(calls).toBe(2);
         expect(abortedRuns).toEqual([false, false]);
 
+        // The follow-up still runs when the only caller waiting for it disconnects, so an edit made
+        // during the first compile reaches a PDF.
+        rearm();
+        const first2 = yield* manuscripts.compile({ projectId }).pipe(Effect.forkChild);
+        yield* Effect.promise(() => gateStarted.promise);
+        const queued = yield* manuscripts.compile({ projectId }).pipe(Effect.forkChild);
+        yield* settle;
+        yield* Fiber.interrupt(queued);
+        gate.resolve();
+        yield* Fiber.join(first2);
+        yield* Effect.promise(() => secondStarted.promise);
+        expect(calls).toBe(2);
+        // A later request still compiles normally once the follow-up is done.
+        const latest = yield* manuscripts.compile({ projectId });
+        expect(latest.status).toBe("ready");
+        expect(calls).toBe(3);
+
         // Live progress arrives while compiling, and cancelCompile emits a terminal build_updated.
         mode = "progress-cancel";
         const subOpened = yield* Deferred.make<void>();
@@ -444,51 +506,33 @@ describe("ManuscriptService build pipeline", () => {
         if (lastEvent?.type === "build_updated") {
           expect(lastEvent.build.status).not.toBe("building");
           // The last good PDF stays published after a cancel.
-          expect(lastEvent.build.key).toBe(joinedResult.key);
+          expect(lastEvent.build.key).toBe(latest.key);
         }
 
-        // Subscribe buffers deltas before the snapshot so concurrent annotations are never lost.
+        // Subscribe buffers deltas before the snapshot so a concurrent change is never lost.
         const snapSeen = yield* Deferred.make<void>();
         const subWithRace = yield* manuscripts.subscribe({ projectId }).pipe(
           Stream.tap((event) =>
             event.type === "snapshot" ? Deferred.succeed(snapSeen, undefined) : Effect.void,
           ),
           Stream.takeUntil(
-            (event) =>
-              event.type === "annotation_upserted" && event.annotation.comment === "Sentinel",
+            (event) => event.type === "paper_updated" && event.paper?.latexmkrc === null,
           ),
           Stream.runCollect,
           Effect.forkChild,
         );
-        const racedNote = yield* annotations.create({
-          projectId,
-          key: joinedResult.key!,
-          kind: "text",
-          page: 0,
-          rect: [0.1, 0.1, 0.2, 0.2],
-          comment: "Concurrent note",
-        });
+        yield* manuscripts.configurePaper({ projectId, haltOnError: true });
         yield* Deferred.await(snapSeen);
-        const sentinelNote = yield* annotations.create({
-          projectId,
-          key: joinedResult.key!,
-          kind: "text",
-          page: 0,
-          rect: [0.2, 0.2, 0.3, 0.3],
-          comment: "Sentinel",
-        });
+        yield* manuscripts.configurePaper({ projectId, latexmkrc: null });
         const subItems = [...(yield* Fiber.join(subWithRace))];
         const firstSnap = subItems[0];
         expect(firstSnap?.type).toBe("snapshot");
-        const seenIds = new Set<string>();
-        if (firstSnap?.type === "snapshot") {
-          for (const ann of firstSnap.snapshot.annotations) seenIds.add(ann.id);
-        }
-        for (const item of subItems.slice(1)) {
-          if (item.type === "annotation_upserted") seenIds.add(item.annotation.id);
-        }
-        expect(seenIds.has(racedNote.id)).toBe(true);
-        expect(seenIds.has(sentinelNote.id)).toBe(true);
+        const sawRacedChange =
+          (firstSnap?.type === "snapshot" && firstSnap.snapshot.paper?.haltOnError === true) ||
+          subItems.some(
+            (item) => item.type === "paper_updated" && item.paper?.haltOnError === true,
+          );
+        expect(sawRacedChange).toBe(true);
       }).pipe(Effect.provide(testLayer), Effect.ensuring(Effect.sync(() => workspace.cleanup())));
     },
   );
@@ -556,15 +600,7 @@ describe("ManuscriptService build pipeline", () => {
           };
         },
         progressCoalesceMs: 0,
-      }).pipe(
-        Layer.provide(
-          Layer.mergeAll(
-            baseDeps,
-            papilotSettingsLayer.pipe(Layer.provide(baseDeps)),
-            annotationServiceLayer.pipe(Layer.provide(baseDeps)),
-          ),
-        ),
-      );
+      }).pipe(Layer.provide(baseDeps));
 
       return Effect.gen(function* () {
         const manuscripts = yield* ManuscriptService;
@@ -1055,8 +1091,28 @@ describe("ManuscriptService build pipeline", () => {
           const neverResume = yield* Deferred.make<void>();
           let pauseTriggered = false;
 
+          let hostCalls = 0;
+          const pausedHostLayer = Layer.effect(
+            ServerExtensions.ServerExtensionHost,
+            Effect.gen(function* () {
+              const real = yield* ServerExtensions.ServerExtensionHost;
+              return ServerExtensions.ServerExtensionHost.of({
+                ...real,
+                getProject: (projectId) =>
+                  Effect.gen(function* () {
+                    // configurePaper's third lookup is its in-transaction recheck, just before commit.
+                    if (point === "configure-precommit" && ++hostCalls === 3 && !pauseTriggered) {
+                      pauseTriggered = true;
+                      yield* Deferred.succeed(paused, undefined);
+                      yield* Deferred.await(neverResume);
+                    }
+                    return yield* real.getProject(projectId);
+                  }),
+              });
+            }),
+          ).pipe(Layer.provide(makeTestHostLayer(workspace)));
           const baseDeps = Layer.mergeAll(
-            makeTestHostLayer(workspace),
+            pausedHostLayer,
             ServerExtensions.layerProjectLifecycleHooks,
             PapilotSqlite.layerMemory,
           );
@@ -1085,40 +1141,10 @@ describe("ManuscriptService build pipeline", () => {
             }),
           ).pipe(Layer.provide(ManuscriptEvents.layer));
 
-          const pausedSettingsLayer = Layer.effect(
-            PapilotSettingsService,
-            Effect.gen(function* () {
-              const real = yield* PapilotSettingsService;
-              return PapilotSettingsService.of({
-                ...real,
-                getCompiler: () =>
-                  Effect.gen(function* () {
-                    if (point === "configure-precommit" && !pauseTriggered) {
-                      pauseTriggered = true;
-                      yield* Deferred.succeed(paused, undefined);
-                      yield* Deferred.await(neverResume);
-                    }
-                    return yield* real.getCompiler();
-                  }),
-              });
-            }),
-          ).pipe(Layer.provide(papilotSettingsLayer.pipe(Layer.provide(baseDeps))));
-
           const layer = makeManuscriptLayer({
             compileRunner: async (opts) => makeMockCompiled(opts),
             progressCoalesceMs: 0,
-          }).pipe(
-            Layer.provideMerge(
-              Layer.mergeAll(
-                baseDeps,
-                pausedEventsLayer,
-                pausedSettingsLayer,
-                annotationServiceLayer.pipe(
-                  Layer.provide(Layer.mergeAll(baseDeps, pausedEventsLayer)),
-                ),
-              ),
-            ),
-          );
+          }).pipe(Layer.provideMerge(Layer.mergeAll(baseDeps, pausedEventsLayer)));
 
           const serviceScope = yield* Scope.make();
           const ctx = yield* Layer.buildWithScope(layer, serviceScope);
@@ -1276,8 +1302,9 @@ describe("ManuscriptService build pipeline", () => {
           let actorPublishFiber: Fiber.Fiber<unknown, unknown> | null = null;
           let nextCallThrowsSync = false;
           let pauseNextPostRead = false;
-          let expectedBuildTransition: "building" | "terminal" = "terminal";
-          let sawBuildingInOperation = false;
+          // build_updated transitions the current operation expects, in order; then terminal.
+          let expectedTransitions: Array<"building" | "terminal"> = [];
+          let buildingEventsSeen = 0;
 
           interface ActiveRunner {
             readonly opts: CompileOptions;
@@ -1361,11 +1388,9 @@ describe("ManuscriptService build pipeline", () => {
                         const nowMs = yield* Clock.currentTimeMillis;
 
                         // Derive expected transition strictly from the model operation, NEVER from observed payload.
-                        const isBuildingEvent = expectedBuildTransition === "building";
-                        if (isBuildingEvent) {
-                          sawBuildingInOperation = true;
-                          expectedBuildTransition = "terminal";
-                        }
+                        const isBuildingEvent =
+                          (expectedTransitions.shift() ?? "terminal") === "building";
+                        if (isBuildingEvent) buildingEventsSeen += 1;
                         const expectedProgress = isBuildingEvent
                           ? {
                               step: "tex" as const,
@@ -1469,14 +1494,7 @@ describe("ManuscriptService build pipeline", () => {
             ),
           );
 
-          const serviceDeps = Layer.mergeAll(
-            baseDeps,
-            checkedEventsLayer,
-            papilotSettingsLayer.pipe(Layer.provide(baseDeps)),
-            annotationServiceLayer.pipe(
-              Layer.provide(Layer.mergeAll(baseDeps, checkedEventsLayer)),
-            ),
-          );
+          const serviceDeps = Layer.mergeAll(baseDeps, checkedEventsLayer);
 
           const testLayer = makeManuscriptLayer({
             compileRunner: (opts) => {
@@ -1573,6 +1591,11 @@ describe("ManuscriptService build pipeline", () => {
             let fenceId = 0;
             const subState: { current: ManuscriptBuild | null } = { current: null };
             const fences = new Map<string, Deferred.Deferred<void>>();
+            let subBuildingSeen = 0;
+            let terminalWaiter: {
+              readonly afterBuilding: number;
+              readonly done: Deferred.Deferred<void>;
+            } | null = null;
             const subReady = yield* Deferred.make<void>();
             const subFiber = yield* manuscripts.subscribe({ projectId: project.projectId }).pipe(
               Stream.runForEach((event) =>
@@ -1582,6 +1605,10 @@ describe("ManuscriptService build pipeline", () => {
                     yield* Deferred.succeed(subReady, undefined);
                   } else if (event.type === "build_updated") {
                     subState.current = event.build;
+                    if (event.build.status === "building") subBuildingSeen += 1;
+                    else if (terminalWaiter && subBuildingSeen >= terminalWaiter.afterBuilding) {
+                      yield* Deferred.succeed(terminalWaiter.done, undefined);
+                    }
                   } else if (event.type === "outline_updated" && event.outline) {
                     const waiter = fences.get(event.outline.signature);
                     if (waiter) {
@@ -1613,8 +1640,10 @@ describe("ManuscriptService build pipeline", () => {
             // (first 6 rounds guarantee coverage of all 6 modes; remaining 12 follow the PRNG).
             for (let round = 0; round < 18; round++) {
               const mode = round < 6 ? round : Math.floor(nextRand() * 6);
-              expectedBuildTransition = "building";
-              sawBuildingInOperation = false;
+              expectedTransitions =
+                mode === 2 ? ["building", "terminal", "building"] : ["building"];
+              buildingEventsSeen = 0;
+              subBuildingSeen = 0;
               if (mode === 0) {
                 // Compile -> emit progress on actor fiber -> succeed.
                 runnerStartedWaiter = yield* Deferred.make<void>();
@@ -1654,7 +1683,8 @@ describe("ManuscriptService build pipeline", () => {
                 const afterSnap = yield* manuscripts.getSnapshot({ projectId: project.projectId });
                 expect(afterSnap.build.key).toBe(beforeSnap.build.key);
               } else if (mode === 2) {
-                // Compile A -> B coalesces behind it -> interrupt B -> A finishes, no follow-up.
+                // Compile A -> B coalesces behind it -> B disconnects -> A finishes, and the
+                // follow-up B asked for still runs.
                 runnerStartedWaiter = yield* Deferred.make<void>();
                 const fA = yield* manuscripts
                   .compile({ projectId: project.projectId, force: true })
@@ -1663,11 +1693,18 @@ describe("ManuscriptService build pipeline", () => {
                 const fB = yield* manuscripts
                   .compile({ projectId: project.projectId, force: true })
                   .pipe(Effect.result, Effect.forkChild);
+                for (let i = 0; i < 25; i++) yield* Effect.yieldNow;
                 yield* Fiber.interrupt(fB);
+                const followUpCommitted = yield* Deferred.make<void>();
+                terminalWaiter = { afterBuilding: 2, done: followUpCommitted };
+                runnerStartedWaiter = yield* Deferred.make<void>();
                 activeRunner!.finish("succeed");
                 const resA = yield* Fiber.join(fA);
                 expect(Result.isSuccess(resA)).toBe(true);
-                expect(activeRunner).toBeNull();
+                yield* Deferred.await(runnerStartedWaiter);
+                activeRunner!.finish("succeed");
+                yield* Deferred.await(followUpCommitted);
+                terminalWaiter = null;
               } else if (mode === 3) {
                 // Compile -> switch root document mid-build -> runner fails.
                 const nextDoc = round % 2 === 0 ? "two.tex" : "main.tex";
@@ -1698,16 +1735,18 @@ describe("ManuscriptService build pipeline", () => {
                 expect(failed.status).toBe("failed");
               }
 
-              if (!sawBuildingInOperation) {
-                violations.push(`round ${round}: missing build_updated(building) start transition`);
+              if (buildingEventsSeen !== (mode === 2 ? 2 : 1)) {
+                violations.push(
+                  `round ${round}: saw ${buildingEventsSeen} build_updated(building)`,
+                );
               }
               yield* waitFenceAndCheck();
             }
 
             // 2. Bounded subscriber queue check inside the model (maxBufferSize: 8) driven
             // through real actor progress + terminal build_updated publication.
-            expectedBuildTransition = "building";
-            sawBuildingInOperation = false;
+            expectedTransitions = ["building"];
+            buildingEventsSeen = 0;
             const boundedReceived = yield* Effect.scoped(
               Effect.gen(function* () {
                 const rawStream = yield* events.openSubscription(project.projectId);
@@ -1731,7 +1770,7 @@ describe("ManuscriptService build pipeline", () => {
                 return [...(yield* rawStream.pipe(Stream.take(8), Stream.runCollect))];
               }),
             );
-            if (!sawBuildingInOperation) {
+            if (buildingEventsSeen !== 1) {
               violations.push("bounded-queue check: missing build_updated(building) transition");
             }
             expect(boundedReceived).toHaveLength(8);
@@ -1768,7 +1807,7 @@ describe("ManuscriptService build pipeline", () => {
   );
 
   it.live.skipIf(!hasBibtex)(
-    "rebuilds through latexmk's bibtex rule when a cited .bib entry is edited",
+    "reports BibTeX diagnostics on a ready build and rebuilds through latexmk's bibtex rule when a cited .bib entry is edited",
     () => {
       const workspace = createTestWorkspace("papilot-real-bibtex-");
       const paperDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "paper"), {
@@ -1781,7 +1820,11 @@ describe("ManuscriptService build pipeline", () => {
           "\\end{document}",
           "",
         ].join("\n"),
-        "refs.bib": "@article{alpha, title={First Edition}, author={Ada}, year={2025}}\n",
+        "refs.bib": [
+          "@article{alpha, title={First Edition}, author={Ada}, year={2025}, journal={J}}",
+          "@article{alpha, title={Duplicate}, author={Ada}, year={2025}, journal={J}}",
+          "",
+        ].join("\n"),
       });
       const project = workspace.addProject("proj-real-bibtex", paperDir, "Real BibTeX Paper");
       let runnerCalls = 0;
@@ -1800,16 +1843,29 @@ describe("ManuscriptService build pipeline", () => {
         expect(first.status).toBe("ready");
         expect(first.current).toBe(true);
         expect(runnerCalls).toBe(1);
+        // BibTeX's own diagnostics (from main.blg) reach a ready build.
+        const repeated = {
+          kind: "error",
+          severity: "error",
+          message: "Repeated entry",
+          file: "refs.bib",
+          line: 2,
+        };
+        expect(first.problems?.errors ?? 0).toBeGreaterThanOrEqual(1);
+        const firstProblems = yield* manuscripts.getProblems({ projectId: project.projectId });
+        expect(firstProblems.problems).toContainEqual(repeated);
 
         // Every compile runs latexmk; with nothing to do the PDF and its key don't change.
         const unchanged = yield* manuscripts.compile({ projectId: project.projectId });
         expect(unchanged.key).toBe(first.key);
         expect(runnerCalls).toBe(2);
+        const unchangedProblems = yield* manuscripts.getProblems({ projectId: project.projectId });
+        expect(unchangedProblems.problems).toContainEqual(repeated);
 
         // latexmk tracks the .bib through its bibtex rule.
         NodeFS.writeFileSync(
           NodePath.join(paperDir, "refs.bib"),
-          "@article{alpha, title={Second Revised Edition}, author={Ada}, year={2026}}\n",
+          "@article{alpha, title={Second Revised Edition}, author={Ada}, year={2026}, journal={J}}\n",
         );
 
         const rebuilt = yield* manuscripts.compile({ projectId: project.projectId });
@@ -1817,6 +1873,8 @@ describe("ManuscriptService build pipeline", () => {
         expect(rebuilt.current).toBe(true);
         expect(rebuilt.key).not.toBe(first.key);
         expect(runnerCalls).toBe(3);
+        const rebuiltProblems = yield* manuscripts.getProblems({ projectId: project.projectId });
+        expect(rebuiltProblems.problems).not.toContainEqual(repeated);
       }).pipe(Effect.provide(testLayer), Effect.ensuring(Effect.sync(() => workspace.cleanup())));
     },
   );

@@ -19,14 +19,6 @@ export {
   PositiveLineNumber,
 };
 
-export const SourceAnchor = Schema.Struct({
-  file: Schema.String,
-  revision: Schema.String,
-  lines: LineSpan,
-  quote: Schema.optionalKey(Schema.String),
-});
-export type SourceAnchor = typeof SourceAnchor.Type;
-
 export const SourcePlace = Schema.Struct({
   page: Schema.Number,
   rect: NormalizedRect,
@@ -93,42 +85,3 @@ export const SynctexInverseResult = Schema.Struct({
   primary: Schema.NullOr(SynctexInversePrimary),
 });
 export type SynctexInverseResult = typeof SynctexInverseResult.Type;
-
-export const AnchorCaptureInput = Schema.Struct({
-  projectId: ProjectId,
-  buildKey: Schema.optionalKey(Schema.String),
-  page: NonNegativePageIndex,
-  rect: NormalizedRect,
-  quote: Schema.optionalKey(Schema.String),
-});
-export type AnchorCaptureInput = typeof AnchorCaptureInput.Type;
-
-export const AnchorCaptureResult = Schema.Struct({
-  source: Schema.NullOr(SourceAnchor),
-});
-export type AnchorCaptureResult = typeof AnchorCaptureResult.Type;
-
-export const AnchorResolveRequest = Schema.Struct({
-  id: Schema.String,
-  source: SourceAnchor,
-  near: NonNegativePageIndex,
-});
-export type AnchorResolveRequest = typeof AnchorResolveRequest.Type;
-
-export const AnchorResolveInput = Schema.Struct({
-  projectId: ProjectId,
-  buildKey: Schema.optionalKey(Schema.String),
-  anchors: Schema.Array(AnchorResolveRequest),
-});
-export type AnchorResolveInput = typeof AnchorResolveInput.Type;
-
-export const AnchorResolveItem = Schema.Struct({
-  id: Schema.String,
-  place: Schema.NullOr(SourcePlace),
-});
-export type AnchorResolveItem = typeof AnchorResolveItem.Type;
-
-export const AnchorResolveResult = Schema.Struct({
-  anchors: Schema.Array(AnchorResolveItem),
-});
-export type AnchorResolveResult = typeof AnchorResolveResult.Type;

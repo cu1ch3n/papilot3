@@ -2,7 +2,7 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
-import type { BuildProgress, LatexCompiler, LatexEngine } from "@papilot/contracts";
+import type { BuildProgress, LatexEngine } from "@papilot/contracts";
 
 import { cleanRelativePath } from "./documents.ts";
 import { progressReader } from "./progress.ts";
@@ -295,7 +295,6 @@ export interface CompileOptions {
   /** latexmk's persistent `-outdir` for this document. */
   outDir: string;
   engine: LatexEngine;
-  compiler?: LatexCompiler;
   haltOnError?: boolean;
   /** Keep TeX shell-escape disabled unless explicitly opted in. */
   allowShellEscape?: boolean;
@@ -391,20 +390,42 @@ export async function readBoundedFile(
 const isRelativePathInside = (rel: string): boolean =>
   Boolean(rel) && !NodePath.isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${NodePath.sep}`);
 
-/** Kills the whole process tree: the detached group on POSIX, `taskkill /T /F` on Windows. */
-// oxlint-disable-next-line t3code/no-global-process-runtime -- Pure non-Effect latexmk runner.
-export function killProcessTree(pid: number, platform: NodeJS.Platform = process.platform): void {
-  if (platform === "win32") {
-    const taskkill = NodeChildProcess.spawn("taskkill", ["/T", "/F", "/PID", String(pid)], {
-      stdio: "ignore",
+/**
+ * Kills the whole process tree: the detached group on POSIX. On Windows, `taskkill /T` finds the
+ * descendants through the leader, so it must run while the leader is alive; a failure rejects.
+ */
+export function killProcessTree(
+  pid: number,
+  // oxlint-disable-next-line t3code/no-global-process-runtime -- Pure non-Effect latexmk runner.
+  platform: NodeJS.Platform = process.platform,
+  spawn: typeof NodeChildProcess.spawn = NodeChildProcess.spawn,
+): Promise<void> {
+  if (platform !== "win32") {
+    try {
+      process.kill(-pid, "SIGKILL");
+    } catch {}
+    return Promise.resolve();
+  }
+  return new Promise((resolve, reject) => {
+    const taskkill = spawn("taskkill", ["/PID", String(pid), "/T", "/F"], {
+      stdio: ["ignore", "ignore", "pipe"],
       windowsHide: true,
     });
-    taskkill.once("error", () => undefined);
-    return;
-  }
-  try {
-    process.kill(-pid, "SIGKILL");
-  } catch {}
+    let stderr = "";
+    taskkill.stderr?.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString();
+    });
+    taskkill.once("error", (error) => reject(new Error(`taskkill failed: ${error.message}`)));
+    taskkill.once("close", (code) => {
+      if (code === 0) resolve();
+      else
+        reject(
+          new Error(
+            `taskkill exited with code ${code}${stderr.trim() ? `: ${stderr.trim()}` : ""}`,
+          ),
+        );
+    });
+  });
 }
 
 /** How long to wait for stdio to close after the leader exits or the tree is killed. */
@@ -417,7 +438,6 @@ export async function compileLatex(options: CompileOptions): Promise<CompileResu
     mainFile,
     outDir,
     engine,
-    compiler = "latexmk",
     haltOnError = false,
     allowShellEscape = false,
     latexmkrc = null,
@@ -448,27 +468,15 @@ export async function compileLatex(options: CompileOptions): Promise<CompileResu
     ? relativeOutDir.split(NodePath.sep).join("/")
     : outDir;
 
-  const command = compiler === "phitex" ? "phitex" : "latexmk";
-  const args =
-    compiler === "phitex"
-      ? [
-          "compile",
-          "--engine",
-          engine,
-          "--outdir",
-          outDirArg,
-          ...(haltOnError ? ["--halt-on-error"] : []),
-          validatedMain.arg,
-        ]
-      : latexmkArgs({
-          engine,
-          jobName,
-          outDir: outDirArg,
-          haltOnError,
-          allowShellEscape,
-          latexmkrc: validatedRc?.arg ?? null,
-          mainFile: validatedMain.relative,
-        });
+  const args = latexmkArgs({
+    engine,
+    jobName,
+    outDir: outDirArg,
+    haltOnError,
+    allowShellEscape,
+    latexmkrc: validatedRc?.arg ?? null,
+    mainFile: validatedMain.relative,
+  });
 
   const baseEnv = options.env ?? process.env;
   const env: NodeJS.ProcessEnv = { ...baseEnv, ...buildDate(new Date(), baseEnv) };
@@ -478,84 +486,103 @@ export async function compileLatex(options: CompileOptions): Promise<CompileResu
   }, null);
   const transcriptBuffer = createBoundedTailBuffer(maxTranscriptBytes);
 
-  const run = await new Promise<{ code: number | null; killed: "cancel" | "timeout" | null }>(
-    (resolve, reject) => {
-      // oxlint-disable-next-line t3code/no-global-process-runtime -- Pure non-Effect latexmk runner.
-      const isPosix = process.platform !== "win32";
-      const child = NodeChildProcess.spawn(command, args, {
-        cwd,
-        env,
-        detached: isPosix,
-        stdio: ["ignore", "pipe", "pipe"],
-        windowsHide: true,
-      });
-      let killed: "cancel" | "timeout" | null = null;
-      let exitCode: number | null = null;
-      let settled = false;
-      let drainTimer: ReturnType<typeof setTimeout> | null = null;
+  const run = await new Promise<{
+    readonly code: number | null;
+    readonly killed: "cancel" | "timeout" | null;
+    readonly teardownFailure: string | null;
+  }>((resolve, reject) => {
+    // oxlint-disable-next-line t3code/no-global-process-runtime -- Pure non-Effect latexmk runner.
+    const isPosix = process.platform !== "win32";
+    const child = NodeChildProcess.spawn("latexmk", args, {
+      cwd,
+      env,
+      detached: isPosix,
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    });
+    let killed: "cancel" | "timeout" | null = null;
+    let exitCode: number | null = null;
+    let leaderExited = false;
+    let settled = false;
+    let drainTimer: ReturnType<typeof setTimeout> | null = null;
+    let teardown: Promise<string | null> = Promise.resolve(null);
 
-      const finish = () => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        if (drainTimer) clearTimeout(drainTimer);
-        signal?.removeEventListener("abort", onAbort);
-        child.stdout?.destroy();
-        child.stderr?.destroy();
-        resolve({ code: exitCode, killed });
-      };
-      // A descendant can keep stdio open after latexmk exits; past the drain bound, kill the
-      // group so nothing outlives the compile.
-      const startDrain = () => {
-        drainTimer ??= setTimeout(() => {
-          if (child.pid !== undefined) killProcessTree(child.pid);
-          finish();
-        }, PIPE_DRAIN_MS);
-      };
-      const kill = (reason: "cancel" | "timeout") => {
-        if (killed || settled) return;
-        killed = reason;
-        if (child.pid !== undefined) killProcessTree(child.pid);
-        startDrain();
-      };
-      const onAbort = () => kill("cancel");
-      const timer = setTimeout(() => kill("timeout"), timeoutMs);
-      timer.unref();
-      signal?.addEventListener("abort", onAbort, { once: true });
-
-      const onData = (chunk: Buffer) => {
-        transcriptBuffer.push(chunk);
-        progress(chunk);
-      };
-      child.stdout?.on("data", onData);
-      child.stderr?.on("data", onData);
-      child.once("exit", (code) => {
-        exitCode = code;
-        startDrain();
-      });
-      child.once("close", (code) => {
-        exitCode ??= code;
+    const killTree = () => {
+      if (child.pid === undefined || (!isPosix && leaderExited)) return;
+      teardown = killProcessTree(child.pid).then(
+        () => null,
+        (error: unknown) => (error instanceof Error ? error.message : String(error)),
+      );
+    };
+    // Settles only after any teardown finished, so a kill is never reported before it happened.
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (drainTimer) clearTimeout(drainTimer);
+      signal?.removeEventListener("abort", onAbort);
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      void teardown.then((teardownFailure) => resolve({ code: exitCode, killed, teardownFailure }));
+    };
+    // A descendant can keep stdio open after latexmk exits; past the drain bound, kill the
+    // group so nothing outlives the compile.
+    const startDrain = () => {
+      drainTimer ??= setTimeout(() => {
+        killTree();
         finish();
-      });
-      child.once("error", (error: NodeJS.ErrnoException) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        signal?.removeEventListener("abort", onAbort);
-        reject(
-          error.code === "ENOENT"
-            ? new BuildError(
-                compiler === "phitex"
-                  ? "PhiTeX was not found. Install it from phitex.org, or choose latexmk in Settings."
-                  : `${command} was not found. Install TeX Live (or MacTeX) with latexmk.`,
-              )
-            : new BuildError(error.message),
-        );
-      });
-      if (signal?.aborted) onAbort();
-    },
-  );
+      }, PIPE_DRAIN_MS);
+    };
+    const kill = (reason: "cancel" | "timeout") => {
+      if (killed || settled) return;
+      killed = reason;
+      killTree();
+      startDrain();
+    };
+    const onAbort = () => kill("cancel");
+    const timer = setTimeout(() => kill("timeout"), timeoutMs);
+    timer.unref();
+    signal?.addEventListener("abort", onAbort, { once: true });
 
+    const onData = (chunk: Buffer) => {
+      transcriptBuffer.push(chunk);
+      progress(chunk);
+    };
+    child.stdout?.on("data", onData);
+    child.stderr?.on("data", onData);
+    child.once("exit", (code) => {
+      leaderExited = true;
+      exitCode = code;
+      startDrain();
+    });
+    child.once("close", (code) => {
+      exitCode ??= code;
+      finish();
+    });
+    child.once("error", (error: NodeJS.ErrnoException) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      reject(
+        new BuildError(
+          error.code === "ENOENT"
+            ? "latexmk was not found. Install TeX Live (or MacTeX) with latexmk."
+            : error.message,
+        ),
+      );
+    });
+    if (signal?.aborted) onAbort();
+  });
+
+  if (run.teardownFailure !== null) {
+    throw new BuildError(
+      `Could not stop LaTeX: ${run.teardownFailure}. Its processes may still be running.`,
+      [],
+      undefined,
+      true,
+    );
+  }
   if (run.killed === "cancel") throw new BuildCancelledError();
   if (run.killed === "timeout") {
     throw new BuildError(

@@ -1,6 +1,9 @@
+import * as NodeChildProcess from "node:child_process";
+import * as NodeEvents from "node:events";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import * as NodeStream from "node:stream";
 
 import { describe, expect, it } from "vite-plus/test";
 
@@ -10,6 +13,7 @@ import {
   compileLatex,
   compilerDiagnostics,
   createBoundedTailBuffer,
+  killProcessTree,
   latexmkArgs,
   readBoundedFile,
   safeJobName,
@@ -311,7 +315,6 @@ describe("@papilot/latex compiler", () => {
             mainFile: "main.tex",
             outDir,
             engine: "pdflatex",
-            compiler: "latexmk",
             timeoutMs: 1_200,
             env: {
               ...process.env,
@@ -368,4 +371,34 @@ describe("@papilot/latex compiler", () => {
       }
     },
   );
+
+  it("on Windows awaits taskkill /PID <pid> /T /F and rejects when it fails", async () => {
+    const calls: Array<ReadonlyArray<string>> = [];
+    const fakeSpawn = (exitCode: number | null, spawnError?: Error) =>
+      ((command: string, args: ReadonlyArray<string>) => {
+        calls.push([command, ...args]);
+        const child = new NodeEvents.EventEmitter() as NodeEvents.EventEmitter & {
+          stderr: NodeStream.PassThrough;
+        };
+        child.stderr = new NodeStream.PassThrough();
+        queueMicrotask(() => {
+          if (spawnError) {
+            child.emit("error", spawnError);
+            return;
+          }
+          if (exitCode !== 0) child.stderr.write("ERROR: The process was not found.");
+          child.emit("close", exitCode);
+        });
+        return child;
+      }) as unknown as typeof NodeChildProcess.spawn;
+
+    await expect(killProcessTree(4242, "win32", fakeSpawn(0))).resolves.toBeUndefined();
+    expect(calls.at(-1)).toEqual(["taskkill", "/PID", "4242", "/T", "/F"]);
+    await expect(killProcessTree(4242, "win32", fakeSpawn(128))).rejects.toThrow(
+      /code 128: ERROR: The process was not found/,
+    );
+    await expect(
+      killProcessTree(4242, "win32", fakeSpawn(null, new Error("spawn taskkill ENOENT"))),
+    ).rejects.toThrow(/taskkill failed: spawn taskkill ENOENT/);
+  });
 });
