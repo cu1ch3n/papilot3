@@ -1,6 +1,5 @@
 export {
   createFixtureManuscriptClient,
-  getDefaultFixtureManuscriptClient,
   type FixtureManuscriptClientOptions,
 } from "./fixtureManuscriptClient";
 export {

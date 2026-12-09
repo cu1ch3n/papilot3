@@ -34,7 +34,7 @@ export const layerPapilotRpcHandlers = PapilotRpcGroup.toLayer(
       [PAPILOT_WS_METHODS.outlineGet]: (input) => manuscripts.getOutline(input),
 
       [PAPILOT_WS_METHODS.annotationsList]: (input) => annotations.list(input),
-      [PAPILOT_WS_METHODS.annotationsCreate]: (input) => annotations.create(input),
+      [PAPILOT_WS_METHODS.annotationsCreate]: (input) => manuscripts.createAnnotation(input),
       [PAPILOT_WS_METHODS.annotationsUpdate]: (input) => annotations.update(input),
       [PAPILOT_WS_METHODS.annotationsDelete]: (input) => annotations.delete(input),
       [PAPILOT_WS_METHODS.annotationsRestore]: (input) => annotations.restore(input),

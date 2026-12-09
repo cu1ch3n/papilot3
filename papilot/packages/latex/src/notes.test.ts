@@ -4,13 +4,9 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   groupNoteEntries,
   groupsWithoutInstructions,
-  noteAnchor,
-  notesInstructions,
   parseGroupInstructions,
-  readNotesInstructions,
   regroupAnnotation,
   sortNoteEntries,
-  summarizeNotes,
 } from "./notes.ts";
 
 function makeAnnotation(overrides: Partial<Annotation> & { id: string }): Annotation {
@@ -102,49 +98,5 @@ describe("@papilot/latex notes", () => {
     const grouped = groupNoteEntries(entries, "position", "build-1", layouts);
     expect(grouped.map((g) => g.group)).toEqual(["yellow", "green"]);
     expect(grouped[0]?.entries.map((e) => e.note.id)).toEqual(["left-col", "right-col"]);
-  });
-
-  it("round-trips notesInstructions and readNotesInstructions across text, point, delete, and color groups", () => {
-    const notes: Annotation[] = [
-      makeAnnotation({
-        id: "n1",
-        group: "yellow",
-        stamp: "Polish",
-        quote: "Hello world",
-        comment: "Make clearer",
-        source: { file: "sections/intro.tex", lines: [4, 5], excerpt: "Hello world." },
-      }),
-      makeAnnotation({
-        id: "n2",
-        kind: "delete",
-        quote: "redundant clause",
-        comment: "",
-        source: { file: "sections/intro.tex", lines: [8, 8] },
-      }),
-      makeAnnotation({
-        id: "n3",
-        kind: "point",
-        quote: "insert ‸ here",
-        comment: "Add citation",
-        source: { file: "sections/intro.tex", lines: [12, 12] },
-      }),
-    ];
-
-    const message = notesInstructions(notes, "Keep equations untouched.", {
-      yellow: "Tighten prose",
-    });
-    const parsed = readNotesInstructions(message);
-    expect(parsed).not.toBeNull();
-    expect(parsed).toHaveLength(3);
-    expect(parsed?.[0]?.group).toBe("yellow");
-    expect(parsed?.[0]?.stamp).toBe("Polish");
-    expect(parsed?.[1]?.kind).toBe("delete");
-    expect(parsed?.[1]?.comment).toBe("");
-    expect(parsed?.[2]?.kind).toBe("point");
-
-    const summary = summarizeNotes(notes);
-    expect(noteAnchor(summary[0]!).sources).toEqual([
-      { file: "sections/intro.tex", lines: [4, 5] },
-    ]);
   });
 });

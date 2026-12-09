@@ -126,6 +126,9 @@ const letters = (text: string) =>
     .toLowerCase()
     .replace(/[^\p{L}\p{N}]+/gu, "");
 
+const plainSource = (line: string) =>
+  letters(line.replace(/(^|[^\\])%.*$/, "$1").replace(/\\[a-zA-Z@]+\*?/g, " "));
+
 export function anchor(
   chars: ReadonlyArray<{ text: string }>,
   index: number,
@@ -161,7 +164,7 @@ export function settleLines(
   const owner: number[] = [];
   for (let number = low; number <= high; number++) {
     const raw = source[number - 1] ?? "";
-    const plain = letters(raw.replace(/(^|[^\\])%.*$/, "$1").replace(/\\[a-zA-Z@]+\*?/g, " "));
+    const plain = plainSource(raw);
     text += plain;
     owner.push(...Array<number>(plain.length).fill(number));
   }
@@ -184,6 +187,36 @@ export function settleLines(
   const from = locate(first) ?? start;
   const to = locate(last) ?? end;
   return from <= to ? [from, to] : [start, end];
+}
+
+/**
+ * The source lines holding `quote`, text the author marked on the PDF, compared by letters and
+ * digits with LaTeX comments and commands dropped. The match nearest `near` wins. Null when the
+ * quote is too short to be unambiguous or is not in the source.
+ */
+export function findQuoteLines(
+  source: readonly string[],
+  quote: string,
+  near: readonly [number, number],
+): [number, number] | null {
+  const needle = letters(quote);
+  if (needle.length < 12) return null;
+  let text = "";
+  const owner: number[] = [];
+  source.forEach((raw, index) => {
+    const plain = plainSource(raw);
+    text += plain;
+    for (let at = 0; at < plain.length; at++) owner.push(index + 1);
+  });
+  const distance = (line: number) => Math.max(0, near[0] - line, line - near[1]);
+  let best: [number, number] | null = null;
+  for (let at = text.indexOf(needle); at >= 0; at = text.indexOf(needle, at + 1)) {
+    const from = owner[at]!;
+    if (best === null || distance(from) < distance(best[0])) {
+      best = [from, owner[at + needle.length - 1]!];
+    }
+  }
+  return best;
 }
 
 export function sourceExcerpt(

@@ -24,8 +24,11 @@ import {
 import { useComposerDraftStore } from "~/composerDraftStore";
 import type { ThreadLayoutProps } from "~/extensions/threadLayout";
 import { cn } from "~/lib/utils";
-import { getDefaultFixtureManuscriptClient } from "../../client/fixtureManuscriptClient";
-import { putNoteInComposer, removeNoteFromComposer } from "../../client/noteComposer";
+import {
+  putNoteInComposer,
+  removeNoteFromComposer,
+  syncNotesInComposer,
+} from "../../client/noteComposer";
 import { useRecompileAfterRuns } from "../../client/recompileAfterRuns";
 import { getRpcManuscriptClient } from "../../client/rpcManuscriptClient";
 import {
@@ -84,13 +87,13 @@ export interface PaperWorkspaceLayoutProps extends Omit<ThreadLayoutProps, "chat
   readonly initialOpenPanels?: ReadonlyArray<"source" | "library" | "history"> | undefined;
 }
 
-// The server's client for the thread's environment, unless one was set explicitly. A draft has
-// no thread ref yet, so its environment comes from the draft session. The fixture only serves
-// tests, which render without an environment.
+// The server's client for the thread's environment and checkout, unless one was set explicitly.
+// A draft has no thread yet, so its environment comes from the draft session and it builds the
+// project root.
 function useActiveClient(
   override: ManuscriptClient | undefined,
   target: ThreadLayoutProps["target"],
-): ManuscriptClient {
+): ManuscriptClient | null {
   const registered = useSyncExternalStore(
     subscribeActiveManuscriptClient,
     getActiveManuscriptClient,
@@ -109,8 +112,11 @@ function useActiveClient(
     override ??
     registered ??
     (environmentId !== null
-      ? getRpcManuscriptClient(environmentId)
-      : getDefaultFixtureManuscriptClient())
+      ? getRpcManuscriptClient(
+          environmentId,
+          target.kind === "server" ? target.threadRef.threadId : null,
+        )
+      : null)
   );
 }
 
@@ -125,6 +131,25 @@ function extraPanelTabId(panel: "source" | "library" | "history"): string {
 }
 
 export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
+  const client = useActiveClient(props.client, props.target);
+  if (client === null) {
+    return (
+      <Empty className="h-full flex-1">
+        <EmptyHeader>
+          <EmptyTitle>
+            <T>No paper to show</T>
+          </EmptyTitle>
+          <EmptyDescription>
+            <T>This thread is not connected to an environment yet.</T>
+          </EmptyDescription>
+        </EmptyHeader>
+      </Empty>
+    );
+  }
+  return <PaperWorkspace {...props} client={client} />;
+}
+
+function PaperWorkspace(props: PaperWorkspaceLayoutProps & { readonly client: ManuscriptClient }) {
   const gt = useGT();
   const {
     chat,
@@ -132,7 +157,7 @@ export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
     projectId,
     threadTitle,
     chatInstanceKey,
-    client: clientOverride,
+    client,
     storageKey,
     onToggleSidebar,
     initialMode = "pdf",
@@ -140,8 +165,7 @@ export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
   } = props;
 
   const backgroundThread = use(BackgroundThreadContext);
-  const client = useActiveClient(clientOverride, target);
-  useRecompileAfterRuns(client, projectId, target);
+  useRecompileAfterRuns(client, projectId, target, !backgroundThread);
   const currentThreadKey = chatInstanceKey ?? resolveThreadKey(target);
   const currentChatTabId = chatTab(currentThreadKey);
 
@@ -188,10 +212,15 @@ export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
     () => client.listAnnotations(projectId),
     () => client.listAnnotations(projectId),
   );
+  // A detached note's text is gone from the latest build; drawing it would point at the wrong place.
+  const placedAnnotations = annotations.filter((note) => !note.detached);
   const pdfFetchKey = `${projectId ?? ""}:${buildState.buildKey ?? ""}`;
   const pdfMatchesClient =
     pdfFetch !== null && pdfFetch.client === client && pdfFetch.key === pdfFetchKey;
-  const pdfLoading = !pdfMatchesClient;
+  // A build that failed before ever producing a PDF has nothing to open; the viewer's build
+  // banner carries its error.
+  const noPdfToOpen = buildState.buildKey === null && buildState.status === "failed";
+  const pdfLoading = !pdfMatchesClient && !noPdfToOpen;
   const pdfBytes = pdfMatchesClient ? pdfFetch.bytes : null;
   const pdfLoadError = pdfMatchesClient ? pdfFetch.error : null;
   const outline =
@@ -253,6 +282,20 @@ export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
 
   const pdfRef = useRef<ManuscriptPdfHandle>(null);
   const manuscriptSurfaceRef = useRef<HTMLElement>(null);
+
+  const composerTargetRef = useRef(target);
+  useLayoutEffect(() => {
+    composerTargetRef.current = target;
+  });
+  // The note stream drives the composer's chips, so a note deleted or edited anywhere (undo,
+  // another thread) can't linger in this draft.
+  useEffect(
+    () =>
+      client.subscribeAnnotations(projectId, (notes) =>
+        syncNotesInComposer(composerTargetRef.current, notes),
+      ),
+    [client, projectId],
+  );
 
   useEffect(() => {
     if (!flashTarget) return;
@@ -691,7 +734,11 @@ export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
                       <span className="inline-flex size-4 items-center justify-center rounded-full bg-amber-500/20 text-[10px] font-semibold text-amber-700 dark:text-amber-300">
                         {idx + 1}
                       </span>
-                      <span>{gt`Page ${{ page: String(note.page + 1) }}`}</span>
+                      <span>
+                        {note.detached
+                          ? gt`Text not found in the latest build`
+                          : gt`Page ${{ page: String(note.page + 1) }}`}
+                      </span>
                     </div>
                     {note.quote ? (
                       <p className="mb-1 line-clamp-1 italic text-muted-foreground">{note.quote}</p>
@@ -924,7 +971,7 @@ export function PaperWorkspaceLayout(props: PaperWorkspaceLayoutProps) {
           spaceHand={spaceHand}
           group={group}
           lockedStamp={lockedStamp}
-          annotations={annotations}
+          annotations={placedAnnotations}
           onCreateAnnotation={handleCreateAnnotation}
           onUpdateAnnotation={handleUpdateAnnotation}
           onDeleteAnnotation={handleDeleteAnnotation}

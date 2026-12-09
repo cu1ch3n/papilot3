@@ -1152,7 +1152,7 @@ describe("PaperWorkspaceLayout", () => {
     }
   });
 
-  it("keeps opening the PDF, without an error, until the first build lands", async () => {
+  it("waits for the first PDF without fetching, and shows a failed first build's error instead", async () => {
     await page.viewport(1280, 800);
     const storageKey = "papilot:test:panels:first-build";
     window.localStorage.removeItem(storageKey);
@@ -1163,12 +1163,16 @@ describe("PaperWorkspaceLayout", () => {
       status: "building",
       buildKey: null,
     };
-    let built = false;
+    let current: ManuscriptBuildState | null = notBuilt;
     const listeners = new Set<(state: ManuscriptBuildState) => void>();
+    const publish = (next: ManuscriptBuildState | null) => {
+      current = next;
+      for (const listener of listeners) listener(next ?? baseClient.getBuildState(projectId));
+    };
     const requestedKeys: Array<string | null | undefined> = [];
     const firstBuildClient: ManuscriptClient = {
       ...baseClient,
-      getBuildState: (id) => (built ? baseClient.getBuildState(id) : notBuilt),
+      getBuildState: (id) => current ?? baseClient.getBuildState(id),
       subscribeBuildState: (_id, listener) => {
         listeners.add(listener);
         return () => listeners.delete(listener);
@@ -1199,12 +1203,16 @@ describe("PaperWorkspaceLayout", () => {
     await expect.element(screen.getByText("Opening the PDF…")).toBeVisible();
     expect(requestedKeys).toEqual([]);
 
-    built = true;
-    for (const listener of listeners) listener(baseClient.getBuildState(projectId));
+    publish({ ...notBuilt, status: "failed", error: "Undefined control sequence \\foo." });
+    await expect.element(screen.getByText("Undefined control sequence \\foo.")).toBeVisible();
+    expect(screen.container.textContent).not.toContain("Opening the PDF…");
+    expect(requestedKeys).toEqual([]);
+
+    publish(null);
     await expect
       .poll(() => screen.container.querySelector('[data-pdf-page="1"]'), { timeout: 10_000 })
       .not.toBeNull();
-    expect(requestedKeys).toEqual(["fixture-v1"]);
+    expect(requestedKeys).toEqual([baseClient.getBuildState(projectId).buildKey]);
   });
 
   it("preserves edits made to a created note across undo and redo", async () => {

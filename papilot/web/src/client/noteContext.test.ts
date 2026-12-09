@@ -42,15 +42,24 @@ describe("noteToReviewComment", () => {
     );
   });
 
-  it("still carries a note SyncTeX could not place, and regions without quoted text", () => {
+  it("gives a note SyncTeX could not place its page area and any quoted text", () => {
     const unplaced = noteToReviewComment(
       note({ kind: "region", quote: "", source: undefined, comment: "" }),
     );
     expect(unplaced).toMatchObject({
       filePath: "(compiled PDF)",
       rangeLabel: "page 2",
-      text: "(no comment)\nMarked region on page 2: a figure, equation or other non-text area",
+      text: "(no comment)\nMarked region on page 2, area left 0.100 top 0.200 right 0.400 bottom 0.250 (fractions of the page): a figure, equation or other non-text area",
       diff: "",
     });
+    expect(noteToReviewComment(note({ kind: "region", source: undefined })).text).toBe(
+      'Say which result.\nMarked region on page 2, area left 0.100 top 0.200 right 0.400 bottom 0.250 (fractions of the page), containing "an initial result"',
+    );
+  });
+
+  it("warns the agent when the note's text is gone from the latest build", () => {
+    expect(noteToReviewComment(note({ detached: true })).text).toBe(
+      'Say which result.\nPDF text on page 2: "an initial result"\nThis text was not found in the latest build; it may have been rewritten or removed.',
+    );
   });
 });

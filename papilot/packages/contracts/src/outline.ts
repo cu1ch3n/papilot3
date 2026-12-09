@@ -1,4 +1,4 @@
-import { ProjectId } from "@t3tools/contracts";
+import { ProjectId, ThreadId } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 
 export const MAX_SYNCTEX_LINE = 1_000_000;
@@ -49,6 +49,7 @@ export type OutlineResult = typeof OutlineResult.Type;
 
 export const OutlineGetInput = Schema.Struct({
   projectId: ProjectId,
+  threadId: Schema.optionalKey(ThreadId),
   document: Schema.optionalKey(Schema.String),
 });
 export type OutlineGetInput = typeof OutlineGetInput.Type;

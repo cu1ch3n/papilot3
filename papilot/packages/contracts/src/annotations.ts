@@ -43,6 +43,10 @@ export const AnnotationSource = Schema.Struct({
   file: Schema.String,
   lines: LineSpan,
   excerpt: Schema.optionalKey(Schema.String),
+  /** The source file's revision when the note was made; later builds follow the lines from it. */
+  revision: Schema.optionalKey(Schema.String),
+  /** Where these lines sat on the page of the note's build, so the note can move with them. */
+  place: Schema.optionalKey(Schema.Struct({ page: NonNegativePageIndex, rect: NormalizedRect })),
 });
 export type AnnotationSource = typeof AnnotationSource.Type;
 
@@ -62,6 +66,8 @@ export const Annotation = Schema.Struct({
   stamp: Schema.optionalKey(Schema.String),
   context: Schema.optionalKey(Schema.Array(Schema.String)),
   source: Schema.NullOr(AnnotationSource),
+  /** Set when the note's text could not be found on this build; its place is stale. */
+  detached: Schema.optionalKey(Schema.Boolean),
   threadId: Schema.optionalKey(ThreadId),
   createdAt: Schema.Number,
   updatedAt: Schema.Number,

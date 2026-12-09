@@ -12,7 +12,12 @@ import {
   createEnvironmentSubscriptionAtomFamily,
   runAtomCommand,
 } from "@t3tools/client-runtime/state/runtime";
-import type { EnvironmentAuthorizationError, EnvironmentId, ProjectId } from "@t3tools/contracts";
+import type {
+  EnvironmentAuthorizationError,
+  EnvironmentId,
+  ProjectId,
+  ThreadId,
+} from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -30,7 +35,6 @@ import type {
   ManuscriptAnnotation,
   ManuscriptBuildState,
   ManuscriptClient,
-  ManuscriptRect,
   OutlineItem,
   UpdateAnnotationInput,
 } from "./manuscriptClient";
@@ -88,13 +92,13 @@ const pdfAccessCommand = createEnvironmentCommand(connectionAtomRuntime, {
 // `Stream.unwrap` runs its effect in the stream's scope, so the client lives as long as the stream.
 const subscribeFamily = createEnvironmentSubscriptionAtomFamily(connectionAtomRuntime, {
   label: "papilot:manuscript-subscribe",
-  subscribe: (projectId: ProjectId) =>
+  subscribe: (input: { readonly projectId: ProjectId; readonly threadId?: ThreadId }) =>
     Stream.unwrap(
       Effect.gen(function* () {
         const session = yield* currentSession();
         if (session.makeExtensionClient === undefined) return Stream.empty;
         const client = yield* session.makeExtensionClient(PapilotRpcGroup);
-        return client["papilot.manuscript.subscribe"]({ projectId });
+        return client["papilot.manuscript.subscribe"](input);
       }),
     ),
 });
@@ -106,11 +110,12 @@ function causeMessage(cause: Cause.Cause<unknown>): string {
 
 interface ProjectState {
   build: ManuscriptBuildState;
+  /** The newest build's key, PDF or not; problems belong to it. */
+  latestKey: string | null;
   annotations: ReadonlyArray<ManuscriptAnnotation>;
   readonly buildListeners: Set<(state: ManuscriptBuildState) => void>;
   readonly annotationListeners: Set<(annotations: ReadonlyArray<ManuscriptAnnotation>) => void>;
   stop: (() => void) | null;
-  compiledOnOpen: boolean;
 }
 
 const IDLE_STATE: ManuscriptBuildState = {
@@ -123,11 +128,16 @@ const IDLE_STATE: ManuscriptBuildState = {
 };
 
 /**
- * The manuscript client for one environment, backed by the Papilot RPCs. State per project comes
- * from `papilot.manuscript.subscribe`; problems are fetched whenever a build settles.
+ * The manuscript client for one environment and thread, backed by the Papilot RPCs. A thread with
+ * its own worktree builds that checkout; without a thread the project root is built. State per
+ * project comes from `papilot.manuscript.subscribe`; problems are fetched whenever a build settles.
  */
-export function createRpcManuscriptClient(environmentId: EnvironmentId): ManuscriptClient {
+export function createRpcManuscriptClient(
+  environmentId: EnvironmentId,
+  threadId: ThreadId | null = null,
+): ManuscriptClient {
   const projects = new Map<string, ProjectState>();
+  const checkout = threadId ? { threadId } : {};
 
   const call = async <A>(run: (client: PapilotClient) => Effect.Effect<A, PapilotCallError>) => {
     const result = await runAtomCommand(
@@ -145,11 +155,11 @@ export function createRpcManuscriptClient(environmentId: EnvironmentId): Manuscr
     if (!state) {
       state = {
         build: IDLE_STATE,
+        latestKey: null,
         annotations: [],
         buildListeners: new Set(),
         annotationListeners: new Set(),
         stop: null,
-        compiledOnOpen: false,
       };
       projects.set(projectId, state);
     }
@@ -170,21 +180,25 @@ export function createRpcManuscriptClient(environmentId: EnvironmentId): Manuscr
 
   const refreshProblems = (projectId: string, state: ProjectState) => {
     void call((client) =>
-      client["papilot.manuscript.problems"]({ projectId: projectId as ProjectId }),
+      client["papilot.manuscript.problems"]({ projectId: projectId as ProjectId, ...checkout }),
     )
       .then((result) => {
-        if (result.key !== undefined && result.key !== state.build.buildKey) return;
+        if (result.key !== undefined && result.key !== state.latestKey) return;
         publishBuild(state, { ...state.build, problems: toProblems(result.problems) });
       })
       .catch(() => undefined);
   };
 
   const applyBuild = (projectId: string, state: ProjectState, build: ManuscriptBuild) => {
+    const latestKey = build.key ?? null;
+    const sameBuild = latestKey === state.latestKey;
+    state.latestKey = latestKey;
     publishBuild(state, {
       status: build.status,
-      buildKey: build.key ?? null,
+      // A failed first build has a key but no PDF; only a build with a PDF can be opened.
+      buildKey: build.pdfUrl !== undefined ? latestKey : null,
       progress: toProgress(build.progress),
-      problems: build.key === state.build.buildKey ? state.build.problems : [],
+      problems: sameBuild ? state.build.problems : [],
       error: build.error ?? null,
       updatedAt: toIso(build.builtAt),
     });
@@ -228,15 +242,11 @@ export function createRpcManuscriptClient(environmentId: EnvironmentId): Manuscr
   };
 
   const ensureSubscribed = (projectId: string, state: ProjectState) => {
-    // Opening a manuscript compiles it once; latexmk's own no-op keeps that cheap when current.
-    if (!state.compiledOnOpen) {
-      state.compiledOnOpen = true;
-      void call((client) =>
-        client["papilot.manuscript.compile"]({ projectId: projectId as ProjectId }),
-      ).catch(() => undefined);
-    }
     if (state.stop) return;
-    const atom = subscribeFamily({ environmentId, input: projectId as ProjectId });
+    const atom = subscribeFamily({
+      environmentId,
+      input: { projectId: projectId as ProjectId, ...checkout },
+    });
     state.stop = appAtomRegistry.subscribe(
       atom,
       (result) => {
@@ -250,25 +260,6 @@ export function createRpcManuscriptClient(environmentId: EnvironmentId): Manuscr
     if (state.buildListeners.size > 0 || state.annotationListeners.size > 0) return;
     state.stop?.();
     state.stop = null;
-  };
-
-  const sourceAt = async (
-    projectId: string,
-    buildKey: string | null,
-    page: number,
-    rect: ManuscriptRect,
-  ) => {
-    const result = await call((client) =>
-      client["papilot.synctex.inverse"]({
-        projectId: projectId as ProjectId,
-        ...(buildKey ? { buildKey } : {}),
-        page,
-        x: (rect[0] + rect[2]) / 2,
-        y: (rect[1] + rect[3]) / 2,
-        normalized: true,
-      }),
-    ).catch(() => null);
-    return result?.primary ?? null;
   };
 
   return {
@@ -305,10 +296,19 @@ export function createRpcManuscriptClient(environmentId: EnvironmentId): Manuscr
     async compile(projectId) {
       if (!projectId) return IDLE_STATE;
       const state = stateFor(projectId);
-      const build = await call((client) =>
-        client["papilot.manuscript.compile"]({ projectId: projectId as ProjectId }),
-      );
-      applyBuild(projectId, state, build);
+      try {
+        const build = await call((client) =>
+          client["papilot.manuscript.compile"]({ projectId: projectId as ProjectId, ...checkout }),
+        );
+        applyBuild(projectId, state, build);
+      } catch (cause) {
+        // Refused with no build on record (no LaTeX document, say): the refusal is all there is
+        // to show. A refusal beside an existing build (a cancel) leaves that build in view.
+        if (state.latestKey === null) {
+          const error = cause instanceof Error ? cause.message : String(cause);
+          publishBuild(state, { ...state.build, status: "failed", progress: null, error });
+        }
+      }
       return state.build;
     },
     listAnnotations(projectId) {
@@ -327,12 +327,11 @@ export function createRpcManuscriptClient(environmentId: EnvironmentId): Manuscr
     async createAnnotation(projectId, input: CreateAnnotationInput) {
       if (!projectId) throw new Error("No project is open.");
       const state = stateFor(projectId);
-      const buildKey = state.build.buildKey;
-      const source = await sourceAt(projectId, buildKey, input.page, input.rect);
+      // The server reads the source lines under the mark from this build's SyncTeX.
       const created = await call((client) =>
         client["papilot.annotations.create"]({
           projectId: projectId as ProjectId,
-          key: buildKey ?? "",
+          key: state.build.buildKey ?? "",
           kind: toServerKind(input.kind),
           page: input.page,
           rect: input.rect,
@@ -341,7 +340,6 @@ export function createRpcManuscriptClient(environmentId: EnvironmentId): Manuscr
           quote: input.quote,
           ...(input.group ? { group: input.group } : {}),
           ...(input.stamp ? { stamp: input.stamp } : {}),
-          ...(source ? { source } : {}),
         }),
       );
       const annotation = toManuscriptAnnotation(created);
@@ -388,7 +386,7 @@ export function createRpcManuscriptClient(environmentId: EnvironmentId): Manuscr
     async getOutline(projectId, buildKey): Promise<ReadonlyArray<OutlineItem>> {
       if (!projectId) return [];
       const outline = await call((client) =>
-        client["papilot.outline.get"]({ projectId: projectId as ProjectId }),
+        client["papilot.outline.get"]({ projectId: projectId as ProjectId, ...checkout }),
       ).catch(() => null);
       // Headings carry source positions; SyncTeX places each on its PDF page.
       const placed = await Promise.all(
@@ -416,13 +414,17 @@ export function createRpcManuscriptClient(environmentId: EnvironmentId): Manuscr
   };
 }
 
-const clientsByEnvironment = new Map<EnvironmentId, ManuscriptClient>();
+const clientsByCheckout = new Map<string, ManuscriptClient>();
 
-export function getRpcManuscriptClient(environmentId: EnvironmentId): ManuscriptClient {
-  let client = clientsByEnvironment.get(environmentId);
+export function getRpcManuscriptClient(
+  environmentId: EnvironmentId,
+  threadId: ThreadId | null,
+): ManuscriptClient {
+  const key = `${environmentId}\u0000${threadId ?? ""}`;
+  let client = clientsByCheckout.get(key);
   if (!client) {
-    client = createRpcManuscriptClient(environmentId);
-    clientsByEnvironment.set(environmentId, client);
+    client = createRpcManuscriptClient(environmentId, threadId);
+    clientsByCheckout.set(key, client);
   }
   return client;
 }

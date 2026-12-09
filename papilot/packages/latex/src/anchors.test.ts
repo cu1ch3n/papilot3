@@ -2,6 +2,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   anchor,
+  findQuoteLines,
   followAnchor,
   followLines,
   isSourceAnchor,
@@ -65,5 +66,19 @@ describe("@papilot/latex anchors", () => {
     const first = anchor(chars, 0, false);
     const last = anchor(chars, 5, true);
     expect(settleLines(source, [1, 2], first, last)).toEqual([2, 2]);
+  });
+
+  it("finds a marked quote in the source when its lines can't be followed, nearest first", () => {
+    const source = [
+      "\\section{Results}",
+      "We report \\emph{seven} pelicans % counted twice",
+      "on the shore.",
+      "",
+      "We report seven pelicans on the shore.",
+    ];
+    expect(findQuoteLines(source, "We report seven pelicans on the shore", [1, 3])).toEqual([2, 3]);
+    expect(findQuoteLines(source, "We report seven pelicans on the shore", [5, 5])).toEqual([5, 5]);
+    expect(findQuoteLines(source, "pelicans", [1, 3])).toBeNull();
+    expect(findQuoteLines(source, "No such sentence anywhere", [1, 3])).toBeNull();
   });
 });

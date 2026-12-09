@@ -134,6 +134,7 @@ describe("Papilot production RPC authorization & ProjectService lifecycle integr
           listProjects: Effect.succeed([
             { projectId, workspaceRoot: paperDir, title: "Auth Paper" },
           ]),
+          getThreadWorkspace: () => Effect.succeedNone,
           authenticateHttpRequest: () =>
             Effect.fail(HttpServerResponse.text("Unused", { status: 500 })),
         }),
@@ -315,6 +316,7 @@ describe("Papilot production RPC authorization & ProjectService lifecycle integr
           listProjects: Effect.succeed([
             { projectId, workspaceRoot: paperDir, title: "Hook Delete Paper" },
           ]),
+          getThreadWorkspace: () => Effect.succeedNone,
           authenticateHttpRequest: () =>
             Effect.fail(HttpServerResponse.text("Unused", { status: 500 })),
         }),

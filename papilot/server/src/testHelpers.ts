@@ -7,6 +7,7 @@ import {
   AuthOrchestrationReadScope,
   type AuthEnvironmentScope,
   type ProjectId,
+  type ThreadId,
 } from "@t3tools/contracts";
 import * as ServerExtensions from "@t3tools/shared/serverExtensions";
 import * as Effect from "effect/Effect";
@@ -28,6 +29,7 @@ import type { ManuscriptServiceOptions } from "./services/ManuscriptService.ts";
 export interface TestWorkspace {
   readonly stateDir: string;
   readonly projects: Map<ProjectId, ServerExtensions.ServerExtensionProject>;
+  readonly threads: Map<ThreadId, ServerExtensions.ServerExtensionThreadWorkspace>;
   readonly authScopes: { current: ReadonlyArray<AuthEnvironmentScope> | null };
   readonly listProjectsError: { current: Error | null };
   readonly addProject: (
@@ -41,6 +43,7 @@ export interface TestWorkspace {
 export function createTestWorkspace(prefix = "papilot-server-test-"): TestWorkspace {
   const stateDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), prefix));
   const projects = new Map<ProjectId, ServerExtensions.ServerExtensionProject>();
+  const threads = new Map<ThreadId, ServerExtensions.ServerExtensionThreadWorkspace>();
   const authScopes: { current: ReadonlyArray<AuthEnvironmentScope> | null } = {
     current: [AuthOrchestrationReadScope],
   };
@@ -49,6 +52,7 @@ export function createTestWorkspace(prefix = "papilot-server-test-"): TestWorksp
   return {
     stateDir,
     projects,
+    threads,
     authScopes,
     listProjectsError,
     addProject(id: string, workspaceRoot: string, title = id) {
@@ -83,6 +87,9 @@ export function makeTestHostLayer(workspace: TestWorkspace) {
               }),
             )
           : Effect.succeed([...workspace.projects.values()]),
+      ),
+      getThreadWorkspace: Effect.fn("TestHost.getThreadWorkspace")((threadId) =>
+        Effect.succeed(Option.fromUndefinedOr(workspace.threads.get(threadId))),
       ),
       authenticateHttpRequest: Effect.fn("TestHost.authenticateHttpRequest")(
         function* (requiredScope) {

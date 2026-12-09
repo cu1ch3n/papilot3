@@ -5,9 +5,26 @@ import * as NodePath from "node:path";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as ServerExtensions from "@t3tools/shared/serverExtensions";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Migrator from "effect/sql/Migrator";
+import * as SqlClient from "effect/sql/SqlClient";
 
+import {
+  AnnotationService,
+  layer as annotationServiceLayer,
+} from "../services/AnnotationService.ts";
+import { layer as manuscriptEventsLayer } from "../services/ManuscriptEvents.ts";
+import {
+  ManuscriptService,
+  makeLayer as makeManuscriptLayer,
+} from "../services/ManuscriptService.ts";
+import { layer as settingsServiceLayer } from "../services/PapilotSettingsService.ts";
+import { createTestWorkspace, makeTestHostLayer } from "../testHelpers.ts";
+import Migration0001 from "./Migrations/001_InitialSchema.ts";
+import Migration0003 from "./Migrations/003_LatexmkrcDisabled.ts";
 import { runPapilotMigrations } from "./PapilotMigrations.ts";
 import { layerFromPath, layerMemory, PapilotSqlite } from "./PapilotSqlite.ts";
 
@@ -62,4 +79,70 @@ describe("PapilotSqlite & PapilotMigrations", () => {
       );
     }),
   );
+
+  it.effect("upgrades a populated database from before notes and per-checkout builds", () => {
+    const workspace = createTestWorkspace("papilot-upgrade-");
+    const project = workspace.addProject("proj-upgrade", workspace.stateDir, "Upgrade");
+    const projectId = project.projectId;
+    const dbPath = NodePath.join(workspace.stateDir, "papilot.sqlite");
+    NodeFS.writeFileSync(
+      NodePath.join(workspace.stateDir, "main.tex"),
+      "\\documentclass{article}\n",
+    );
+
+    // What main shipped: migrations 1 and 3, with a paper and a finished build on record.
+    const mainEra = Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* Migrator.make({})({
+        loader: Migrator.fromRecord({
+          "1_InitialSchema": Migration0001,
+          "3_LatexmkrcDisabled": Migration0003,
+        }),
+      });
+      yield* sql`
+        INSERT INTO paper_projects (project_id, main, engine, created_at, updated_at)
+        VALUES (${projectId}, 'main.tex', 'pdflatex', 1, 1)
+      `;
+      yield* sql`
+        INSERT INTO manuscript_builds (project_id, document, build_key, status, pages_json, problems_json, built_at, updated_at)
+        VALUES (${projectId}, 'main.tex', 'build-main', 'failed', '[]', '[]', 2, 2)
+      `;
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: dbPath })));
+
+    const upgraded = Effect.gen(function* () {
+      const snapshot = yield* (yield* ManuscriptService).getSnapshot({ projectId });
+      expect(snapshot.paper?.main).toBe("main.tex");
+      expect(snapshot.build).toMatchObject({ key: "build-main", status: "failed" });
+      const note = yield* (yield* AnnotationService).create({
+        projectId,
+        key: "build-main",
+        page: 0,
+        rect: [0.1, 0.1, 0.2, 0.2],
+        comment: "Still works",
+      });
+      expect((yield* (yield* ManuscriptService).getSnapshot({ projectId })).annotations).toEqual([
+        note,
+      ]);
+      expect(yield* (yield* ManuscriptService).reconcileOrphanedProjects()).toBe(0);
+    }).pipe(
+      Effect.provide(
+        makeManuscriptLayer().pipe(
+          Layer.provideMerge(
+            Layer.mergeAll(annotationServiceLayer, settingsServiceLayer).pipe(
+              Layer.provideMerge(manuscriptEventsLayer),
+            ),
+          ),
+          Layer.provideMerge(makeTestHostLayer(workspace)),
+          Layer.provideMerge(ServerExtensions.layerProjectLifecycleHooks),
+          Layer.provideMerge(layerFromPath(dbPath)),
+          Layer.provide(NodeServices.layer),
+        ),
+      ),
+    );
+
+    return Effect.gen(function* () {
+      yield* mainEra;
+      yield* upgraded;
+    }).pipe(Effect.ensuring(Effect.sync(() => workspace.cleanup())));
+  });
 });

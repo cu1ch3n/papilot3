@@ -53,7 +53,7 @@ export const PAPILOT_PAPER_WORKSPACE_FLAG = {
   defaultEnabled: false,
   label: msg("Paper workspace (preview)"),
   description: msg(
-    "Open threads in the PDF-first paper workspace using the sample manuscript fixture.",
+    "Open threads in the PDF-first paper workspace, compiled from the project's LaTeX source.",
   ),
   settingsPlacement: "labs",
   searchTerms: ["papilot", "paper", "pdf", "manuscript", "latex", "workspace"],

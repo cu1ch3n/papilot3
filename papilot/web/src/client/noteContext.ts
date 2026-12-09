@@ -17,14 +17,26 @@ function noteInstruction(note: ManuscriptAnnotation): string {
   return note.comment.trim() || "(no comment)";
 }
 
+// Without source lines the agent has only the PDF to go on, so the mark carries its exact spot.
+function areaOn(note: ManuscriptAnnotation): string {
+  const [left, top, right, bottom] = note.rect.map((value) => value.toFixed(3));
+  return `, area left ${left} top ${top} right ${right} bottom ${bottom} (fractions of the page)`;
+}
+
 export function noteToReviewComment(note: ManuscriptAnnotation): ReviewCommentContext {
   const page = `page ${note.page + 1}`;
+  const where = note.source ? page : `${page}${areaOn(note)}`;
   const marked =
     note.kind === "region"
-      ? `Marked region on ${page}: a figure, equation or other non-text area`
+      ? note.quote
+        ? `Marked region on ${where}, containing "${note.quote}"`
+        : `Marked region on ${where}: a figure, equation or other non-text area`
       : note.quote
-        ? `PDF text on ${page}: "${note.quote}"`
-        : `Marked point on ${page}`;
+        ? `PDF text on ${where}: "${note.quote}"`
+        : `Marked point on ${where}`;
+  const detached = note.detached
+    ? "\nThis text was not found in the latest build; it may have been rewritten or removed."
+    : "";
   const [start, end] = note.source?.lines ?? [1, 1];
   return {
     id: noteCommentId(note.id),
@@ -34,7 +46,7 @@ export function noteToReviewComment(note: ManuscriptAnnotation): ReviewCommentCo
     startIndex: start - 1,
     endIndex: end - 1,
     rangeLabel: note.source ? (start === end ? `L${start}` : `L${start} to L${end}`) : page,
-    text: `${noteInstruction(note)}\n${marked}`,
+    text: `${noteInstruction(note)}\n${marked}${detached}`,
     diff: note.source?.excerpt ?? "",
     fenceLanguage: "tex",
   };

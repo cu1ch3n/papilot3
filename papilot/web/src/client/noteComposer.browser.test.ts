@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from "vite-plus/test";
 import { DraftId, useComposerDraftStore } from "~/composerDraftStore";
 
 import type { ManuscriptAnnotation } from "./manuscriptClient";
-import { putNoteInComposer, removeNoteFromComposer } from "./noteComposer";
+import { putNoteInComposer, removeNoteFromComposer, syncNotesInComposer } from "./noteComposer";
 import { noteCommentId } from "./noteContext";
 
 const draftId = DraftId.make("papilot-note-draft");
@@ -41,6 +41,17 @@ describe("PDF notes in the thread composer", () => {
     });
 
     removeNoteFromComposer(target, note.id);
+    expect(reviewComments()).toHaveLength(0);
+  });
+
+  it("follows the note stream: an edit elsewhere refreshes the chip, a vanished note drops it", () => {
+    putNoteInComposer(target, note);
+    syncNotesInComposer(target, [{ ...note, comment: "Edited in another thread." }]);
+    expect(reviewComments()).toMatchObject([
+      { text: 'Edited in another thread.\nPDF text on page 1: "an initial result"' },
+    ]);
+
+    syncNotesInComposer(target, []);
     expect(reviewComments()).toHaveLength(0);
   });
 });

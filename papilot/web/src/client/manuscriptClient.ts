@@ -17,6 +17,8 @@ export interface ManuscriptAnnotation {
   readonly buildKey?: string | undefined;
   /** The LaTeX lines SyncTeX mapped the note to, when known. */
   readonly source?: ManuscriptSourceRange | undefined;
+  /** The note's text could not be found in the latest build, so it has no place on its pages. */
+  readonly detached?: boolean | undefined;
   readonly createdAt: string;
   readonly updatedAt: string;
 }

@@ -31,6 +31,7 @@ import * as Result from "effect/Result";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
+import { ProjectId, ThreadId } from "@t3tools/contracts";
 import * as ServerExtensions from "@t3tools/shared/serverExtensions";
 import { layer as annotationServiceLayer } from "./AnnotationService.ts";
 import * as ManuscriptEvents from "./ManuscriptEvents.ts";
@@ -1913,6 +1914,64 @@ describe("ManuscriptService build pipeline", () => {
         const rebuiltProblems = yield* manuscripts.getProblems({ projectId: project.projectId });
         expect(rebuiltProblems.problems).not.toContainEqual(repeated);
       }).pipe(Effect.provide(testLayer), Effect.ensuring(Effect.sync(() => workspace.cleanup())));
+    },
+  );
+
+  it.live(
+    "builds a worktree thread's own checkout, in its own directory, beside the project root",
+    () => {
+      const workspace = createTestWorkspace("papilot-worktree-");
+      const doc = (words: string) =>
+        `\\documentclass{article}\n\\begin{document}\n${words}\n\\end{document}\n`;
+      const rootDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "root"), {
+        "main.tex": doc("From the root."),
+      });
+      const worktreeDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "worktree"), {
+        "main.tex": doc("From the worktree."),
+      });
+      const project = workspace.addProject("proj-worktree", rootDir, "Worktree Paper");
+      const projectId = project.projectId;
+      const threadId = ThreadId.make("thread-worktree");
+      const strayThread = ThreadId.make("thread-elsewhere");
+      workspace.threads.set(threadId, { projectId, worktreePath: worktreeDir });
+      workspace.threads.set(strayThread, {
+        projectId: ProjectId.make("proj-other"),
+        worktreePath: null,
+      });
+      const runs: Array<{ readonly cwd: string; readonly outDir: string }> = [];
+      const compileRunner = async (opts: CompileOptions): Promise<CompileResult> => {
+        runs.push({ cwd: NodeFS.realpathSync(opts.cwd), outDir: opts.outDir });
+        const text = NodeFS.readFileSync(NodePath.join(opts.cwd, opts.mainFile), "utf8");
+        return stubCompileResult(opts.outDir, opts.mainFile, text);
+      };
+
+      return Effect.gen(function* () {
+        const manuscripts = yield* ManuscriptService;
+        const fromRoot = yield* manuscripts.compile({ projectId });
+        const fromWorktree = yield* manuscripts.compile({ projectId, threadId });
+        expect(runs.map((run) => run.cwd)).toEqual([
+          NodeFS.realpathSync(rootDir),
+          NodeFS.realpathSync(worktreeDir),
+        ]);
+        expect(runs[0]!.outDir).not.toBe(runs[1]!.outDir);
+        expect(fromWorktree.key).not.toBe(fromRoot.key);
+
+        // Each checkout keeps its own latest build, and serves its own PDF.
+        expect((yield* manuscripts.getSnapshot({ projectId })).build.key).toBe(fromRoot.key);
+        expect((yield* manuscripts.getSnapshot({ projectId, threadId })).build.key).toBe(
+          fromWorktree.key,
+        );
+        const artifact = yield* manuscripts.resolveBuildArtifact(projectId, fromWorktree.key!);
+        expect(NodeFS.readFileSync(artifact!.pdfPath, "utf8")).toContain("From the worktree.");
+
+        const refused = yield* manuscripts
+          .compile({ projectId, threadId: strayThread })
+          .pipe(Effect.flip);
+        expect(refused.code).toBe("not_found");
+      }).pipe(
+        Effect.provide(makePapilotTestLayer(workspace, { compileRunner, progressCoalesceMs: 0 })),
+        Effect.ensuring(Effect.sync(() => workspace.cleanup())),
+      );
     },
   );
 });

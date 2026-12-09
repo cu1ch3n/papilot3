@@ -193,6 +193,12 @@ const makeAnnotationService = Effect.gen(function* () {
     return result;
   });
 
+  // Notes saved before notes carried their document belong to the main document only.
+  const inDocument = (projectId: ProjectId, document: string) => sql`(document = ${document} OR (
+    document IS NULL
+    AND ${document} = (SELECT main FROM paper_projects WHERE project_id = ${projectId})
+  ))`;
+
   const listActiveForProject = Effect.fn("AnnotationService.listActiveForProject")(
     function* (projectId: ProjectId, document?: string) {
       const rows =
@@ -202,7 +208,7 @@ const makeAnnotationService = Effect.gen(function* () {
               FROM annotations
               WHERE project_id = ${projectId}
                 AND deleted_at IS NULL
-                AND (document = ${document} OR document IS NULL)
+                AND ${inDocument(projectId, document)}
               ORDER BY created_at ASC, rowid ASC
             `
           : yield* sql<AnnotationRow>`
@@ -226,7 +232,7 @@ const makeAnnotationService = Effect.gen(function* () {
               SELECT id, project_id, document, build_key, data, thread_id, created_at, updated_at, deleted_at, deleted_batch
               FROM annotations
               WHERE project_id = ${input.projectId}
-                AND (document = ${input.document} OR document IS NULL)
+                AND ${inDocument(input.projectId, input.document)}
               ORDER BY created_at ASC, rowid ASC
             `
             : sql<AnnotationRow>`

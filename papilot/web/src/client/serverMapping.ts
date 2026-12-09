@@ -62,6 +62,7 @@ export function toManuscriptAnnotation(annotation: Annotation): ManuscriptAnnota
     stamp: annotation.stamp,
     buildKey: annotation.key,
     source: annotation.source ?? undefined,
+    ...(annotation.detached ? { detached: true } : {}),
     createdAt: toIso(annotation.createdAt),
     updatedAt: toIso(annotation.updatedAt),
   };
