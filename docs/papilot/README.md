@@ -64,8 +64,9 @@ The T3 core is a dependency we update often, not code we own. Every rule below e
 7. **Internal identifiers stay.** Do not rename `@t3tools/*` packages, the `t3` package, `T3CODE_*`
    variables, file names or contract names; only user-visible branding changes, through
    `papilot/branding`.
-8. **Regular sync.** Upstream is merged (not rebased) on a regular cadence through a
-   `sync/upstream-YYYYMMDD` branch that must pass all checks, including the guard.
+8. **Regular sync.** Upstream is merged (not rebased) through a sync branch that must pass all
+   checks, including the guard. A daily workflow trial-merges upstream and reports conflicts
+   ([upstream-sync.md](upstream-sync.md)).
 
 ## Cutover gate
 

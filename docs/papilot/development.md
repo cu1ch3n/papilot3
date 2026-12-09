@@ -98,37 +98,7 @@ Avoid running repo-wide `pnpm test` or `vp check` locally unless requested; CI r
 
 ## Upstream merge procedure
 
-Never rebase `main` onto `upstream/main`. Always merge on a dedicated `sync/upstream-YYYYMMDD` branch (automated weekly by `.github/workflows/papilot-upstream-sync.yml`, or run manually):
-
-```sh
-git fetch origin
-git fetch upstream
-git checkout -b "sync/upstream-$(date -u +%Y%m%d)" origin/main
-git merge --no-ff upstream/main
-```
-
-1. **Resolve conflicts:** Conflicts should stay confined to seam files tracked in `papilot/UPSTREAM_PATCHES.md`. Keep seams generic and Papilot logic under `papilot/`.
-
-### Catalogs during upstream sync
-
-Papilot never edits `apps/web/src/i18n/translations/*.json`; they stay byte-identical to upstream. Papilot UI strings, including the feature-flag settings section, live under `papilot/web/src/` with their own catalogs in `papilot/web/src/i18n/translations/*.json` (`papilot/web/gt.config.json`), merged at runtime via `registerExtensionTranslationLoader`. If an upstream catalog ever conflicts, take upstream's (`git checkout --theirs -- 'apps/web/src/i18n/translations/*.json'`). Then confirm with `pnpm i18n:check` and `pnpm --filter @papilot/web run i18n:check`.
-
-4. **Verify:**
-   ```sh
-   node papilot/scripts/check-upstream-diff.ts
-   pnpm check:changed
-   pnpm i18n:check
-   ```
-5. **Check for new upstream workflows:**
-   ```sh
-   git diff --name-only --diff-filter=A origin/main..upstream/main -- .github/workflows/
-   ```
-   GitHub enables newly added (or renamed) workflow files by default once merged to `main`. Disable any unwanted new upstream workflow right after merging:
-   ```sh
-   gh workflow disable "<new-workflow.yml>" -R cu1ch3n/papilot3
-   ```
-6. **Relay changes:** If `infra/relay/` changed in the sync, deploy the `staging` relay stage first via **Papilot Relay Deploy** before deploying `prod` (see `docs/papilot/relay.md`).
-7. **Merge via PR:** Push `sync/upstream-YYYYMMDD` to `origin`, wait for `Papilot CI` to pass, then merge to `main`.
+See [upstream-sync.md](upstream-sync.md): merge `upstream/main` with a merge commit (never rebase), keep upstream's behaviour when resolving conflicts, take upstream's web catalogs, and keep `papilot/UPSTREAM_PATCHES.md` in step. A daily workflow trial-merges upstream and reports conflicts in its job summary.
 
 ## CI policy
 
@@ -142,21 +112,17 @@ Papilot never edits `apps/web/src/i18n/translations/*.json`; they stay byte-iden
 - **Disabled workflow guarantees & caveats:**
   - Once disabled via `gh workflow disable`, GitHub ignores **all** triggers (`push`, `pull_request`, `pull_request_target`, `schedule`, `workflow_run`, `issues`, `issue_comment`, `workflow_dispatch`) for that workflow; pushes and PRs will not run it.
   - Disable all unwanted upstream workflows immediately after enabling GitHub Actions on the repo (before pushing or opening PRs), and verify with `gh workflow list --all`.
-  - Newly added or renamed upstream workflow files default to **active** when merged into `main`; `papilot-upstream-sync.yml` lists them in every sync PR body so they can be disabled promptly.
+  - Newly added or renamed upstream workflow files default to **active** when merged into `main`; `papilot-upstream-sync-check.yml` lists them in its job summary so they can be disabled promptly.
 
 ### Papilot workflows
 
-| Workflow                                      | Triggers                                                                    | Runner         | Purpose                                                                                                                                                                                                                                                             |
-| --------------------------------------------- | --------------------------------------------------------------------------- | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `.github/workflows/papilot-ci.yml`            | `pull_request`, `push` (`main`), weekly Monday 07:17 UTC (`parity`), manual | `ubuntu-24.04` | Change-gated CI: upstream-diff guard, `fmt`, `lint`, `knip`, `i18n`, `typecheck`, web build, package + `infra/relay` + web unit tests, cached server tests, opt-in web browser tests, plus weekly/manual `parity` coverage check against `PapilotAI/papilot` `main` |
-| `.github/workflows/papilot-upstream-sync.yml` | Weekly Monday 06:17 UTC, manual                                             | `ubuntu-24.04` | Merges `pingdotgg/t3code` `main` into `sync/upstream-YYYYMMDD` (never pushes to `main`), opens PR with conflict list / clean summary and new upstream workflows                                                                                                     |
-| `.github/workflows/papilot-relay-deploy.yml`  | Manual (`workflow_dispatch`, `staging`/`prod`)                              | `ubuntu-24.04` | Deploys `infra/relay` unchanged with Alchemy into Papilot's own accounts using `PAPILOT_RELAY_*` vars/secrets                                                                                                                                                       |
+| Workflow                                            | Triggers                                                                    | Runner         | Purpose                                                                                                                                                                                                                                                             |
+| --------------------------------------------------- | --------------------------------------------------------------------------- | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `.github/workflows/papilot-ci.yml`                  | `pull_request`, `push` (`main`), weekly Monday 07:17 UTC (`parity`), manual | `ubuntu-24.04` | Change-gated CI: upstream-diff guard, `fmt`, `lint`, `knip`, `i18n`, `typecheck`, web build, package + `infra/relay` + web unit tests, cached server tests, opt-in web browser tests, plus weekly/manual `parity` coverage check against `PapilotAI/papilot` `main` |
+| `.github/workflows/papilot-upstream-sync-check.yml` | Daily 05:41 UTC, manual                                                     | `ubuntu-24.04` | Read-only trial merge of `pingdotgg/t3code` `main` into `main`; job summary lists conflicting files, upstream diff size, relay changes and new upstream workflows. Never pushes                                                                                     |
+| `.github/workflows/papilot-relay-deploy.yml`        | Manual (`workflow_dispatch`, `staging`/`prod`)                              | `ubuntu-24.04` | Deploys `infra/relay` unchanged with Alchemy into Papilot's own accounts using `PAPILOT_RELAY_*` vars/secrets                                                                                                                                                       |
 
 ### Secrets and variables
-
-#### Upstream sync (repository secret)
-
-- `PAPILOT_SYNC_TOKEN` _(recommended)_: Fine-grained PAT or GitHub App token with `contents: write`, `pull-requests: write`, and `workflows: write`. Needed for two GitHub Actions constraints: (1) pushing sync commits whenever upstream edits `.github/workflows/*` (GitHub blocks `GITHUB_TOKEN` from touching workflow files), and (2) auto-triggering `Papilot CI` on the opened sync PR (PRs created with `GITHUB_TOKEN` suppress `pull_request` events). Falls back to `GITHUB_TOKEN` when unset.
 
 #### Relay deploy (`relay-staging` and `relay-prod` GitHub environments)
 
