@@ -7,19 +7,30 @@ export const PAPER_WORKSPACE_QUERY_PARAM = "papilot-paper";
 
 const RETRY_DETECTION_MS = 5_000;
 
-export type PaperProjectDetector = (
-  target: ThreadRouteTarget,
-  projectId: ProjectId,
-) => Promise<boolean>;
+/** How the layout learns whether a project is a paper. */
+export interface PaperDetection {
+  /**
+   * Whether the project's checkout has a root LaTeX document now, or null when this connection
+   * can't tell. Rejects only when asking again may work, such as before the connection is up.
+   */
+  readonly detect: (target: ThreadRouteTarget, projectId: ProjectId) => Promise<boolean | null>;
+  /** Calls `onFinished` whenever an agent run in the thread finishes; it may add or remove a paper. */
+  readonly watchRuns: (target: ThreadRouteTarget, onFinished: () => void) => () => void;
+}
 
-// The RPC client loads on first use, so the app's entry stays light.
-const detectOnServer: PaperProjectDetector = (target, projectId) =>
-  import("./rpcManuscriptClient").then((module) => module.detectPaperProject(target, projectId));
+interface ProjectAnswer {
+  paper: boolean;
+  asking: boolean;
+  /** Threads and drafts asked for since; opening any other one asks again. */
+  readonly seen: Set<string>;
+}
 
 let paperWorkspaceOverride: boolean | null = null;
-let detector = detectOnServer;
-/** Whether each project's checkout has a root LaTeX document; null while the server is asked. */
-const paperProjects = new Map<ProjectId, boolean | null>();
+let chosenDetection: PaperDetection | null = null;
+// The RPC client loads on first use, so the app's entry stays light.
+let serverDetection: Promise<PaperDetection> | null = null;
+let answers = new Map<ProjectId, ProjectAnswer>();
+let watchedRuns: { readonly key: string; readonly stop: () => void } | null = null;
 
 function readUrlOverride(): boolean | null {
   if (typeof window === "undefined") return null;
@@ -50,38 +61,76 @@ export function setPaperWorkspaceOverride(enabled: boolean | null): void {
   notifyThreadLayoutsChanged();
 }
 
-export function setPaperProjectDetector(next: PaperProjectDetector | null): void {
-  detector = next ?? detectOnServer;
-  paperProjects.clear();
+export function setPaperDetection(next: PaperDetection | null): void {
+  chosenDetection = next;
+  watchedRuns?.stop();
+  watchedRuns = null;
+  answers = new Map();
   notifyThreadLayoutsChanged();
 }
 
 export function resetPaperThreadModeForTests(): void {
   paperWorkspaceOverride = null;
-  setPaperProjectDetector(null);
+  setPaperDetection(null);
+}
+
+function loadDetection(): Promise<PaperDetection> {
+  if (chosenDetection) return Promise.resolve(chosenDetection);
+  serverDetection ??= import("./rpcManuscriptClient").then((module) => module.serverPaperDetection);
+  return serverDetection;
+}
+
+function targetKey(target: ThreadRouteTarget): string {
+  return target.kind === "server"
+    ? `${target.threadRef.environmentId}\u0000${target.threadRef.threadId}`
+    : target.draftId;
+}
+
+function ask(target: ThreadRouteTarget, projectId: ProjectId, answer: ProjectAnswer): void {
+  if (answer.asking) return;
+  answer.asking = true;
+  const key = targetKey(target);
+  const current = answers;
+  const settle = (paper: boolean) => {
+    answer.asking = false;
+    if (answers !== current || paper === answer.paper) return;
+    answer.paper = paper;
+    notifyThreadLayoutsChanged();
+  };
+  void loadDetection()
+    .then((detection) => {
+      if (answers !== current) return;
+      if (watchedRuns?.key !== key) {
+        watchedRuns?.stop();
+        watchedRuns = {
+          key,
+          stop: detection.watchRuns(target, () => ask(target, projectId, answer)),
+        };
+      }
+      return detection.detect(target, projectId).then((paper) => settle(paper ?? false));
+    })
+    .catch(() => {
+      answer.asking = false;
+      setTimeout(() => {
+        if (answers !== current) return;
+        answer.seen.delete(key);
+        notifyThreadLayoutsChanged();
+      }, RETRY_DETECTION_MS);
+    });
 }
 
 function isPaperProject(target: ThreadRouteTarget, projectId: ProjectId): boolean {
-  const known = paperProjects.get(projectId);
-  if (known !== undefined) return known === true;
-  paperProjects.set(projectId, null);
-  const asked = detector;
-  asked(target, projectId).then(
-    (paper) => {
-      if (detector !== asked) return;
-      paperProjects.set(projectId, paper);
-      if (paper) notifyThreadLayoutsChanged();
-    },
-    () => {
-      // Most likely the connection isn't up yet; ask again shortly.
-      setTimeout(() => {
-        if (detector !== asked || paperProjects.get(projectId) !== null) return;
-        paperProjects.delete(projectId);
-        notifyThreadLayoutsChanged();
-      }, RETRY_DETECTION_MS);
-    },
-  );
-  return false;
+  let answer = answers.get(projectId);
+  if (!answer) {
+    answer = { paper: false, asking: false, seen: new Set() };
+    answers.set(projectId, answer);
+  }
+  const key = targetKey(target);
+  if (!answer.seen.has(key)) {
+    answer.seen.add(key);
+    ask(target, projectId, answer);
+  }
+  return answer.paper;
 }
 
 /** A project whose checkout has a root LaTeX document opens in the paper workspace. */

@@ -25,7 +25,7 @@ export {
   PAPER_WORKSPACE_QUERY_PARAM,
   PAPER_WORKSPACE_STORAGE_KEY,
   resetPaperThreadModeForTests,
-  setPaperProjectDetector,
+  setPaperDetection,
   setPaperWorkspaceOverride,
-  type PaperProjectDetector,
+  type PaperDetection,
 } from "./paperThreadMode";

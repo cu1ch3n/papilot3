@@ -28,10 +28,8 @@ import {
   type ManuscriptBuildState,
   type ManuscriptClient,
 } from "../../client/manuscriptClient";
-import {
-  resetPaperThreadModeForTests,
-  setPaperProjectDetector,
-} from "../../client/paperThreadMode";
+import { resetPaperThreadModeForTests, setPaperDetection } from "../../client/paperThreadMode";
+import { hasRootDocument } from "../../client/rpcManuscriptClient";
 import { createPaperThreadLayoutRenderer } from "../../index";
 import { LIBRARY } from "../../layout/panelLayout";
 import { PaperWorkspaceLayout } from "./PaperWorkspaceLayout";
@@ -4308,31 +4306,36 @@ describe("PaperWorkspaceLayout", () => {
   });
 });
 
+// Mirrors ThreadRouteView: an extension layout docks the chat, otherwise the upstream view shows.
+function ThreadRoute(props: { readonly projectId: string; readonly threadId?: string }) {
+  const target = makeTarget(props.threadId ?? `thread-${props.projectId}`);
+  const projectId = ProjectId.make(props.projectId);
+  const layout = useThreadLayout({ target, projectId, threadTitle: props.projectId });
+  const chat = <div data-testid={`chat-${props.projectId}`}>Chat</div>;
+  if (layout === null) return <div data-testid={`upstream-${props.projectId}`}>{chat}</div>;
+  return layout({
+    chat,
+    target,
+    projectId,
+    threadTitle: props.projectId,
+    chatInstanceKey: target.threadRef.threadId,
+  });
+}
+
+const ignoreRuns = () => () => undefined;
+
 describe("paper thread routing", () => {
   it("opens a project with a LaTeX root document in the paper workspace and others in the upstream layout", async () => {
     await page.viewport(1280, 800);
     setManuscriptClient(createFixtureManuscriptClient({ compileDelayMs: 0 }));
     const asked: string[] = [];
-    setPaperProjectDetector(async (_target, projectId) => {
-      asked.push(projectId);
-      return projectId === "project-paper";
+    setPaperDetection({
+      detect: async (_target, projectId) => {
+        asked.push(projectId);
+        return projectId === "project-paper";
+      },
+      watchRuns: ignoreRuns,
     });
-
-    // Mirrors ThreadRouteView: an extension layout docks the chat, otherwise the upstream view shows.
-    function ThreadRoute(props: { readonly projectId: string }) {
-      const target = makeTarget(`thread-${props.projectId}`);
-      const projectId = ProjectId.make(props.projectId);
-      const layout = useThreadLayout({ target, projectId, threadTitle: props.projectId });
-      const chat = <div data-testid={`chat-${props.projectId}`}>Chat</div>;
-      if (layout === null) return <div data-testid={`upstream-${props.projectId}`}>{chat}</div>;
-      return layout({
-        chat,
-        target,
-        projectId,
-        threadTitle: props.projectId,
-        chatInstanceKey: target.threadRef.threadId,
-      });
-    }
 
     try {
       await using screen = await render(
@@ -4355,5 +4358,69 @@ describe("paper thread routing", () => {
       resetPaperThreadModeForTests();
       setManuscriptClient(null);
     }
+  });
+
+  it("asks again when another thread of the project opens and after a run in it finishes", async () => {
+    await page.viewport(1280, 800);
+    setManuscriptClient(createFixtureManuscriptClient({ compileDelayMs: 0 }));
+    let hasPaper = false;
+    let asks = 0;
+    let finishRun = () => {};
+    setPaperDetection({
+      detect: async () => {
+        asks += 1;
+        return hasPaper;
+      },
+      watchRuns: (_target, onFinished) => {
+        finishRun = onFinished;
+        return () => undefined;
+      },
+    });
+    const workspace = () => document.querySelector("[data-papilot-manuscript-workspace]");
+
+    try {
+      await using screen = await render(
+        <div style={{ width: 1280, height: 800, display: "flex", flexDirection: "column" }}>
+          <ThreadRoute projectId="project-new" threadId="thread-a" />
+        </div>,
+      );
+      await expect.poll(() => asks).toBe(1);
+      await expect.element(screen.getByTestId("upstream-project-new")).toBeInTheDocument();
+
+      hasPaper = true;
+      await screen.rerender(
+        <div style={{ width: 1280, height: 800, display: "flex", flexDirection: "column" }}>
+          <ThreadRoute projectId="project-new" threadId="thread-b" />
+        </div>,
+      );
+      await expect.poll(workspace).not.toBeNull();
+      expect(asks).toBe(2);
+
+      hasPaper = false;
+      finishRun();
+      await expect.poll(workspace).toBeNull();
+      await expect.element(screen.getByTestId("upstream-project-new")).toBeInTheDocument();
+      expect(asks).toBe(3);
+    } finally {
+      resetPaperThreadModeForTests();
+      setManuscriptClient(null);
+    }
+  });
+
+  it("decides from the root document the project has now, not the saved paper", () => {
+    const saved = {
+      projectId: ProjectId.make("project-gone"),
+      main: "main.tex",
+      engine: "pdflatex" as const,
+      sourceDir: ".",
+      haltOnError: false,
+      latexmkrc: null,
+      createdAt: 0,
+      updatedAt: 0,
+    };
+    const found = { engine: "pdflatex" as const, candidates: [], paper: saved };
+
+    expect(hasRootDocument({ ...found, main: null })).toBe(false);
+    expect(hasRootDocument({ ...found, main: "main.tex" })).toBe(true);
   });
 });

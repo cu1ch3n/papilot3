@@ -3,6 +3,7 @@ import {
   PapilotRpcGroup,
   type ManuscriptBuild,
   type ManuscriptStreamEvent,
+  type PaperProjectDetectResult,
 } from "@papilot/contracts";
 import { EnvironmentSupervisor } from "@t3tools/client-runtime/connection";
 import { currentSession } from "@t3tools/client-runtime/rpc";
@@ -21,6 +22,7 @@ import type {
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
@@ -30,7 +32,7 @@ import type * as RpcGroup from "effect/rpc/RpcGroup";
 import { useComposerDraftStore } from "~/composerDraftStore";
 import { connectionAtomRuntime } from "~/connection/runtime";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
-import type { ThreadRouteTarget } from "~/threadRoutes";
+import { environmentThreadShells } from "~/state/threads";
 
 import type {
   CreateAnnotationInput,
@@ -40,6 +42,7 @@ import type {
   OutlineItem,
   UpdateAnnotationInput,
 } from "./manuscriptClient";
+import type { PaperDetection } from "./paperThreadMode";
 import {
   toIso,
   toManuscriptAnnotation,
@@ -422,36 +425,61 @@ export function createRpcManuscriptClient(
   };
 }
 
-/**
- * Whether the project's root checkout has a root LaTeX document, by the server's discovery (which
- * saves it as the project's paper). A connection that may only read gets the saved paper instead.
- */
-export async function detectPaperProject(
-  target: ThreadRouteTarget,
-  projectId: ProjectId,
-): Promise<boolean> {
-  const drafts = useComposerDraftStore.getState();
-  const environmentId =
-    target.kind === "server"
-      ? target.threadRef.environmentId
-      : (drafts.getDraftSession(target.draftId)?.environmentId ??
-        drafts.getPromotedDraftRedirect(target.draftId)?.environmentId);
-  if (environmentId === undefined) throw new Error("This draft has no environment yet.");
-  const detect: PapilotRun = (client) =>
-    client["papilot.paper.detect"]({ projectId }).pipe(
-      Effect.catch(() => client["papilot.paper.get"]({ projectId })),
-    );
-  const result = await runAtomCommand(
-    appAtomRegistry,
-    papilotCommand,
-    { environmentId, input: detect },
-    { reportFailure: false },
+export const hasRootDocument = (found: PaperProjectDetectResult) => found.main !== null;
+
+// Detection needs operate scope; a read-only connection falls back to whether a paper was saved.
+const paperNow = (client: PapilotClient, projectId: ProjectId) =>
+  client["papilot.paper.detect"]({ projectId }).pipe(
+    Effect.map(hasRootDocument),
+    Effect.catch(() =>
+      client["papilot.paper.get"]({ projectId }).pipe(Effect.map(({ paper }) => paper !== null)),
+    ),
   );
-  if (AsyncResult.isSuccess(result)) {
-    return (result.value as { readonly paper: unknown }).paper !== null;
-  }
-  throw new Error(causeMessage(result.cause));
-}
+
+const runOf = (
+  shell: {
+    readonly latestRun?: { readonly runId: string; readonly completedAt?: unknown } | null;
+  } | null,
+) => (shell?.latestRun?.completedAt ? shell.latestRun.runId : null);
+
+export const serverPaperDetection: PaperDetection = {
+  detect: async (target, projectId) => {
+    const drafts = useComposerDraftStore.getState();
+    const environmentId =
+      target.kind === "server"
+        ? target.threadRef.environmentId
+        : (drafts.getDraftSession(target.draftId)?.environmentId ??
+          drafts.getPromotedDraftRedirect(target.draftId)?.environmentId);
+    if (environmentId === undefined) throw new Error("This draft has no environment yet.");
+    const result = await runAtomCommand(
+      appAtomRegistry,
+      papilotCommand,
+      { environmentId, input: (client) => paperNow(client, projectId) },
+      { reportFailure: false },
+    );
+    if (AsyncResult.isSuccess(result)) return result.value === true;
+    const error = Cause.squash(result.cause);
+    // An answer from the server, or a connection that can't reach Papilot, won't change by retrying.
+    if (
+      Predicate.isTagged(error, "PapilotRpcError") ||
+      Predicate.isTagged(error, "EnvironmentAuthorizationError")
+    ) {
+      return null;
+    }
+    throw error;
+  },
+  watchRuns: (target, onFinished) => {
+    if (target.kind !== "server") return () => undefined;
+    const shellAtom = environmentThreadShells.quietThreadShellAtom(target.threadRef);
+    let finished = runOf(appAtomRegistry.get(shellAtom));
+    return appAtomRegistry.subscribe(shellAtom, (shell) => {
+      const run = runOf(shell);
+      if (run === null || run === finished) return;
+      finished = run;
+      onFinished();
+    });
+  },
+};
 
 const clientsByCheckout = new Map<string, ManuscriptClient>();
 
