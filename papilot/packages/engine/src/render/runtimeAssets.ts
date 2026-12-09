@@ -1,17 +1,19 @@
-// @effect-diagnostics nodeBuiltinImport:off -- Build-time asset registration resolves companion WASM files on disk.
+// @effect-diagnostics nodeBuiltinImport:off -- Build-time asset list resolves companion WASM files on disk.
 import * as NodeModule from "node:module";
 import * as NodePath from "node:path";
-import {
-  registerServerRuntimeAsset,
-  type ServerRuntimeAsset,
-} from "@t3tools/shared/serverWorkerSubcommands";
+
+/** A file the server build stages next to its bundle and embeds in the SEA. */
+export interface EngineRuntimeAsset {
+  readonly fileName: string;
+  readonly sourcePath: string;
+}
 
 function resolvePdfiumWasmPath(): string {
   const requireFromHere = NodeModule.createRequire(import.meta.url);
   return requireFromHere.resolve("@embedpdf/pdfium/pdfium.wasm");
 }
 
-export const PAPILOT_ENGINE_RUNTIME_ASSETS: ReadonlyArray<ServerRuntimeAsset> = [
+export const PAPILOT_ENGINE_RUNTIME_ASSETS: ReadonlyArray<EngineRuntimeAsset> = [
   {
     fileName: "pdfium.wasm",
     sourcePath: resolvePdfiumWasmPath(),
@@ -21,12 +23,3 @@ export const PAPILOT_ENGINE_RUNTIME_ASSETS: ReadonlyArray<ServerRuntimeAsset> = 
     sourcePath: NodePath.resolve(import.meta.dirname, "synctex.wasm"),
   },
 ];
-
-export function registerPapilotEngineRuntimeAssets(): () => void {
-  const unregisters = PAPILOT_ENGINE_RUNTIME_ASSETS.map((asset) =>
-    registerServerRuntimeAsset(asset),
-  );
-  return () => {
-    for (const unregister of unregisters) unregister();
-  };
-}

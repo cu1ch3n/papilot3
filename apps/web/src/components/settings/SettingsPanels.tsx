@@ -133,7 +133,7 @@ import { nativeLanguageName, SYSTEM_LANGUAGE } from "@t3tools/client-runtime/loc
 import { SUPPORTED_LOCALES } from "../../i18n/locales";
 import { BackgroundActivitySettingsRow } from "./BackgroundActivitySettings";
 import { AdvancedSettings } from "./AdvancedSettings";
-import { ExtensionFeatureFlagsSection } from "./ExtensionFeatureFlagsSection";
+import { ExtensionSettingsSections } from "../../extensions/settingsSections";
 import { PullRequestLinksOpenInAppSetting } from "./IntegrationsSettings";
 import { PULL_REQUESTS_AND_ISSUES_FLAG_ID, useFeatureFlag } from "../../extensions/featureFlags";
 import { StorageCleanupSections } from "./StorageSettings";
@@ -1250,7 +1250,7 @@ export function GeneralSettingsPanel() {
         />
       </SettingsSection>
 
-      <ExtensionFeatureFlagsSection placement="general" />
+      <ExtensionSettingsSections placement="general" />
     </SettingsPageContainer>
   );
 }

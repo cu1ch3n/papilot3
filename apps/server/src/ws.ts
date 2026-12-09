@@ -2,10 +2,12 @@ import {
   AgentToolsListError,
   GitCommandError,
   OrchestrationDispatchCommandError,
+  RpcScopeAuthorization,
 } from "@t3tools/contracts";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- A synchronous digest inside the pure provider mapping.
 import * as NodeCrypto from "node:crypto";
 import * as FeatureFlags from "@t3tools/shared/FeatureFlags";
+import * as ServerExtensions from "@t3tools/shared/serverExtensions";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as HttpObservability from "@t3tools/shared/httpObservability";
 import {
@@ -4719,8 +4721,44 @@ export const WS_RPC_SERVER_OPTIONS = {
   disableFatalDefects: true,
 } as const;
 
+const buildActiveServerWsRpcGroup = (): typeof ServerWsRpcGroup => {
+  let group = ServerWsRpcGroup;
+  for (const extension of ServerExtensions.getServerExtensions()) {
+    if (extension.rpcGroup !== undefined) {
+      const extGroup = extension.rpcGroup as unknown as typeof ServerWsRpcGroup;
+      const hasScopeMiddleware = Array.from(extGroup.requests.values()).every((rpc) =>
+        rpc.middlewares.has(RpcScopeAuthorization),
+      );
+      const guarded = hasScopeMiddleware ? extGroup : extGroup.middleware(RpcScopeAuthorization);
+      group = group.merge(
+        guarded.middleware(RpcInstrumentation),
+      ) as unknown as typeof ServerWsRpcGroup;
+    }
+  }
+  return group;
+};
+
+const buildExtensionRpcHandlersLayer = (
+  serverContext: Context.Context<never>,
+): Layer.Layer<never, never, never> => {
+  const layers: Array<Layer.Layer<never, never, never>> = [];
+  for (const extension of ServerExtensions.getServerExtensions()) {
+    if (extension.rpcHandlersLayer === undefined) continue;
+    // @effect-diagnostics-next-line unsafeEffectTypeAssertion:off anyUnknownInErrorContext:off -- Heterogeneous extension RPC handler layers are erased at the generic seam boundary.
+    const raw = extension.rpcHandlersLayer as unknown as Layer.Layer<never, never, never>;
+    layers.push(raw.pipe(Layer.provide(Layer.succeedContext(serverContext))));
+  }
+  if (layers.length === 0) return Layer.empty;
+  let merged = layers[0]!;
+  for (const layer of layers.slice(1)) {
+    merged = Layer.merge(merged, layer);
+  }
+  return merged;
+};
+
 export const layer = Layer.unwrap(
   Effect.gen(function* () {
+    const serverContext = yield* Effect.context<never>();
     const serverBrowser = yield* ServerBrowser.ServerBrowser;
     const serverSelfUpdate = yield* ServerSelfUpdate.ServerSelfUpdate;
     const providerMaintenanceRunner = yield* ProviderMaintenanceRunner.ProviderMaintenanceRunner;
@@ -4779,9 +4817,11 @@ export const layer = Layer.unwrap(
         const ackWindow = parseSocketAckWindow(
           url.value.searchParams.get(SOCKET_ACK_WINDOW_QUERY_PARAM),
         );
+        const activeWsRpcGroup = buildActiveServerWsRpcGroup();
+        const extensionRpcHandlersLayer = buildExtensionRpcHandlersLayer(serverContext);
         const rpcWebSocketHttpEffect = yield* Effect.gen(function* () {
           const { protocol, httpEffect } = yield* RpcServer.makeProtocolWithHttpEffectWebsocket;
-          yield* RpcServer.make(ServerWsRpcGroup, WS_RPC_SERVER_OPTIONS).pipe(
+          yield* RpcServer.make(activeWsRpcGroup, WS_RPC_SERVER_OPTIONS).pipe(
             Effect.provideService(RpcServer.Protocol, withOutputWindow(protocol, { ackWindow })),
             Effect.provide(
               Layer.merge(
@@ -4808,12 +4848,15 @@ export const layer = Layer.unwrap(
           return httpEffect;
         }).pipe(
           Effect.provide(
-            layerWsRpc(
-              session,
-              clientAnalyticsProps,
-              serverBrowser,
-              reportProfiles,
-              readSettingsClient(url.value),
+            Layer.merge(
+              layerWsRpc(
+                session,
+                clientAnalyticsProps,
+                serverBrowser,
+                reportProfiles,
+                readSettingsClient(url.value),
+              ),
+              extensionRpcHandlersLayer,
             ).pipe(
               Layer.provideMerge(RpcSerialization.layerJson),
               // Handler-context reporters see only request defects, not server-wide defects.

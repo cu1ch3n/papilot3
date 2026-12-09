@@ -2,10 +2,6 @@
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
-import {
-  getServerRuntimeAssets,
-  resetServerWorkerSubcommandsForTests,
-} from "@t3tools/shared/serverWorkerSubcommands";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import {
   assertPdfProbeResult,
@@ -14,7 +10,7 @@ import {
   type PdfProbeResult,
 } from "../src/probe/pdfProbeWorker.ts";
 import { spawnPdfProbe } from "../src/probe/spawnPdfProbe.ts";
-import { registerPapilotEngineRuntimeAssets } from "../src/render/runtimeAssets.ts";
+import { PAPILOT_ENGINE_RUNTIME_ASSETS } from "../src/render/runtimeAssets.ts";
 
 const tempDirs: string[] = [];
 
@@ -82,7 +78,6 @@ function sampleProbeSummary(
 }
 
 afterEach(() => {
-  resetServerWorkerSubcommandsForTests();
   for (const dir of tempDirs.splice(0)) {
     NodeFS.rmSync(dir, { recursive: true, force: true });
   }
@@ -100,16 +95,13 @@ describe("engine license and runtime assets", () => {
     expect(contributorsIndex).toBeGreaterThan(originalIndex);
   });
 
-  it("registers pdfium.wasm and synctex.wasm as staged assets", () => {
-    const unregister = registerPapilotEngineRuntimeAssets();
-    try {
-      const assets = getServerRuntimeAssets();
-      expect(assets.map((asset) => asset.fileName)).toEqual(["pdfium.wasm", "synctex.wasm"]);
-      for (const asset of assets) {
-        expect(NodeFS.existsSync(asset.sourcePath)).toBe(true);
-      }
-    } finally {
-      unregister();
+  it("lists pdfium.wasm and synctex.wasm as staged assets", () => {
+    expect(PAPILOT_ENGINE_RUNTIME_ASSETS.map((asset) => asset.fileName)).toEqual([
+      "pdfium.wasm",
+      "synctex.wasm",
+    ]);
+    for (const asset of PAPILOT_ENGINE_RUNTIME_ASSETS) {
+      expect(NodeFS.existsSync(asset.sourcePath)).toBe(true);
     }
   });
 });

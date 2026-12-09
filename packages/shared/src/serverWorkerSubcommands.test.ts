@@ -1,7 +1,5 @@
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import {
-  getServerRuntimeAssets,
-  registerServerRuntimeAsset,
   registerServerWorkerSubcommand,
   resetServerWorkerSubcommandsForTests,
   runRegisteredServerWorkerSubcommand,
@@ -32,19 +30,5 @@ describe("serverWorkerSubcommands", () => {
 
     unregister();
     expect(await runRegisteredServerWorkerSubcommand("__probe", [])).toBe(false);
-  });
-
-  it("registers and unregisters companion server runtime assets", () => {
-    const unregister = registerServerRuntimeAsset({
-      fileName: "example.wasm",
-      sourcePath: "/abs/example.wasm",
-    });
-
-    expect(getServerRuntimeAssets()).toEqual([
-      { fileName: "example.wasm", sourcePath: "/abs/example.wasm" },
-    ]);
-
-    unregister();
-    expect(getServerRuntimeAssets()).toEqual([]);
   });
 });

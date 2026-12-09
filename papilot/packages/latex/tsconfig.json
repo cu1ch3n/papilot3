@@ -1,0 +1,21 @@
+{
+  "extends": "../../../tsconfig.base.json",
+  "compilerOptions": {
+    "types": ["node"],
+    "lib": ["ESNext", "esnext.disposable"],
+    "plugins": [
+      {
+        "name": "@effect/language-service",
+        "diagnosticSeverity": {
+          "nodeBuiltinImport": "off",
+          "globalDate": "off",
+          "globalTimers": "off",
+          "extendsNativeError": "off",
+          "cryptoRandomUUID": "off",
+          "preferSchemaTaggedError": "off"
+        }
+      }
+    ]
+  },
+  "include": ["src"]
+}

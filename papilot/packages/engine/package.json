@@ -39,7 +39,6 @@
   },
   "dependencies": {
     "@embedpdf/pdfium": "2.15.1",
-    "@t3tools/shared": "workspace:*",
     "cross-spawn": "7.0.6",
     "diff": "8.0.3",
     "proper-lockfile": "4.1.2"

@@ -2,13 +2,7 @@ export type ServerWorkerSubcommandHandler = (args: ReadonlyArray<string>) => Pro
 
 export type ServerWorkerSubcommandLoader = () => Promise<ServerWorkerSubcommandHandler>;
 
-export interface ServerRuntimeAsset {
-  readonly fileName: string;
-  readonly sourcePath: string;
-}
-
 const registeredSubcommands = new Map<string, ServerWorkerSubcommandLoader>();
-const registeredRuntimeAssets = new Map<string, ServerRuntimeAsset>();
 
 export function registerServerWorkerSubcommand(
   command: string,
@@ -34,20 +28,6 @@ export async function runRegisteredServerWorkerSubcommand(
   return true;
 }
 
-export function registerServerRuntimeAsset(asset: ServerRuntimeAsset): () => void {
-  registeredRuntimeAssets.set(asset.fileName, asset);
-  return () => {
-    if (registeredRuntimeAssets.get(asset.fileName) === asset) {
-      registeredRuntimeAssets.delete(asset.fileName);
-    }
-  };
-}
-
-export function getServerRuntimeAssets(): ReadonlyArray<ServerRuntimeAsset> {
-  return [...registeredRuntimeAssets.values()];
-}
-
 export function resetServerWorkerSubcommandsForTests(): void {
   registeredSubcommands.clear();
-  registeredRuntimeAssets.clear();
 }

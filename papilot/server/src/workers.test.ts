@@ -1,14 +1,12 @@
 import {
-  getServerRuntimeAssets,
   resetServerWorkerSubcommandsForTests,
   runRegisteredServerWorkerSubcommand,
 } from "@t3tools/shared/serverWorkerSubcommands";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 
-import { registerPapilotServerBuildAssets } from "./buildAssets.ts";
 import { PAPILOT_PDF_PROBE_SUBCOMMAND, registerPapilotServerWorkers } from "./workers.ts";
 
-describe("@papilot/server worker and build-asset entry points", () => {
+describe("@papilot/server worker entry points", () => {
   afterEach(() => {
     resetServerWorkerSubcommandsForTests();
   });
@@ -23,19 +21,5 @@ describe("@papilot/server worker and build-asset entry points", () => {
       unregister();
     }
     expect(await runRegisteredServerWorkerSubcommand(PAPILOT_PDF_PROBE_SUBCOMMAND, [])).toBe(false);
-  });
-
-  it("registers engine WASM runtime assets for server builds", () => {
-    resetServerWorkerSubcommandsForTests();
-    const unregister = registerPapilotServerBuildAssets();
-    try {
-      expect(getServerRuntimeAssets().map((asset) => asset.fileName)).toEqual([
-        "pdfium.wasm",
-        "synctex.wasm",
-      ]);
-    } finally {
-      unregister();
-    }
-    expect(getServerRuntimeAssets()).toEqual([]);
   });
 });

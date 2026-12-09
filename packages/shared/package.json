@@ -448,6 +448,10 @@
       "types": "./src/serverWorkerSubcommands.ts",
       "import": "./src/serverWorkerSubcommands.ts"
     },
+    "./serverExtensions": {
+      "types": "./src/serverExtensions.ts",
+      "import": "./src/serverExtensions.ts"
+    },
     "./branding": {
       "types": "./src/branding.ts",
       "import": "./src/branding.ts",
