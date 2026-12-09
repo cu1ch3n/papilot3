@@ -21,13 +21,15 @@ const THIS_DIR = NodePath.dirname(NodeURL.fileURLToPath(import.meta.url));
 const REPO_ROOT = NodePath.resolve(THIS_DIR, "../..");
 const RELAY_DIR = NodePath.join(REPO_ROOT, "infra", "relay");
 const PLANETSCALE_API = "https://api.planetscale.com/v1";
+const CLOUDFLARE_API = "https://api.cloudflare.com/client/v4";
 const RELAY_DATABASE_NAME = "t3coderelay";
 const RELAY_PRIMARY_BRANCH = "main";
+export const CLOUDFLARE_STATE_STORE_WORKER_NAME = "alchemy-state-store";
 
-export type RelayDeployMode = "plan" | "deploy";
+export type RelayDeployMode = "plan" | "deploy" | "destroy";
 
 export interface ParsedRelayDeployArgs {
-  readonly mode: RelayDeployMode;
+  readonly mode: "plan" | "deploy";
   readonly stage: PapilotRelayStage;
   readonly allowRaw: string | undefined;
 }
@@ -48,6 +50,13 @@ export function parseRelayDeployArgs(
     };
   }
   const [rawMode, ...rest] = argv;
+  if (rawMode === "destroy") {
+    return {
+      ok: false,
+      error:
+        "Refusing 'destroy' for managed Papilot relay stages (prod/staging). Follow the manual teardown procedure in docs/papilot/relay.md.",
+    };
+  }
   if (rawMode !== "plan" && rawMode !== "deploy") {
     return {
       ok: false,
@@ -130,7 +139,8 @@ export function formatStructuredPlan(plan: StructuredPlanLike): ReadonlyArray<st
 
 /**
  * Read-only pre-apply check against the PlanetScale API confirming the live primary branch SKU
- * still matches Papilot's approved PS_5 / 0-replica / ap-northeast profile before applying.
+ * matches Papilot's approved PS_5 / no-replicas / ap-northeast profile. Every required field
+ * (`cluster_name`, `has_replicas`, `has_read_only_replicas`, `region.slug`) fails closed if absent.
  */
 export async function verifyLivePlanetscaleBranchSku(options: {
   readonly env: Readonly<Record<string, string | undefined>>;
@@ -181,28 +191,33 @@ export async function verifyLivePlanetscaleBranchSku(options: {
 
   const body = (await response.json()) as {
     readonly cluster_name?: unknown;
-    readonly replica_count?: unknown;
+    readonly has_replicas?: unknown;
+    readonly has_read_only_replicas?: unknown;
     readonly region?: { readonly slug?: unknown } | undefined;
   };
   const clusterName = typeof body.cluster_name === "string" ? body.cluster_name : "";
   const expectedTier = EXPECTED_COMMON_VARS.RELAY_PLANETSCALE_CLUSTER_SIZE!;
-  const expectedReplicas = Number(EXPECTED_COMMON_VARS.RELAY_PLANETSCALE_REPLICAS);
   const expectedRegion = EXPECTED_COMMON_VARS.RELAY_PLANETSCALE_REGION!;
   const errors: Array<string> = [];
 
   if (clusterName !== expectedTier && !clusterName.startsWith(`${expectedTier}_`)) {
     errors.push(
-      `Live PlanetScale branch SKU drift on ${database}/${branch}: expected ${expectedTier}*, observed ${JSON.stringify(clusterName)}.`,
+      `Live PlanetScale branch SKU drift on ${database}/${branch}: expected ${expectedTier}*, observed ${JSON.stringify(body.cluster_name)}.`,
     );
   }
-  if (typeof body.replica_count === "number" && body.replica_count !== expectedReplicas) {
+  if (body.has_replicas !== false) {
     errors.push(
-      `Live PlanetScale replica count drift on ${database}/${branch}: expected ${expectedReplicas}, observed ${body.replica_count}.`,
+      `Live PlanetScale branch replica drift on ${database}/${branch}: expected has_replicas=false, observed ${JSON.stringify(body.has_replicas)}.`,
     );
   }
-  if (typeof body.region?.slug === "string" && body.region.slug !== expectedRegion) {
+  if (body.has_read_only_replicas !== false) {
     errors.push(
-      `Live PlanetScale region drift on ${database}/${branch}: expected ${JSON.stringify(expectedRegion)}, observed ${JSON.stringify(body.region.slug)}.`,
+      `Live PlanetScale branch read-only replica drift on ${database}/${branch}: expected has_read_only_replicas=false, observed ${JSON.stringify(body.has_read_only_replicas)}.`,
+    );
+  }
+  if (typeof body.region?.slug !== "string" || body.region.slug !== expectedRegion) {
+    errors.push(
+      `Live PlanetScale region drift on ${database}/${branch}: expected ${JSON.stringify(expectedRegion)}, observed ${JSON.stringify(body.region?.slug)}.`,
     );
   }
 
@@ -213,6 +228,115 @@ export async function verifyLivePlanetscaleBranchSku(options: {
   };
 }
 
+/**
+ * Read-only Cloudflare API check verifying the Alchemy state-store Worker exists before a local
+ * or CI `plan`, preventing Alchemy's state provisioner from bootstrapping a missing store on plan.
+ */
+export async function verifyCloudflareStateStoreExists(options: {
+  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly workerName?: string;
+  readonly fetchImpl?: typeof fetch;
+}): Promise<ValidationResult> {
+  const accountId = (options.env.CLOUDFLARE_ACCOUNT_ID ?? "").trim();
+  const apiToken = (options.env.CLOUDFLARE_API_TOKEN ?? "").trim();
+  if (!accountId || !apiToken) {
+    return {
+      ok: false,
+      errors: [
+        "Missing Cloudflare credentials for state-store existence check (CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_API_TOKEN).",
+      ],
+    };
+  }
+
+  const workerName = options.workerName ?? CLOUDFLARE_STATE_STORE_WORKER_NAME;
+  const fetchFn = options.fetchImpl ?? fetch;
+  const url = `${CLOUDFLARE_API}/accounts/${encodeURIComponent(accountId)}/workers/scripts/${encodeURIComponent(workerName)}/settings`;
+
+  let response: Response;
+  try {
+    response = await fetchFn(url, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${apiToken}` },
+    });
+  } catch (error) {
+    return {
+      ok: false,
+      errors: [
+        `Failed to verify Cloudflare state store ${JSON.stringify(workerName)} before plan: ${error instanceof Error ? error.message : String(error)}`,
+      ],
+    };
+  }
+
+  if (response.status === 404) {
+    return {
+      ok: false,
+      errors: [
+        `Cloudflare state store Worker ${JSON.stringify(workerName)} does not exist in account ${accountId}; refusing to run plan because local plan must never bootstrap a missing state store.`,
+      ],
+    };
+  }
+
+  if (!response.ok) {
+    return {
+      ok: false,
+      errors: [
+        `Cloudflare state-store existence check returned HTTP ${response.status} for ${JSON.stringify(workerName)}; refusing to run plan.`,
+      ],
+    };
+  }
+
+  let body: { readonly success?: unknown } | undefined;
+  try {
+    body = (await response.json()) as { readonly success?: unknown };
+  } catch {
+    body = undefined;
+  }
+  if (body?.success !== true) {
+    return {
+      ok: false,
+      errors: [
+        `Cloudflare state-store existence check for ${JSON.stringify(workerName)} did not report success=true; refusing to run plan.`,
+      ],
+    };
+  }
+
+  return { ok: true, errors: [] };
+}
+
+/**
+ * Brackets an `Alchemist.plan` Effect with `CI=true` when `ciReadOnlyPlan` is enabled so Alchemy's
+ * `Provisioning.deployMissing` and `Provisioning.upgradeOutdated` refuse to bootstrap or upgrade a
+ * state store during `plan` (even when run locally with `CI` unset).
+ */
+export function withPlanNoBootstrapGuard<Eff>(
+  planEffect: () => Eff,
+  bracket: (
+    acquire: () => string | undefined,
+    use: (resource: string | undefined) => Eff,
+    release: (resource: string | undefined) => void,
+  ) => Eff,
+  ciReadOnlyPlan: boolean,
+): Eff {
+  if (!ciReadOnlyPlan) {
+    return planEffect();
+  }
+  return bracket(
+    () => {
+      const previousCi = process.env.CI;
+      process.env.CI = "true";
+      return previousCi;
+    },
+    () => planEffect(),
+    (previousCi) => {
+      if (previousCi === undefined) {
+        delete process.env.CI;
+      } else {
+        process.env.CI = previousCi;
+      }
+    },
+  );
+}
+
 export interface EffectYieldable<Y, A> {
   readonly [Symbol.iterator]: () => Iterator<Y, A, unknown>;
 }
@@ -220,6 +344,14 @@ export interface EffectYieldable<Y, A> {
 export type LiveSkuCheckResult = ValidationResult & {
   readonly observedClusterName?: string | undefined;
 };
+
+export type PreflightResult =
+  | {
+      readonly ok: true;
+      readonly allowlist: ReadonlySet<string>;
+      readonly observedClusterName?: string | undefined;
+    }
+  | { readonly ok: false; readonly errors: ReadonlyArray<string> };
 
 export interface RunAlchemistGuardedDeployInput<
   Y1,
@@ -230,8 +362,8 @@ export interface RunAlchemistGuardedDeployInput<
   Snapshot extends { readonly native: unknown },
 > {
   readonly fromPromise: (
-    thunk: () => Promise<LiveSkuCheckResult>,
-  ) => EffectYieldable<Y1, LiveSkuCheckResult>;
+    thunk: () => Promise<PreflightResult>,
+  ) => EffectYieldable<Y1, PreflightResult>;
   readonly mode: RelayDeployMode;
   readonly stage: PapilotRelayStage;
   readonly env: Readonly<Record<string, string | undefined>>;
@@ -240,12 +372,19 @@ export interface RunAlchemistGuardedDeployInput<
   readonly importStack: () => EffectYieldable<Y2, Stack>;
   readonly plan: (
     stack: Stack,
-    options: { readonly stage: PapilotRelayStage; readonly updateStateStore: boolean },
+    options: {
+      readonly stage: PapilotRelayStage;
+      readonly updateStateStore: boolean;
+      readonly ciReadOnlyPlan: boolean;
+    },
   ) => EffectYieldable<Y3, Snapshot>;
   readonly apply: (snapshot: Snapshot) => EffectYieldable<Y4, unknown>;
   readonly verifyLiveSku?: (
     env: Readonly<Record<string, string | undefined>>,
   ) => Promise<LiveSkuCheckResult>;
+  readonly verifyStateStoreExists?: (
+    env: Readonly<Record<string, string | undefined>>,
+  ) => Promise<ValidationResult>;
   readonly log?: (line: string) => void;
   readonly logError?: (line: string) => void;
 }
@@ -275,10 +414,87 @@ function sanitizeStackOutput(output: unknown): Record<string, unknown> | undefin
   return safe;
 }
 
+async function runGuardedPreflight(options: {
+  readonly mode: RelayDeployMode;
+  readonly stage: PapilotRelayStage;
+  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly allowRaw?: string | undefined;
+  readonly relayDir: string;
+  readonly verifyLiveSku: (
+    env: Readonly<Record<string, string | undefined>>,
+  ) => Promise<LiveSkuCheckResult>;
+  readonly verifyStateStoreExists: (
+    env: Readonly<Record<string, string | undefined>>,
+  ) => Promise<ValidationResult>;
+  readonly log: (line: string) => void;
+}): Promise<PreflightResult> {
+  if (options.mode === "destroy") {
+    return {
+      ok: false,
+      errors: [
+        `Refusing 'destroy' for managed Papilot relay stage "${options.stage}". Follow the manual teardown procedure in docs/papilot/relay.md.`,
+      ],
+    };
+  }
+
+  const isCi = (options.env.GITHUB_ACTIONS ?? "").trim() === "true";
+  if (options.mode === "deploy") {
+    const ciCheck = assertCiDeployEnvironment(options.stage, options.env);
+    if (!ciCheck.ok) {
+      return { ok: false, errors: ciCheck.errors };
+    }
+  }
+
+  const effective = await resolveEffectiveRelayEnv({
+    relayDir: options.relayDir,
+    processEnv: options.env,
+    isCi,
+  });
+  if (!effective.ok) {
+    return { ok: false, errors: effective.errors };
+  }
+
+  const configCheck = validateRelayDeployConfig(options.stage, effective.env);
+  if (!configCheck.ok) {
+    return { ok: false, errors: configCheck.errors };
+  }
+  options.log(`Papilot relay deploy config validated for stage "${options.stage}".`);
+
+  const parsedAllow = parsePlanAllowlist(options.allowRaw);
+  if (!parsedAllow.ok) {
+    return { ok: false, errors: parsedAllow.errors };
+  }
+
+  const skuCheck = await options.verifyLiveSku(effective.env);
+  if (!skuCheck.ok) {
+    return { ok: false, errors: skuCheck.errors };
+  }
+  if (skuCheck.observedClusterName) {
+    options.log(`Verified live PlanetScale branch SKU: ${skuCheck.observedClusterName}.`);
+  }
+
+  if (options.mode === "plan") {
+    const stateStoreCheck = await options.verifyStateStoreExists(effective.env);
+    if (!stateStoreCheck.ok) {
+      return { ok: false, errors: stateStoreCheck.errors };
+    }
+    options.log(
+      `Verified Cloudflare state store "${CLOUDFLARE_STATE_STORE_WORKER_NAME}" exists (read-only plan).`,
+    );
+  }
+
+  return {
+    ok: true,
+    allowlist: parsedAllow.allowlist,
+    observedClusterName: skuCheck.observedClusterName,
+  };
+}
+
 /**
- * Production guarded plan/deploy flow run inside `Effect.gen`: enforces CI-only deploys, validates
- * the exact effective env (refusing `infra/relay/.env` in CI), checks the live PlanetScale branch
- * SKU, computes ONE plan snapshot, guards `snapshot.native`, and applies that identical snapshot.
+ * Production guarded plan/deploy flow run inside `Effect.gen`: refuses `destroy`, enforces CI-only
+ * deploys, resolves the effective env via Alchemy's pinned config loader, checks live PlanetScale
+ * branch SKU and (on plan) Cloudflare state-store existence, computes ONE plan snapshot with
+ * no-bootstrap protection, guards `snapshot.native`, and applies that identical snapshot.
  */
 export function* runAlchemistGuardedDeploy<
   Y1,
@@ -293,53 +509,31 @@ export function* runAlchemistGuardedDeploy<
   const log = input.log ?? console.log;
   const logError = input.logError ?? console.error;
   const relayDir = input.relayDir ?? RELAY_DIR;
-  const isCi = (input.env.GITHUB_ACTIONS ?? "").trim() === "true";
 
-  if (input.mode === "deploy") {
-    const ciCheck = assertCiDeployEnvironment(input.stage, input.env);
-    if (!ciCheck.ok) {
-      for (const error of ciCheck.errors) logError(`::error::${error}`);
-      return { ok: false, applied: false, errors: ciCheck.errors };
-    }
-  }
+  const preflight = yield* input.fromPromise(() =>
+    runGuardedPreflight({
+      mode: input.mode,
+      stage: input.stage,
+      env: input.env,
+      allowRaw: input.allowRaw,
+      relayDir,
+      verifyLiveSku: input.verifyLiveSku ?? ((env) => verifyLivePlanetscaleBranchSku({ env })),
+      verifyStateStoreExists:
+        input.verifyStateStoreExists ?? ((env) => verifyCloudflareStateStoreExists({ env })),
+      log,
+    }),
+  );
 
-  const effective = resolveEffectiveRelayEnv({
-    relayDir,
-    processEnv: input.env,
-    isCi,
-  });
-  if (!effective.ok) {
-    for (const error of effective.errors) logError(`::error::${error}`);
-    return { ok: false, applied: false, errors: effective.errors };
-  }
-
-  const configCheck = validateRelayDeployConfig(input.stage, effective.env);
-  if (!configCheck.ok) {
-    for (const error of configCheck.errors) logError(`::error::${error}`);
-    return { ok: false, applied: false, errors: configCheck.errors };
-  }
-  log(`Papilot relay deploy config validated for stage "${input.stage}".`);
-
-  const parsedAllow = parsePlanAllowlist(input.allowRaw);
-  if (!parsedAllow.ok) {
-    for (const error of parsedAllow.errors) logError(`::error::${error}`);
-    return { ok: false, applied: false, errors: parsedAllow.errors };
-  }
-
-  const verifySku = input.verifyLiveSku ?? ((env) => verifyLivePlanetscaleBranchSku({ env }));
-  const skuCheck = yield* input.fromPromise(() => verifySku(effective.env));
-  if (!skuCheck.ok) {
-    for (const error of skuCheck.errors) logError(`::error::${error}`);
-    return { ok: false, applied: false, errors: skuCheck.errors };
-  }
-  if (skuCheck.observedClusterName) {
-    log(`Verified live PlanetScale branch SKU: ${skuCheck.observedClusterName}.`);
+  if (!preflight.ok) {
+    for (const error of preflight.errors) logError(`::error::${error}`);
+    return { ok: false, applied: false, errors: preflight.errors };
   }
 
   const stack = yield* input.importStack();
   const snapshot = yield* input.plan(stack, {
     stage: input.stage,
     updateStateStore: input.mode === "deploy",
+    ciReadOnlyPlan: input.mode === "plan",
   });
 
   let nativePlan: StructuredPlanLike;
@@ -357,7 +551,7 @@ export function* runAlchemistGuardedDeploy<
   }
 
   const guard = checkStructuredAlchemyPlan(nativePlan, {
-    allowlist: parsedAllow.allowlist,
+    allowlist: preflight.allowlist,
   });
   for (const exception of guard.consumedExceptions) {
     log(`Consumed per-run plan exception: ${exception}`);
@@ -399,7 +593,11 @@ async function runLiveCli(): Promise<void> {
       process.exit(1);
     }
   }
-  const preEnv = resolveEffectiveRelayEnv({ relayDir: RELAY_DIR, processEnv: process.env, isCi });
+  const preEnv = await resolveEffectiveRelayEnv({
+    relayDir: RELAY_DIR,
+    processEnv: process.env,
+    isCi,
+  });
   if (!preEnv.ok) {
     for (const error of preEnv.errors) console.error(`::error::${error}`);
     process.exit(1);
@@ -444,6 +642,12 @@ async function runLiveCli(): Promise<void> {
   )) as {
     readonly gen: <A>(fn: () => Generator<unknown, A, unknown>) => EffectLike<A>;
     readonly promise: <A>(fn: () => Promise<A>) => EffectLike<A>;
+    readonly sync: <A>(fn: () => A) => EffectLike<A>;
+    readonly acquireUseRelease: <A, Eff>(
+      acquire: unknown,
+      use: (resource: A) => Eff,
+      release: (resource: A) => unknown,
+    ) => Eff;
     readonly provide: (layer: unknown) => unknown;
     readonly scoped: unknown;
     readonly runPromise: <A>(effect: EffectLike<A>) => Promise<A>;
@@ -459,12 +663,20 @@ async function runLiveCli(): Promise<void> {
       relayDir: RELAY_DIR,
       importStack: () => Alchemist.importStack(NodePath.join(RELAY_DIR, "alchemy.run.ts")),
       plan: (stack, opts) =>
-        Alchemist.plan({
-          stack,
-          stage: opts.stage,
-          operation: "deploy",
-          updateStateStore: opts.updateStateStore,
-        }),
+        withPlanNoBootstrapGuard(
+          () =>
+            Alchemist.plan({
+              stack,
+              stage: opts.stage,
+              operation: "deploy",
+              updateStateStore: opts.updateStateStore,
+            }),
+          (acquire, use, release) =>
+            Effect.acquireUseRelease(Effect.sync(acquire), use, (v) =>
+              Effect.sync(() => release(v)),
+            ),
+          opts.ciReadOnlyPlan,
+        ),
       apply: (snapshot) => Alchemist.apply(snapshot),
     });
   }).pipe(Effect.provide(Alchemist.layer()), Effect.scoped);

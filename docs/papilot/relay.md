@@ -110,7 +110,10 @@ visible to us in Axiom, so they stay unchanged.
     `RELAY_PLANETSCALE_CROSS_STAGE_RUNTIME_ROLES`, preserving all unrelated maintenance/DBA grants),
     grants `CONNECT` to `postgres` and that stage's runtime role, and (when newly created or left
     disabled after a failed run) runs `ALTER DATABASE ... ALLOW_CONNECTIONS true`. A failure inside
-    the transaction rolls back cleanly and leaves a newly created DB unconnectable.
+    the transaction rolls back cleanly and leaves a newly created DB unconnectable. Each role in
+    `RELAY_PLANETSCALE_CROSS_STAGE_RUNTIME_ROLES` is validated against the live `CONNECT` grant list
+    and emits a warning if it matches nothing (so misspelled entries do not fail silently — verify
+    the role name if you expected an active grant to be revoked).
   - On `staging`, it then verifies `current_database() == 'relay_staging'` and **bidirectionally**
     gates Drizzle migrations by comparing `@alchemy.run/sql` `MigrationRecord` (`name`, `hash`)
     entries against `relay_migrations` — refusing to deploy if any applied migration is missing
@@ -192,15 +195,30 @@ unaffected).
 
 ## Deployment
 
-- **Deploys are CI-only (`Papilot Relay Deploy` workflow, backed by `papilot/scripts/relay-deploy.ts`). Raw `alchemy deploy` is forbidden, and `infra/relay/package.json`'s `deploy` script routes to `relay-deploy.ts`.**
+- **Deploys are CI-only (`Papilot Relay Deploy` workflow, backed by `papilot/scripts/relay-deploy.ts`). Raw `alchemy deploy` and `alchemy destroy` are forbidden, and `infra/relay/package.json`'s `plan`, `deploy`, and `destroy` scripts all route to `relay-deploy.ts`.**
   - Alchemy's Cloudflare HTTP state store (`Cloudflare.state()`) performs unconditional PUTs with
     **no cross-process state lease**. To prevent concurrent state overwrites, `relay-deploy.ts`
     refuses `deploy` outside GitHub Actions (`GITHUB_ACTIONS=true` on `cu1ch3n/papilot3` /
     `Papilot Relay Deploy`, and `refs/heads/main` for `prod`), making the workflow's single shared
-    `concurrency.group: papilot-relay` the sole serialization authority.
+    `concurrency.group: papilot-relay` the sole serialization authority. Note that these CI
+    environment variable checks are **spoofable workflow guardrails** against accidental local
+    runs, not a cryptographic security boundary — actual credential isolation relies on keeping
+    deploy tokens scoped to GitHub Environments with required reviewers.
   - Locally, maintainers may run **read-only plans only** (`pnpm relay:plan --stage <staging|prod>`).
+    `plan` runs a read-only Cloudflare API check confirming `alchemy-state-store` exists before
+    calling `Alchemist.plan` and brackets `Alchemist.plan` with `CI=true` + `updateStateStore: false`
+    so a local plan can never bootstrap or upgrade a missing state store.
     Upstream's `deploy-relay.yml`, `relay-preview.yml` and `relay-preview-cleanup.yml` stay disabled.
-  - **Emergency procedure:** Do **not** run a local deploy. Temporarily edit
+  - **`destroy` is refused outright for managed stages (`prod`, `staging`):** `infra/relay`'s
+    `destroy` script routes through `relay-deploy.ts destroy` and aborts immediately so no package
+    script can tear down live infrastructure. **Manual teardown procedure** (if a managed stage
+    must ever be retired):
+    1. Obtain explicit maintainer approval and confirm no active clients depend on the stage.
+    2. Disable/pause traffic (DNS / Worker route) and back up the PlanetScale database if needed.
+    3. Remove or retire resources individually via provider dashboards/CLIs (never run `alchemy destroy`
+       against `prod` while `staging` still references `prod` state) and reconcile Alchemy state
+       through a reviewed, temporary CI workflow change serialized under `concurrency.group: papilot-relay`.
+  - **Emergency deploy procedure:** Do **not** run a local deploy. Temporarily edit
     `.github/workflows/papilot-relay-deploy.yml` (or dispatch it with an explicit per-run
     `allow_plan_mutations` override) so every apply remains serialized under the shared workflow
     concurrency group.
@@ -208,13 +226,18 @@ unaffected).
     Environments → `relay-prod` with **required reviewers** and a **`main`-only deployment branch
     restriction** so `prod` dispatches and `allow_plan_mutations` overrides require human approval
     from `main`.
+  - **PlanetScale service token scope:** The PlanetScale service token (`PAPILOT_RELAY_PLANETSCALE_API_TOKEN`)
+    is necessarily write-capable because `apply` creates and deletes short-lived temporary admin
+    roles (`PostgresLogicalDatabaseProvider`) and manages per-stage runtime roles.
   - Inside CI, `relay-deploy.ts` refuses to run if `infra/relay/.env` exists, validates all required
-    per-stage sizing, domain, isolation, cleanup-mode, APNs, and sharing variables against the exact
-    effective environment, refuses `--force`, runs a **read-only pre-apply PlanetScale API check**
-    verifying the live `main` branch SKU is still `PS_5` (`replicas: 0`, `ap-northeast`), computes
-    **one** `Alchemist.plan` snapshot, verifies the pinned `snapshot.native` shape, guards every
-    resource strictly by provider `resource.Type`, and passes that exact `snapshot` to
-    `Alchemist.apply(snapshot)`:
+    per-stage sizing, domain, isolation, cleanup-mode, APNs, and sharing variables using Alchemy's
+    pinned `loadConfigProvider` directly, refuses `--force`, runs a **read-only pre-apply
+    PlanetScale API check** requiring `cluster_name` to match `PS_5*`, `has_replicas === false`,
+    `has_read_only_replicas === false`, and `region.slug === "ap-northeast"` (failing closed if any
+    field is missing or drifted), computes **one** `Alchemist.plan` snapshot, verifies the exact
+    pinned `snapshot.native` shape (requiring `deletions` and failing closed on unknown top-level
+    keys), guards every resource strictly by provider `resource.Type`, and passes that exact
+    `snapshot` to `Alchemist.apply(snapshot)`:
     - Unclassified/unknown resource types **fail closed** on any non-`noop` mutation.
     - Billed PlanetScale DB/branch types (`Planetscale.PostgresDatabase`,
       `Planetscale.PostgresBranch`, etc.) and `Axiom.Dataset` block **every** mutation (including
@@ -230,11 +253,14 @@ unaffected).
       exact per-run `LogicalId:action` override (no persistent variable, no bare IDs, no wildcards),
       and every consumed exception is logged.
 - **Why `prod` must deploy once before `staging`:** Alchemy's `staging` stage calls
-  `Planetscale.PostgresDatabase.ref("RelayPostgresDatabase", { stage: "prod" })` and
-  `Cloudflare.Zone.Zone.ref(..., { stage: "prod" })` (`infra/relay/src/db.ts`,
-  `infra/relay/src/zone.ts`), and only `stage === "prod"` creates the Cloudflare Email Sending
-  subdomain `mail.papilot.ai` (`infra/relay/src/worker.ts`). Those state refs fail until `prod`
-  has been deployed once into `Cloudflare.state()`.
+  `Planetscale.PostgresDatabase.ref("RelayPostgresDatabase", { stage: "prod" })`,
+  `Planetscale.PostgresRole.ref("RelayPostgresRuntimeRole", { stage: "prod" })` (read-only ref used
+  to revoke prod's runtime role from `relay_staging`), `Axiom.Dataset.ref(..., { stage: "prod" })`
+  (when `RELAY_AXIOM_SHARE_PROD_DATASETS=true`), and `Cloudflare.Zone.Zone.ref(..., { stage: "prod" })`
+  (`infra/relay/src/db.ts`, `infra/relay/src/observability.ts`, `infra/relay/src/zone.ts`), and only
+  `stage === "prod"` creates the Cloudflare Email Sending subdomain `mail.papilot.ai`
+  (`infra/relay/src/worker.ts`). Those state refs fail until `prod` has been deployed once into
+  `Cloudflare.state()`.
 - Stages: `staging` for development builds, `prod` for release builds. Each app variant embeds
   the matching relay URL and Clerk keys.
 - Upstream relay changes arrive with each upstream sync. On `prod`, `Planetscale.PostgresDatabase`

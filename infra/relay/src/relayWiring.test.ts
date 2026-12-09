@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off unsafeEffectTypeAssertion:off anyUnknownInErrorContext:off - test suite checks real workflow/source wiring, Alchemy stack registration, real migrations directory, in-memory Alchemist deploys, and local PG17 integration.
+// @effect-diagnostics nodeBuiltinImport:off unsafeEffectTypeAssertion:off anyUnknownInErrorContext:off processEnvInEffect:off - test suite checks real workflow/source wiring, Alchemy stack registration, real migrations directory, in-memory Alchemist deploys, and local PG17 integration.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeNet from "node:net";
@@ -10,7 +10,8 @@ import * as Alchemy from "alchemy";
 import * as Alchemist from "alchemy/Alchemist";
 import * as Output from "alchemy/Output";
 import * as Provider from "alchemy/Provider";
-import { inMemoryState } from "alchemy/State";
+import { State, inMemoryState } from "alchemy/State";
+import * as Provisioning from "alchemy/State/Provisioning";
 import * as Test from "@alchemy.run/test/Vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { afterAll, beforeAll, describe, expect, it } from "@effect/vitest";
@@ -42,7 +43,9 @@ import {
 import {
   parseRelayDeployArgs,
   runAlchemistGuardedDeploy,
+  verifyCloudflareStateStoreExists,
   verifyLivePlanetscaleBranchSku,
+  withPlanNoBootstrapGuard,
 } from "../../../papilot/scripts/relay-deploy.ts";
 import {
   CLIENT_CONFIG_FORMAT_VERSION,
@@ -799,19 +802,27 @@ describe.skipIf(pgBinDir === null)("real PostgreSQL logicalDatabase integration"
       );
 
       // 3. Prod reconciliation revokes known cross-stage role (pscale_api_stg) on postgres
-      //    while PRESERVING unrelated maintenance_dba explicit CONNECT grant!
+      //    while PRESERVING unrelated maintenance_dba explicit CONNECT grant, and warns on
+      //    any misspelled/unmatched entry in RELAY_PLANETSCALE_CROSS_STAGE_RUNTIME_ROLES!
       await admin.query(`GRANT CONNECT ON DATABASE "postgres" TO "maintenance_dba"`);
       await admin.query(`GRANT CONNECT ON DATABASE "postgres" TO "pscale_api_stg"`);
-      await reconcileLogicalDatabase({
+      const pgWarnings: Array<string> = [];
+      const prodReconcileResult = await reconcileLogicalDatabase({
         stage: "prod",
         targetDatabase: "postgres",
         runtimeRoleUsername: "pscale_api_prod.branch",
-        crossStageRuntimeRoleUsernames: ["pscale_api_stg.branch"],
+        crossStageRuntimeRoleUsernames: ["pscale_api_stg.branch", "pscale_api_typo_role.branch"],
         adminClient: admin,
         withTargetClient: async () => {
           throw new Error("unexpected target client without migrationsDir");
         },
+        onWarning: (msg) => {
+          pgWarnings.push(msg);
+        },
       });
+      expect(prodReconcileResult.unmatchedCrossStageRoles).toEqual(["pscale_api_typo_role"]);
+      expect(pgWarnings).toHaveLength(1);
+      expect(pgWarnings[0]).toContain("pscale_api_typo_role");
       // Staging role is revoked on postgres:
       await expect(openPgClient("postgres", "pscale_api_stg")).rejects.toThrow(
         /permission denied for database "postgres"/i,
@@ -1089,7 +1100,7 @@ describe("Papilot relay workflow deploy guards, CI-only gate, resource-TYPE clas
     GITHUB_REF: stage === "prod" ? "refs/heads/main" : "refs/heads/papilot/relay-staging",
   });
 
-  it("enforces CI-only deploy gate, refuses infra/relay/.env in CI, and catches .env prod DB override locally", () => {
+  it("enforces CI-only deploy gate, refuses infra/relay/.env in CI, and uses pinned Alchemy config loader for empty-shell fallback and KEY: value syntax", async () => {
     // 1. Local deploy is refused; CI deploy with valid workflow/repo/ref passes.
     expect(assertCiDeployEnvironment("staging", validStagingEnv).ok).toBe(false);
     expect(assertCiDeployEnvironment("prod", validProdEnv).ok).toBe(false);
@@ -1114,7 +1125,10 @@ describe("Papilot relay workflow deploy guards, CI-only gate, resource-TYPE clas
     expect(assertCiDeployEnvironment("staging", validCiEnv("staging")).ok).toBe(true);
     expect(assertCiDeployEnvironment("prod", validCiEnv("prod")).ok).toBe(true);
 
-    // 2. Effective env: CI fails when infra/relay/.env exists; local plan merges .env and catches relay_staging on prod!
+    // 2. Effective env via pinned Alchemy loadConfigProvider:
+    //    - CI refuses when infra/relay/.env exists;
+    //    - empty shell var ("") falls back to nonempty .env value (matching Alchemy);
+    //    - KEY: value colon syntax in .env is parsed (matching Alchemy).
     const tmpRelayDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-relay-dotenv-"));
     try {
       NodeFS.writeFileSync(
@@ -1122,21 +1136,42 @@ describe("Papilot relay workflow deploy guards, CI-only gate, resource-TYPE clas
         "RELAY_PLANETSCALE_LOGICAL_DATABASE=relay_staging\n",
       );
 
-      const ciEffective = resolveEffectiveRelayEnv({
+      const ciEffective = await resolveEffectiveRelayEnv({
         relayDir: tmpRelayDir,
         processEnv: validCiEnv("prod"),
         isCi: true,
       });
       expect(ciEffective.ok).toBe(false);
 
-      const localEffective = resolveEffectiveRelayEnv({
+      // Empty shell value + nonempty .env value -> Alchemy picks .env ("relay_staging")!
+      const emptyShellEffective = await resolveEffectiveRelayEnv({
+        relayDir: tmpRelayDir,
+        processEnv: {
+          ...validProdEnv,
+          RELAY_PLANETSCALE_LOGICAL_DATABASE: "",
+        },
+        isCi: false,
+      });
+      expect(emptyShellEffective.ok).toBe(true);
+      if (emptyShellEffective.ok) {
+        expect(emptyShellEffective.env.RELAY_PLANETSCALE_LOGICAL_DATABASE).toBe("relay_staging");
+        expect(validateRelayDeployConfig("prod", emptyShellEffective.env).ok).toBe(false);
+      }
+
+      // Colon syntax (`KEY: value`) in .env -> Alchemy parses it!
+      NodeFS.writeFileSync(
+        NodePath.join(tmpRelayDir, ".env"),
+        "RELAY_PLANETSCALE_LOGICAL_DATABASE: relay_staging\n",
+      );
+      const colonSyntaxEffective = await resolveEffectiveRelayEnv({
         relayDir: tmpRelayDir,
         processEnv: validProdEnv,
         isCi: false,
       });
-      expect(localEffective.ok).toBe(true);
-      if (localEffective.ok) {
-        expect(validateRelayDeployConfig("prod", localEffective.env).ok).toBe(false);
+      expect(colonSyntaxEffective.ok).toBe(true);
+      if (colonSyntaxEffective.ok) {
+        expect(colonSyntaxEffective.env.RELAY_PLANETSCALE_LOGICAL_DATABASE).toBe("relay_staging");
+        expect(validateRelayDeployConfig("prod", colonSyntaxEffective.env).ok).toBe(false);
       }
     } finally {
       NodeFS.rmSync(tmpRelayDir, { recursive: true, force: true });
@@ -1250,7 +1285,7 @@ describe("Papilot relay workflow deploy guards, CI-only gate, resource-TYPE clas
     expect(parsePlanAllowlist("RelayHyperdrive:replace").ok).toBe(true);
   });
 
-  it("verifies live PlanetScale branch SKU before apply and aborts on SKU/replica/region drift", async () => {
+  it("verifies live PlanetScale branch SKU (cluster, has_replicas, has_read_only_replicas, region) and fails closed on drift or missing fields", async () => {
     const okSku = await verifyLivePlanetscaleBranchSku({
       env: validProdEnv,
       fetchImpl: async () =>
@@ -1258,7 +1293,8 @@ describe("Papilot relay workflow deploy guards, CI-only gate, resource-TYPE clas
           JSON.stringify({
             name: "main",
             cluster_name: "PS_5_AWS_X86",
-            replica_count: 0,
+            has_replicas: false,
+            has_read_only_replicas: false,
             region: { slug: "ap-northeast" },
           }),
           { status: 200 },
@@ -1266,43 +1302,78 @@ describe("Papilot relay workflow deploy guards, CI-only gate, resource-TYPE clas
     });
     expect(okSku).toEqual({ ok: true, observedClusterName: "PS_5_AWS_X86", errors: [] });
 
-    const driftedSku = await verifyLivePlanetscaleBranchSku({
-      env: validProdEnv,
-      fetchImpl: async () =>
-        new Response(
-          JSON.stringify({
-            name: "main",
-            cluster_name: "PS_10_AWS_X86",
-            replica_count: 0,
-            region: { slug: "ap-northeast" },
-          }),
-          { status: 200 },
-        ),
-    });
-    expect(driftedSku.ok).toBe(false);
-    expect(driftedSku.errors[0]).toMatch(/PS_10_AWS_X86/);
+    const failingPayloads: ReadonlyArray<Record<string, unknown>> = [
+      // SKU drift
+      {
+        cluster_name: "PS_10_AWS_X86",
+        has_replicas: false,
+        has_read_only_replicas: false,
+        region: { slug: "ap-northeast" },
+      },
+      // Paid HA replica enabled
+      {
+        cluster_name: "PS_5_AWS_X86",
+        has_replicas: true,
+        has_read_only_replicas: false,
+        region: { slug: "ap-northeast" },
+      },
+      // Paid read-only replica enabled
+      {
+        cluster_name: "PS_5_AWS_X86",
+        has_replicas: false,
+        has_read_only_replicas: true,
+        region: { slug: "ap-northeast" },
+      },
+      // Region drift
+      {
+        cluster_name: "PS_5_AWS_X86",
+        has_replicas: false,
+        has_read_only_replicas: false,
+        region: { slug: "us-west" },
+      },
+      // Missing has_replicas (fails closed)
+      {
+        cluster_name: "PS_5_AWS_X86",
+        has_read_only_replicas: false,
+        region: { slug: "ap-northeast" },
+      },
+      // Missing has_read_only_replicas (fails closed)
+      {
+        cluster_name: "PS_5_AWS_X86",
+        has_replicas: false,
+        region: { slug: "ap-northeast" },
+      },
+      // Missing region.slug (fails closed)
+      {
+        cluster_name: "PS_5_AWS_X86",
+        has_replicas: false,
+        has_read_only_replicas: false,
+      },
+      // Missing cluster_name (fails closed)
+      {
+        has_replicas: false,
+        has_read_only_replicas: false,
+        region: { slug: "ap-northeast" },
+      },
+    ];
 
-    const driftedReplicas = await verifyLivePlanetscaleBranchSku({
-      env: validProdEnv,
-      fetchImpl: async () =>
-        new Response(
-          JSON.stringify({
-            name: "main",
-            cluster_name: "PS_5_AWS_X86",
-            replica_count: 2,
-            region: { slug: "ap-northeast" },
-          }),
-          { status: 200 },
-        ),
-    });
-    expect(driftedReplicas.ok).toBe(false);
+    for (const payload of failingPayloads) {
+      const res = await verifyLivePlanetscaleBranchSku({
+        env: validProdEnv,
+        fetchImpl: async () => new Response(JSON.stringify(payload), { status: 200 }),
+      });
+      expect(res.ok).toBe(false);
+    }
   });
 
   it.effect(
-    "exercises the REAL production runAlchemistGuardedDeploy path with real Alchemist.plan/apply + in-memory provider, pinning native plan shape and identical snapshot handoff",
+    "exercises the REAL production runAlchemistGuardedDeploy path: blocks failed SKU check, refuses destroy, prevents local plan from bootstrapping missing state store via real Provisioning.deployMissing, pins exact deletions shape, and hands identical snapshot to Alchemist.apply",
     () =>
       Effect.gen(function* () {
         expect(parseRelayDeployArgs(["deploy", "--stage", "staging", "--force"]).ok).toBe(false);
+        expect(parseRelayDeployArgs(["destroy", "--stage", "prod"]).ok).toBe(false);
+        expect(parseRelayDeployArgs(["destroy", "--stage", "staging"]).ok).toBe(false);
+        expect(parseRelayDeployArgs(["destroy"]).ok).toBe(false);
 
         type FakeWorker = Alchemy.Resource<
           "Cloudflare.Worker",
@@ -1336,7 +1407,38 @@ describe("Papilot relay workflow deploy guards, CI-only gate, resource-TYPE clas
         );
 
         try {
-          // 1. Local deploy without GITHUB_ACTIONS is refused before Alchemist.plan is ever called.
+          // 1. Finding 3: destroy mode is refused before plan or apply ever runs.
+          let destroyPlanCalls = 0;
+          let destroyApplyCalls = 0;
+          const destroyBlocked = yield* runAlchemistGuardedDeploy({
+            fromPromise: Effect.promise,
+            mode: "destroy",
+            stage: "prod",
+            env: validCiEnv("prod"),
+            relayDir: tmpEmptyRelayDir,
+            verifyLiveSku: async () => ({ ok: true, errors: [] }),
+            importStack: () => Effect.succeed(makeStack(true)),
+            plan: (stack, opts) => {
+              destroyPlanCalls += 1;
+              return Alchemist.plan({
+                stack,
+                stage: opts.stage,
+                operation: "deploy",
+                updateStateStore: opts.updateStateStore,
+              });
+            },
+            apply: () =>
+              Effect.sync(() => {
+                destroyApplyCalls += 1;
+              }),
+            log: () => {},
+            logError: () => {},
+          });
+          expect(destroyBlocked.ok).toBe(false);
+          expect(destroyPlanCalls).toBe(0);
+          expect(destroyApplyCalls).toBe(0);
+
+          // 2. Local deploy without GITHUB_ACTIONS is refused before Alchemist.plan is ever called.
           let localPlanCalls = 0;
           const localBlocked = yield* runAlchemistGuardedDeploy({
             fromPromise: Effect.promise,
@@ -1362,7 +1464,185 @@ describe("Papilot relay workflow deploy guards, CI-only gate, resource-TYPE clas
           expect(localBlocked.ok).toBe(false);
           expect(localPlanCalls).toBe(0);
 
-          // 2. Real CI deploy path: Alchemist.plan called ONCE, assertValidNativePlanShape succeeds,
+          // 3. Finding 1: Failed live PlanetScale SKU check (e.g. has_replicas=true) prevents BOTH
+          //    plan and apply on both deploy and plan modes (kills any skip-SKU-check mutation!).
+          for (const mode of ["deploy", "plan"] as const) {
+            let skuFailPlanCalls = 0;
+            let skuFailApplyCalls = 0;
+            const skuBlocked = yield* runAlchemistGuardedDeploy({
+              fromPromise: Effect.promise,
+              mode,
+              stage: "staging",
+              env: mode === "deploy" ? validCiEnv("staging") : validStagingEnv,
+              relayDir: tmpEmptyRelayDir,
+              verifyLiveSku: (env) =>
+                verifyLivePlanetscaleBranchSku({
+                  env,
+                  fetchImpl: async () =>
+                    new Response(
+                      JSON.stringify({
+                        cluster_name: "PS_5_AWS_X86",
+                        has_replicas: true,
+                        has_read_only_replicas: false,
+                        region: { slug: "ap-northeast" },
+                      }),
+                      { status: 200 },
+                    ),
+                }),
+              verifyStateStoreExists: async () => ({ ok: true, errors: [] }),
+              importStack: () => Effect.succeed(makeStack(true)),
+              plan: (stack, opts) => {
+                skuFailPlanCalls += 1;
+                return Alchemist.plan({
+                  stack,
+                  stage: opts.stage,
+                  operation: "deploy",
+                  updateStateStore: opts.updateStateStore,
+                });
+              },
+              apply: () =>
+                Effect.sync(() => {
+                  skuFailApplyCalls += 1;
+                }),
+              log: () => {},
+              logError: () => {},
+            });
+            expect(skuBlocked.ok).toBe(false);
+            expect(skuBlocked.applied).toBe(false);
+            expect(skuFailPlanCalls).toBe(0);
+            expect(skuFailApplyCalls).toBe(0);
+          }
+
+          // 4. Finding 2a: Read-only Cloudflare state-store pre-check aborts local plan when store is 404.
+          const missingStoreCheck = yield* Effect.promise(() =>
+            verifyCloudflareStateStoreExists({
+              env: validStagingEnv,
+              fetchImpl: async () =>
+                new Response(JSON.stringify({ success: false }), { status: 404 }),
+            }),
+          );
+          expect(missingStoreCheck.ok).toBe(false);
+
+          const presentStoreCheck = yield* Effect.promise(() =>
+            verifyCloudflareStateStoreExists({
+              env: validStagingEnv,
+              fetchImpl: async () =>
+                new Response(JSON.stringify({ success: true }), { status: 200 }),
+            }),
+          );
+          expect(presentStoreCheck.ok).toBe(true);
+
+          let missingStorePlanCalls = 0;
+          const missingStoreBlocked = yield* runAlchemistGuardedDeploy({
+            fromPromise: Effect.promise,
+            mode: "plan",
+            stage: "staging",
+            env: validStagingEnv,
+            relayDir: tmpEmptyRelayDir,
+            verifyLiveSku: async () => ({ ok: true, errors: [] }),
+            verifyStateStoreExists: (env) =>
+              verifyCloudflareStateStoreExists({
+                env,
+                fetchImpl: async () => new Response("{}", { status: 404 }),
+              }),
+            importStack: () => Effect.succeed(makeStack(true)),
+            plan: (stack, opts) => {
+              missingStorePlanCalls += 1;
+              return Alchemist.plan({
+                stack,
+                stage: opts.stage,
+                operation: "deploy",
+                updateStateStore: opts.updateStateStore,
+              });
+            },
+            apply: (snap) => Alchemist.apply(snap),
+            log: () => {},
+            logError: () => {},
+          });
+          expect(missingStoreBlocked.ok).toBe(false);
+          expect(missingStorePlanCalls).toBe(0);
+
+          // 5. Finding 2b: Even with the REAL pinned Provisioning.deployMissing provisioner and
+          //    CI unset locally, local plan via withPlanNoBootstrapGuard executes ZERO bootstrap calls!
+          const bracketEffect = <B, E, R>(
+            acquire: () => string | undefined,
+            use: (resource: string | undefined) => Effect.Effect<B, E, R>,
+            release: (resource: string | undefined) => void,
+          ): Effect.Effect<B, E, R> =>
+            Effect.acquireUseRelease(Effect.sync(acquire), use, (v) =>
+              Effect.sync(() => release(v)),
+            );
+
+          let bootstrapCalls = 0;
+          const prevCi = process.env.CI;
+          delete process.env.CI;
+          try {
+            const missingProvisionerState = Layer.effect(
+              State,
+              Effect.gen(function* () {
+                const ctx = yield* Effect.context<never>();
+                const fallbackService = yield* Effect.flatten(State).pipe(Effect.provide(state));
+                return Provisioning.deployMissing(
+                  {
+                    backend: "cloudflare",
+                    label: "Cloudflare State Store 'alchemy-state-store'",
+                    configured: false,
+                  },
+                  Effect.sync(() => {
+                    bootstrapCalls += 1;
+                    return fallbackService;
+                  }),
+                ).pipe(Effect.provideContext(ctx), Effect.orDie);
+              }),
+            );
+            const missingStateStack = Alchemy.Stack(
+              "T3CodeRelayMissingStoreTest",
+              { providers: fakeWorkerProvider, state: missingProvisionerState },
+              Effect.gen(function* () {
+                const api = yield* FakeWorker("Api", { label: "v1" });
+                return { workerName: api.workerName };
+              }),
+            );
+
+            const provisionerExit = yield* Effect.exit(
+              Effect.gen(() =>
+                runAlchemistGuardedDeploy({
+                  fromPromise: Effect.promise,
+                  mode: "plan",
+                  stage: "staging",
+                  env: validStagingEnv,
+                  relayDir: tmpEmptyRelayDir,
+                  verifyLiveSku: async () => ({ ok: true, errors: [] }),
+                  verifyStateStoreExists: async () => ({ ok: true, errors: [] }),
+                  importStack: () => Effect.succeed(missingStateStack),
+                  plan: (stack, opts) =>
+                    withPlanNoBootstrapGuard(
+                      () =>
+                        Alchemist.plan({
+                          stack,
+                          stage: opts.stage,
+                          operation: "deploy",
+                          updateStateStore: opts.updateStateStore,
+                        }),
+                      bracketEffect,
+                      opts.ciReadOnlyPlan,
+                    ),
+                  apply: (snap) => Alchemist.apply(snap),
+                  log: () => {},
+                  logError: () => {},
+                }),
+              ),
+            );
+            expect(Exit.isFailure(provisionerExit)).toBe(true);
+            expect(bootstrapCalls).toBe(0);
+            expect(process.env.CI).toBeUndefined();
+          } finally {
+            if (prevCi !== undefined) {
+              process.env.CI = prevCi;
+            }
+          }
+
+          // 6. Real CI deploy path: Alchemist.plan called ONCE, assertValidNativePlanShape succeeds,
           //    and Alchemist.apply receives the IDENTICAL snapshot object reference (`===`).
           const plannedSnapshots: Array<unknown> = [];
           const appliedSnapshots: Array<unknown> = [];
@@ -1380,17 +1660,22 @@ describe("Papilot relay workflow deploy guards, CI-only gate, resource-TYPE clas
             }),
             importStack: () => Effect.succeed(makeStack(true)),
             plan: (stack, opts) =>
-              Alchemist.plan({
-                stack,
-                stage: opts.stage,
-                operation: "deploy",
-                updateStateStore: opts.updateStateStore,
-              }).pipe(
-                Effect.tap((snap) =>
-                  Effect.sync(() => {
-                    plannedSnapshots.push(snap);
-                  }),
-                ),
+              withPlanNoBootstrapGuard(
+                () =>
+                  Alchemist.plan({
+                    stack,
+                    stage: opts.stage,
+                    operation: "deploy",
+                    updateStateStore: opts.updateStateStore,
+                  }).pipe(
+                    Effect.tap((snap) =>
+                      Effect.sync(() => {
+                        plannedSnapshots.push(snap);
+                      }),
+                    ),
+                  ),
+                bracketEffect,
+                opts.ciReadOnlyPlan,
               ),
             apply: (snap) =>
               Effect.sync(() => {
@@ -1407,7 +1692,7 @@ describe("Papilot relay workflow deploy guards, CI-only gate, resource-TYPE clas
           expect(appliedSnapshots).toHaveLength(1);
           expect(appliedSnapshots[0]).toBe(plannedSnapshots[0]);
 
-          // 3. Real deletion of Cloudflare.Worker in the same in-memory state store is BLOCKED
+          // 7. Real deletion of Cloudflare.Worker in the same in-memory state store is BLOCKED
           //    by Finding 4's guard — Alchemist.apply is NEVER invoked!
           let deleteApplyCalls = 0;
           const blockedDelete = yield* runAlchemistGuardedDeploy({
@@ -1419,12 +1704,17 @@ describe("Papilot relay workflow deploy guards, CI-only gate, resource-TYPE clas
             verifyLiveSku: async () => ({ ok: true, errors: [] }),
             importStack: () => Effect.succeed(makeStack(false)),
             plan: (stack, opts) =>
-              Alchemist.plan({
-                stack,
-                stage: opts.stage,
-                operation: "deploy",
-                updateStateStore: opts.updateStateStore,
-              }),
+              withPlanNoBootstrapGuard(
+                () =>
+                  Alchemist.plan({
+                    stack,
+                    stage: opts.stage,
+                    operation: "deploy",
+                    updateStateStore: opts.updateStateStore,
+                  }),
+                bracketEffect,
+                opts.ciReadOnlyPlan,
+              ),
             apply: () =>
               Effect.sync(() => {
                 deleteApplyCalls += 1;
@@ -1436,10 +1726,60 @@ describe("Papilot relay workflow deploy guards, CI-only gate, resource-TYPE clas
           expect(blockedDelete.applied).toBe(false);
           expect(deleteApplyCalls).toBe(0);
 
-          // 4. Native plan shape pin fails closed if Alchemy renames internal fields.
+          // 8. Finding 5: Native plan shape pin requires exact `deletions` map and fails closed on
+          //    renamed deletions, missing deletions, malformed deletion actions, or unknown top-level keys!
+          const validNativeBase = {
+            resources: {},
+            actions: {},
+            deletions: {},
+            actionDeletions: {},
+            output: undefined,
+            cycleMembers: new Set<string>(),
+          };
+          expect(assertValidNativePlanShape(validNativeBase)).toBe(validNativeBase);
           expect(() => assertValidNativePlanShape({ renamedResources: {} })).toThrow(
             /Unexpected Alchemy native plan shape/,
           );
+          // Renamed `deletions` -> `removed` MUST fail closed!
+          expect(() =>
+            assertValidNativePlanShape({
+              resources: {},
+              actions: {},
+              removed: {},
+              actionDeletions: {},
+              output: undefined,
+              cycleMembers: new Set<string>(),
+            }),
+          ).toThrow(/unknown top-level key|missing or invalid `deletions`/i);
+          // Missing `deletions` MUST fail closed!
+          expect(() =>
+            assertValidNativePlanShape({
+              resources: {},
+              actions: {},
+              actionDeletions: {},
+              output: undefined,
+              cycleMembers: new Set<string>(),
+            }),
+          ).toThrow(/missing or invalid `deletions`/i);
+          // Unknown top-level key alongside valid `deletions` MUST fail closed!
+          expect(() =>
+            assertValidNativePlanShape({
+              ...validNativeBase,
+              extraFutureBucket: {},
+            }),
+          ).toThrow(/unknown top-level key/i);
+          // Malformed deletion action MUST fail closed!
+          expect(() =>
+            assertValidNativePlanShape({
+              ...validNativeBase,
+              deletions: {
+                Api: {
+                  resource: { LogicalId: "Api", Type: "Cloudflare.Worker" },
+                  action: "update",
+                },
+              },
+            }),
+          ).toThrow(/Unexpected Alchemy native plan action/i);
         } finally {
           NodeFS.rmSync(tmpEmptyRelayDir, { recursive: true, force: true });
         }
@@ -1511,6 +1851,7 @@ describe("end-to-end workflow, stack, provider, and worker wiring invariants", (
     ) as { readonly scripts?: Readonly<Record<string, string>> };
     expect(relayPkg.scripts?.deploy).toBe("node ../../papilot/scripts/relay-deploy.ts deploy");
     expect(relayPkg.scripts?.plan).toBe("node ../../papilot/scripts/relay-deploy.ts plan");
+    expect(relayPkg.scripts?.destroy).toBe("node ../../papilot/scripts/relay-deploy.ts destroy");
   });
 
   it("registers PostgresLogicalDatabaseProvider, gates direct client tracing, and passes CLIENT_CONFIG_FORMAT_VERSION in alchemy.run.ts", () => {

@@ -110,6 +110,7 @@ export interface ReconcileLogicalDatabaseInput {
   readonly applyMigrations?:
     | ((databaseName: string, migrationsDir: string, migrationsTable: string) => Promise<void>)
     | undefined;
+  readonly onWarning?: ((message: string) => void) | undefined;
 }
 
 export interface ReconcileLogicalDatabaseResult {
@@ -117,6 +118,7 @@ export interface ReconcileLogicalDatabaseResult {
   readonly runtimeRoleName: string;
   readonly migrationsApplied: boolean;
   readonly appliedMigrationCount: number;
+  readonly unmatchedCrossStageRoles: ReadonlyArray<string>;
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -175,18 +177,30 @@ export const reconcileLogicalDatabase = async (
 
     // Atomically revoke PUBLIC and ONLY known cross-stage runtime roles (preserving unrelated
     // maintenance/DBA grants), grant scoped CONNECT, and enable connections BEFORE migrating.
+    const unmatchedCrossStageRoles: Array<string> = [];
     await input.adminClient.query("BEGIN");
     try {
       const granteesResult = await input.adminClient.query<{ readonly rolname: string }>(
         TARGET_CONNECT_GRANTEES_SQL,
         [input.targetDatabase],
       );
-      const crossStageRolesToRevoke = granteesResult.rows
-        .map((row) => row.rolname)
-        .filter(
-          (role): role is string =>
-            typeof role === "string" && role.length > 0 && knownCrossStageRoles.has(role),
-        );
+      const liveGrantees = new Set(
+        granteesResult.rows
+          .map((row) => row.rolname)
+          .filter((role): role is string => typeof role === "string" && role.length > 0),
+      );
+      const crossStageRolesToRevoke = [...liveGrantees].filter((role) =>
+        knownCrossStageRoles.has(role),
+      );
+      for (const expectedRole of knownCrossStageRoles) {
+        if (
+          expectedRole !== POSTGRES_ADMIN_ROLE &&
+          expectedRole !== runtimeRoleName &&
+          !liveGrantees.has(expectedRole)
+        ) {
+          unmatchedCrossStageRoles.push(expectedRole);
+        }
+      }
 
       const grantStatements = buildConnectGrantStatements({
         targetDatabase: input.targetDatabase,
@@ -201,6 +215,15 @@ export const reconcileLogicalDatabase = async (
     } catch (error) {
       await input.adminClient.query("ROLLBACK").catch(() => {});
       throw error;
+    }
+
+    if (unmatchedCrossStageRoles.length > 0) {
+      const warning = `Cross-stage runtime role(s) [${unmatchedCrossStageRoles.join(", ")}] had no live CONNECT grant on ${JSON.stringify(input.targetDatabase)} (already revoked or misspelled in RELAY_PLANETSCALE_CROSS_STAGE_RUNTIME_ROLES).`;
+      if (input.onWarning) {
+        input.onWarning(warning);
+      } else {
+        process.stderr.write(`Warning: ${warning}\n`);
+      }
     }
 
     let migrationsApplied = false;
@@ -297,6 +320,7 @@ export const reconcileLogicalDatabase = async (
       runtimeRoleName,
       migrationsApplied,
       appliedMigrationCount,
+      unmatchedCrossStageRoles,
     };
   } finally {
     await input.adminClient

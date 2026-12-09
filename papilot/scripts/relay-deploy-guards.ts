@@ -1,8 +1,11 @@
 // @effect-diagnostics nodeBuiltinImport:off globalConsole:off - standalone Node CLI executed directly in GitHub Actions and local plans.
 import * as NodeFS from "node:fs";
+import * as NodeModule from "node:module";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
-import * as NodeUtil from "node:util";
+
+const GUARDS_DIR = NodePath.dirname(NodeURL.fileURLToPath(import.meta.url));
+const DEFAULT_RELAY_DIR = NodePath.resolve(GUARDS_DIR, "../../infra/relay");
 
 export type PapilotRelayStage = "prod" | "staging";
 
@@ -114,15 +117,82 @@ export type EffectiveRelayEnvResult =
   | { readonly ok: true; readonly env: Readonly<Record<string, string | undefined>> }
   | { readonly ok: false; readonly errors: ReadonlyArray<string> };
 
+export const RELAY_EFFECTIVE_ENV_KEYS: ReadonlyArray<string> = [
+  ...REQUIRED_NON_EMPTY_ENV,
+  ...Object.keys(EXPECTED_COMMON_VARS),
+  ...Object.keys(EXPECTED_STAGE_VARS.prod),
+  ...Object.keys(EXPECTED_STAGE_VARS.staging),
+  "RELAY_DOMAIN",
+  "RELAY_PLANETSCALE_LOGICAL_DATABASE",
+  "RELAY_PLANETSCALE_STAGE_BRANCH",
+  "RELAY_PLANETSCALE_ISOLATE_LOGICAL_DATABASES",
+  "RELAY_PLANETSCALE_CROSS_STAGE_RUNTIME_ROLES",
+  "RELAY_TUNNEL_CLEANUP_MODE",
+  "RELAY_LEGACY_TUNNEL_CLEANUP_MODE",
+  "RELAY_LEGACY_TUNNEL_GRACE_MINUTES",
+  "APNS_ENABLED",
+  ...REQUIRED_APNS_ENV,
+  "GITHUB_ACTIONS",
+  "GITHUB_REPOSITORY",
+  "GITHUB_WORKFLOW",
+  "GITHUB_WORKFLOW_REF",
+  "GITHUB_REF",
+  "CI",
+];
+
+interface PinnedAlchemyConfigModules {
+  readonly Effect: {
+    readonly runPromise: <A>(effect: unknown) => Promise<A>;
+    readonly provide: (layer: unknown) => (effect: unknown) => unknown;
+  };
+  readonly Config: {
+    readonly String: (name: string) => unknown;
+    readonly option: (config: unknown) => { readonly parse: (provider: unknown) => unknown };
+  };
+  readonly Option: {
+    readonly none: () => unknown;
+    readonly getOrUndefined: <A>(option: unknown) => A | undefined;
+  };
+  readonly NodeFileSystem: { readonly layer: unknown };
+  readonly loadConfigProvider: (envFile: unknown) => {
+    readonly pipe: (fn: (effect: unknown) => unknown) => unknown;
+  };
+}
+
+let cachedAlchemyConfigModules: Promise<PinnedAlchemyConfigModules> | null = null;
+
+function loadPinnedAlchemyConfigModules(): Promise<PinnedAlchemyConfigModules> {
+  if (cachedAlchemyConfigModules !== null) return cachedAlchemyConfigModules;
+  cachedAlchemyConfigModules = (async () => {
+    const req = NodeModule.createRequire(NodePath.join(DEFAULT_RELAY_DIR, "package.json"));
+    const [Effect, Config, Option, NodeFileSystem, AlchemyCP] = await Promise.all([
+      import(NodeURL.pathToFileURL(req.resolve("effect/Effect")).href),
+      import(NodeURL.pathToFileURL(req.resolve("effect/Config")).href),
+      import(NodeURL.pathToFileURL(req.resolve("effect/Option")).href),
+      import(NodeURL.pathToFileURL(req.resolve("@effect/platform-node/NodeFileSystem")).href),
+      import(NodeURL.pathToFileURL(req.resolve("alchemy/Util/ConfigProvider")).href),
+    ]);
+    return {
+      Effect,
+      Config,
+      Option,
+      NodeFileSystem,
+      loadConfigProvider: AlchemyCP.loadConfigProvider,
+    } as PinnedAlchemyConfigModules;
+  })();
+  return cachedAlchemyConfigModules;
+}
+
 /**
- * Resolves the exact environment Alchemy's ConfigProvider will see in `relayDir`.
- * In CI, refuses to run if `infra/relay/.env` exists so untracked files cannot override CI vars.
+ * Resolves the exact environment Alchemy's pinned `loadConfigProvider` will see in `relayDir`
+ * (including empty-shell fallback to `.env` and `KEY: value` colon syntax).
+ * In CI, refuses to run if `infra/relay/.env` exists so untracked files cannot alter CI vars.
  */
-export function resolveEffectiveRelayEnv(options: {
+export async function resolveEffectiveRelayEnv(options: {
   readonly relayDir: string;
   readonly processEnv: Readonly<Record<string, string | undefined>>;
   readonly isCi: boolean;
-}): EffectiveRelayEnvResult {
+}): Promise<EffectiveRelayEnvResult> {
   const dotEnvPath = NodePath.join(options.relayDir, ".env");
   const hasDotEnv = NodeFS.existsSync(dotEnvPath);
   if (options.isCi && hasDotEnv) {
@@ -134,15 +204,66 @@ export function resolveEffectiveRelayEnv(options: {
     };
   }
 
-  const merged: Record<string, string | undefined> = hasDotEnv
-    ? { ...NodeUtil.parseEnv(NodeFS.readFileSync(dotEnvPath, "utf8")) }
-    : {};
-  for (const [key, value] of Object.entries(options.processEnv)) {
-    if (value !== undefined) {
-      merged[key] = value;
+  const { Effect, Config, Option, NodeFileSystem, loadConfigProvider } =
+    await loadPinnedAlchemyConfigModules();
+
+  const keysToRead = new Set<string>([
+    ...RELAY_EFFECTIVE_ENV_KEYS,
+    ...Object.keys(options.processEnv),
+  ]);
+  const prevCwd = process.cwd();
+  const swapEnv = options.processEnv !== process.env;
+  const savedEnv = swapEnv ? { ...process.env } : undefined;
+
+  const resolved: Record<string, string | undefined> = {};
+  try {
+    if (prevCwd !== options.relayDir) {
+      process.chdir(options.relayDir);
+    }
+    if (swapEnv) {
+      for (const key of Object.keys(process.env)) {
+        delete process.env[key];
+      }
+      for (const [key, value] of Object.entries(options.processEnv)) {
+        if (value !== undefined) {
+          process.env[key] = value;
+        }
+      }
+    }
+    const provider = await Effect.runPromise(
+      loadConfigProvider(Option.none()).pipe(Effect.provide(NodeFileSystem.layer)),
+    );
+    for (const key of keysToRead) {
+      const opt = await Effect.runPromise(Config.option(Config.String(key)).parse(provider));
+      const value = Option.getOrUndefined<string>(opt);
+      if (value !== undefined) {
+        resolved[key] = value;
+      }
+    }
+  } catch (error) {
+    return {
+      ok: false,
+      errors: [
+        `Failed to load effective relay environment via Alchemy config loader: ${error instanceof Error ? error.message : String(error)}`,
+      ],
+    };
+  } finally {
+    if (swapEnv && savedEnv !== undefined) {
+      for (const key of Object.keys(process.env)) {
+        delete process.env[key];
+      }
+      for (const [key, value] of Object.entries(savedEnv)) {
+        if (value !== undefined) {
+          process.env[key] = value;
+        }
+      }
+    }
+    if (process.cwd() !== prevCwd) {
+      process.chdir(prevCwd);
     }
   }
-  return { ok: true, env: merged };
+
+  return { ok: true, env: resolved };
 }
 
 export function validateRelayDeployConfig(
@@ -330,14 +451,20 @@ const ALL_MUTATION_ACTIONS = new Set([
   "orphaned",
 ]);
 const GUARDED_BLOCKED_ACTIONS = new Set(["delete", "replace", "orphaned", "adopted"]);
-const VALID_NATIVE_ACTIONS = new Set([
-  "create",
-  "update",
-  "adopted",
-  "replace",
-  "delete",
-  "orphaned",
-  "noop",
+const VALID_RESOURCE_ACTIONS = new Set(["create", "update", "adopted", "replace", "noop"]);
+const VALID_DELETION_ACTIONS = new Set(["delete", "orphaned"]);
+const VALID_ACTION_APPLY_ACTIONS = new Set(["run", "noop"]);
+const VALID_ACTION_DELETE_ACTIONS = new Set(["delete"]);
+const ALLOWED_NATIVE_PLAN_KEYS = new Set([
+  "resources",
+  "actions",
+  "deletions",
+  "actionDeletions",
+  "output",
+  "selectedFqns",
+  "cycleMembers",
+  "defaultMode",
+  "destroy",
 ]);
 
 export interface StructuredPlanResourceNode {
@@ -367,7 +494,11 @@ export interface StructuredPlanGuardResult {
 const isPlainObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
-const assertValidNativeNode = (label: string, node: unknown): void => {
+const assertValidNativeNode = (
+  label: string,
+  node: unknown,
+  allowedActions: ReadonlySet<string>,
+): void => {
   if (!isPlainObject(node)) {
     throw new Error(`Unexpected Alchemy native plan node at ${label}: expected object.`);
   }
@@ -383,7 +514,7 @@ const assertValidNativeNode = (label: string, node: unknown): void => {
       `Unexpected Alchemy native plan resource shape at ${label}: missing string LogicalId/Type.`,
     );
   }
-  if (typeof node.action !== "string" || !VALID_NATIVE_ACTIONS.has(node.action)) {
+  if (typeof node.action !== "string" || !allowedActions.has(node.action)) {
     throw new Error(
       `Unexpected Alchemy native plan action at ${label}: ${JSON.stringify(node.action)}.`,
     );
@@ -391,26 +522,89 @@ const assertValidNativeNode = (label: string, node: unknown): void => {
 };
 
 /**
- * Pins the `@internal` `snapshot.native` shape from `alchemy@2.0.0-beta.85` so an Alchemy upgrade
- * that renames fields fails closed before `Alchemist.apply` runs.
+ * Pins the exact `@internal` `snapshot.native` (`Plan`) shape from `alchemy@2.0.0-beta.85`:
+ * requires `resources`, `deletions`, `actions`, `actionDeletions`, `cycleMembers`, and `output`,
+ * and fails closed on any unknown top-level key or malformed node.
  */
 export function assertValidNativePlanShape(native: unknown): StructuredPlanLike {
-  if (!isPlainObject(native) || !isPlainObject(native.resources)) {
+  if (!isPlainObject(native)) {
+    throw new Error("Unexpected Alchemy native plan shape: expected plain object.");
+  }
+  const unknownKeys = Object.keys(native).filter((key) => !ALLOWED_NATIVE_PLAN_KEYS.has(key));
+  if (unknownKeys.length > 0) {
     throw new Error(
-      "Unexpected Alchemy native plan shape: missing `resources` map (check pinned alchemy version).",
+      `Unexpected Alchemy native plan shape: unknown top-level key(s) ${JSON.stringify(unknownKeys)} (check pinned alchemy version).`,
     );
   }
-  for (const [key, node] of Object.entries(native.resources)) {
-    assertValidNativeNode(`resources.${key}`, node);
+  if (!isPlainObject(native.resources)) {
+    throw new Error(
+      "Unexpected Alchemy native plan shape: missing or invalid `resources` map (check pinned alchemy version).",
+    );
   }
-  if (native.deletions !== undefined) {
-    if (!isPlainObject(native.deletions)) {
-      throw new Error("Unexpected Alchemy native plan shape: `deletions` is not an object.");
+  if (!isPlainObject(native.deletions)) {
+    throw new Error(
+      "Unexpected Alchemy native plan shape: missing or invalid `deletions` map (check pinned alchemy version).",
+    );
+  }
+  if (!isPlainObject(native.actions)) {
+    throw new Error(
+      "Unexpected Alchemy native plan shape: missing or invalid `actions` map (check pinned alchemy version).",
+    );
+  }
+  if (!isPlainObject(native.actionDeletions)) {
+    throw new Error(
+      "Unexpected Alchemy native plan shape: missing or invalid `actionDeletions` map (check pinned alchemy version).",
+    );
+  }
+  if (!(native.cycleMembers instanceof Set)) {
+    throw new Error("Unexpected Alchemy native plan shape: missing or invalid `cycleMembers` Set.");
+  }
+  if (!("output" in native)) {
+    throw new Error("Unexpected Alchemy native plan shape: missing `output` property.");
+  }
+  if (native.selectedFqns !== undefined && !(native.selectedFqns instanceof Set)) {
+    throw new Error("Unexpected Alchemy native plan shape: `selectedFqns` must be a Set.");
+  }
+  if (
+    native.defaultMode !== undefined &&
+    native.defaultMode !== "live" &&
+    native.defaultMode !== "local"
+  ) {
+    throw new Error(
+      `Unexpected Alchemy native plan shape: invalid defaultMode ${JSON.stringify(native.defaultMode)}.`,
+    );
+  }
+  if (native.destroy !== undefined && typeof native.destroy !== "boolean") {
+    throw new Error("Unexpected Alchemy native plan shape: `destroy` must be a boolean.");
+  }
+
+  for (const [key, node] of Object.entries(native.resources)) {
+    assertValidNativeNode(`resources.${key}`, node, VALID_RESOURCE_ACTIONS);
+  }
+  for (const [key, node] of Object.entries(native.deletions)) {
+    if (node !== undefined) {
+      assertValidNativeNode(`deletions.${key}`, node, VALID_DELETION_ACTIONS);
     }
-    for (const [key, node] of Object.entries(native.deletions)) {
-      if (node !== undefined) {
-        assertValidNativeNode(`deletions.${key}`, node);
-      }
+  }
+  for (const [key, node] of Object.entries(native.actions)) {
+    if (
+      !isPlainObject(node) ||
+      typeof node.action !== "string" ||
+      !VALID_ACTION_APPLY_ACTIONS.has(node.action)
+    ) {
+      throw new Error(`Unexpected Alchemy native plan action node at actions.${key}.`);
+    }
+  }
+  for (const [key, node] of Object.entries(native.actionDeletions)) {
+    if (
+      node !== undefined &&
+      (!isPlainObject(node) ||
+        typeof node.action !== "string" ||
+        !VALID_ACTION_DELETE_ACTIONS.has(node.action))
+    ) {
+      throw new Error(
+        `Unexpected Alchemy native plan actionDeletion node at actionDeletions.${key}.`,
+      );
     }
   }
   return native as unknown as StructuredPlanLike;
