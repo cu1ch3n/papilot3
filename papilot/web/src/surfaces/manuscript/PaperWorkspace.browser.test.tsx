@@ -1322,16 +1322,23 @@ describe("PaperWorkspaceLayout", () => {
       })
       .toBeGreaterThan(2);
 
+    await expect
+      .poll(() =>
+        screen.container.querySelector('[data-pdf-find-current="true"][data-pdf-find-hit="0"]'),
+      )
+      .not.toBeNull();
     const firstActiveBox = screen.container
-      .querySelector('[data-pdf-find-current="true"]')
+      .querySelector('[data-pdf-find-current="true"][data-pdf-find-hit="0"]')
       ?.getBoundingClientRect();
     expect(firstActiveBox).toBeDefined();
 
     await userEvent.click(screen.getByRole("button", { name: "Next match" }));
     await expect.poll(() => countEl().textContent?.trim().startsWith("2 of ")).toBe(true);
-    const secondActiveEl = screen.container.querySelector('[data-pdf-find-current="true"]');
-    expect(secondActiveEl).not.toBeNull();
-    expect(secondActiveEl?.getAttribute("data-pdf-find-hit")).toBe("1");
+    await expect
+      .poll(() =>
+        screen.container.querySelector('[data-pdf-find-current="true"][data-pdf-find-hit="1"]'),
+      )
+      .not.toBeNull();
   });
 
   it("highlights two Find hits inside a single text span as distinct sub-span ranges", async () => {
@@ -1826,24 +1833,45 @@ describe("PaperWorkspaceLayout", () => {
     await expect.poll(() => scrollHost.scrollWidth).toBeGreaterThan(scrollHost.clientWidth + 200);
     scrollHost.scrollLeft = 0;
 
-    await userEvent.click(screen.getByRole("button", { name: "Find in PDF" }));
-    await userEvent.type(screen.getByRole("textbox", { name: "Search the PDF" }), "rightedge");
-    await expect
-      .poll(() => screen.container.querySelector("[data-pdf-find-count]")?.textContent?.trim())
-      .toBe("1 of 1");
+    const scrollToCalls: Array<ScrollToOptions> = [];
+    const origScrollTo = scrollHost.scrollTo.bind(scrollHost);
+    const scrollToSpy = vi
+      .spyOn(scrollHost, "scrollTo")
+      .mockImplementation((optionsOrX?: ScrollToOptions | number, y?: number) => {
+        if (typeof optionsOrX === "object" && optionsOrX !== null) {
+          scrollToCalls.push(optionsOrX);
+          origScrollTo(optionsOrX);
+          return;
+        }
+        origScrollTo(optionsOrX ?? 0, y ?? 0);
+      });
 
-    await expect.poll(() => scrollHost.scrollLeft, { timeout: 5_000 }).toBeGreaterThan(150);
-    await expect
-      .poll(() => {
-        const active = screen.container.querySelector(
-          '[data-pdf-find-overlay] [data-pdf-find-current="true"]',
-        ) as HTMLElement | null;
-        if (!active) return false;
-        const hostRect = scrollHost.getBoundingClientRect();
-        const hitRect = active.getBoundingClientRect();
-        return hitRect.left >= hostRect.left && hitRect.right <= hostRect.right;
-      })
-      .toBe(true);
+    try {
+      await userEvent.click(screen.getByRole("button", { name: "Find in PDF" }));
+      await userEvent.type(screen.getByRole("textbox", { name: "Search the PDF" }), "rightedge");
+      await expect
+        .poll(() => screen.container.querySelector("[data-pdf-find-count]")?.textContent?.trim())
+        .toBe("1 of 1");
+
+      await expect.poll(() => scrollHost.scrollLeft, { timeout: 5_000 }).toBeGreaterThan(150);
+      const horizontalRevealCall = scrollToCalls.find(
+        (opts) => typeof opts.left === "number" && opts.left > 150,
+      );
+      expect(horizontalRevealCall?.behavior).toBe("instant");
+      await expect
+        .poll(() => {
+          const active = screen.container.querySelector(
+            '[data-pdf-find-overlay] [data-pdf-find-current="true"]',
+          ) as HTMLElement | null;
+          if (!active) return false;
+          const hostRect = scrollHost.getBoundingClientRect();
+          const hitRect = active.getBoundingClientRect();
+          return hitRect.left >= hostRect.left && hitRect.right <= hostRect.right;
+        })
+        .toBe(true);
+    } finally {
+      scrollToSpy.mockRestore();
+    }
   });
 
   it("ignores IME composing Enter and Escape in the PDF Find input", async () => {
@@ -2355,9 +2383,10 @@ describe("PaperWorkspaceLayout", () => {
       .poll(() => screen.container.querySelector('[data-pdf-page="1"] .border-dashed'))
       .not.toBeNull();
 
-    // Trigger ONLY lostpointercapture (no bubbling pointerup) so removing the
-    // lostpointercapture handler leaves the Region draft stuck and fails this test.
-    overlay.dispatchEvent(
+    // Trigger ONLY lostpointercapture on the scroll host (the capture owner, with no bubbling
+    // pointerup) so removing the lostpointercapture handler leaves the Region draft stuck.
+    const scrollHost = screen.container.querySelector("[data-pdf-scroll-host]") as HTMLElement;
+    scrollHost.dispatchEvent(
       new PointerEvent("lostpointercapture", {
         pointerId: 1,
         pointerType: "mouse",
@@ -3578,7 +3607,35 @@ describe("PaperWorkspaceLayout", () => {
     await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
 
     // Re-baselining prevents a sudden jump from the stale 100px initialDistance.
-    expect(Math.abs(page1.getBoundingClientRect().width - widthAfterSpread)).toBeLessThan(40);
+    const widthAfterLiftMove = page1.getBoundingClientRect().width;
+    expect(Math.abs(widthAfterLiftMove - widthAfterSpread)).toBeLessThan(40);
+
+    // Spreading the remaining pair (82 & 83) further apart must keep zooming (not freeze on stale pointer IDs).
+    scrollHost.dispatchEvent(
+      new PointerEvent("pointermove", {
+        pointerId: 82,
+        pointerType: "touch",
+        button: 0,
+        clientX: cx,
+        clientY: yBase + 100,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    scrollHost.dispatchEvent(
+      new PointerEvent("pointermove", {
+        pointerId: 83,
+        pointerType: "touch",
+        button: 0,
+        clientX: cx,
+        clientY: yBase + 560,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    await expect
+      .poll(() => page1.getBoundingClientRect().width)
+      .toBeGreaterThan(widthAfterLiftMove + 60);
 
     scrollHost.dispatchEvent(
       new PointerEvent("pointerup", {
@@ -3586,7 +3643,7 @@ describe("PaperWorkspaceLayout", () => {
         pointerType: "touch",
         button: 0,
         clientX: cx,
-        clientY: yBase + 180,
+        clientY: yBase + 100,
         bubbles: true,
         cancelable: true,
       }),
@@ -3597,7 +3654,7 @@ describe("PaperWorkspaceLayout", () => {
         pointerType: "touch",
         button: 0,
         clientX: cx,
-        clientY: yBase + 481,
+        clientY: yBase + 560,
         bubbles: true,
         cancelable: true,
       }),
@@ -3669,8 +3726,8 @@ describe("PaperWorkspaceLayout", () => {
       const targetTop = scrollHost.scrollTop;
       const userTop = Math.max(50, Math.round(targetTop - 70));
 
-      // User scrolls upward before the destination settle rAF runs.
-      scrollHost.dispatchEvent(new WheelEvent("wheel", { deltaY: -70, bubbles: true }));
+      // User scrolls upward via bare scroll event (no wheel/pointerdown) before settle rAF runs
+      // so the handleScroll bare-scroll cancellation guard is exercised directly.
       scrollHost.scrollTop = userTop;
       scrollHost.dispatchEvent(new Event("scroll"));
 
@@ -3690,7 +3747,8 @@ describe("PaperWorkspaceLayout", () => {
       rafSpy.mockRestore();
     }
 
-    // Verify scrollend syncs activePageNumber when supported (without any native scroll event).
+    // Verify scrollend syncs activePageNumber when supported, ensuring zero native scroll events
+    // fire during the scrollend assertion so removing the scrollend listener fails this test.
     if ("onscrollend" in window) {
       const scrollHost = screen.container.querySelector("[data-pdf-scroll-host]") as HTMLElement;
       const pageInput = screen.container.querySelector(
@@ -3699,7 +3757,14 @@ describe("PaperWorkspaceLayout", () => {
       scrollHost.scrollTop = 0;
       scrollHost.dispatchEvent(new Event("scroll"));
       await expect.poll(() => pageInput.value).toBe("1");
+      // Drain any browser-queued native scroll event from scrollTop = 0 before spying.
+      await new Promise((resolve) => origRaf(() => origRaf(resolve)));
 
+      let scrollEventsDuringScrollEnd = 0;
+      const countScroll = () => {
+        scrollEventsDuringScrollEnd += 1;
+      };
+      scrollHost.addEventListener("scroll", countScroll, { capture: true });
       const page2Top = Math.round(scrollHost.scrollHeight * 0.55);
       Object.defineProperty(scrollHost, "scrollTop", {
         configurable: true,
@@ -3708,10 +3773,244 @@ describe("PaperWorkspaceLayout", () => {
       try {
         scrollHost.dispatchEvent(new Event("scrollend"));
         await expect.poll(() => pageInput.value).toBe("2");
+        expect(scrollEventsDuringScrollEnd).toBe(0);
       } finally {
+        scrollHost.removeEventListener("scroll", countScroll, { capture: true });
         Reflect.deleteProperty(scrollHost, "scrollTop");
       }
     }
     await new Promise((resolve) => origRaf(resolve));
+  });
+
+  it("closes PDF Find on Escape from any control inside the Find bar and restores focus", async () => {
+    await page.viewport(1280, 800);
+    const storageKey = "papilot:test:panels:find-keyboard-focus";
+    window.localStorage.removeItem(storageKey);
+    const client = createFixtureManuscriptClient({ compileDelayMs: 0 });
+    const container = document.createElement("div");
+    container.style.width = "1280px";
+    container.style.height = "800px";
+
+    await using screen = await render(
+      <PaperWorkspaceLayout
+        chat={<div data-testid="docked-chat">Chat</div>}
+        target={makeTarget()}
+        chatInstanceKey="thread-paper-1"
+        projectId={ProjectId.make("project-find-focus")}
+        threadTitle="PDF Find keyboard focus"
+        client={client}
+        storageKey={storageKey}
+      />,
+      { container },
+    );
+
+    await expect
+      .poll(
+        () =>
+          screen.container.querySelectorAll('[data-pdf-page="1"] [data-pdf-text-layer] span')
+            .length,
+        { timeout: 10_000 },
+      )
+      .toBeGreaterThan(0);
+
+    const findTrigger = screen.container.querySelector(
+      'button[aria-label="Find in PDF"]',
+    ) as HTMLButtonElement;
+    const scrollHost = screen.container.querySelector("[data-pdf-scroll-host]") as HTMLElement;
+    findTrigger.focus();
+    await userEvent.click(findTrigger);
+    await userEvent.fill(screen.getByRole("textbox", { name: "Search the PDF" }), "the");
+    await expect
+      .poll(
+        () =>
+          (
+            screen.container.querySelector(
+              'button[aria-label="Next match"]',
+            ) as HTMLButtonElement | null
+          )?.disabled,
+      )
+      .toBe(false);
+
+    // Pressing Escape while focused on the "Next match" button must close Find and return focus.
+    const nextBtn = screen.container.querySelector(
+      'button[aria-label="Next match"]',
+    ) as HTMLButtonElement;
+    nextBtn.focus();
+    expect(document.activeElement).toBe(nextBtn);
+    await userEvent.keyboard("{Escape}");
+    await expect.poll(() => screen.container.querySelector("[data-pdf-find-bar]")).toBeNull();
+    expect(document.activeElement).not.toBe(document.body);
+    expect([findTrigger, scrollHost]).toContain(document.activeElement);
+
+    // Pressing Escape inside the Find input must also return focus instead of dropping to body.
+    findTrigger.focus();
+    await userEvent.click(findTrigger);
+    await expect.poll(() => screen.container.querySelector("[data-pdf-find-bar]")).not.toBeNull();
+    await userEvent.keyboard("{Escape}");
+    await expect.poll(() => screen.container.querySelector("[data-pdf-find-bar]")).toBeNull();
+    expect(document.activeElement).not.toBe(document.body);
+    expect([findTrigger, scrollHost]).toContain(document.activeElement);
+  });
+
+  it("keeps zooming across three consecutive spreads during a gutter-first real browser pinch", async () => {
+    await page.viewport(390, 844);
+    const storageKey = "papilot:test:panels:region-cdp-gutter-first-pinch";
+    window.localStorage.removeItem(storageKey);
+    const client = createFixtureManuscriptClient({ compileDelayMs: 0 });
+    const container = document.createElement("div");
+    container.style.width = "100vw";
+    container.style.height = "100vh";
+
+    await using screen = await render(
+      <PaperWorkspaceLayout
+        chat={<div data-testid="docked-chat">Chat</div>}
+        target={makeTarget()}
+        chatInstanceKey="thread-paper-1"
+        projectId={ProjectId.make("project-cdp-gutter-first")}
+        threadTitle="Gutter-first multi-spread pinch"
+        client={client}
+        storageKey={storageKey}
+      />,
+      { container },
+    );
+
+    await expect
+      .poll(() => screen.container.querySelector('[data-pdf-page="1"] canvas'), { timeout: 10_000 })
+      .not.toBeNull();
+
+    await userEvent.click(screen.getByRole("button", { name: "Region" }));
+    const scrollHost = screen.container.querySelector("[data-pdf-scroll-host]") as HTMLElement;
+    const page1 = screen.container.querySelector('[data-pdf-page="1"]') as HTMLElement;
+    await expect.poll(() => screen.container.querySelector('[data-pdf-page="2"]')).not.toBeNull();
+    const box1 = page1.getBoundingClientRect();
+    const box2 = screen.container.querySelector('[data-pdf-page="2"]')!.getBoundingClientRect();
+    expect(box2.top).toBeGreaterThan(box1.bottom);
+    const gutterY = (box1.bottom + box2.top) / 2;
+    const cx = box1.left + box1.width * 0.5;
+    const y2Start = box2.top + 60;
+    const width0 = page1.getBoundingClientRect().width;
+
+    const useCdp = await commands.supportsCdpTouch();
+    if (useCdp) {
+      // Touch 1 starts in the inter-page gutter and moves slightly so Chromium commits implicit
+      // touch capture to the gutter child before Touch 2 lands and the host claims capture.
+      await commands.dispatchTouch("touchStart", [{ id: 10, x: cx, y: gutterY }]);
+      await commands.dispatchTouch("touchMove", [{ id: 10, x: cx + 2, y: gutterY }]);
+      await commands.dispatchTouch("touchStart", [
+        { id: 10, x: cx + 2, y: gutterY },
+        { id: 11, x: cx, y: y2Start },
+      ]);
+
+      // Spread 1
+      await commands.dispatchTouch("touchMove", [
+        { id: 10, x: cx, y: gutterY - 30 },
+        { id: 11, x: cx, y: y2Start + 30 },
+      ]);
+      await expect.poll(() => page1.getBoundingClientRect().width).toBeGreaterThan(width0 + 30);
+      const width1 = page1.getBoundingClientRect().width;
+
+      // Spread 2
+      await commands.dispatchTouch("touchMove", [
+        { id: 10, x: cx, y: gutterY - 70 },
+        { id: 11, x: cx, y: y2Start + 70 },
+      ]);
+      await expect.poll(() => page1.getBoundingClientRect().width).toBeGreaterThan(width1 + 30);
+      const width2 = page1.getBoundingClientRect().width;
+
+      // Spread 3
+      await commands.dispatchTouch("touchMove", [
+        { id: 10, x: cx, y: gutterY - 110 },
+        { id: 11, x: cx, y: y2Start + 110 },
+      ]);
+      await expect.poll(() => page1.getBoundingClientRect().width).toBeGreaterThan(width2 + 30);
+
+      await commands.dispatchTouch("touchEnd", [{ id: 11, x: cx, y: y2Start + 110 }]);
+      await commands.dispatchTouch("touchEnd", []);
+    } else {
+      const gutterChild = (scrollHost.firstElementChild as HTMLElement | null) ?? scrollHost;
+      gutterChild.dispatchEvent(
+        new PointerEvent("pointerdown", {
+          pointerId: 91,
+          pointerType: "touch",
+          button: 0,
+          clientX: cx,
+          clientY: gutterY,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      scrollHost.dispatchEvent(
+        new PointerEvent("pointerdown", {
+          pointerId: 92,
+          pointerType: "touch",
+          button: 0,
+          clientX: cx,
+          clientY: y2Start,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      gutterChild.dispatchEvent(
+        new PointerEvent("lostpointercapture", {
+          pointerId: 91,
+          pointerType: "touch",
+          bubbles: true,
+        }),
+      );
+      let prevWidth = width0;
+      for (const delta of [30, 70, 110]) {
+        scrollHost.dispatchEvent(
+          new PointerEvent("pointermove", {
+            pointerId: 91,
+            pointerType: "touch",
+            button: 0,
+            clientX: cx,
+            clientY: gutterY - delta,
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+        scrollHost.dispatchEvent(
+          new PointerEvent("pointermove", {
+            pointerId: 92,
+            pointerType: "touch",
+            button: 0,
+            clientX: cx,
+            clientY: y2Start + delta,
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+        const expectedMin = prevWidth + 30;
+        await expect.poll(() => page1.getBoundingClientRect().width).toBeGreaterThan(expectedMin);
+        prevWidth = page1.getBoundingClientRect().width;
+      }
+      scrollHost.dispatchEvent(
+        new PointerEvent("pointerup", {
+          pointerId: 91,
+          pointerType: "touch",
+          button: 0,
+          clientX: cx,
+          clientY: gutterY - 110,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      scrollHost.dispatchEvent(
+        new PointerEvent("pointerup", {
+          pointerId: 92,
+          pointerType: "touch",
+          button: 0,
+          clientX: cx,
+          clientY: y2Start + 110,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    }
+
+    expect(
+      screen.container.querySelector('[role="dialog"][aria-label="New annotation"]'),
+    ).toBeNull();
   });
 });

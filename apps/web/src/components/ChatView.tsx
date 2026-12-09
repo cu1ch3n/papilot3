@@ -3137,6 +3137,8 @@ export default function ChatView(props: ChatViewProps) {
     scriptKeybindings,
     getShortcutContext,
     threadFindActive: isThreadFindActive,
+    scopedFindDismissal: docked,
+    findOwnerElement: docked ? workspaceLayoutElement : null,
     composerRef,
     branchToolbarRef,
     closeThreadFind: () => {
@@ -3159,8 +3161,9 @@ export default function ChatView(props: ChatViewProps) {
           return false;
         if (
           docked &&
-          workspaceLayoutElement !== null &&
-          (!(event.target instanceof Node) || !workspaceLayoutElement.contains(event.target))
+          (workspaceLayoutElement === null ||
+            !(event.target instanceof Node) ||
+            !workspaceLayoutElement.contains(event.target))
         ) {
           return false;
         }

@@ -1189,7 +1189,6 @@ export function ManuscriptPdfViewer(props: {
   const activeRegionPointersRef = useRef(
     new Map<number, { x: number; y: number; readonly pointerType: string }>(),
   );
-  const releasingRegionPointersRef = useRef(new Set<number>());
   const regionMultiTouchRef = useRef(false);
   const regionDragRef = useRef<{
     readonly pointerId: number;
@@ -1559,10 +1558,51 @@ export function ManuscriptPdfViewer(props: {
     return () => clearTimeout(timer);
   }, [flash]);
 
-  useEffect(() => {
-    if (findOpen) {
+  const findReturnFocusRef = useRef<HTMLElement | null>(null);
+  const prevFindOpenRef = useRef(false);
+
+  const restoreFocusAfterFindClose = () => {
+    const returnEl = findReturnFocusRef.current;
+    findReturnFocusRef.current = null;
+    if (
+      returnEl &&
+      returnEl.isConnected &&
+      returnEl.closest("[hidden],[inert]") === null &&
+      returnEl.getClientRects().length > 0 &&
+      !("disabled" in returnEl && (returnEl as HTMLButtonElement).disabled)
+    ) {
+      returnEl.focus({ preventScroll: true });
+      return;
+    }
+    scrollRef.current?.focus({ preventScroll: true });
+  };
+
+  useLayoutEffect(() => {
+    const wasOpen = prevFindOpenRef.current;
+    prevFindOpenRef.current = findOpen;
+    if (findOpen && !wasOpen) {
+      const active = document.activeElement;
+      findReturnFocusRef.current =
+        active instanceof HTMLElement && active !== document.body ? active : null;
       findInputRef.current?.focus({ preventScroll: true });
       findInputRef.current?.select();
+    } else if (!findOpen && wasOpen) {
+      const active = document.activeElement;
+      if (!active || active === document.body) {
+        const returnEl = findReturnFocusRef.current;
+        findReturnFocusRef.current = null;
+        if (
+          returnEl &&
+          returnEl.isConnected &&
+          returnEl.closest("[hidden],[inert]") === null &&
+          returnEl.getClientRects().length > 0 &&
+          !("disabled" in returnEl && (returnEl as HTMLButtonElement).disabled)
+        ) {
+          returnEl.focus({ preventScroll: true });
+        } else {
+          scrollRef.current?.focus({ preventScroll: true });
+        }
+      }
     }
   }, [findOpen]);
 
@@ -1769,11 +1809,10 @@ export function ManuscriptPdfViewer(props: {
     if (!host) return;
     try {
       if (host.hasPointerCapture(pointerId)) {
-        releasingRegionPointersRef.current.add(pointerId);
         host.releasePointerCapture(pointerId);
       }
     } catch {
-      releasingRegionPointersRef.current.delete(pointerId);
+      // Synthetic pointer events may not support capture.
     }
   };
 
@@ -1818,19 +1857,9 @@ export function ManuscriptPdfViewer(props: {
   };
 
   const resetAllRegionGestures = () => {
-    const host = scrollRef.current;
-    if (host) {
-      for (const pointerId of activeRegionPointersRef.current.keys()) {
-        try {
-          if (host.hasPointerCapture(pointerId)) {
-            host.releasePointerCapture(pointerId);
-          }
-        } catch {
-          // Synthetic pointer events may not support capture.
-        }
-      }
+    for (const pointerId of activeRegionPointersRef.current.keys()) {
+      releaseRegionCaptureQuietly(pointerId);
     }
-    releasingRegionPointersRef.current.clear();
     activeRegionPointersRef.current.clear();
     regionMultiTouchRef.current = false;
     pinchStateRef.current = null;
@@ -1889,7 +1918,6 @@ export function ManuscriptPdfViewer(props: {
     // Palm rejection: ignore touch contacts while a stylus/pen drag is active.
     if (event.pointerType === "touch" && hasActivePenPointer()) return;
 
-    releasingRegionPointersRef.current.delete(event.pointerId);
     activeRegionPointersRef.current.set(event.pointerId, {
       x: event.clientX,
       y: event.clientY,
@@ -2036,7 +2064,11 @@ export function ManuscriptPdfViewer(props: {
   };
 
   const handleRegionLostPointerCapture = (event: ReactPointerEvent<HTMLDivElement>) => {
-    if (releasingRegionPointersRef.current.delete(event.pointerId)) return;
+    // Ignore bubbled lostpointercapture from child elements (e.g. a gutter child losing
+    // implicit touch capture when the scroll host claims capture on pinch entry) and ignore
+    // stale events when the host currently owns capture for this pointer.
+    if (event.target !== event.currentTarget) return;
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) return;
     endRegionPointer(event.pointerId, { commit: false, releaseCapture: false });
   };
 
@@ -2253,6 +2285,22 @@ export function ManuscriptPdfViewer(props: {
       {findOpen ? (
         <div
           data-pdf-find-bar
+          onKeyDown={(event) => {
+            if (
+              event.defaultPrevented ||
+              event.nativeEvent.isComposing ||
+              event.keyCode === 229 ||
+              event.nativeEvent.keyCode === 229
+            ) {
+              return;
+            }
+            if (event.key === "Escape") {
+              event.preventDefault();
+              event.stopPropagation();
+              onFindOpenChange(false);
+              restoreFocusAfterFindClose();
+            }
+          }}
           className="pointer-events-auto absolute top-3 right-3 z-20 flex w-fit max-w-[calc(100%-24px)] items-center gap-1 rounded-lg border border-border bg-card/95 p-1.5 shadow-md backdrop-blur-xs"
         >
           <InputGroup className="w-48">
@@ -2280,9 +2328,6 @@ export function ManuscriptPdfViewer(props: {
                 if (event.key === "Enter") {
                   event.preventDefault();
                   stepMatch(event.shiftKey ? -1 : 1);
-                } else if (event.key === "Escape") {
-                  event.preventDefault();
-                  onFindOpenChange(false);
                 }
               }}
             />
@@ -2323,7 +2368,10 @@ export function ManuscriptPdfViewer(props: {
             variant="ghost"
             size="icon-xs"
             aria-label={gt`Close search`}
-            onClick={() => onFindOpenChange(false)}
+            onClick={() => {
+              onFindOpenChange(false);
+              restoreFocusAfterFindClose();
+            }}
           >
             <XIcon className="size-3.5" />
           </Button>

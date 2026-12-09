@@ -12,6 +12,8 @@ import { AppRoot } from "~/AppRoot";
 // Keep ChatView's first React Compiler transform out of individual test timeouts.
 import "~/components/ChatView";
 import { BackgroundThreadContext } from "~/components/chat/backgroundThread";
+import type { ChatComposerHandle } from "~/components/chat/ChatComposer";
+import { useChatShortcuts } from "~/components/chat/useChatShortcuts";
 import { DraftId, readComposerDraftPrompt, useComposerDraftStore } from "~/composerDraftStore";
 import {
   notifyThreadLayoutsChanged,
@@ -247,16 +249,16 @@ describe("ThreadRouteView Seam W9 integration", () => {
         .poll(() => document.querySelector('[data-stub-thread-layout="true"]'))
         .not.toBeNull();
 
-      // Wait for ChatComposer's initial mount auto-focus to finish before blurring to body so
-      // it cannot steal focus mid-keystroke; 'q' advertised via data-active-surface-keyshortcuts
-      // must reach the sibling surface and NOT type into ChatComposer.
-      await expect.element(page.getByTestId("composer-editor")).toHaveFocus();
+      // Focus on document.body and dispatch 'q' synchronously so ChatComposer's async mount
+      // auto-focus cannot race between blur and the keydown event: 'q' advertised via
+      // data-active-surface-keyshortcuts must reach the sibling surface, not ChatComposer.
       if (document.activeElement instanceof HTMLElement) {
         document.activeElement.blur();
       }
       expect(document.activeElement).toBe(document.body);
-
-      await userEvent.keyboard("q");
+      document.body.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "q", code: "KeyQ", bubbles: true, cancelable: true }),
+      );
       await expect
         .element(page.getByTestId("stub-tool-button"))
         .toHaveAttribute("aria-pressed", "true");
@@ -291,6 +293,9 @@ describe("ThreadRouteView Seam W9 integration", () => {
       // Hide the docked chat pane (BackgroundThreadContext=true): stray letters AND pastes must
       // NOT reach the hidden composer.
       await userEvent.click(page.getByTestId("stub-toggle-chat"));
+      await expect
+        .poll(() => document.querySelector('[data-stub-chat-slot="true"]')?.hasAttribute("hidden"))
+        .toBe(true);
       if (document.activeElement instanceof HTMLElement) {
         document.activeElement.blur();
       }
@@ -304,6 +309,9 @@ describe("ThreadRouteView Seam W9 integration", () => {
 
       // Unhide chat, focus inside docked ChatView: Mod+F opens real ThreadFindBar.
       await userEvent.click(page.getByTestId("stub-toggle-chat"));
+      await expect
+        .poll(() => document.querySelector('[data-stub-chat-slot="true"]')?.hasAttribute("hidden"))
+        .toBe(false);
       const composer = document.querySelector('[data-testid="composer-editor"]') as HTMLElement;
       composer.focus();
       composer.dispatchEvent(
@@ -312,8 +320,21 @@ describe("ThreadRouteView Seam W9 integration", () => {
       await expect.poll(() => document.querySelector("[data-thread-find-bar]")).not.toBeNull();
       expect(document.querySelector('[data-stub-sibling-find="true"]')).toBeNull();
 
-      // Hide chat while ThreadFindBar is open: pressing Escape over the visible sibling surface
-      // must NOT close the hidden chat's Find bar or prevent Escape from reaching the sibling.
+      // Even while docked chat is visible with ThreadFindBar open, pressing Escape over the
+      // sibling surface must NOT be consumed by chat or close docked ThreadFindBar.
+      sibling.focus();
+      const escOverVisibleSibling = new KeyboardEvent("keydown", {
+        key: "Escape",
+        code: "Escape",
+        bubbles: true,
+        cancelable: true,
+      });
+      sibling.dispatchEvent(escOverVisibleSibling);
+      expect(escOverVisibleSibling.defaultPrevented).toBe(false);
+      expect(document.querySelector("[data-thread-find-bar]")).not.toBeNull();
+
+      // Hide chat while ThreadFindBar is open: pressing Escape over the sibling surface must
+      // also leave Escape unconsumed and ThreadFindBar open.
       await userEvent.click(page.getByTestId("stub-toggle-chat"));
       await expect
         .poll(() => document.querySelector('[data-stub-chat-slot="true"]')?.hasAttribute("hidden"))
@@ -328,13 +349,21 @@ describe("ThreadRouteView Seam W9 integration", () => {
       sibling.dispatchEvent(escOverSibling);
       expect(escOverSibling.defaultPrevented).toBe(false);
 
-      // Show chat again: ThreadFindBar must still be open until Escape is pressed while visible.
+      // Show chat again and focus inside the visible docked chat: Escape closes ThreadFindBar.
       await userEvent.click(page.getByTestId("stub-toggle-chat"));
-      expect(document.querySelector("[data-thread-find-bar]")).not.toBeNull();
+      await expect
+        .poll(() => document.querySelector('[data-stub-chat-slot="true"]')?.hasAttribute("hidden"))
+        .toBe(false);
+      const threadFindInput = document.querySelector(
+        '[data-thread-find-bar] input[aria-label="Find in thread"]',
+      ) as HTMLInputElement | null;
+      expect(threadFindInput).not.toBeNull();
 
+      threadFindInput!.focus();
+      expect(document.activeElement).toBe(threadFindInput);
       await userEvent.keyboard("{Escape}");
       await expect.poll(() => document.querySelector("[data-thread-find-bar]")).toBeNull();
-      composer.focus();
+      await userEvent.click(page.getByTestId("composer-editor"));
       await userEvent.keyboard("q");
       await expect
         .poll(() => readComposerDraftPrompt(scopeThreadRef(ENVIRONMENT_ID, threadId)))
@@ -509,5 +538,75 @@ describe("ThreadRouteView Seam W9 integration", () => {
     } finally {
       unregisterLayout();
     }
+  });
+
+  it("routes body-focused advertised sibling keys via real useChatShortcuts without composer autofocus", async () => {
+    const composerKeys: string[] = [];
+    const siblingKeys: string[] = [];
+
+    function DockedShortcutHarness() {
+      useChatShortcuts({
+        enabled: true,
+        keybindings: [],
+        scriptKeybindings: [],
+        getShortcutContext: () => ({
+          terminalFocus: false,
+          terminalOpen: false,
+          previewFocus: false,
+          previewOpen: false,
+          isWeb: true,
+          isDesktop: false,
+          modelPickerOpen: false,
+        }),
+        threadFindActive: false,
+        composerRef: {
+          current: {
+            insertTextAtEnd: (key: string) => {
+              composerKeys.push(key);
+              return true;
+            },
+            isModelPickerOpen: () => false,
+            toggleModelPicker: () => undefined,
+          } as Partial<ChatComposerHandle> as ChatComposerHandle,
+        },
+        branchToolbarRef: { current: null },
+        closeThreadFind: () => undefined,
+        commands: {},
+        fallback: () => undefined,
+      });
+
+      useEffect(() => {
+        const onKeyDown = (event: KeyboardEvent) => {
+          if (event.defaultPrevented) return;
+          if (event.key.toLowerCase() === "q") {
+            event.preventDefault();
+            siblingKeys.push(event.key);
+          }
+        };
+        window.addEventListener("keydown", onKeyDown);
+        return () => window.removeEventListener("keydown", onKeyDown);
+      }, []);
+
+      return (
+        <div className="flex h-full w-full">
+          <section data-active-surface-keyshortcuts="Q" className="h-24 w-48">
+            Sibling surface
+          </section>
+          <div data-chat-docked="true" className="h-24 w-48">
+            Docked chat
+          </div>
+        </div>
+      );
+    }
+
+    await using _screen = await render(<DockedShortcutHarness />, { router: false });
+    if (document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur();
+    }
+    expect(document.activeElement).toBe(document.body);
+
+    await userEvent.keyboard("qa");
+    expect(siblingKeys).toEqual(["q"]);
+    expect(composerKeys).toEqual(["a"]);
   });
 });

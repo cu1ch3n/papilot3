@@ -104,6 +104,10 @@ interface ChatShortcutsInput {
     readonly modelPickerOpen: boolean;
   };
   readonly threadFindActive: boolean;
+  /** When true, Escape only dismisses thread find while focus/target is inside a visible `findOwnerElement`. */
+  readonly scopedFindDismissal?: boolean;
+  /** Optional root element that owns Escape-to-dismiss-find when chat is docked beside another surface. */
+  readonly findOwnerElement?: HTMLElement | null;
   /** Takes type-to-focus keys and the composer and branch toolbar chords. */
   readonly composerRef: ComposerHandleRef;
   readonly branchToolbarRef: { readonly current: BranchToolbarHandle | null };
@@ -214,6 +218,15 @@ export function useChatShortcuts(input: ChatShortcutsInput) {
       event.keyCode === 229 ||
       isCommandPaletteOpen() ||
       (sideChatOwnerFor(event.target) !== null) !== embedded
+    )
+      return;
+    const findOwner = input.findOwnerElement ?? null;
+    if (
+      (input.scopedFindDismissal === true && findOwner === null) ||
+      (findOwner !== null &&
+        (findOwner.closest("[hidden], [inert]") !== null ||
+          !(event.target instanceof Node) ||
+          !findOwner.contains(event.target)))
     )
       return;
     const context = input.getShortcutContext(event.target);
