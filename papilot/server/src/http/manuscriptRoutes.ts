@@ -143,22 +143,23 @@ export const handleManuscriptArtifactRequest = Effect.fn(
     return HttpServerResponse.text("Bad Request", { status: 400 });
   }
 
-  const artifact = yield* manuscripts
-    .resolveBuildArtifact(rawProjectId as ProjectId, buildKey)
-    .pipe(Effect.orElseSucceed(() => null));
-  if (!artifact) {
+  // A build that commits between resolving and opening prunes the key just resolved, so
+  // `latest` resolves again once and opens the new current key.
+  const resolveAndOpen = Effect.fn("PapilotHttp.resolveAndOpenArtifact")(function* () {
+    const artifact = yield* manuscripts
+      .resolveBuildArtifact(rawProjectId as ProjectId, buildKey)
+      .pipe(Effect.orElseSucceed(() => null));
+    const path = artifact ? (kind === "pdf" ? artifact.pdfPath : artifact.synctexPath) : null;
+    if (!artifact || !path) return null;
+    const opened = yield* Effect.promise(() => NodeFS.promises.open(path, "r").catch(() => null));
+    return opened ? { artifact, filePath: path, handle: opened } : null;
+  });
+  const opened =
+    (yield* resolveAndOpen()) ?? (buildKey === "latest" ? yield* resolveAndOpen() : null);
+  if (!opened) {
     return HttpServerResponse.text("Not Found", { status: 404 });
   }
-
-  const filePath = kind === "pdf" ? artifact.pdfPath : artifact.synctexPath;
-  if (!filePath) {
-    return HttpServerResponse.text("Not Found", { status: 404 });
-  }
-
-  const handle = yield* Effect.promise(() => NodeFS.promises.open(filePath, "r").catch(() => null));
-  if (!handle) {
-    return HttpServerResponse.text("Not Found", { status: 404 });
-  }
+  const { artifact, filePath, handle } = opened;
   const stat = yield* Effect.promise(() => handle.stat().catch(() => null));
   if (!stat || !stat.isFile()) {
     yield* closeHandle(handle);

@@ -258,24 +258,34 @@ describe("ManuscriptService build pipeline", () => {
   );
 
   it.live(
-    "publishes each build into its own directory keyed by PDF and SyncTeX content, switches only on commit, and prunes superseded keys",
+    "publishes each build into its own directory keyed by PDF and SyncTeX content, switches only on commit, prunes superseded keys, and leaves nothing behind when staging fails or is cancelled",
     () => {
       const workspace = createTestWorkspace("papilot-build-publish-");
       const paperDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "paper"));
       const project = workspace.addProject("proj-publish", paperDir, "Publish Paper");
-      const outputs: Array<{ readonly synctex: string | null }> = [];
+      const synctexOutputs: string[] = [];
+      let copyMode: "ok" | "fail-synctex" | "pause-log" = "ok";
+      const copied: string[] = [];
+      const logCopyStarted = Promise.withResolvers<void>();
+      const releaseLogCopy = Promise.withResolvers<void>();
 
       const compileRunner = async (opts: CompileOptions): Promise<CompileResult> => {
         const result = stubCompileResult(opts.outDir, "main.tex", "identical PDF bytes");
-        const next = outputs.shift() ?? { synctex: "A" };
         const synctexPath = NodePath.join(opts.outDir, "main.synctex.gz");
-        if (next.synctex === null) {
-          NodeFS.rmSync(synctexPath, { force: true });
-          // The runner reports a SyncTeX file that can't be copied, so staging fails midway.
-          return { ...result, synctexPath };
-        }
-        NodeFS.writeFileSync(synctexPath, next.synctex);
+        NodeFS.writeFileSync(synctexPath, synctexOutputs.shift() ?? "A");
         return { ...result, synctexPath };
+      };
+      // Both files hash fine, so a failure here is the second copy, after the PDF was copied.
+      const copyFile = async (from: string, to: string, mode?: number) => {
+        copied.push(NodePath.basename(from));
+        if (copyMode === "fail-synctex" && from.endsWith(".synctex.gz")) {
+          throw new Error("EIO: simulated copy failure");
+        }
+        if (copyMode === "pause-log" && from.endsWith(".log")) {
+          logCopyStarted.resolve();
+          await releaseLogCopy.promise;
+        }
+        await NodeFS.promises.copyFile(from, to, mode);
       };
 
       return Effect.gen(function* () {
@@ -290,14 +300,14 @@ describe("ManuscriptService build pipeline", () => {
           "published",
         );
 
-        outputs.push({ synctex: "A" });
+        synctexOutputs.push("A");
         const first = yield* manuscripts.compile({ projectId });
         const firstArtifact = yield* manuscripts.resolveBuildArtifact(projectId, first.key!);
         expect(NodePath.basename(NodePath.dirname(firstArtifact!.pdfPath))).toBe(first.key);
         expect(NodeFS.readFileSync(firstArtifact!.synctexPath!, "utf8")).toBe("A");
 
         // Same PDF bytes, different SyncTeX: a different key, so cached SyncTeX URLs stay correct.
-        outputs.push({ synctex: "B" });
+        synctexOutputs.push("B");
         const second = yield* manuscripts.compile({ projectId });
         expect(second.key).not.toBe(first.key);
         const secondArtifact = yield* manuscripts.resolveBuildArtifact(projectId, second.key!);
@@ -305,16 +315,39 @@ describe("ManuscriptService build pipeline", () => {
         expect(yield* manuscripts.resolveBuildArtifact(projectId, first.key!)).toBeNull();
         expect(NodeFS.readdirSync(publishedRoot)).toEqual([second.key]);
 
-        // Staging fails after the PDF was copied: the served build doesn't change at all.
-        outputs.push({ synctex: null });
+        // The second copy fails after the PDF was copied: the served build doesn't change at all.
+        copyMode = "fail-synctex";
+        synctexOutputs.push("C");
+        copied.length = 0;
         const failed = yield* manuscripts.compile({ projectId }).pipe(Effect.result);
         expect(Result.isFailure(failed)).toBe(true);
+        expect(copied).toEqual(["main.pdf", "main.synctex.gz"]);
         const still = yield* manuscripts.resolveBuildArtifact(projectId, "latest");
         expect(still?.buildKey).toBe(second.key);
         expect(NodeFS.readFileSync(still!.synctexPath!, "utf8")).toBe("B");
         expect(NodeFS.readdirSync(publishedRoot)).toEqual([second.key]);
+
+        // A cancel after staging removes the staged key directory and its log.
+        copyMode = "pause-log";
+        synctexOutputs.push("D");
+        const cancelled = yield* manuscripts
+          .compile({ projectId })
+          .pipe(Effect.result, Effect.forkChild);
+        yield* Effect.promise(() => logCopyStarted.promise);
+        expect(NodeFS.readdirSync(publishedRoot)).toHaveLength(2);
+        expect((yield* manuscripts.cancelCompile(projectId)).cancelled).toBe(true);
+        releaseLogCopy.resolve();
+        expect(Result.isFailure(yield* Fiber.join(cancelled))).toBe(true);
+        expect(NodeFS.readdirSync(publishedRoot)).toEqual([second.key]);
+        const committedLog = (yield* manuscripts.resolveBuildArtifact(projectId, "latest"))
+          ?.logPath;
+        expect(NodeFS.readdirSync(NodePath.join(publishedRoot, "..", "logs"))).toEqual([
+          NodePath.basename(committedLog!),
+        ]);
       }).pipe(
-        Effect.provide(makePapilotTestLayer(workspace, { compileRunner, progressCoalesceMs: 0 })),
+        Effect.provide(
+          makePapilotTestLayer(workspace, { compileRunner, copyFile, progressCoalesceMs: 0 }),
+        ),
         Effect.ensuring(Effect.sync(() => workspace.cleanup())),
       );
     },

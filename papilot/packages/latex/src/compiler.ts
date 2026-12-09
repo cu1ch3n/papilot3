@@ -505,10 +505,11 @@ export async function compileLatex(options: CompileOptions): Promise<CompileResu
     let leaderExited = false;
     let settled = false;
     let drainTimer: ReturnType<typeof setTimeout> | null = null;
-    let teardown: Promise<string | null> = Promise.resolve(null);
+    let teardown: Promise<string | null> | null = null;
 
+    // A cancel followed by the drain bound asks twice; the first teardown stands.
     const killTree = () => {
-      if (child.pid === undefined || (!isPosix && leaderExited)) return;
+      if (teardown !== null || child.pid === undefined || (!isPosix && leaderExited)) return;
       teardown = killProcessTree(child.pid).then(
         () => null,
         (error: unknown) => (error instanceof Error ? error.message : String(error)),
@@ -523,7 +524,9 @@ export async function compileLatex(options: CompileOptions): Promise<CompileResu
       signal?.removeEventListener("abort", onAbort);
       child.stdout?.destroy();
       child.stderr?.destroy();
-      void teardown.then((teardownFailure) => resolve({ code: exitCode, killed, teardownFailure }));
+      void (teardown ?? Promise.resolve(null)).then((teardownFailure) =>
+        resolve({ code: exitCode, killed, teardownFailure }),
+      );
     };
     // A descendant can keep stdio open after latexmk exits; past the drain bound, kill the
     // group so nothing outlives the compile.
