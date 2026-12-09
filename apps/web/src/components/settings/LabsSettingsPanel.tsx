@@ -32,7 +32,7 @@ import {
 import { useOptionalSettingsScope, useSettingsScope } from "./SettingsScopeContext";
 import { firstManagedDenial, usePrimaryManagedPolicy } from "~/state/managedPolicy";
 import { threadPopoutsSupported } from "~/threadPopoutStore";
-import { ExtensionFeatureFlagsSection } from "./ExtensionFeatureFlagsSection";
+import { ExtensionSettingsSections } from "~/extensions/settingsSections";
 
 /** Features still settling in. */
 export function LabsSettingsPanel() {
@@ -54,7 +54,7 @@ export function LabsSettingsPanel() {
         <FastWorktreeCheckoutRow />
         <AgentFeedbackRow />
       </SettingsSection>
-      <ExtensionFeatureFlagsSection placement="labs" />
+      <ExtensionSettingsSections placement="labs" />
     </SettingsPageContainer>
   );
 }
