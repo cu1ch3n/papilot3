@@ -11,11 +11,12 @@ import * as Alchemy from "alchemy";
 import * as Alchemist from "alchemy/Alchemist";
 import * as Output from "alchemy/Output";
 import * as Provider from "alchemy/Provider";
-import { inMemoryState, State } from "alchemy/State";
+import { inMemoryState, State, StateStoreError } from "alchemy/State";
 import * as Provisioning from "alchemy/State/Provisioning";
 import * as Test from "@alchemy.run/test/Vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { afterAll, beforeAll, describe, expect, it } from "@effect/vitest";
+import * as Cause from "effect/Cause";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -1690,6 +1691,19 @@ describe("Papilot relay workflow deploy guards, CI-only gate, resource-TYPE clas
             }
           }
           expect(Exit.isFailure(missingStoreExit)).toBe(true);
+          if (Exit.isFailure(missingStoreExit)) {
+            const failure = Cause.squash(missingStoreExit.cause);
+            expect(failure).toBeInstanceOf(StateStoreError);
+            if (failure instanceof StateStoreError) {
+              expect(failure.message).toContain(
+                "Cloudflare State Store 'alchemy-state-store' not found",
+              );
+              expect(failure.requires).toEqual({
+                action: "bootstrap",
+                command: "alchemy state bootstrap --backend cloudflare",
+              });
+            }
+          }
           expect(missingStoreUpdateStateStore).toBe(false);
           expect(missingStoreBootstrapCalls).toBe(0);
 
@@ -1884,6 +1898,186 @@ describe("Papilot relay workflow deploy guards, CI-only gate, resource-TYPE clas
       }).pipe(Effect.provide(Alchemist.layer()), Effect.scoped),
   );
 
+  it("exercises the PRODUCTION relay-deploy.ts CLI adapter with a fake Alchemist and asserts updateStateStore for both plan (false) and deploy (true)", () => {
+    const requireFromRelay = NodeModule.createRequire(NodePath.join(RELAY_DIR, "package.json"));
+    const alchemistEntry = requireFromRelay.resolve("alchemy/Alchemist");
+    const alchemyPkgDir = NodePath.resolve(NodePath.dirname(alchemistEntry), "../..");
+    const registerOxcUrl = NodeURL.pathToFileURL(
+      NodePath.join(alchemyPkgDir, "bin", "register-oxc.js"),
+    ).href;
+    const alchemistUrl = NodeURL.pathToFileURL(alchemistEntry).href;
+    const effectUrl = NodeURL.pathToFileURL(requireFromRelay.resolve("effect/Effect")).href;
+    const layerUrl = NodeURL.pathToFileURL(requireFromRelay.resolve("effect/Layer")).href;
+
+    const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-relay-cli-"));
+    try {
+      const hookPath = NodePath.join(tmpDir, "fake-alchemist-hook.mjs");
+      NodeFS.writeFileSync(
+        hookPath,
+        `
+import * as NodeFS from "node:fs";
+import * as NodeModule from "node:module";
+
+const alchemistUrl = process.env.PAPILOT_TEST_ALCHEMIST_URL;
+const registerOxcUrl = process.env.PAPILOT_TEST_REGISTER_OXC_URL;
+const effectUrl = process.env.PAPILOT_TEST_EFFECT_URL;
+const layerUrl = process.env.PAPILOT_TEST_LAYER_URL;
+const traceFile = process.env.PAPILOT_TEST_TRACE_FILE;
+
+globalThis.fetch = async (input) => {
+  const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+  if (url.includes("api.planetscale.com/v1/organizations/")) {
+    return new Response(
+      JSON.stringify({
+        cluster_name: "PS_5_AWS_X86",
+        has_replicas: false,
+        has_read_only_replicas: false,
+        region: { slug: "ap-northeast" },
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+  }
+  throw new Error(\`Unexpected fetch in production CLI adapter test: \${url}\`);
+};
+
+const fakeAlchemistSource = \`
+  import * as NodeFS from "node:fs";
+  import * as Effect from \${JSON.stringify(effectUrl)};
+  import * as Layer from \${JSON.stringify(layerUrl)};
+  const traceFile = \${JSON.stringify(traceFile)};
+  const record = (entry) => {
+    const prev = NodeFS.existsSync(traceFile)
+      ? JSON.parse(NodeFS.readFileSync(traceFile, "utf8"))
+      : [];
+    prev.push(entry);
+    NodeFS.writeFileSync(traceFile, JSON.stringify(prev), "utf8");
+  };
+  export const layer = () => Layer.empty;
+  export const importStack = (main) =>
+    Effect.sync(() => {
+      record({ method: "importStack", main });
+      return { __fakeStack: true, main };
+    });
+  export const plan = (options) =>
+    Effect.sync(() => {
+      record({
+        method: "plan",
+        stage: options.stage,
+        operation: options.operation,
+        updateStateStore: options.updateStateStore,
+        hasStack: Boolean(options.stack),
+      });
+      return {
+        __snapshotTag: "prod-cli-snapshot",
+        native: {
+          resources: {
+            Api: {
+              action: "noop",
+              resource: { Type: "Cloudflare.Worker", LogicalId: "Api" },
+            },
+          },
+          actions: {},
+          deletions: {},
+          actionDeletions: {},
+          output: undefined,
+          cycleMembers: new Set(),
+        },
+      };
+    });
+  export const apply = (snapshot) =>
+    Effect.sync(() => {
+      record({
+        method: "apply",
+        snapshotTag: snapshot?.__snapshotTag ?? null,
+      });
+      return { workerName: "fake-applied" };
+    });
+\`;
+
+NodeModule.registerHooks({
+  load(url, context, nextLoad) {
+    if (url === registerOxcUrl) {
+      return { format: "module", shortCircuit: true, source: "export {};" };
+    }
+    if (url === alchemistUrl) {
+      return { format: "module", shortCircuit: true, source: fakeAlchemistSource };
+    }
+    return nextLoad(url, context);
+  },
+});
+`,
+        "utf8",
+      );
+
+      const runCli = (mode: "plan" | "deploy") => {
+        const traceFile = NodePath.join(tmpDir, `trace-${mode}.json`);
+        const res = NodeChildProcess.spawnSync(
+          process.execPath,
+          [
+            "--import",
+            NodeURL.pathToFileURL(hookPath).href,
+            NodePath.join(REPO_ROOT, "papilot/scripts/relay-deploy.ts"),
+            mode,
+            "--stage",
+            "staging",
+          ],
+          {
+            cwd: REPO_ROOT,
+            encoding: "utf8",
+            env: {
+              PATH: process.env.PATH ?? "",
+              ...validCiEnv("staging"),
+              PAPILOT_TEST_ALCHEMIST_URL: alchemistUrl,
+              PAPILOT_TEST_REGISTER_OXC_URL: registerOxcUrl,
+              PAPILOT_TEST_EFFECT_URL: effectUrl,
+              PAPILOT_TEST_LAYER_URL: layerUrl,
+              PAPILOT_TEST_TRACE_FILE: traceFile,
+            },
+          },
+        );
+        expect(res.status, `relay-deploy.ts ${mode} failed: ${res.stderr}`).toBe(0);
+        return JSON.parse(NodeFS.readFileSync(traceFile, "utf8")) as ReadonlyArray<
+          Record<string, unknown>
+        >;
+      };
+
+      const planTrace = runCli("plan");
+      const planCalls = planTrace.filter((entry) => entry.method === "plan");
+      const planApplyCalls = planTrace.filter((entry) => entry.method === "apply");
+      expect(planCalls).toEqual([
+        {
+          method: "plan",
+          stage: "staging",
+          operation: "deploy",
+          updateStateStore: false,
+          hasStack: true,
+        },
+      ]);
+      expect(planApplyCalls).toEqual([]);
+
+      const deployTrace = runCli("deploy");
+      const deployPlanCalls = deployTrace.filter((entry) => entry.method === "plan");
+      const deployApplyCalls = deployTrace.filter((entry) => entry.method === "apply");
+      expect(deployPlanCalls).toEqual([
+        {
+          method: "plan",
+          stage: "staging",
+          operation: "deploy",
+          updateStateStore: true,
+          hasStack: true,
+        },
+      ]);
+      expect(deployApplyCalls).toEqual([
+        {
+          method: "apply",
+          snapshotTag: "prod-cli-snapshot",
+        },
+      ]);
+    } finally {
+      NodeFS.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   it("fails closed in text plan parser on empty/malformed plans, blank-line split/duplicate blocks, count mismatches, and protected mutations", () => {
     const safePlan = [
       "[00:00:01] INFO: Plan ready (10s)",
@@ -1929,12 +2123,15 @@ describe("end-to-end workflow, stack, provider, and worker wiring invariants", (
           string,
           {
             readonly if?: string;
+            readonly "continue-on-error"?: unknown;
             readonly concurrency?: Readonly<Record<string, unknown>>;
             readonly environment?: unknown;
             readonly env?: unknown;
             readonly with?: unknown;
             readonly secrets?: unknown;
             readonly steps?: ReadonlyArray<{
+              readonly if?: unknown;
+              readonly "continue-on-error"?: unknown;
               readonly env?: unknown;
               readonly with?: unknown;
               readonly run?: string;
@@ -1947,8 +2144,9 @@ describe("end-to-end workflow, stack, provider, and worker wiring invariants", (
     const normalizeExpr = (value: unknown): string =>
       typeof value === "string" ? value.trim().replace(/\s+/g, " ") : "";
 
-    const SECRET_CONTEXT_RE = /\$\{\{[\s\S]*?\bsecrets\b[\s\S]*?\}\}|\bsecrets\s*(?:\.|\[)/;
-    const INPUT_INTERPOLATION_RE = /\$\{\{[\s\S]*?\b(?:inputs|github\.event\.inputs)\b[\s\S]*?\}\}/;
+    const SECRET_CONTEXT_RE = /\$\{\{[\s\S]*?\bsecrets\b[\s\S]*?\}\}|\bsecrets\s*(?:\.|\[)/i;
+    const INPUT_INTERPOLATION_RE =
+      /\$\{\{[\s\S]*?\b(?:inputs|github\.event\.inputs)\b[\s\S]*?\}\}/i;
 
     const collectSecretRefs = (value: unknown, pathLabel: string): ReadonlyArray<string> => {
       if (typeof value === "string") {
@@ -1965,12 +2163,24 @@ describe("end-to-end workflow, stack, provider, and worker wiring invariants", (
       return [];
     };
 
-    // Sanity-check secret-reference matcher catches dotted, bracket-indexed, and toJSON(secrets).
+    // Sanity-check secret-reference and input-interpolation matchers are case-insensitive
+    // (matching GitHub Actions context resolution) across dotted, bracket-indexed, and toJSON forms.
     expect(collectSecretRefs("${{ secrets.FOO }}", "test")).toHaveLength(1);
-    expect(collectSecretRefs("${{ secrets['X'] }}", "test")).toHaveLength(1);
-    expect(collectSecretRefs('${{ secrets["X"] }}', "test")).toHaveLength(1);
-    expect(collectSecretRefs("${{ toJSON(secrets) }}", "test")).toHaveLength(1);
+    expect(collectSecretRefs("${{ Secrets.X }}", "test")).toHaveLength(1);
+    expect(collectSecretRefs("${{ SECRETS['X'] }}", "test")).toHaveLength(1);
+    expect(collectSecretRefs('${{ sEcReTs["X"] }}', "test")).toHaveLength(1);
+    expect(collectSecretRefs("${{ toJSON(SECRETS) }}", "test")).toHaveLength(1);
+    expect(collectSecretRefs("Secrets.X", "test")).toHaveLength(1);
+    expect(collectSecretRefs("SECRETS['X']", "test")).toHaveLength(1);
     expect(collectSecretRefs("Feature branches cannot receive cloud secrets;", "test")).toEqual([]);
+    expect(INPUT_INTERPOLATION_RE.test("echo ${{ Inputs.stage }}")).toBe(true);
+    expect(INPUT_INTERPOLATION_RE.test("echo ${{ INPUTS['operation'] }}")).toBe(true);
+    expect(INPUT_INTERPOLATION_RE.test("echo ${{ GitHub.Event.Inputs.stage }}")).toBe(true);
+    expect(
+      INPUT_INTERPOLATION_RE.test(
+        'node papilot/scripts/relay-deploy.ts "$PAPILOT_RELAY_OPERATION" --stage "$PAPILOT_RELAY_STAGE"',
+      ),
+    ).toBe(false);
 
     // 1. Trigger is strictly workflow_dispatch with operation (plan|deploy, default plan), stage, allow_plan_mutations, and no force.
     expect(Object.keys(doc.on ?? {})).toEqual(["workflow_dispatch"]);
@@ -1983,12 +2193,12 @@ describe("end-to-end workflow, stack, provider, and worker wiring invariants", (
     expect(dispatchInputs?.stage?.options).toEqual(["staging", "prod"]);
     expect(dispatchInputs?.allow_plan_mutations).toBeDefined();
 
-    // 2. Workflow-level env must NEVER reference secrets (dotted or indexed), and concurrency must NOT live at workflow level.
+    // 2. Workflow-level env must NEVER reference secrets (dotted or indexed, any case), and concurrency must NOT live at workflow level.
     expect(collectSecretRefs(doc.env, "workflow.env")).toEqual([]);
     expect(doc.concurrency).toBeUndefined();
 
-    // 3. Exact normalized conditions on both jobs, and every job reachable from a non-main ref
-    //    must have NO environment, NO concurrency, and NO secret refs anywhere!
+    // 3. Exact normalized conditions on both jobs, unconditional refusal step with failure propagation,
+    //    and every job reachable from a non-main ref must have NO environment, NO concurrency, and NO secret refs anywhere!
     const EXPECTED_MAIN_ONLY_IF =
       "github.repository == 'cu1ch3n/papilot3' && github.ref == 'refs/heads/main'";
     const EXPECTED_NON_MAIN_REFUSE_IF =
@@ -1998,9 +2208,23 @@ describe("end-to-end workflow, stack, provider, and worker wiring invariants", (
     expect(Object.keys(jobs).sort()).toEqual(["deploy_relay", "refuse_non_main_ref"]);
     expect(normalizeExpr(jobs.deploy_relay?.if)).toBe(EXPECTED_MAIN_ONLY_IF);
     expect(normalizeExpr(jobs.refuse_non_main_ref?.if)).toBe(EXPECTED_NON_MAIN_REFUSE_IF);
-    expect(jobs.refuse_non_main_ref?.steps?.some((step) => step.run?.includes("exit 1"))).toBe(
-      true,
+
+    const refuseJob = jobs.refuse_non_main_ref!;
+    expect(refuseJob["continue-on-error"] ?? false).toBe(false);
+    const isUnconditionalStepIf = (cond: unknown): boolean =>
+      cond === undefined ||
+      cond === true ||
+      /^(?:true|always\(\)|\$\{\{\s*(?:true|always\(\))\s*\}\})$/i.test(normalizeExpr(cond));
+    const refuseSteps = (refuseJob.steps ?? []).filter(
+      (step) => typeof step.run === "string" && /\bexit\s+1\b/.test(step.run),
     );
+    expect(refuseSteps.length).toBeGreaterThanOrEqual(1);
+    expect(
+      refuseSteps.some(
+        (step) => isUnconditionalStepIf(step.if) && (step["continue-on-error"] ?? false) === false,
+      ),
+      "refuse_non_main_ref must have an unconditional exit-1 step whose failure propagates",
+    ).toBe(true);
 
     for (const [jobId, job] of Object.entries(jobs)) {
       // Never interpolate dispatch inputs directly into any shell `run:` script.
