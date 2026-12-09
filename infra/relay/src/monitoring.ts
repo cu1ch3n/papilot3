@@ -6,6 +6,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 
 import { relayResourceNameForStage } from "./deploymentConfig.ts";
+import { axiomStageDatasetSource, scopeAplQueryToStage } from "./observabilityConfig.ts";
 
 const RUNBOOK_URL =
   "https://github.com/pingdotgg/t3code/blob/main/docs/operations/05_relay-observability.md#alerts";
@@ -243,8 +244,8 @@ const timeSeries = (id: string, name: string, apl: string): QueryChart => ({
   query: { apl },
 });
 
-const relayDashboardCharts = (dataset: string): ReadonlyArray<QueryChart> => {
-  const source = `['${dataset}']`;
+const relayDashboardCharts = (dataset: string, stageFilter?: string): ReadonlyArray<QueryChart> => {
+  const source = axiomStageDatasetSource(dataset, stageFilter);
   const linkRequests = `${source}\n| where kind == "server" and ['attributes.http.request.method'] == "POST" and ['attributes.http.route'] == ${LINK_ROUTE}`;
   const tunnelRequests = `${source}\n| where kind == "server" and ['attributes.http.request.method'] == "POST" and ['attributes.http.route'] in (${TUNNEL_ROUTES})`;
   const clientConnections = `${source}\n| where name == "relay.connection.attempt" and error != true\n| extend surface = tostring(['resource.custom']['t3.client.surface'])\n| where isnotempty(surface)`;
@@ -382,7 +383,10 @@ export const notifierConfig = (name: string) =>
  * dashboard. Warnings go to their own notifier when one is set, and are only
  * visible in Axiom otherwise.
  */
-export const RelayMonitoring = Effect.fn("RelayMonitoring")(function* (traces: Axiom.Dataset) {
+export const RelayMonitoring = Effect.fn("RelayMonitoring")(function* (
+  traces: Axiom.Dataset,
+  stageFilter?: string,
+) {
   const { stage } = yield* Alchemy.Stack;
   const page = yield* notifierConfig("RELAY_ALERT_NOTIFIER_ID");
   if (Option.isNone(page)) return;
@@ -396,7 +400,9 @@ export const RelayMonitoring = Effect.fn("RelayMonitoring")(function* (traces: A
       name: stage === "prod" ? monitor.name : `[${stage}] ${monitor.name}`,
       description: `${monitor.description} Runbook: ${RUNBOOK_URL}`,
       type: "Threshold",
-      aplQuery: Output.map(traces.name, monitor.query),
+      aplQuery: Output.map(traces.name, (dataset) =>
+        scopeAplQueryToStage(monitor.query(dataset), dataset, stageFilter),
+      ),
       operator: monitor.operator,
       threshold: monitor.threshold,
       intervalMinutes: monitor.intervalMinutes ?? 5,
@@ -409,7 +415,7 @@ export const RelayMonitoring = Effect.fn("RelayMonitoring")(function* (traces: A
 
   yield* Axiom.Dashboard("RelayHealthDashboard", {
     dashboard: Output.map(traces.name, (dataset) => {
-      const charts = relayDashboardCharts(dataset);
+      const charts = relayDashboardCharts(dataset, stageFilter);
       return {
         name: relayResourceNameForStage("t3-code-relay-health", stage),
         // Shared with the whole org. An empty owner only means that for API

@@ -76,6 +76,11 @@ dependencies represented at their boundary rather than mocking internal behavior
 
 ## Deployment
 
+> [!IMPORTANT]
+> Papilot fork: relay deploys run only in CI, from `main`, by manually dispatching
+> `.github/workflows/papilot-relay-deploy.yml`. The package scripts refuse the local steps below.
+> Follow the [Papilot relay runbook](../../docs/papilot/relay.md) instead.
+
 The relay deploys with the Alchemy CLI (`vp run --filter t3code-relay deploy` is `alchemy deploy`
 in this directory):
 

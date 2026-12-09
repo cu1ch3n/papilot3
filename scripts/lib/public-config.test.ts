@@ -51,6 +51,42 @@ describe("loadRepoEnv", () => {
       VITE_T3CODE_RELAY_URL: "https://ci.example.test",
     });
   });
+
+  it("honors explicit 'disabled' direct tracing sentinel over earlier EXPO_PUBLIC and VITE fallbacks", () => {
+    const repoRoot = makeTemporaryDirectory();
+    NodeFS.writeFileSync(
+      NodePath.join(repoRoot, ".env"),
+      [
+        "EXPO_PUBLIC_OTLP_TRACES_URL=https://prod-axiom.example.test/v1/traces",
+        "EXPO_PUBLIC_OTLP_TRACES_DATASET=t3-code-relay-traces-prod",
+        "EXPO_PUBLIC_OTLP_TRACES_TOKEN=prod-mobile-token",
+        "VITE_RELAY_OTLP_TRACES_URL=https://prod-axiom.example.test/v1/traces",
+        "VITE_RELAY_OTLP_TRACES_DATASET=t3-code-relay-traces-prod",
+        "VITE_RELAY_OTLP_TRACES_TOKEN=prod-client-token",
+        "T3CODE_MOBILE_OTLP_TRACES_URL=disabled",
+        "T3CODE_MOBILE_OTLP_TRACES_DATASET=disabled",
+        "T3CODE_MOBILE_OTLP_TRACES_TOKEN=disabled",
+        "T3CODE_RELAY_CLIENT_OTLP_TRACES_URL=disabled",
+        "T3CODE_RELAY_CLIENT_OTLP_TRACES_DATASET=disabled",
+        "T3CODE_RELAY_CLIENT_OTLP_TRACES_TOKEN=disabled",
+        "",
+      ].join("\n"),
+    );
+
+    const resolved = loadRepoEnv({ baseEnv: {}, repoRoot });
+    expect(resolved.T3CODE_MOBILE_OTLP_TRACES_URL).toBe("disabled");
+    expect(resolved.T3CODE_MOBILE_OTLP_TRACES_DATASET).toBe("disabled");
+    expect(resolved.T3CODE_MOBILE_OTLP_TRACES_TOKEN).toBe("disabled");
+    expect(resolved.EXPO_PUBLIC_OTLP_TRACES_URL).toBe("");
+    expect(resolved.EXPO_PUBLIC_OTLP_TRACES_DATASET).toBe("");
+    expect(resolved.EXPO_PUBLIC_OTLP_TRACES_TOKEN).toBe("");
+    expect(resolved.T3CODE_RELAY_CLIENT_OTLP_TRACES_URL).toBe("disabled");
+    expect(resolved.T3CODE_RELAY_CLIENT_OTLP_TRACES_DATASET).toBe("disabled");
+    expect(resolved.T3CODE_RELAY_CLIENT_OTLP_TRACES_TOKEN).toBe("disabled");
+    expect(resolved.VITE_RELAY_OTLP_TRACES_URL).toBe("");
+    expect(resolved.VITE_RELAY_OTLP_TRACES_DATASET).toBe("");
+    expect(resolved.VITE_RELAY_OTLP_TRACES_TOKEN).toBe("");
+  });
 });
 
 function makeTemporaryDirectory() {
