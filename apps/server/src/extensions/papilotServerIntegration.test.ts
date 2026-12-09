@@ -419,6 +419,7 @@ describe("Papilot production RPC authorization & ProjectService lifecycle integr
       const assets = cliAssets(stageDir);
       expect(Object.keys(assets).sort()).toEqual([
         "bin.mjs",
+        "pdfium.wasm",
         "synctex.wasm",
         "synctex.wasm.LICENSE",
       ]);
