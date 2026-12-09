@@ -22,7 +22,7 @@ import {
 import { DraftId } from "~/composerDraftStore";
 import { render } from "../../../../../apps/web/test/render";
 import { createFixtureManuscriptClient } from "../../client/fixtureManuscriptClient";
-import type { ManuscriptClient } from "../../client/manuscriptClient";
+import type { ManuscriptBuildState, ManuscriptClient } from "../../client/manuscriptClient";
 import { createPaperThreadLayoutRenderer } from "../../index";
 import { LIBRARY } from "../../layout/panelLayout";
 import { PaperWorkspaceLayout } from "./PaperWorkspaceLayout";
@@ -1150,6 +1150,61 @@ describe("PaperWorkspaceLayout", () => {
     } finally {
       createObjectUrlSpy.mockRestore();
     }
+  });
+
+  it("keeps opening the PDF, without an error, until the first build lands", async () => {
+    await page.viewport(1280, 800);
+    const storageKey = "papilot:test:panels:first-build";
+    window.localStorage.removeItem(storageKey);
+    const projectId = ProjectId.make("project-first-build");
+    const baseClient = createFixtureManuscriptClient({ compileDelayMs: 0 });
+    const notBuilt: ManuscriptBuildState = {
+      ...baseClient.getBuildState(projectId),
+      status: "building",
+      buildKey: null,
+    };
+    let built = false;
+    const listeners = new Set<(state: ManuscriptBuildState) => void>();
+    const requestedKeys: Array<string | null | undefined> = [];
+    const firstBuildClient: ManuscriptClient = {
+      ...baseClient,
+      getBuildState: (id) => (built ? baseClient.getBuildState(id) : notBuilt),
+      subscribeBuildState: (_id, listener) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      loadPdfBytes: async (id, buildKey) => {
+        requestedKeys.push(buildKey);
+        if (!buildKey) throw new Error("No PDF has been built yet.");
+        return baseClient.loadPdfBytes(id, buildKey);
+      },
+    };
+
+    const container = document.createElement("div");
+    container.style.width = "1280px";
+    container.style.height = "800px";
+    await using screen = await render(
+      <PaperWorkspaceLayout
+        chat={<div data-testid="docked-chat">Chat</div>}
+        target={makeTarget()}
+        chatInstanceKey="thread-paper-1"
+        projectId={projectId}
+        threadTitle="First build test"
+        client={firstBuildClient}
+        storageKey={storageKey}
+      />,
+      { container },
+    );
+
+    await expect.element(screen.getByText("Opening the PDF…")).toBeVisible();
+    expect(requestedKeys).toEqual([]);
+
+    built = true;
+    for (const listener of listeners) listener(baseClient.getBuildState(projectId));
+    await expect
+      .poll(() => screen.container.querySelector('[data-pdf-page="1"]'), { timeout: 10_000 })
+      .not.toBeNull();
+    expect(requestedKeys).toEqual(["fixture-v1"]);
   });
 
   it("preserves edits made to a created note across undo and redo", async () => {

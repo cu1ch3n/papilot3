@@ -3006,6 +3006,9 @@ importers:
       '@papilot/branding':
         specifier: workspace:*
         version: link:../branding
+      '@papilot/contracts':
+        specifier: workspace:*
+        version: link:../packages/contracts
       '@t3tools/client-runtime':
         specifier: workspace:*
         version: link:../../packages/client-runtime

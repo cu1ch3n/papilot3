@@ -1,8 +1,10 @@
-// @effect-diagnostics nodeBuiltinImport:off -- File-backed SQLite path for concurrent edit regression test.
+// @effect-diagnostics nodeBuiltinImport:off -- File-backed SQLite and disposable LaTeX fixtures.
+import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
+import { whichExecutable } from "@papilot/latex/installation";
 import type { ProjectId } from "@t3tools/contracts";
 import * as ServerExtensions from "@t3tools/shared/serverExtensions";
 import * as Effect from "effect/Effect";
@@ -12,9 +14,18 @@ import * as Result from "effect/Result";
 import * as Stream from "effect/Stream";
 
 import * as PapilotSqlite from "../persistence/PapilotSqlite.ts";
-import { createTestWorkspace, makePapilotTestLayer, makeTestHostLayer } from "../testHelpers.ts";
+import {
+  createTestWorkspace,
+  makePapilotTestLayer,
+  makeTestHostLayer,
+  writeDisposablePaper,
+} from "../testHelpers.ts";
 import { AnnotationService, layer as annotationServiceLayer } from "./AnnotationService.ts";
 import { ManuscriptEvents, layer as manuscriptEventsLayer } from "./ManuscriptEvents.ts";
+import { ManuscriptService, makeLayer as makeManuscriptLayer } from "./ManuscriptService.ts";
+import { layer as settingsServiceLayer } from "./PapilotSettingsService.ts";
+
+const hasLatexmk = Boolean(whichExecutable("latexmk") && whichExecutable("pdflatex"));
 
 describe("AnnotationService", () => {
   it.effect(
@@ -283,6 +294,99 @@ describe("AnnotationService", () => {
           expect(listed.annotations[0]?.quote).toBe(`Quote ${i}`);
         }
       }).pipe(Effect.provide(diskLayer), Effect.ensuring(Effect.sync(() => workspace.cleanup())));
+    },
+  );
+
+  it.live.skipIf(!hasLatexmk)(
+    "keeps a PDF note on its source lines through an agent's edit, a recompile and a server restart",
+    () => {
+      const workspace = createTestWorkspace("papilot-annotations-loop-");
+      const intro = (birds: string) =>
+        ["Opening words.", "", `A unique paragraph about ${birds}.`, "", "Closing words.", ""].join(
+          "\n",
+        );
+      const paperDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "paper"), {
+        "main.tex": [
+          "\\pdfcompresslevel=0 \\pdfobjcompresslevel=0",
+          "\\documentclass{article}",
+          "\\begin{document}",
+          "\\section{Introduction}",
+          "\\input{sections/intro}",
+          "\\end{document}",
+          "",
+        ].join("\n"),
+        "sections/intro.tex": intro("pelicans"),
+      });
+      const project = workspace.addProject("proj-loop", paperDir, "Loop Paper");
+      const projectId = project.projectId;
+      const dbPath = NodePath.join(workspace.stateDir, "papilot.sqlite");
+      // Each provide builds a fresh server on the same database, as a restart would.
+      const serverLayer = () =>
+        makeManuscriptLayer().pipe(
+          Layer.provideMerge(
+            Layer.mergeAll(annotationServiceLayer, settingsServiceLayer).pipe(
+              Layer.provideMerge(manuscriptEventsLayer),
+            ),
+          ),
+          Layer.provideMerge(makeTestHostLayer(workspace)),
+          Layer.provideMerge(ServerExtensions.layerProjectLifecycleHooks),
+          Layer.provideMerge(PapilotSqlite.layerFromPath(dbPath)),
+          Layer.provide(NodeServices.layer),
+        );
+
+      const annotateThenEdit = Effect.gen(function* () {
+        const manuscripts = yield* ManuscriptService;
+        const service = yield* AnnotationService;
+        const built = yield* manuscripts.compile({ projectId });
+        expect(built.status).toBe("ready");
+
+        // The web client marks the PDF, then asks SyncTeX which lines lie under the mark.
+        const forward = yield* manuscripts.synctexForward({
+          projectId,
+          file: "sections/intro.tex",
+          line: 3,
+        });
+        const place = forward.place!;
+        const under = yield* manuscripts.synctexInverse({
+          projectId,
+          buildKey: built.key!,
+          page: place.page,
+          x: (place.rect[0] + place.rect[2]) / 2,
+          y: (place.rect[1] + place.rect[3]) / 2,
+          normalized: true,
+        });
+        const note = yield* service.create({
+          projectId,
+          key: built.key!,
+          kind: "text",
+          page: place.page,
+          rect: place.rect,
+          comment: "Name the birds by count.",
+          quote: "pelicans",
+          source: under.primary,
+        });
+        expect(note.source).toMatchObject({ file: "sections/intro.tex", lines: [3, 3] });
+
+        // What the agent does with the note: edit the marked .tex line.
+        NodeFS.writeFileSync(NodePath.join(paperDir, "sections/intro.tex"), intro("7373 pelicans"));
+        const rebuilt = yield* manuscripts.compile({ projectId });
+        expect(rebuilt.status).toBe("ready");
+        expect(rebuilt.key).not.toBe(built.key);
+        const artifact = yield* manuscripts.resolveBuildArtifact(projectId, "latest");
+        expect(NodeFS.readFileSync(artifact!.pdfPath, "latin1")).toContain("7373");
+        return { noteId: note.id, buildKey: rebuilt.key };
+      });
+
+      return Effect.gen(function* () {
+        const { noteId, buildKey } = yield* annotateThenEdit.pipe(Effect.provide(serverLayer()));
+        const snapshot = yield* Effect.gen(function* () {
+          return yield* (yield* ManuscriptService).getSnapshot({ projectId });
+        }).pipe(Effect.provide(serverLayer()));
+        expect(snapshot.build.key).toBe(buildKey);
+        expect(
+          snapshot.annotations.map((note) => [note.id, note.comment, note.source?.file]),
+        ).toEqual([[noteId, "Name the birds by count.", "sections/intro.tex"]]);
+      }).pipe(Effect.ensuring(Effect.sync(() => workspace.cleanup())));
     },
   );
 });

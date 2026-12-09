@@ -31,6 +31,7 @@
   },
   "dependencies": {
     "@papilot/branding": "workspace:*",
+    "@papilot/contracts": "workspace:*",
     "@t3tools/client-runtime": "workspace:*",
     "@t3tools/contracts": "workspace:*",
     "gt-i18n": "2.0.0-samsara.15",
