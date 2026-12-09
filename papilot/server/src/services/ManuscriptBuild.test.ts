@@ -1947,9 +1947,17 @@ describe("ManuscriptService build pipeline", () => {
       ).projectId;
       const branchThread = ThreadId.make("thread-branch-only");
       workspace.threads.set(branchThread, { projectId: onlyInWorktree, worktreePath: worktreeDir });
-      const runs: Array<{ readonly cwd: string; readonly outDir: string }> = [];
+      const runs: Array<{
+        readonly cwd: string;
+        readonly outDir: string;
+        readonly latexmkrc: string | null | undefined;
+      }> = [];
       const compileRunner = async (opts: CompileOptions): Promise<CompileResult> => {
-        runs.push({ cwd: NodeFS.realpathSync(opts.cwd), outDir: opts.outDir });
+        runs.push({
+          cwd: NodeFS.realpathSync(opts.cwd),
+          outDir: opts.outDir,
+          latexmkrc: opts.latexmkrc,
+        });
         const text = NodeFS.readFileSync(NodePath.join(opts.cwd, opts.mainFile), "utf8");
         return stubCompileResult(opts.outDir, opts.mainFile, text);
       };
@@ -1989,6 +1997,15 @@ describe("ManuscriptService build pipeline", () => {
           .compile({ projectId, threadId: strayThread })
           .pipe(Effect.flip);
         expect(refused.code).toBe("not_found");
+
+        // Only the root document differs per checkout: a latexmkrc the project disabled stays off.
+        NodeFS.writeFileSync(NodePath.join(worktreeDir, "latexmkrc"), "$pdf_mode = 1;\n");
+        yield* manuscripts.configurePaper({ projectId, latexmkrc: null });
+        yield* manuscripts.compile({ projectId, threadId, force: true });
+        expect(runs.at(-1)).toMatchObject({
+          cwd: NodeFS.realpathSync(worktreeDir),
+          latexmkrc: null,
+        });
       }).pipe(
         Effect.provide(makePapilotTestLayer(workspace, { compileRunner, progressCoalesceMs: 0 })),
         Effect.ensuring(Effect.sync(() => workspace.cleanup())),

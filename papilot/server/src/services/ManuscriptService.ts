@@ -933,6 +933,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
   /**
    * The paper a checkout builds: the project's, unless a worktree lacks its root document, then the
    * one found in that worktree. That one is never saved, so it can't redirect the project root.
+   * Only the root document and its folder differ; engine and latexmkrc stay the project's.
    */
   const paperIn = Effect.fn("ManuscriptService.paperIn")(function* (
     projectId: ProjectId,
@@ -942,15 +943,16 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
     if (!workspace || (paper && resolveCanonicalFileInside(workspace, paper.main))) return paper;
     const found = yield* Effect.sync(() => inspectPaperImpl(workspace));
     if (!found.main) return paper;
+    if (paper) return { ...paper, main: found.main, sourceDir: found.sourceDir };
     return {
       projectId,
       main: found.main,
       engine: found.engine,
       sourceDir: found.sourceDir,
-      haltOnError: paper?.haltOnError ?? false,
+      haltOnError: false,
       latexmkrc: found.latexmkrc,
-      createdAt: paper?.createdAt ?? 0,
-      updatedAt: paper?.updatedAt ?? 0,
+      createdAt: 0,
+      updatedAt: 0,
     } satisfies PaperProject;
   });
 
