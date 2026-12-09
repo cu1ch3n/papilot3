@@ -11,6 +11,14 @@
     "./brand-build": {
       "types": "./src/brandBuild.ts",
       "default": "./src/brandBuild.ts"
+    },
+    "./workers": {
+      "types": "./src/workers.ts",
+      "default": "./src/workers.ts"
+    },
+    "./assets": {
+      "types": "./src/registerAssets.ts",
+      "default": "./src/registerAssets.ts"
     }
   },
   "scripts": {
@@ -18,10 +26,18 @@
     "test": "vp test run --config ../../vite.config.ts --dir ."
   },
   "dependencies": {
+    "@effect/platform-node": "catalog:",
     "@papilot/branding": "workspace:*",
-    "@t3tools/shared": "workspace:*"
+    "@papilot/contracts": "workspace:*",
+    "@papilot/engine": "workspace:*",
+    "@papilot/latex": "workspace:*",
+    "@t3tools/contracts": "workspace:*",
+    "@t3tools/shared": "workspace:*",
+    "effect": "catalog:"
   },
   "devDependencies": {
+    "@effect/vitest": "catalog:",
+    "@types/node": "catalog:",
     "vite-plus": "catalog:"
   }
 }

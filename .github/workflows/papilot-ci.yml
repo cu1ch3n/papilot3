@@ -140,6 +140,33 @@ jobs:
           path: node_modules/.vite/task-cache
           key: vp-task-cache-quality-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-${{ github.sha }}
 
+  # Desktop and the CLI ship for macOS, Linux and Windows on arm64 and x64, and pnpm lists only the
+  # platform packages it is configured to install. Configuring every shipping target lets one runner
+  # inventory them all; a target package that is not installed lists as Unknown and fails the check.
+  licenses:
+    name: Production Licenses (All Shipping Platforms)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      pnpm_config_supported_architectures: '{"os":["darwin","linux","win32"],"cpu":["arm64","x64"],"libc":["glibc"]}'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          sparse-checkout: |
+            /*
+            !/.repos/
+            !/apps/mobile/modules/t3-terminal/Vendor/**/*.a
+          sparse-checkout-cone-mode: false
+
+      - name: Setup Vite+ and dependencies
+        uses: ./.github/actions/setup-ci-deps
+        with:
+          install-args: --filter=./apps/desktop... --filter=./apps/server... --filter=./apps/web... --filter=./apps/mobile... --filter=./apps/mobile-nitro...
+
+      - name: Check production dependency licenses
+        run: node papilot/scripts/check-licenses.ts
+
   test:
     name: Test Packages, Relay & Web Unit
     needs: changes

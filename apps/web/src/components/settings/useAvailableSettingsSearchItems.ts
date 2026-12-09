@@ -6,8 +6,7 @@ import { usePrimaryCloudLinkState } from "~/cloud/cloudLinkState";
 import { hasCloudPublicConfig } from "~/cloud/publicConfig";
 import { isElectron } from "~/env";
 import {
-  PULL_REQUESTS_AND_ISSUES_FLAG_ID,
-  useFeatureFlag,
+  useFeatureFlagHiddenSettingIds,
   useRegisteredFeatureFlags,
 } from "~/extensions/featureFlags";
 import { isLocalEnvironmentDisabled } from "~/localEnvironment";
@@ -72,7 +71,7 @@ export function useAvailableSettingsSearchItems() {
     ) === true;
   const hasSecretProvidersEnvironment = useHasSecretProvidersEnvironment();
   const hasMcpGatewayEnvironment = useHasMcpGatewayEnvironment();
-  const pullRequestsAndIssuesEnabled = useFeatureFlag(PULL_REQUESTS_AND_ISSUES_FLAG_ID);
+  const hiddenSettingIds = useFeatureFlagHiddenSettingIds();
   const extensionFeatureFlags = useRegisteredFeatureFlags();
   const hasThreadAutoSettlement =
     getThreadAutoSettlementSearchAvailability(environments).eligibleEnvironmentIds.length > 0;
@@ -110,7 +109,7 @@ export function useAvailableSettingsSearchItems() {
     hasPrimaryEnvironment: primaryEnvironmentId !== null,
     hasSecretProvidersEnvironment,
     hasMcpGatewayEnvironment,
-    pullRequestsAndIssuesEnabled,
+    hiddenSettingIds,
     extensionFeatureFlags,
   });
 }

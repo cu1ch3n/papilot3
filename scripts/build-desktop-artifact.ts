@@ -1004,7 +1004,9 @@ export function windowsSidecarPackageName(): string {
   return `${getAppBranding().serviceName}-server`;
 }
 
-export const STAGE_INSTALL_ARGS = ["install", "--prod"] as const;
+// Stages carry no lockfile by design, so a frozen-lockfile setting from CI or the
+// environment must not reach their install.
+export const STAGE_INSTALL_ARGS = ["install", "--prod", "--no-frozen-lockfile"] as const;
 export const DESKTOP_ELECTRON_LANGUAGES = ["en-US"] as const;
 export const DESKTOP_FILE_EXCLUSIONS = [
   // Cursor walks from argv[1] to platform assets; helpers and native addons need real paths outside ASAR.

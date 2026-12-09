@@ -12,34 +12,35 @@ import { AsyncResult } from "effect/reactivity";
 import { msg, useGT, useMessages } from "gt-react";
 
 import {
+  extensionFeatureFlagSearchId,
   resolveFeatureFlagAcrossSettings,
   resolveFeatureFlagEnabled,
   resolveFeatureFlagOverride,
   useRegisteredFeatureFlags,
   type FeatureFlagDefinition,
   type FeatureFlagSettingsPlacement,
-} from "../../extensions/featureFlags";
-import { PRIMARY_SETTINGS_UNAVAILABLE_MESSAGE } from "../../hooks/useSettings";
-import { m } from "../../i18n/messages";
-import { appAtomRegistry } from "../../rpc/atomRegistry";
-import { readEnvironment, useEnvironments } from "../../state/environments";
-import { serverEnvironment } from "../../state/server";
-import { readEnvironmentScope, useEnvironmentsWithScope } from "../../state/session";
-import { useAtomCommand } from "../../state/use-atom-command";
-import { Switch } from "../ui/switch";
-import { toastManager } from "../ui/toast";
-import { useOptionalSettingsScope } from "./SettingsScopeContext";
+} from "~/extensions/featureFlags";
+import { PRIMARY_SETTINGS_UNAVAILABLE_MESSAGE } from "~/hooks/useSettings";
+import { m } from "~/i18n/messages";
+import { appAtomRegistry } from "~/rpc/atomRegistry";
+import { readEnvironment, useEnvironments } from "~/state/environments";
+import { serverEnvironment } from "~/state/server";
+import { readEnvironmentScope, useEnvironmentsWithScope } from "~/state/session";
+import { useAtomCommand } from "~/state/use-atom-command";
+import { Switch } from "~/components/ui/switch";
+import { toastManager } from "~/components/ui/toast";
+import { useOptionalSettingsScope } from "~/components/settings/SettingsScopeContext";
 import {
   applyPendingScopedWrites,
   isConnectedWithConfig,
   pendingScopedWritesAtom,
   settlePendingScopedWrites,
-} from "./scopedSettings";
-import { SettingResetButton, SettingsRow, SettingsSection } from "./settingsLayout";
-
-export function extensionFeatureFlagSearchId(flagId: string): string {
-  return `extension-feature-flag-${flagId}`;
-}
+} from "~/components/settings/scopedSettings";
+import {
+  SettingResetButton,
+  SettingsRow,
+  SettingsSection,
+} from "~/components/settings/settingsLayout";
 
 const readSettings = (environmentId: EnvironmentId) =>
   readEnvironment(environmentId)?.serverConfig?.settings ?? null;

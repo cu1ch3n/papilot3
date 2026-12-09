@@ -1022,7 +1022,7 @@ const IDENTITY_REWRITE_SKIP_PATHS = new Set<string>([
   "TRADEMARK.md",
   "LICENSE",
   ".github/workflows/papilot-ci.yml",
-  ".github/workflows/papilot-upstream-sync.yml",
+  ".github/workflows/papilot-upstream-sync-check.yml",
   ".github/workflows/papilot-relay-deploy.yml",
   ".github/actions/setup-ci-deps/action.yml",
   "papilot/branding/src/index.ts",

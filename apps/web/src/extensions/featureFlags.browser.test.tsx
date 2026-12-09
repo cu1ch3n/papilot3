@@ -8,7 +8,7 @@ import {
   type ServerSettingsPatch,
 } from "@t3tools/contracts";
 import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
-import { registerPapilotWeb } from "@papilot/web";
+import { PAPILOT_PULL_REQUESTS_AND_ISSUES_FLAG, registerPapilotWeb } from "@papilot/web";
 import { isRedirect } from "@tanstack/react-router";
 import { AsyncResult, Atom } from "effect/reactivity";
 import { describe, expect, it, vi } from "vite-plus/test";
@@ -126,11 +126,12 @@ vi.mock(import("~/state/use-atom-command"), async (original) => {
 
 import { PullRequestContextDetails } from "~/components/PullRequestContextDetails";
 import { RightPanelTabs, type RightPanelTabsProps } from "~/components/RightPanelTabs";
-import { ExtensionFeatureFlagsSection } from "~/components/settings/ExtensionFeatureFlagsSection";
 import { pendingScopedWritesAtom } from "~/components/settings/scopedSettings";
 import { DiffsSettingsPanel } from "~/components/settings/SettingsPanels";
 import { SettingsScopeProvider } from "~/components/settings/SettingsScopeContext";
+import { SourceControlWritingSettingsSection } from "~/components/settings/SourceControlWritingSettings";
 import { filterAvailableSettingsSearchItems } from "~/components/settings/settingsSearch";
+import { ExtensionSettingsSections } from "~/extensions/settingsSections";
 import {
   isFeatureFlagEnabled,
   PULL_REQUESTS_AND_ISSUES_FLAG_ID,
@@ -232,7 +233,7 @@ describe("extension feature flags and pull-requests/issues gating", () => {
     using _flag = setupPapilotServerFlag();
     await using screen = await render(
       <AppAtomRegistryProvider>
-        <ExtensionFeatureFlagsSection placement="general" />
+        <ExtensionSettingsSections placement="general" />
       </AppAtomRegistryProvider>,
     );
 
@@ -346,7 +347,7 @@ describe("extension feature flags and pull-requests/issues gating", () => {
       canManageLocalBackend: false,
       isWslSettingsRowVisible: false,
       hasThreadAutoSettlement: false,
-      pullRequestsAndIssuesEnabled: false,
+      hiddenSettingIds: new Set(PAPILOT_PULL_REQUESTS_AND_ISSUES_FLAG.settingIds),
     }).map((item) => item.id);
     expect(searchIds).toContain("proactive-panels");
     expect(searchIds).not.toContain("pull-request-links-open-in-app");
@@ -358,6 +359,30 @@ describe("extension feature flags and pull-requests/issues gating", () => {
       });
     });
     await expect.element(screen.getByRole("heading", { name: "Pull requests" })).toBeVisible();
+  });
+
+  it("hides settings rows the flag owns until the server enables it", async () => {
+    using _flag = setupPapilotServerFlag();
+    await using screen = await render(
+      <AppAtomRegistryProvider>
+        <SettingsScopeProvider search={{}} onChange={() => {}}>
+          <SourceControlWritingSettingsSection />
+        </SettingsScopeProvider>
+      </AppAtomRegistryProvider>,
+    );
+
+    await expect
+      .element(screen.getByRole("heading", { name: "Commits & pull requests" }))
+      .toBeVisible();
+    expect(screen.container.querySelector("#review-guides")).toBeNull();
+
+    await act(() => {
+      pushServerSettings({
+        ...DEFAULT_SERVER_SETTINGS,
+        extensionFeatureFlags: { [PULL_REQUESTS_AND_ISSUES_FLAG_ID]: true },
+      });
+    });
+    await expect.element(screen.getByRole("switch", { name: "Review guides" })).toBeVisible();
   });
 
   it("hides PullRequestContextDetails when off and renders it when the server enables the flag", async () => {

@@ -13,6 +13,7 @@ import {
   PRIMARY_SETTINGS_UNAVAILABLE_MESSAGE,
   usePrimarySettingsAvailable,
 } from "../../hooks/useSettings";
+import { useFeatureFlagHiddenSettingIds } from "../../extensions/featureFlags";
 import { cn } from "../../lib/utils";
 import { WorkspacePageContainer, type WorkspacePageWidth } from "../WorkspacePageContainer";
 import { Button } from "../ui/button";
@@ -348,6 +349,7 @@ export function SettingsRow({
   children?: ReactNode;
 }) {
   const gt = useGT();
+  const hiddenByFeatureFlag = useFeatureFlagHiddenSettingIds().has(rowProps.id ?? "");
   const targetRef = useSettingsSearchTarget<HTMLDivElement>(rowProps.id);
   const primarySettingsAvailable = usePrimarySettingsAvailable();
   const context = useOptionalSettingsScope();
@@ -522,6 +524,7 @@ export function SettingsRow({
     ) : null;
   const renderedStatus = status;
 
+  if (hiddenByFeatureFlag) return null;
   return (
     <div
       {...rowProps}

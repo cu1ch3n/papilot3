@@ -34,6 +34,7 @@ import {
   WS_METHODS,
   WsRpcGroup,
 } from "@t3tools/contracts";
+import { getExtensionRpcScope } from "@t3tools/shared/serverExtensions";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as Layer from "effect/Layer";
@@ -268,14 +269,17 @@ export const RPC_REQUIRED_SCOPES = {
 } as const satisfies Readonly<Record<WsRpcMethod, AuthEnvironmentScope>>;
 
 export function requiredScopeForRpcMethod(method: string): AuthEnvironmentScope {
-  if (!Object.hasOwn(RPC_REQUIRED_SCOPES, method)) {
-    throw new Error(`RPC method ${method} has no declared authorization scope.`);
+  if (Object.hasOwn(RPC_REQUIRED_SCOPES, method)) {
+    const requiredScope = RPC_REQUIRED_SCOPES[method as WsRpcMethod];
+    if (requiredScope !== undefined) {
+      return requiredScope;
+    }
   }
-  const requiredScope = RPC_REQUIRED_SCOPES[method as WsRpcMethod];
-  if (requiredScope === undefined) {
-    throw new Error(`RPC method ${method} has no declared authorization scope.`);
+  const extensionScope = getExtensionRpcScope(method);
+  if (extensionScope !== undefined) {
+    return extensionScope;
   }
-  return requiredScope;
+  throw new Error(`RPC method ${method} has no declared authorization scope.`);
 }
 
 export const rpcAuthorizationError = (requiredScope: AuthEnvironmentScope) =>

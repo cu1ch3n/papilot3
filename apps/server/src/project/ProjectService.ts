@@ -12,6 +12,7 @@ import {
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
+import * as ServerExtensions from "@t3tools/shared/serverExtensions";
 import * as Clock from "effect/Clock";
 import { isWslSharePath, normalizeProjectPathForComparison } from "@t3tools/shared/path";
 import * as Context from "effect/Context";
@@ -208,6 +209,7 @@ export const make = Effect.gen(function* () {
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const projectLifecycleHooks = yield* Effect.serviceOption(ServerExtensions.ProjectLifecycleHooks);
   const isManagedWorktreePath = yield* makeIsManagedWorktreePath;
   const isWorktreeContainer = yield* makeIsWorktreeContainer.pipe(
     Effect.provide(ProcessRunner.layer),
@@ -661,7 +663,15 @@ export const make = Effect.gen(function* () {
         }),
       );
       yield* projectEnrichment.invalidate([workspaceRoot]);
-      return yield* readCommitted(input.projectId);
+      const created = yield* readCommitted(input.projectId);
+      if (Option.isSome(projectLifecycleHooks)) {
+        yield* projectLifecycleHooks.value.notifyProjectCreated({
+          projectId: created.id,
+          workspaceRoot: created.workspaceRoot,
+          title: created.title,
+        });
+      }
+      return created;
     },
   );
 
@@ -899,6 +909,18 @@ export const make = Effect.gen(function* () {
       yield* commit({ type: "project.delete", commandId: input.commandId, projectId });
       if (isFirstDelete) {
         yield* clearProjectSettingsOverrides(projectId);
+      }
+      if (Option.isSome(projectLifecycleHooks)) {
+        yield* projectLifecycleHooks.value.notifyProjectDeleted(projectId).pipe(
+          Effect.mapError(
+            (cause) =>
+              new ProjectOperationError({
+                operation: "dispatch-project-command",
+                projectId,
+                cause,
+              }),
+          ),
+        );
       }
       yield* projectEnrichment.invalidate([existing.value.workspaceRoot]);
       return yield* readCommitted(projectId);

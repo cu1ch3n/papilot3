@@ -78,8 +78,9 @@ Avoid running repo-wide `pnpm test` or `vp check` locally unless requested; CI r
 
 | Scope                          | Command                                                                                                                 | Notes                                                                                      |
 | ------------------------------ | ----------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
-| Any branch (default pre-push)  | `pnpm check:changed && pnpm rebrand --check && pnpm check:upstream-diff`                                                | Runs format, lint, knip, i18n, affected typechecks, adjacent tests, React Compiler, guards |
+| Any branch (default pre-push)  | `pnpm check:changed && pnpm rebrand --check && node papilot/scripts/check-upstream-diff.ts`                             | Runs format, lint, knip, i18n, affected typechecks, adjacent tests, React Compiler, guards |
 | Env-prefix rebrand codemod     | `pnpm rebrand` / `pnpm rebrand --check`                                                                                 | Deterministically rewrites env prefix to `PAPILOT_` and verifies zero drift                |
+| Dependency licenses            | `node papilot/scripts/check-licenses.ts`                                                                                | Needs `vp` on `PATH`; run after changing production dependencies. Checks the host only     |
 | Specific test file(s)          | `pnpm exec vp test run <path/to/file.test.ts>`                                                                          | Fast iteration from repo root                                                              |
 | Single package typecheck       | `pnpm exec vp run --filter <pkg> typecheck`                                                                             | Uses `effect-tsgo tsrs --noEmit`                                                           |
 | Format & lint changed files    | `pnpm exec vp fmt --check <files> && pnpm exec vp lint <files>`                                                         | Pass `vp fmt <files>` to auto-format                                                       |
@@ -99,58 +100,7 @@ Avoid running repo-wide `pnpm test` or `vp check` locally unless requested; CI r
 
 ## Upstream merge procedure
 
-Never rebase `main` onto `upstream/main`. Always merge on a dedicated `sync/upstream-YYYYMMDD` branch (automated weekly by `.github/workflows/papilot-upstream-sync.yml`, or run manually):
-
-```sh
-git fetch origin
-git fetch upstream
-git checkout -b "sync/upstream-$(date -u +%Y%m%d)" origin/main
-git merge --no-ff upstream/main
-```
-
-1. **Resolve conflicts:**
-   - **Codemod-only files** (upstream files whose only fork diff is the `papilot/scripts/rebrand.ts` env-prefix rewrite, not listed in `papilot/UPSTREAM_PATCHES.md`): take upstream's side and re-run the codemod:
-     ```sh
-     git checkout --theirs -- <conflicting-codemod-only-files>
-     pnpm rebrand
-     pnpm rebrand --check
-     ```
-     Files whose only diff from upstream is what `papilot/scripts/rebrand.ts` produces do not need their own rows in `papilot/UPSTREAM_PATCHES.md` — `papilot/scripts/check-upstream-diff.ts` verifies them against the codemod output automatically.
-   - **Seam files** tracked in `papilot/UPSTREAM_PATCHES.md`: resolve manually keeping seams generic and Papilot logic under `papilot/`, then run `pnpm rebrand` to catch any newly merged env vars.
-
-### Resolving catalog conflicts during upstream sync
-
-Papilot-only UI strings live in `papilot/web/src/i18n/translations/*.json` (with its own `papilot/web/gt.config.json`, merged at runtime via `registerExtensionTranslationLoader`), so upstream syncs never conflict on Papilot copy. Only the generic seam strings added inside `apps/web/src/` (such as the Settings `Features` section header and reset label) live in `apps/web/src/i18n/translations/*.json`.
-
-`gt generate` rewrites catalog keys in its own file-scan order (reordering ~213 existing upstream keys when run), whereas `gt generate --check` validates only key sets and values, not key order. If `apps/web/src/i18n/translations/*.json` conflicts during an upstream sync:
-
-1. Take upstream's catalogs:
-   ```sh
-   git checkout --theirs -- 'apps/web/src/i18n/translations/*.json'
-   ```
-2. Regenerate in `apps/web` (`pnpm --filter @t3tools/web run i18n:generate`), then keep upstream's key order with only the new seam keys appended (or accept regenerated output) and format with `pnpm exec vp fmt apps/web/src/i18n/translations/*.json`.
-3. Verify both catalogs:
-   ```sh
-   pnpm i18n:check
-   pnpm --filter @papilot/web run i18n:check
-   ```
-4. **Verify:**
-   ```sh
-   pnpm rebrand --check
-   pnpm check:upstream-diff
-   pnpm check:changed
-   pnpm i18n:check
-   ```
-5. **Check for new upstream workflows:**
-   ```sh
-   git diff --name-only --diff-filter=A origin/main..upstream/main -- .github/workflows/
-   ```
-   GitHub enables newly added (or renamed) workflow files by default once merged to `main`. Disable any unwanted new upstream workflow right after merging:
-   ```sh
-   gh workflow disable "<new-workflow.yml>" -R cu1ch3n/papilot3
-   ```
-6. **Relay changes:** If `infra/relay/` changed in the sync, deploy the `staging` relay stage first via **Papilot Relay Deploy** before deploying `prod` (see `docs/papilot/relay.md`).
-7. **Merge via PR:** Push `sync/upstream-YYYYMMDD` to `origin`, wait for `Papilot CI` to pass, then merge to `main`.
+See [upstream-sync.md](upstream-sync.md): merge `upstream/main` with a merge commit (never rebase), keep upstream's behaviour when resolving conflicts, take upstream's web catalogs, and keep `papilot/UPSTREAM_PATCHES.md` in step. A daily workflow trial-merges upstream and reports conflicts in its job summary.
 
 ## CI policy
 
@@ -164,21 +114,17 @@ Papilot-only UI strings live in `papilot/web/src/i18n/translations/*.json` (with
 - **Disabled workflow guarantees & caveats:**
   - Once disabled via `gh workflow disable`, GitHub ignores **all** triggers (`push`, `pull_request`, `pull_request_target`, `schedule`, `workflow_run`, `issues`, `issue_comment`, `workflow_dispatch`) for that workflow; pushes and PRs will not run it.
   - Disable all unwanted upstream workflows immediately after enabling GitHub Actions on the repo (before pushing or opening PRs), and verify with `gh workflow list --all`.
-  - Newly added or renamed upstream workflow files default to **active** when merged into `main`; `papilot-upstream-sync.yml` lists them in every sync PR body so they can be disabled promptly.
+  - Newly added or renamed upstream workflow files default to **active** when merged into `main`; `papilot-upstream-sync-check.yml` lists them in its job summary so they can be disabled promptly.
 
 ### Papilot workflows
 
-| Workflow                                      | Triggers                                                                    | Runner         | Purpose                                                                                                                                                                                                                                                             |
-| --------------------------------------------- | --------------------------------------------------------------------------- | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `.github/workflows/papilot-ci.yml`            | `pull_request`, `push` (`main`), weekly Monday 07:17 UTC (`parity`), manual | `ubuntu-24.04` | Change-gated CI: upstream-diff guard, `fmt`, `lint`, `knip`, `i18n`, `typecheck`, web build, package + `infra/relay` + web unit tests, cached server tests, opt-in web browser tests, plus weekly/manual `parity` coverage check against `PapilotAI/papilot` `main` |
-| `.github/workflows/papilot-upstream-sync.yml` | Weekly Monday 06:17 UTC, manual                                             | `ubuntu-24.04` | Merges `pingdotgg/t3code` `main` into `sync/upstream-YYYYMMDD` (never pushes to `main`), opens PR with conflict list / clean summary and new upstream workflows                                                                                                     |
-| `.github/workflows/papilot-relay-deploy.yml`  | Manual (`workflow_dispatch`, `staging`/`prod`)                              | `ubuntu-24.04` | Deploys `infra/relay` unchanged with Alchemy into Papilot's own accounts using `PAPILOT_RELAY_*` vars/secrets                                                                                                                                                       |
+| Workflow                                            | Triggers                                                                    | Runner         | Purpose                                                                                                                                                                                                                                                                            |
+| --------------------------------------------------- | --------------------------------------------------------------------------- | -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `.github/workflows/papilot-ci.yml`                  | `pull_request`, `push` (`main`), weekly Monday 07:17 UTC (`parity`), manual | `ubuntu-24.04` | Change-gated CI: upstream-diff guard, all-platform license check, `fmt`, `lint`, `knip`, `i18n`, `typecheck`, web build, package + `infra/relay` + web unit tests, cached server tests, opt-in browser tests, plus weekly/manual `parity` check against `PapilotAI/papilot` `main` |
+| `.github/workflows/papilot-upstream-sync-check.yml` | Daily 05:41 UTC, manual                                                     | `ubuntu-24.04` | Trial merge of `pingdotgg/t3code` `main` into `main` plus the upstream-diff guard on the result; fails on a conflict or a guard failure. Job summary lists conflicting files, guard output, upstream diff size, relay changes and new upstream workflows. Never pushes             |
+| `.github/workflows/papilot-relay-deploy.yml`        | Manual (`workflow_dispatch`, `staging`/`prod`)                              | `ubuntu-24.04` | Deploys `infra/relay` unchanged with Alchemy into Papilot's own accounts using `PAPILOT_RELAY_*` vars/secrets                                                                                                                                                                      |
 
 ### Secrets and variables
-
-#### Upstream sync (repository secret)
-
-- `PAPILOT_SYNC_TOKEN` _(recommended)_: Fine-grained PAT or GitHub App token with `contents: write`, `pull-requests: write`, and `workflows: write`. Needed for two GitHub Actions constraints: (1) pushing sync commits whenever upstream edits `.github/workflows/*` (GitHub blocks `GITHUB_TOKEN` from touching workflow files), and (2) auto-triggering `Papilot CI` on the opened sync PR (PRs created with `GITHUB_TOKEN` suppress `pull_request` events). Falls back to `GITHUB_TOKEN` when unset.
 
 #### Relay deploy (`relay-staging` and `relay-prod` GitHub environments)
 
@@ -238,17 +184,29 @@ line, as the MIT license requires. Ship the notices of any bundled third-party a
 `synctex.wasm`) with the package as well. The web build's third-party license manifest treats only
 `@t3tools/*` as first-party and fails on any bundled package without a distributable license.
 
-Dependencies, bundled assets and WASM binaries must be permissively licensed (MIT, Apache-2.0, BSD,
-ISC, zlib or similar). Do not add copyleft packages such as AGPL, GPL or LGPL, even for server-only
-or optional code. MuPDF (`mupdf`, AGPL-3.0) is therefore not allowed.
+Papilot ships no strong copyleft code: nothing licensed under GPL, AGPL or SSPL, including
+server-only or optional code. That is why MuPDF (`mupdf`, AGPL-3.0) stays out and the engine uses
+PDFium. Weak copyleft (LGPL, MPL) is fine as long as its notice ships with it. Upstream's notice
+generator already includes the license text and a source link; when a package's own files lack
+them (as `@breezystack/lamejs` lacks the LGPL text), add the smallest fix to
+`third-party-licenses.config.json`.
 
-The only exceptions are LGPL packages that upstream T3 Code already ships (`@breezystack/lamejs` and
-`heic-to`). We keep them unmodified and comply with the LGPL: each is emitted as its own unminified
-or source-mapped chunk that users can replace, its license text is included in the third-party
-notices, and the notices link to the exact upstream source version.
+CI checks production dependencies for every shipping platform with
+`node papilot/scripts/check-licenses.ts`. It fails on strong copyleft and on any license it cannot
+classify, including identifiers that are not on the SPDX list. If the metadata is wrong, or a
+reviewer accepts the license, add the exact package name and version to
+`papilot/license-exceptions.json`. See
+[engine-runtime-design.md](./engine-runtime-design.md) for details.
 
-Two shipped runtime components are also allowed, unmodified and with their notices included:
-the GCC runtime library `libatomic` bundled with the Linux CLI (GPL-3.0-or-later WITH
-GCC-exception-3.1, which exempts programs linked against it) and Electron's dynamically linked,
-replaceable `libffmpeg` (LGPL). The copyleft guard allowlists only these four entries; adding to
-that list requires an explicit maintainer decision.
+## Packaging
+
+Desktop and CLI packaging install each stage's production dependencies without a lockfile, as
+upstream does, so stage installs are unpinned and resolve within the declared ranges at build time.
+Papilot's only change is `--no-frozen-lockfile`, so a frozen-lockfile setting from CI or the
+environment cannot fail that install. Pinning stage installs is a candidate to propose upstream.
+
+## Platform caveats
+
+- **Windows:** latexmk's process tree is killed with `taskkill /PID <pid> /T /F`, awaited, and a failure is reported to the caller. `/T` finds descendants through the leader, so the kill only runs while latexmk itself is still alive. This is unit-tested with a fake `taskkill` only, and is unverified on native Windows until Windows CI covers it.
+- **POSIX process-group kill:** latexmk spawns with `detached: true`, so it leads its own process group. Cancel and timeout send one `SIGKILL` to the group (`kill(-pgid)`). If a descendant still holds stdio 2 s after latexmk exits, the group is killed too.
+- **Build freshness:** Papilot trusts latexmk's own dependency tracking (see [Compiling manuscripts](compile-cache-design.md)). Changes latexmk can't see need **Clean rebuild** (`papilot.manuscript.compile` with `force: true`).

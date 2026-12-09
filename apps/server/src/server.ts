@@ -26,6 +26,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { EnvironmentHttpApi, type RepositoryIdentity } from "@t3tools/contracts";
 import * as FeatureFlags from "@t3tools/shared/FeatureFlags";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as ServerExtensions from "@t3tools/shared/serverExtensions";
 import * as Cause from "effect/Cause";
 import * as Duration from "effect/Duration";
 import * as Deferred from "effect/Deferred";
@@ -34,7 +35,13 @@ import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
-import { FetchHttpClient, HttpRouter, HttpServer } from "effect/http";
+import {
+  FetchHttpClient,
+  HttpRouter,
+  HttpServer,
+  HttpServerRequest,
+  HttpServerRespondable,
+} from "effect/http";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 
 import * as BackgroundPolicy from "./background/BackgroundPolicy.ts";
@@ -271,6 +278,7 @@ import { makePersistedServerRuntimeState } from "./serverRuntimeState.ts";
 import { closeNonPrivateNetworkConnections, loopbackUrlHostForAddress } from "./startupAccess.ts";
 import * as OrchestrationHttp from "./orchestration-v2/http.ts";
 import * as ProjectHttp from "./project/http.ts";
+import * as ProjectService from "./project/ProjectService.ts";
 import * as NetService from "@t3tools/shared/Net";
 import * as RelayClient from "@t3tools/shared/relayClient";
 import { manageTailscaleServe } from "@t3tools/tailscale";
@@ -931,6 +939,132 @@ const layerRuntimeDependencies = layerRuntimeCoreDependencies.pipe(
   Layer.provide(NetService.layer),
 );
 
+const layerServerExtensionHost = Layer.effect(
+  ServerExtensions.ServerExtensionHost,
+  Effect.gen(function* () {
+    const config = yield* ServerConfig.ServerConfig;
+    const projectService = yield* ProjectService.ProjectService;
+    const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+
+    return ServerExtensions.ServerExtensionHost.of({
+      stateDir: config.stateDir,
+      getProject: Effect.fn("ServerExtensions.ServerExtensionHost.getProject")(
+        function* (projectId) {
+          return yield* projectService.getById(projectId).pipe(
+            Effect.map(
+              Option.map((project) => ({
+                projectId: project.id,
+                workspaceRoot: project.workspaceRoot,
+                title: project.title,
+              })),
+            ),
+            Effect.orElseSucceed(() => Option.none()),
+          );
+        },
+      ),
+      listProjects: projectService.snapshot.pipe(
+        Effect.map((snapshot) =>
+          snapshot.projects
+            .filter((project) => project.deletedAt === null)
+            .map((project) => ({
+              projectId: project.id,
+              workspaceRoot: project.workspaceRoot,
+              title: project.title,
+            })),
+        ),
+        Effect.mapError(
+          (cause) =>
+            new ServerExtensions.ServerExtensionHostError({
+              message: "Failed to load project inventory",
+              cause,
+            }),
+        ),
+      ),
+      authenticateHttpRequest: Effect.fn(
+        "ServerExtensions.ServerExtensionHost.authenticateHttpRequest",
+      )(
+        function* (requiredScope) {
+          const request = yield* HttpServerRequest.HttpServerRequest;
+          const authenticate =
+            request.headers.authorization !== undefined
+              ? serverAuth.authenticateHttpRequest(request)
+              : serverAuth.authenticateWebSocketUpgrade(request, "media");
+          const session = yield* authenticate.pipe(
+            Effect.catchIf(EnvironmentAuth.isServerAuthCredentialError, (error) =>
+              AuthHttp.failEnvironmentAuthInvalid(
+                EnvironmentAuth.serverAuthCredentialReason(error),
+                EnvironmentAuth.serverAuthDpopFailureReason(error),
+              ),
+            ),
+            Effect.catchIf(EnvironmentAuth.isServerAuthInternalError, (error) =>
+              AuthHttp.failEnvironmentInternal("internal_error", error),
+            ),
+          );
+          if (!session.scopes.includes(requiredScope)) {
+            return yield* AuthHttp.failEnvironmentScopeRequired(requiredScope);
+          }
+          return {
+            sessionId: session.sessionId,
+            scopes: session.scopes,
+          };
+        },
+        Effect.catchTags({
+          EnvironmentAuthInvalidError: (error) =>
+            HttpServerRespondable.toResponse(error).pipe(Effect.flatMap(Effect.fail)),
+          EnvironmentScopeRequiredError: (error) =>
+            HttpServerRespondable.toResponse(error).pipe(Effect.flatMap(Effect.fail)),
+          EnvironmentInternalError: (error) =>
+            HttpServerRespondable.toResponse(error).pipe(Effect.flatMap(Effect.fail)),
+        }),
+      ),
+    });
+  }),
+);
+
+const layerServerExtensionRuntime: Layer.Layer<
+  never,
+  never,
+  ServerExtensions.ServerExtensionHost | ServerExtensions.ProjectLifecycleHooks
+> = Layer.unwrap(
+  Effect.sync(() => {
+    const layers = ServerExtensions.getServerExtensions()
+      .map((extension) => extension.runtimeLayer)
+      .filter((layer): layer is Layer.Layer<any, any, any> => layer !== undefined);
+    if (layers.length === 0) return Layer.empty;
+    let merged: Layer.Layer<any, any, any> = layers[0]!;
+    for (const layer of layers.slice(1)) {
+      merged = Layer.merge(merged, layer);
+    }
+    return Layer.orDie(merged) as Layer.Layer<
+      never,
+      never,
+      ServerExtensions.ServerExtensionHost | ServerExtensions.ProjectLifecycleHooks
+    >;
+  }),
+);
+
+const layerServerExtensionHttpRoutes: Layer.Layer<
+  never,
+  never,
+  HttpRouter.HttpRouter | ServerExtensions.ServerExtensionHost
+> = Layer.unwrap(
+  Effect.sync(() => {
+    const layers = ServerExtensions.getServerExtensions()
+      .map((extension) => extension.httpRoutesLayer)
+      .filter((layer): layer is Layer.Layer<never, any, any> => layer !== undefined);
+    if (layers.length === 0) return Layer.empty;
+    let merged: Layer.Layer<never, any, any> = layers[0]!;
+    for (const layer of layers.slice(1)) {
+      merged = Layer.merge(merged, layer);
+    }
+    return Layer.orDie(merged) as Layer.Layer<
+      never,
+      never,
+      HttpRouter.HttpRouter | ServerExtensions.ServerExtensionHost
+    >;
+  }),
+);
+
 const layerCommandReadiness = HttpRouter.middleware(
   (httpEffect) =>
     Effect.flatMap(ServerRuntimeStartup.ServerRuntimeStartup, (startup) =>
@@ -966,6 +1100,7 @@ const layerMakeRoutes = Layer.mergeAll(
     PreviewTunnel.routeLayer,
     ServerHttp.layerStaticAndDevRoute,
     Ws.layer,
+    layerServerExtensionHttpRoutes,
     speechStreamRouteLayer,
     SpeechSynthesisStreams.speechSynthesisAudioRouteLayer,
   ),
@@ -1389,6 +1524,8 @@ const layerMakeServer = Layer.unwrap(
 
     return layerServerApplication.pipe(
       Layer.provide(CloudLink.layer.pipe(Layer.provideMerge(ConnectReachability.layer))),
+      Layer.provideMerge(layerServerExtensionRuntime),
+      Layer.provideMerge(layerServerExtensionHost),
       Layer.provideMerge(layerRuntimeServices),
       // One gateway for the sessions that route through it and the /mcp/up route that serves them.
       Layer.provideMerge(
@@ -1410,6 +1547,7 @@ const layerMakeServer = Layer.unwrap(
       Layer.provide(VcsProcess.layer),
       Layer.provideMerge(AgentScopeLive.layer),
       Layer.provideMerge(layerPlatformServices),
+      Layer.provideMerge(ServerExtensions.layerProjectLifecycleHooks),
       Layer.provideMerge(FeatureFlags.layer),
       Layer.provide(Layer.succeed(HostProcess.InvokedAs, invokedAs)),
     );

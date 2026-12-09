@@ -761,7 +761,7 @@ const ALLOWLIST_RULES: ReadonlyArray<readonly [RegExp, RegExp | undefined, Allow
     },
   ],
   [
-    /^\.github\/workflows\/papilot-upstream-sync\.yml$/u,
+    /^\.github\/workflows\/papilot-upstream-sync-check\.yml$/u,
     undefined,
     {
       category: "upstream-sync tooling",

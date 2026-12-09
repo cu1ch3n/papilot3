@@ -31,16 +31,16 @@
       "maxMatches": 1
     },
     {
-      "path": ".github/workflows/papilot-upstream-sync.yml",
+      "path": ".github/workflows/papilot-upstream-sync-check.yml",
       "token": "pingdotgg",
       "reason": "Upstream-sync tooling: rebrand, diff-guard, or identity-scanner infrastructure",
-      "maxMatches": 5
+      "maxMatches": 2
     },
     {
-      "path": ".github/workflows/papilot-upstream-sync.yml",
+      "path": ".github/workflows/papilot-upstream-sync-check.yml",
       "token": "t3code",
       "reason": "Upstream-sync tooling: rebrand, diff-guard, or identity-scanner infrastructure",
-      "maxMatches": 5
+      "maxMatches": 2
     },
     {
       "path": "apps/mobile-nitro/src/cloud/config.test.ts",
@@ -112,7 +112,7 @@
       "path": "docs/papilot/development.md",
       "token": "T3 Code",
       "reason": "Fork documentation: internal Papilot fork architecture and upstream-sync notes",
-      "maxMatches": 3
+      "maxMatches": 2
     },
     {
       "path": "docs/papilot/development.md",
@@ -275,6 +275,18 @@
       "token": "t3code",
       "reason": "Fork documentation: internal Papilot fork architecture and upstream-sync notes",
       "maxMatches": 3
+    },
+    {
+      "path": "docs/papilot/upstream-sync.md",
+      "token": "pingdotgg",
+      "reason": "Fork documentation: internal Papilot fork architecture and upstream-sync notes",
+      "maxMatches": 1
+    },
+    {
+      "path": "docs/papilot/upstream-sync.md",
+      "token": "t3code",
+      "reason": "Fork documentation: internal Papilot fork architecture and upstream-sync notes",
+      "maxMatches": 1
     },
     {
       "path": "docs/papilot/user-todo.md",
@@ -550,7 +562,7 @@
       "path": "papilot/UPSTREAM_PATCHES.md",
       "token": "t3code",
       "reason": "Patch ledger: documents upstream files and branding seams",
-      "maxMatches": 5
+      "maxMatches": 6
     },
     {
       "path": "papilot/UPSTREAM_PATCHES.md",

@@ -1,8 +1,11 @@
 import "vite-plus/test/config";
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- tsdown needs the asset path when it reads this config.
+// @effect-diagnostics nodeBuiltinImport:off -- tsdown needs the asset path and fs copy when it reads this config.
+import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import "@papilot/server";
+import "@papilot/server/assets";
 import { getAppBranding } from "@t3tools/shared/branding";
+import { getServerRuntimeAssets } from "@t3tools/shared/serverExtensions";
 import { defineConfig, mergeConfig } from "vite-plus";
 
 import baseConfig from "../../vite.config.ts";
@@ -110,6 +113,22 @@ export default mergeConfig(
           },
         },
         ...papilotBrandPack(),
+        ...(!packBootstrap
+          ? [
+              {
+                name: "t3code:stage-runtime-assets",
+                writeBundle() {
+                  const targetDir = NodePath.resolve(
+                    import.meta.dirname,
+                    packExecutable ? cliAssetDir : "dist",
+                  );
+                  for (const asset of getServerRuntimeAssets()) {
+                    NodeFS.copyFileSync(asset.sourcePath, NodePath.join(targetDir, asset.fileName));
+                  }
+                },
+              },
+            ]
+          : []),
       ],
       // SEA embeds one entry; expose the workers as hidden subcommands.
       entry: packBootstrap

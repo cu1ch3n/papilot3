@@ -1,0 +1,56 @@
+{
+  "name": "@papilot/contracts",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "import": "./src/index.ts"
+    },
+    "./paper": {
+      "types": "./src/paper.ts",
+      "import": "./src/paper.ts"
+    },
+    "./compile": {
+      "types": "./src/compile.ts",
+      "import": "./src/compile.ts"
+    },
+    "./outline": {
+      "types": "./src/outline.ts",
+      "import": "./src/outline.ts"
+    },
+    "./synctex": {
+      "types": "./src/synctex.ts",
+      "import": "./src/synctex.ts"
+    },
+    "./manuscript": {
+      "types": "./src/manuscript.ts",
+      "import": "./src/manuscript.ts"
+    },
+    "./errors": {
+      "types": "./src/errors.ts",
+      "import": "./src/errors.ts"
+    },
+    "./scopes": {
+      "types": "./src/scopes.ts",
+      "import": "./src/scopes.ts"
+    },
+    "./rpc": {
+      "types": "./src/rpc.ts",
+      "import": "./src/rpc.ts"
+    }
+  },
+  "scripts": {
+    "typecheck": "effect-tsgo tsrs --noEmit",
+    "test": "vp test run --config ../../../vite.config.ts --dir ."
+  },
+  "dependencies": {
+    "@t3tools/contracts": "workspace:*",
+    "effect": "catalog:"
+  },
+  "devDependencies": {
+    "@effect/vitest": "catalog:",
+    "vite-plus": "catalog:"
+  }
+}
