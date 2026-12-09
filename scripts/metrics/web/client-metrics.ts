@@ -139,7 +139,7 @@ const buildWeb = Effect.fn("clientMetrics.buildWeb")(function* (checkout: string
     Object.entries(environment).filter(
       (entry): entry is [string, string] =>
         entry[1] !== undefined &&
-        !["PAPILOT_WEB_SOURCEMAP", "VITE_HTTP_URL", "VITE_WS_URL"].includes(entry[0]),
+        !["T3CODE_WEB_SOURCEMAP", "VITE_HTTP_URL", "VITE_WS_URL"].includes(entry[0]),
     ),
   );
   yield* run("vp", minify ? ["build"] : ["build", "--minify", "false"], { cwd: web, env });
@@ -221,7 +221,7 @@ const startSeededApp = Effect.fn("clientMetrics.startSeededApp")(function* (
   const forge = yield* serveFakeGitHub({ detail: pullRequestDetail() });
   const project = path.join(home, "project");
   const git = (args: ReadonlyArray<string>) => run("git", args, { cwd: project });
-  const author = ["-c", "user.email=bench@papilot.ai", "-c", "user.name=bench"];
+  const author = ["-c", "user.email=bench@t3.codes", "-c", "user.name=bench"];
   yield* fs.makeDirectory(path.join(project, "src"), { recursive: true });
   yield* fs.writeFileString(path.join(project, "README.md"), "# bench\n");
   for (let index = 0; index < DIFF_FILES; index++) {
@@ -242,7 +242,7 @@ const startSeededApp = Effect.fn("clientMetrics.startSeededApp")(function* (
   }
   yield* forge.setupProject(project);
 
-  const dropped = new Set(["PAPILOT_HOME", "XDG_CONFIG_HOME", "VITE_HTTP_URL", "VITE_WS_URL"]);
+  const dropped = new Set(["T3CODE_HOME", "XDG_CONFIG_HOME", "VITE_HTTP_URL", "VITE_WS_URL"]);
   const env: Record<string, string> = {
     ...Object.fromEntries(
       Object.entries(hostEnvironment).filter(
@@ -253,8 +253,8 @@ const startSeededApp = Effect.fn("clientMetrics.startSeededApp")(function* (
     USERPROFILE: home,
     PATH: [path.join(baseDir, "bin"), hostEnvironment.PATH ?? ""].join(":"),
     OTEL_SDK_DISABLED: "true",
-    PAPILOT_DEV_SEED: "0",
-    PAPILOT_AUTO_BOOTSTRAP_PROJECT_FROM_CWD: "0",
+    T3CODE_DEV_SEED: "0",
+    T3CODE_AUTO_BOOTSTRAP_PROJECT_FROM_CWD: "0",
     ...SCENARIO_MACHINE_ENV,
     ...forge.env,
     // The fake GitHub's proxy only tunnels its host; the Browser case's headless shell downloads direct.

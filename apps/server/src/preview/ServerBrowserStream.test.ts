@@ -493,7 +493,7 @@ it.effect.each([
   {
     error: new PreviewBrowserHost.PreviewBrowserLibrariesError({
       setupCommand:
-        "sudo /home/a-long-username/.local/share/papilot/bin/t3 browser setup --base-dir /home/a-long-username/.t3",
+        "sudo /home/a-long-username/.local/share/t3code/bin/t3 browser setup --base-dir /home/a-long-username/.t3",
       libraries: ["libnss3.so"],
     }),
     need: "libraries",

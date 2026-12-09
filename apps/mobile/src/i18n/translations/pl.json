@@ -4011,7 +4011,7 @@
   "6d49600afc9dede2": "Brak wiadomości czekających w tej kolejce.",
   "509a461bc24d0107": "Załączniki",
   "7ac271fd763812bc": "Wiadomość w kolejce",
-  "03410ce8fce5111e": "Wysłane przez Papilot",
+  "202218c66cf95127": "Wysłane przez Papilot",
   "79dc8f0e03d92a29": "Edytowanie",
   "a4a5a4c55a65e00d": ["Działania dla wiadomości w kolejce ", ["number"]],
   "30acc752519ca54c": "Wyślij teraz",
@@ -4846,8 +4846,8 @@
   "ece7c59acc26a52f": "Rozwiązywanie delt",
   "72ff7998c0bc5796": "Wykonywanie checkoutu plików",
   "f999afca00c8768e": "Zastój",
-  "f0cc9ac1e63e4389": [["organization"], " zarządza aktualizacjami Papilot."],
-  "746524418e94f61f": [
+  "1c0b60942485e277": [["organization"], " zarządza aktualizacjami Papilot."],
+  "3790963245580be2": [
     ["organization"],
     " zarządza aktualizacjami Papilot. Instalować można tylko stabilne wydania."
   ],
@@ -4891,7 +4891,7 @@
   "173fdc5b4643db9d": "Nie zainstalowano na tej maszynie.",
   "844111bf06abda7b": "Potrzebuje dostępu do Keychain, aby odczytać swoje pliki cookie.",
   "5200d1e06ba2b6af": "Brak klucza szyfrowania w Twoim Keychain. Zaloguj się raz w tej przeglądarce, a potem spróbuj ponownie.",
-  "f635650729dd084c": "Nadaj Papilot pełny dostęp do dysku w Ustawieniach systemowych → Poufność i bezpieczeństwo, a potem spróbuj ponownie.",
+  "5ca851d41763ed6e": "Nadaj Papilot pełny dostęp do dysku w Ustawieniach systemowych → Poufność i bezpieczeństwo, a potem spróbuj ponownie.",
   "0014fd338f658c7e": "Najpierw zamknij przeglądarkę, aby można było odczytać jej bazę plików cookie.",
   "a9c9b92f663fa340": "Import z tej przeglądarki nie jest możliwy na tej platformie.",
   "d8429a8868b599d8": "Nie udało się uzyskać dostępu do systemowego magazynu kluczy. Upewnij się, że magazyn kluczy pulpitu działa i jest odblokowany, a potem spróbuj ponownie.",
@@ -8115,7 +8115,7 @@
     ["host"],
     "."
   ],
-  "0a6570a2eb890f99": [
+  "c74f5d4944999841": [
     "Ten klient wymaga nowszego serwera. Zaktualizuj Papilot na ",
     ["host"],
     ", aby się połączyć."
@@ -8123,20 +8123,20 @@
   "061db4286660c980": "To urządzenie jest offline",
   "7ada273df5553bca": "To urządzenie nadal wczytuje swoje logowanie T3 Connect",
   "bc1e9f13486ec3a5": [["host"], " czeka, aż ktoś zatwierdzi to urządzenie"],
-  "c9a7ec52846c4c68": [["host"], " uruchamia starszy Papilot"],
+  "48914c27b7c236c1": [["host"], " uruchamia starszy Papilot"],
   "1264a8595d7f54c0": "Zegar tego urządzenia się rozjechał",
   "4b3c32488aeb6888": ["Sesja tego urządzenia na ", ["host"], " wygasła"],
   "4f999b756625e3c9": ["Dostęp tego urządzenia do ", ["host"], " został odwołany"],
-  "ce3961f1bbec55f9": ["Papilot na ", ["host"], " nie otrzymał logowania tego urządzenia"],
+  "2c0262f6931c8c4d": ["Papilot na ", ["host"], " nie otrzymał logowania tego urządzenia"],
   "96b19540d3b0d48b": "T3 Connect odrzuciło dowód logowania tego urządzenia",
-  "14b1e509f11a514d": ["Papilot na ", ["host"], " odrzucił dowód logowania tego urządzenia"],
+  "133b5b6c6db541b9": ["Papilot na ", ["host"], " odrzucił dowód logowania tego urządzenia"],
   "7f1fbbeca06af652": [["host"], " nie jest połączony z Twoim kontem T3 Connect"],
   "a74cb03733de05dd": "T3 Connect zwrócił błąd",
   "9cb566bb725d2984": ["Tunel ", ["host"], " jest nadal konfigurowany"],
   "57dea97fc7fb406f": ["T3 Connect nie jest włączony dla ", ["host"]],
   "ec84381209552a7a": ["Tunel ", ["host"], " jest offline"],
-  "e7f0b3ecdf57c246": ["Tunel działa, ale Papilot na ", ["host"], " nie odpowiedział"],
-  "40e5f6b19eb68f63": ["Papilot na ", ["host"], " wysłał nieoczekiwaną odpowiedź"],
+  "ff7dd3aab2eb7853": ["Tunel działa, ale Papilot na ", ["host"], " nie odpowiedział"],
+  "d5e292bd317ce0f5": ["Papilot na ", ["host"], " wysłał nieoczekiwaną odpowiedź"],
   "1eaee247ae41504e": ["Adres tunelu ", ["host"], " nie został rozstrzygnięty"],
   "e10f24b8aaffb6cc": ["Bezpieczne połączenie z tunelem ", ["host"], " nie powiodło się"],
   "89afd6fd3f7e1da0": ["Tunel ", ["host"], " odrzucił połączenie"],
@@ -8147,16 +8147,16 @@
   "8f820ec6dbabefd2": ["To urządzenie nie może się połączyć z tunelem ", ["host"]],
   "5ec39810fe974f5c": ["T3 Connect nie mógł połączyć się z tunelem ", ["host"]],
   "99764ff16fb386f2": ["To urządzenie nie ma uprawnień do dostępu do ", ["host"]],
-  "9e0e1e5857ceef79": ["Papilot na ", ["host"], " nie zaakceptował tego urządzenia"],
-  "534b61e9c579a917": ["Papilot na ", ["host"], " nie odpowiedział"],
+  "51ae508ed80acee6": ["Papilot na ", ["host"], " nie zaakceptował tego urządzenia"],
+  "0bdc021cb93821d7": ["Papilot na ", ["host"], " nie odpowiedział"],
   "bb54c41bcdcd711b": [
     "Na ",
     ["host"],
     " sprawdź Ustawienia > Udostępnianie i dostęp lub uruchom `t3 connect status`."
   ],
-  "e4b3926de77151f2": "Połącz to urządzenie z internetem. Papilot połączy się ponownie sam.",
-  "a949a9f4a6cb2ca6": "Odczekaj chwilę. Papilot ponowi próbę sam.",
-  "8f1dd5493fb2076c": "Jeśli będzie dalej czekać, odśwież lub zrestartuj Papilot na tym urządzeniu.",
+  "b3fb340aca1c3cf1": "Połącz to urządzenie z internetem. Papilot połączy się ponownie sam.",
+  "6c121f1343c70355": "Odczekaj chwilę. Papilot ponowi próbę sam.",
+  "50aa3d832d08ed63": "Jeśli będzie dalej czekać, odśwież lub zrestartuj Papilot na tym urządzeniu.",
   "d8acbd125d2486c5": [
     "Na urządzeniu już połączonym z ",
     ["host"],
@@ -8176,7 +8176,7 @@
     ["host"],
     "."
   ],
-  "814c058ea1179285": ["Zaktualizuj Papilot na ", ["host"], "."],
+  "2cdb53a074eaf3e2": ["Zaktualizuj Papilot na ", ["host"], "."],
   "1bac9f2b328d0f1a": [
     "Włącz automatyczną datę i godzinę na tym urządzeniu oraz na ",
     ["host"],
@@ -8227,18 +8227,18 @@
     ["host"],
     " otwórz Ustawienia > Udostępnianie i dostęp i włącz T3 Connect."
   ],
-  "55889d260e64787b": "Odczekaj minutę. Papilot ponowi próbę sam.",
-  "181aa3b8eb090e8b": "Odczekaj kilka minut. Papilot ponowi próbę sam.",
+  "5aa542d96a0586e4": "Odczekaj minutę. Papilot ponowi próbę sam.",
+  "da20a85d67fc4a71": "Odczekaj kilka minut. Papilot ponowi próbę sam.",
   "e3f82d69d5f4af68": "Jeśli problem się powtarza, skopiuj diagnostykę i zgłoś to.",
-  "b0b837b775f5f8b0": ["Upewnij się, że ", ["host"], " nie śpi i że działa na nim Papilot."],
+  "22c061bbf746d551": ["Upewnij się, że ", ["host"], " nie śpi i że działa na nim Papilot."],
   "39eb7a38b5f05efa": [
     "VPN lub węzeł wyjściowy Tailscale na ",
     ["host"],
     " może blokować tunel (port 7844). Wyłącz go albo zezwól na tunel."
   ],
-  "86b7c6247bcd36eb": ["Otwórz lub zrestartuj Papilot na ", ["host"], "."],
+  "3819e28f9f4791d8": ["Otwórz lub zrestartuj Papilot na ", ["host"], "."],
   "9bf7e48e6694d2cf": ["Upewnij się, że ", ["host"], " nie śpi i jest online."],
-  "d28e87b9633dc464": "Zrestartuj Papilot na tym urządzeniu.",
+  "66be29976146fa46": "Zrestartuj Papilot na tym urządzeniu.",
   "a06bdd94d9a766d7": [
     "Jeśli problem się powtarza, usuń ",
     ["host"],
@@ -8261,7 +8261,7 @@
     ["host"],
     ", który przyznaje potrzebne uprawnienia."
   ],
-  "b1a25bce9215417a": [
+  "a424fe10a4cfed9d": [
     "Papilot na ",
     ["host"],
     " nie zaakceptował logowania tego urządzenia. Spróbuj ponownie albo wyloguj się z T3 Connect i zaloguj się ponownie."
@@ -8273,10 +8273,10 @@
     ["host"],
     "."
   ],
-  "032d20d0a46e9b2b": ["Upewnij się, że Papilot działa na ", ["host"], "."],
+  "af6e26f55b8534f4": ["Upewnij się, że Papilot działa na ", ["host"], "."],
   "908211dc25baaa25": "Spróbuj ponownie. Jeśli problem się powtarza, skopiuj diagnostykę.",
   "febd60fc49e52e52": ["Tunel ", ["host"]],
-  "efabfc21f4d70997": ["Papilot na ", ["host"]],
+  "77cf0dd437e97fc8": ["Papilot na ", ["host"]],
   "19525502f7f9d83d": "Przyczyna",
   "142615b813f083e3": "Status HTTP",
   "5097e97ca9105f0b": "Próby",
@@ -8290,7 +8290,7 @@
   "1a0b465bc6ae14a6": [["host"], " nie odpowiedział na żadnej zapisanej trasie."],
   "f5ab5f07f6647836": ["Profil połączenia ", ["connectionId"], " jest niedostępny."],
   "1b71a62f4551088c": ["Poświadczenie połączenia ", ["connectionId"], " jest niedostępne."],
-  "cf2844e19f5c0cb6": [
+  "14c3786a3f156c23": [
     "Ten adres prowadzi teraz do innej instalacji Papilot (",
     ["actual"],
     ", nie ",
@@ -8323,7 +8323,7 @@
     ],
     ")."
   ],
-  "a3e818659942fa9f": ["Papilot na ", ["host"], " był zbyt zajęty, żeby odpowiedzieć."],
+  "c8b5aa11f271a13f": ["Papilot na ", ["host"], " był zbyt zajęty, żeby odpowiedzieć."],
   "8abbb805af80b2a5": "Dane parowania są nieprawidłowe.",
   "f0d1a3ad1f6a872f": [
     "Ten adres prowadzi do ",
@@ -8333,7 +8333,7 @@
   "a00650204a67f954": "Bezpośrednio można sparować tylko adres znaleziony przez T3 Connect.",
   "3706b4712aa54731": "Połącz się z tym środowiskiem przed bezpośrednim parowaniem.",
   "4d46008614db6682": "Połącz się z tym środowiskiem przez T3 Connect przed bezpośrednim parowaniem.",
-  "6fae62a827e9721e": "Zaktualizuj Papilot w tym środowisku, aby sparować bezpośrednio.",
+  "19ec7f443ee94399": "Zaktualizuj Papilot w tym środowisku, aby sparować bezpośrednio.",
   "2f27f3ecb9bf8c15": ["Środowisko nie mogło wydać kodu parowania: ", ["cause"]],
   "fdf05ae83a79abfe": "To środowisko nie jest już zapisane.",
   "515cd49a93147b17": "To urządzenie nie mogło podpisać żądania parowania.",
@@ -8341,12 +8341,12 @@
   "9e0bfb0117e752dd": "URL środowiska jest nieprawidłowy.",
   "78b74c9039fcde9a": "Edytować można tylko środowiska z zapisanym bearer.",
   "3aebd53b885b54da": "Zapisane poświadczenie bearer jest niedostępne.",
-  "4f72d48b2c737b63": [
+  "b621c5f18bf15dbe": [
     "Zaktualizuj Papilot na ",
     ["host"],
     " ręcznie; nie może zaktualizować się sam."
   ],
-  "a0171d73629d8ed1": [["host"], " nie wrócił na zgodnej wersji Papilot."],
+  "eb5348123c451d7e": [["host"], " nie wrócił na zgodnej wersji Papilot."],
   "967e098b5f1cd486": "Dostępny",
   "e5178e2feb17b236": "Łączenie...",
   "fc6c336587b4276a": "Oczekiwanie na zatwierdzenie na hoście",
@@ -8494,7 +8494,7 @@
   "95690dfe04bff138": ["Relay napotkał błąd wewnętrzny (", ["reason"], ")."],
   "451052f59781a678": "Relay przekroczył limit czasu przed zakończeniem żądania (HTTP 504). Spróbuj ponownie za kilka minut. Jeśli problem się powtarza, skopiuj identyfikator trace'a przy zgłaszaniu.",
   "cd1b7f7fe4209f60": ["Relay zwrócił nieoczekiwany HTTP ", ["status"], "."],
-  "c9eb354dfbb86026": "Był offline przez jakiś czas, więc jego tunel T3 Connect został usunięty. Uruchom Papilot na tym komputerze i zaktualizuj go do najnowszej wersji, aby połączyć ponownie.",
+  "9aaa21da01497d8d": "Był offline przez jakiś czas, więc jego tunel T3 Connect został usunięty. Uruchom Papilot na tym komputerze i zaktualizuj go do najnowszej wersji, aby połączyć ponownie.",
   "2047a3b7ca77f365": "Nie udało się wczytać klucza dowodu DPoP relaya.",
   "9516251633488486": "Przekroczono limit czasu wymiany tokena dostępu DPoP relaya.",
   "1860144bdea16f13": "Przekroczono limit czasu wypisywania środowisk relaya.",
@@ -8897,14 +8897,14 @@
   "94e485621988ab44": ["Ścieżka: ", ["path"]],
   "ff56417bdb195448": ["Środowisko: ", ["environment"]],
   "d4c2ae84e841347e": ["To usuwa ", ["count"], " zgrupowanych wpisów projektów."],
-  "cbb7fb949c358470": "Te wątki i wszystkie zarchiwizowane wątki zostają usunięte z Papilot. Sesje dostawców są zachowane.",
-  "f56c95ba3a5f7888": "Wszystkie zarchiwizowane wątki zostają usunięte z Papilot. Sesje dostawców są zachowane.",
+  "883dcb0264d65bf1": "Te wątki i wszystkie zarchiwizowane wątki zostają usunięte z Papilot. Sesje dostawców są zachowane.",
+  "f8991a490732b907": "Wszystkie zarchiwizowane wątki zostają usunięte z Papilot. Sesje dostawców są zachowane.",
   "bebcd316dae945d9": "To usuwa tylko wpisy projektów, a nie pliki na dysku.",
   "35dbd4fa0d95b57e": "Inne wpisy w tym zgrupowanym projekcie pozostają bez zmian.",
   "0e54bead1984a4c7": "Tej akcji nie można cofnąć.",
   "dfed99393c514126": "Ta sesja środowiska wygasła. Odśwież stronę lub sparuj to urządzenie ponownie.",
   "e86e515f1ecc08b7": "Ta sesja środowiska została odwołana. Sparuj to urządzenie ponownie, aby przywrócić dostęp.",
-  "5c12fc67bfb87bc7": "Ta sesja środowiska nie jest już ważna (invalid_credential). Odśwież stronę albo wyjdź i otwórz ponownie Papilot.",
+  "fc2ffe5f298d89fa": "Ta sesja środowiska nie jest już ważna (invalid_credential). Odśwież stronę albo wyjdź i otwórz ponownie Papilot.",
   "f35ed412353e4761": "Środowisko nie odpowiedziało na żądanie PR.",
   "fbd8f6c6e68baa18": "Środowisko zostało usunięte.",
   "d08ccb18ce9f350f": "Połączenie HTTP środowiska nie jest gotowe.",
@@ -9158,7 +9158,7 @@
   "86fd5e56fce46f08": "Skonfigurowany hook",
   "983f531acc51c3c2": "Dlaczego pojawiło się to pytanie?",
   "2f74dfe54d8347e3": "Pełny dostęp pomija zatwierdzenia, ale reguła pytania we własnych ustawieniach agenta pasuje do tej akcji, więc nadal pyta. Usuń lub zawęź tę regułę, aby zatrzymać te monity.",
-  "b9367209dee25812": "Pełny dostęp pomija zatwierdzenia, ale agent nadal zatrzymuje się na kilka własnych sprawdzeń bezpieczeństwa, których żadne ustawienie nie może pominąć, np. usunięcie, którego ścieżki nie może zweryfikować. Papilot nie może ich wyłączyć, więc sprawdź żądanie i zatwierdź je, jeśli tego oczekujesz.",
+  "ec72bcb7a2beb08b": "Pełny dostęp pomija zatwierdzenia, ale agent nadal zatrzymuje się na kilka własnych sprawdzeń bezpieczeństwa, których żadne ustawienie nie może pominąć, np. usunięcie, którego ścieżki nie może zweryfikować. Papilot nie może ich wyłączyć, więc sprawdź żądanie i zatwierdź je, jeśli tego oczekujesz.",
   "1c7d050a23500052": [
     [
       "count",
@@ -11214,15 +11214,15 @@
   "b6696b946a92478c": [["name"], " (konfiguracja, przy dokończeniu)"],
   "28876a1af0f91aaf": [["name"], " (konfiguracja)"],
   "88cabe9d3d76aa3c": [["name"], " (przy dokończeniu)"],
-  "5730a3020abdcc89": [
+  "1d532ae8b2574e59": [
     "Ten prompt ma więcej niż ",
     ["maxLength"],
     " znaków, więc Papilot go nie otworzyło."
   ],
-  "32f8d07d8548eb01": "Ten prompt zawierał tylko ukryte znaki, więc może być złośliwy. Papilot go nie otworzyło.",
-  "f4beacd3a27d2096": "Ten link wskazuje pull request, którego Papilot nie może odczytać.",
+  "6c259b0d84925fb1": "Ten prompt zawierał tylko ukryte znaki, więc może być złośliwy. Papilot go nie otworzyło.",
+  "5ce2e1997e265e92": "Ten link wskazuje pull request, którego Papilot nie może odczytać.",
   "7e2a2a42f64ae9aa": "Ten link nie ma promptu.",
-  "2600ec7addd6e76c": "Ten link wskazuje repozytorium, którego Papilot nie może odczytać.",
+  "a1c2c8fb58478ef7": "Ten link wskazuje repozytorium, którego Papilot nie może odczytać.",
   "f6dd82054d2c8b75": [
     "Po zatrzymaniu ",
     ["environment"],

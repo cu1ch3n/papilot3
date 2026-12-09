@@ -32,7 +32,7 @@ afterEach(() => {
 });
 
 const signedEnv = {
-  PAPILOT_CLI_MAC_SIGN_IDENTITY: "Developer ID Application: Test (TEAM)",
+  T3CODE_CLI_MAC_SIGN_IDENTITY: "Developer ID Application: Test (TEAM)",
   APPLE_API_KEY: "/tmp/AuthKey_TEST.p8",
   APPLE_API_KEY_ID: "TEST",
   APPLE_API_ISSUER: "issuer",
@@ -190,7 +190,7 @@ it.layer(NodeServices.layer)("build-cli-archive notarization", (it) => {
         {
           name: "submission without credentials",
           wait: { exitCode: 0, stdout: '{"id":"sub","status":"Accepted"}' },
-          env: { PAPILOT_CLI_MAC_SIGN_IDENTITY: signedEnv.PAPILOT_CLI_MAC_SIGN_IDENTITY },
+          env: { T3CODE_CLI_MAC_SIGN_IDENTITY: signedEnv.T3CODE_CLI_MAC_SIGN_IDENTITY },
           error: "CliArchiveInputMissingError",
         },
         {

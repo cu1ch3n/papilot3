@@ -283,7 +283,7 @@ it.layer(NodeServices.layer)("self-update launchers", (it) => {
         yield* ServiceLauncherClient.repointLaunchers({ baseDir, targetVersion: "2.0.0" }).pipe(
           Effect.provideService(HostProcess.Environment, {
             HOME: root,
-            PAPILOT_INSTALL_BIN_DIR: path.dirname(installed),
+            T3CODE_INSTALL_BIN_DIR: path.dirname(installed),
             PATH: path.dirname(onPath),
           }),
         );
@@ -314,7 +314,7 @@ it.layer(NodeServices.layer)("self-update launchers", (it) => {
       yield* ServiceLauncherClient.repointLaunchers({ baseDir, targetVersion: "2.0.0" }).pipe(
         Effect.provideService(HostProcess.Environment, {
           USERPROFILE: root,
-          PAPILOT_INSTALL_BIN_DIR: path.dirname(shim),
+          T3CODE_INSTALL_BIN_DIR: path.dirname(shim),
           PATH: path.dirname(shim),
         }),
       );
@@ -382,7 +382,8 @@ it.layer(NodeServices.layer)("self-update launchers", (it) => {
         Effect.provideService(HostProcess.Platform, "linux"),
         Effect.provideService(HostProcess.Environment, {
           HOME: root,
-          PAPILOT_INSTALL_BIN_DIR: path.dirname(posixInstalled),
+          // Source reads upstream env names; Papilot builds brand them through the table.
+          T3CODE_INSTALL_BIN_DIR: path.dirname(posixInstalled),
           PATH: path.dirname(posixOnPath),
         }),
       );
@@ -410,7 +411,7 @@ it.layer(NodeServices.layer)("self-update launchers", (it) => {
         Effect.provideService(HostProcess.Platform, "win32"),
         Effect.provideService(HostProcess.Environment, {
           USERPROFILE: root,
-          PAPILOT_INSTALL_BIN_DIR: path.dirname(winShim),
+          T3CODE_INSTALL_BIN_DIR: path.dirname(winShim),
           PATH: path.dirname(winShim),
         }),
       );

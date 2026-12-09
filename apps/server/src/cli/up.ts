@@ -48,7 +48,7 @@ interface Setup {
   /** T3 Connect revoked the link; `t3 connect` links again. */
   readonly connectRevoked: boolean;
   readonly lan: boolean;
-  /** An installed service with no PAPILOT_LAN or PAPILOT_HOST keeps the old default: on. */
+  /** An installed service with no T3CODE_LAN or T3CODE_HOST keeps the old default: on. */
   readonly lanFromOldDefault: boolean;
   readonly host: string | undefined;
 }
@@ -71,7 +71,7 @@ const readSetup = Effect.fn("cli.up.read_setup")(function* () {
   const service = yield* (yield* BootService.BootService).status;
   const { entries } = yield* CliService.readServiceEnv(baseDir);
   // Parsed as the server parses it.
-  const lan = yield* Config.Boolean("PAPILOT_LAN")
+  const lan = yield* Config.Boolean("T3CODE_LAN")
     .pipe(Config.option)
     .parse(ConfigProvider.fromEnv({ env: entries }));
   const secrets = yield* ServerSecretStore.ServerSecretStore;
@@ -92,8 +92,8 @@ const readSetup = Effect.fn("cli.up.read_setup")(function* () {
     connect,
     connectRevoked,
     lan: Option.getOrElse(lan, () => servesThisHome),
-    lanFromOldDefault: Option.isNone(lan) && servesThisHome && entries.PAPILOT_HOST === undefined,
-    host: entries.PAPILOT_HOST,
+    lanFromOldDefault: Option.isNone(lan) && servesThisHome && entries.T3CODE_HOST === undefined,
+    host: entries.T3CODE_HOST,
   } satisfies Setup;
 });
 
@@ -122,7 +122,7 @@ export const planRoutes = (
   };
 };
 
-/** A running service reads PAPILOT_LAN and its T3 Connect link only when it starts. */
+/** A running service reads T3CODE_LAN and its T3 Connect link only when it starts. */
 const needsRestart = (before: Routes, after: Routes) =>
   after.lan !== before.lan || (after.connect && !before.connect);
 
@@ -191,7 +191,7 @@ const formatSetup = (setup: Setup, hints: Hints) => {
     [
       "Local network",
       setup.host !== undefined
-        ? `overridden · PAPILOT_HOST=${setup.host}`
+        ? `overridden · T3CODE_HOST=${setup.host}`
         : setup.lanFromOldDefault
           ? "on · kept from an older install"
           : setup.lan
@@ -224,8 +224,8 @@ const formatNextSteps = (routes: Routes, serviceInstalled: boolean, hints: Hints
         ? []
         : [
             serviceInstalled
-              ? "Remote access is off. Papilot still runs here in the background."
-              : `Remote access is off. Run \`${hints.run}\` to use Papilot here.`,
+              ? "Remote access is off. T3 Code still runs here in the background."
+              : `Remote access is off. Run \`${hints.run}\` to use T3 Code here.`,
           ]),
     ].join("\n"),
   );
@@ -311,7 +311,7 @@ const setUp = Effect.fn("cli.up")(function* (flags: {
     if (current.connect || before.connectRevoked) {
       yield* disconnectCloud({ clearAuthorization: false });
     }
-    if (current.lan) yield* CliService.writeServiceEnv(baseDir, { PAPILOT_LAN: "false" });
+    if (current.lan) yield* CliService.writeServiceEnv(baseDir, { T3CODE_LAN: "false" });
     return yield* Console.log(formatNextSteps(routes, false, hints));
   }
   const { installedVersion } = before.service;
@@ -333,7 +333,7 @@ const setUp = Effect.fn("cli.up")(function* (flags: {
     const confirmed = yield* Prompt.run(
       Prompt.Confirm({
         message: update
-          ? applyBrandProductNames("Update and restart Papilot? Running agent turns will stop.")
+          ? applyBrandProductNames("Update and restart T3 Code? Running agent turns will stop.")
           : "Apply changes and restart? Running agent turns will stop.",
         initial: true,
       }),
@@ -358,15 +358,15 @@ const setUp = Effect.fn("cli.up")(function* (flags: {
     !routes.connect && (current.connect || before.connectRevoked)
       ? (yield* disconnectCloud({ clearAuthorization: false })).status === "failed"
       : false;
-  const previousLan = (yield* CliService.readServiceEnv(baseDir)).entries.PAPILOT_LAN;
+  const previousLan = (yield* CliService.readServiceEnv(baseDir)).entries.T3CODE_LAN;
   // Also with no service manager: the file records the choice that `t3 status` shows.
-  yield* CliService.writeServiceEnv(baseDir, { PAPILOT_LAN: String(routes.lan) });
+  yield* CliService.writeServiceEnv(baseDir, { T3CODE_LAN: String(routes.lan) });
   // When the service step fails, an installed service still runs with the old
   // value, so the file goes back to match it.
   // A new T3 Connect link is undone too, with any tunnel the failed start saved, so a
   // rerun sees it as a change and restarts. The sign-in stays.
   const restoreServiceEnv = before.service.installed
-    ? CliService.writeServiceEnv(baseDir, { PAPILOT_LAN: previousLan }).pipe(
+    ? CliService.writeServiceEnv(baseDir, { T3CODE_LAN: previousLan }).pipe(
         Effect.andThen(
           !routes.connect || current.connect
             ? Effect.void
@@ -383,22 +383,22 @@ const setUp = Effect.fn("cli.up")(function* (flags: {
     : Effect.void;
   if (before.host !== undefined) {
     yield* Console.warn(
-      `PAPILOT_HOST=${before.host} in service.env overrides the network choice. Remove it to apply it.`,
+      `T3CODE_HOST=${before.host} in service.env overrides the network choice. Remove it to apply it.`,
     );
   }
 
   const printServeCommand = Effect.fn(function* (reason: string) {
     const { command } = yield* resolveHostCliCommand("serve", [
       ...baseDirArgs,
-      // Explicit either way, so a PAPILOT_LAN in the shell cannot override the choice.
+      // Explicit either way, so a T3CODE_LAN in the shell cannot override the choice.
       routes.lan ? "--lan" : "--no-lan",
     ]);
     yield* Console.log(`${reason} Keep this command running:\n  ${command}`);
     // A host wins over --lan and --no-lan, as it does in service.env.
-    const shellHost = (yield* HostProcess.Environment).PAPILOT_HOST;
+    const shellHost = (yield* HostProcess.Environment).T3CODE_HOST;
     if (shellHost !== undefined) {
       yield* Console.warn(
-        `PAPILOT_HOST=${shellHost} in this shell overrides that choice. Unset it before you run the command.`,
+        `T3CODE_HOST=${shellHost} in this shell overrides that choice. Unset it before you run the command.`,
       );
     }
   });
@@ -413,7 +413,7 @@ const setUp = Effect.fn("cli.up")(function* (flags: {
     }
     if (update && !interactive) {
       yield* Console.log(
-        applyBrandProductNames("Updating Papilot. Running agent turns will stop."),
+        applyBrandProductNames("Updating T3 Code. Running agent turns will stop."),
       );
     }
     const result = newer
@@ -454,7 +454,7 @@ const setUp = Effect.fn("cli.up")(function* (flags: {
       } else {
         if (!interactive && !stopped) {
           yield* Console.log(
-            applyBrandProductNames("Restarting Papilot. Running agent turns will stop."),
+            applyBrandProductNames("Restarting T3 Code. Running agent turns will stop."),
           );
         }
         const outcome = yield* service.restart.pipe(Effect.tapError(() => rollBack));
@@ -507,9 +507,9 @@ export const upCommand = Command.make("up", {
   ),
   headless: headlessFlag,
 }).pipe(
-  Command.withShortDescription("Set up remote access and the Papilot background service."),
+  Command.withShortDescription("Set up remote access and the T3 Code background service."),
   Command.withDescription(
-    "Set up remote access and the Papilot background service. Access flags skip the question, and routes not named keep their settings. Without a terminal, a needed restart runs without asking and stops running agent turns.",
+    "Set up remote access and the T3 Code background service. Access flags skip the question, and routes not named keep their settings. Without a terminal, a needed restart runs without asking and stops running agent turns.",
   ),
   Command.withExamples([
     { command: "t3 up", description: "Choose remote access." },

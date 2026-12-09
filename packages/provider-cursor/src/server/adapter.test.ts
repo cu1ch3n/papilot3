@@ -1102,9 +1102,9 @@ describe("CursorAdapterV2", () => {
         ).length;
         const sent = sentMessages.at(-1)!;
         return {
-          orchestration: sent.includes("## Papilot orchestration"),
-          devices: sent.includes("## Papilot devices"),
-          browser: sent.includes("## Papilot browser"),
+          orchestration: sent.includes("## T3 Code orchestration"),
+          devices: sent.includes("## T3 Code devices"),
+          browser: sent.includes("## T3 Code browser"),
           runtime: sent.includes("<runtime_info>"),
         };
       });
@@ -2999,7 +2999,7 @@ describe("CursorAdapterV2", () => {
             "argument-only": { "command": "node", "args": ["server.mjs", "--workspace", "\${workspaceFolder}"] },
             "env-only": { "command": "node", "args": ["server.mjs"], "env": { "PROJECT_ROOT": "\${workspaceFolder}" } },
             "cwd-only": { "command": "node", "args": ["server.mjs"], "cwd": "\${workspaceFolder}" },
-            "unset-env": { "command": "node", "env": { "CONFIG": "\${env:PAPILOT_MCP_UNSET}" } },
+            "unset-env": { "command": "node", "env": { "CONFIG": "\${env:T3_MCP_UNSET}" } },
             "wrapped": { "command": "proto", "args": ["run", "node", "--", "\${workspaceFolder}/server.mjs"] },
             "label": { "command": "node", "args": ["server.mjs", "--label", "\${workspaceFolder}/client"] },
             "env-file": { "command": "node", "args": ["\${workspaceFolder}/server.mjs"], "envFile": ".env.mcp" },
@@ -3412,7 +3412,7 @@ describe("CursorAdapterV2", () => {
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
       const workspace = yield* fileSystem.makeTempDirectoryScoped({
-        prefix: "papilot-cursor-dead-worker-",
+        prefix: "t3code-cursor-dead-worker-",
       });
       const instanceId = ProviderInstanceId.make("cursor");
       const threadId = ThreadId.make("cursor-dead-worker-thread");

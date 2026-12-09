@@ -95,7 +95,7 @@ describe("HtmlRenderDocument", () => {
   });
 
   it("opens a clicked issue link beside the thread, as chat Markdown does", async () => {
-    const issueUrl = "https://github.com/cu1ch3n/papilot3/issues/41939";
+    const issueUrl = "https://github.com/pingdotgg/t3code/issues/41939";
     const html = injectHtmlRenderBootstrap(
       `<!doctype html><html><body><a href="${issueUrl}">Issue #41939</a></body></html>`,
     );

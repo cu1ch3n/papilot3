@@ -28,7 +28,7 @@
       "path": ".github/workflows/papilot-relay-deploy.yml",
       "token": "t3code",
       "reason": "Upstream-sync tooling: rebrand, diff-guard, or identity-scanner infrastructure",
-      "maxMatches": 2
+      "maxMatches": 1
     },
     {
       "path": ".github/workflows/papilot-upstream-sync.yml",
@@ -41,78 +41,6 @@
       "token": "t3code",
       "reason": "Upstream-sync tooling: rebrand, diff-guard, or identity-scanner infrastructure",
       "maxMatches": 5
-    },
-    {
-      "path": "apps/desktop/src/app/DesktopLegacyLocalStorage.ts",
-      "token": "T3 Code",
-      "reason": "Legacy detection: deliberate pre-rename upstream service, storage, or worktree detection",
-      "maxMatches": 1
-    },
-    {
-      "path": "apps/desktop/src/app/DesktopLegacyLocalStorage.ts",
-      "token": "t3code",
-      "reason": "Legacy detection: deliberate pre-rename upstream service, storage, or worktree detection",
-      "maxMatches": 1
-    },
-    {
-      "path": "apps/desktop/src/app/DesktopLinuxUrlHandler.test.ts",
-      "token": "T3 Code",
-      "reason": "Pinned test fixture: explicitly asserts default-brand, legacy-service, or anti-leak behavior",
-      "maxMatches": 3
-    },
-    {
-      "path": "apps/desktop/src/app/DesktopLinuxUrlHandler.test.ts",
-      "token": "t3code",
-      "reason": "Pinned test fixture: explicitly asserts default-brand, legacy-service, or anti-leak behavior",
-      "maxMatches": 4
-    },
-    {
-      "path": "apps/desktop/src/app/DesktopLinuxUrlHandler.test.ts",
-      "token": "T3Code",
-      "reason": "Pinned test fixture: explicitly asserts default-brand, legacy-service, or anti-leak behavior",
-      "maxMatches": 6
-    },
-    {
-      "path": "apps/desktop/src/app/DesktopPreReadyPlatform.test.ts",
-      "token": "T3 Code",
-      "reason": "Pinned test fixture: explicitly asserts default-brand, legacy-service, or anti-leak behavior",
-      "maxMatches": 1
-    },
-    {
-      "path": "apps/desktop/src/app/DesktopPreReadyPlatform.test.ts",
-      "token": "t3code",
-      "reason": "Pinned test fixture: explicitly asserts default-brand, legacy-service, or anti-leak behavior",
-      "maxMatches": 2
-    },
-    {
-      "path": "apps/desktop/src/app/DesktopPreReadyPlatform.test.ts",
-      "token": "T3Code",
-      "reason": "Pinned test fixture: explicitly asserts default-brand, legacy-service, or anti-leak behavior",
-      "maxMatches": 8
-    },
-    {
-      "path": "apps/desktop/src/snapShot/DesktopSnapShot.test.ts",
-      "token": "pingdotgg",
-      "reason": "Pinned test fixture: explicitly asserts default-brand, legacy-service, or anti-leak behavior",
-      "maxMatches": 1
-    },
-    {
-      "path": "apps/desktop/src/snapShot/DesktopSnapShot.test.ts",
-      "token": "T3 Code",
-      "reason": "Pinned test fixture: explicitly asserts default-brand, legacy-service, or anti-leak behavior",
-      "maxMatches": 6
-    },
-    {
-      "path": "apps/desktop/src/snapShot/DesktopSnapShot.test.ts",
-      "token": "t3code",
-      "reason": "Pinned test fixture: explicitly asserts default-brand, legacy-service, or anti-leak behavior",
-      "maxMatches": 1
-    },
-    {
-      "path": "apps/desktop/src/snapShot/DesktopSnapShot.test.ts",
-      "token": "T3Code",
-      "reason": "Pinned test fixture: explicitly asserts default-brand, legacy-service, or anti-leak behavior",
-      "maxMatches": 1
     },
     {
       "path": "apps/mobile-nitro/src/cloud/config.test.ts",
@@ -155,132 +83,6 @@
       "token": "t3.codes",
       "reason": "Pinned test fixture: explicitly asserts default-brand, legacy-service, or anti-leak behavior",
       "maxMatches": 1
-    },
-    {
-      "path": "apps/server/src/cli/uninstall.test.ts",
-      "token": ".t3-home",
-      "reason": "Pinned test fixture: explicitly asserts default-brand, legacy-service, or anti-leak behavior",
-      "maxMatches": 1
-    },
-    {
-      "path": "apps/server/src/cli/uninstall.test.ts",
-      "token": "t3code",
-      "reason": "Pinned test fixture: explicitly asserts default-brand, legacy-service, or anti-leak behavior",
-      "maxMatches": 12
-    },
-    {
-      "path": "apps/server/src/cloud/bootService.test.ts",
-      "token": "T3 Code",
-      "reason": "Pinned test fixture: explicitly asserts default-brand, legacy-service, or anti-leak behavior",
-      "maxMatches": 4
-    },
-    {
-      "path": "apps/server/src/cloud/bootService.test.ts",
-      "token": "t3code",
-      "reason": "Pinned test fixture: explicitly asserts default-brand, legacy-service, or anti-leak behavior",
-      "maxMatches": 53
-    },
-    {
-      "path": "apps/server/src/cloud/bootService.ts",
-      "token": "t3code",
-      "reason": "Legacy detection: deliberate pre-rename upstream service, storage, or worktree detection",
-      "maxMatches": 3
-    },
-    {
-      "path": "apps/server/src/extensions/branding.test.ts",
-      "token": "T3 Code",
-      "reason": "Pinned test fixture: explicitly asserts default-brand, legacy-service, or anti-leak behavior",
-      "maxMatches": 3
-    },
-    {
-      "path": "apps/server/src/extensions/brandingSourceOfTruth.test.ts",
-      "token": ".t3-home",
-      "reason": "Pinned test fixture: explicitly asserts default-brand, legacy-service, or anti-leak behavior",
-      "maxMatches": 2
-    },
-    {
-      "path": "apps/server/src/policy/policyTemplates.test.ts",
-      "token": "T3 Code",
-      "reason": "Pinned test fixture: explicitly asserts default-brand, legacy-service, or anti-leak behavior",
-      "maxMatches": 2
-    },
-    {
-      "path": "apps/server/src/policy/policyTemplates.test.ts",
-      "token": "t3code",
-      "reason": "Pinned test fixture: explicitly asserts default-brand, legacy-service, or anti-leak behavior",
-      "maxMatches": 1
-    },
-    {
-      "path": "apps/server/src/policy/policyTemplates.test.ts",
-      "token": "T3Code",
-      "reason": "Pinned test fixture: explicitly asserts default-brand, legacy-service, or anti-leak behavior",
-      "maxMatches": 2
-    },
-    {
-      "path": "apps/server/src/policy/policyTemplates.test.ts",
-      "token": "T3Tools",
-      "reason": "Pinned test fixture: explicitly asserts default-brand, legacy-service, or anti-leak behavior",
-      "maxMatches": 2
-    },
-    {
-      "path": "apps/server/src/project/AgentSessionScanner.ts",
-      "token": ".t3-home",
-      "reason": "Legacy detection: deliberate pre-rename upstream service, storage, or worktree detection",
-      "maxMatches": 1
-    },
-    {
-      "path": "apps/server/src/speech/LocalSpeechSynthesis.test.ts",
-      "token": "pingdotgg",
-      "reason": "Pinned test fixture: explicitly asserts default-brand, legacy-service, or anti-leak behavior",
-      "maxMatches": 2
-    },
-    {
-      "path": "apps/server/src/speech/LocalSpeechSynthesis.ts",
-      "token": "pingdotgg",
-      "reason": "Third-party dependency: pingdotgg/audio.cpp open-source binary release repository",
-      "maxMatches": 9
-    },
-    {
-      "path": "apps/server/src/triage/triagePrompt.test.ts",
-      "token": "pingdotgg",
-      "reason": "Pinned test fixture: explicitly asserts default-brand, legacy-service, or anti-leak behavior",
-      "maxMatches": 1
-    },
-    {
-      "path": "apps/server/src/triage/triagePrompt.test.ts",
-      "token": "T3 Code",
-      "reason": "Pinned test fixture: explicitly asserts default-brand, legacy-service, or anti-leak behavior",
-      "maxMatches": 2
-    },
-    {
-      "path": "apps/server/src/triage/triagePrompt.test.ts",
-      "token": "t3.codes",
-      "reason": "Pinned test fixture: explicitly asserts default-brand, legacy-service, or anti-leak behavior",
-      "maxMatches": 1
-    },
-    {
-      "path": "apps/server/src/triage/triagePrompt.test.ts",
-      "token": "t3code",
-      "reason": "Pinned test fixture: explicitly asserts default-brand, legacy-service, or anti-leak behavior",
-      "maxMatches": 1
-    },
-    {
-      "path": "apps/server/src/triage/TriageService.test.ts",
-      "token": "pingdotgg",
-      "reason": "Pinned test fixture: explicitly asserts default-brand, legacy-service, or anti-leak behavior",
-      "maxMatches": 2
-    },
-    {
-      "path": "apps/server/src/triage/TriageService.test.ts",
-      "token": "t3.codes",
-      "reason": "Pinned test fixture: explicitly asserts default-brand, legacy-service, or anti-leak behavior",
-      "maxMatches": 2
-    },
-    {
-      "path": "apps/server/src/triage/TriageService.test.ts",
-      "token": "t3code",
-      "reason": "Pinned test fixture: explicitly asserts default-brand, legacy-service, or anti-leak behavior",
-      "maxMatches": 2
     },
     {
       "path": "docs/papilot/architecture.md",
@@ -487,6 +289,12 @@
       "maxMatches": 1
     },
     {
+      "path": "infra/relay/src/db.ts",
+      "token": "t3-relay-db",
+      "reason": "Live PlanetScale database name: renaming it would replace the production database",
+      "maxMatches": 1
+    },
+    {
       "path": "infra/relay/src/mobileTelemetry/monitoring.ts",
       "token": "pingdotgg",
       "reason": "Relay-staging boundary: file owned by parallel papilot/relay-staging branch",
@@ -529,292 +337,100 @@
       "maxMatches": 4
     },
     {
-      "path": "oxlint-plugin-t3code/index.ts",
-      "token": "t3code",
-      "reason": "Lint plugin infrastructure: internal oxlint plugin namespace (t3code/*)",
-      "maxMatches": 1
-    },
-    {
-      "path": "oxlint-plugin-t3code/rules/no-unreasoned-state-sync.test.ts",
-      "token": "t3code",
-      "reason": "Lint plugin infrastructure: internal oxlint plugin namespace (t3code/*)",
-      "maxMatches": 1
-    },
-    {
-      "path": "oxlint-plugin-t3code/test/utils.ts",
-      "token": "t3code",
-      "reason": "Lint plugin infrastructure: internal oxlint plugin namespace (t3code/*)",
-      "maxMatches": 2
-    },
-    {
-      "path": "packages/audio-cpp/src/runtime.ts",
-      "token": "pingdotgg",
-      "reason": "Third-party dependency: pingdotgg/audio.cpp open-source binary release repository",
-      "maxMatches": 3
-    },
-    {
-      "path": "packages/shared/src/branding.test.ts",
+      "path": "papilot/scripts/check-identity.test.ts",
       "token": ".t3-home",
-      "reason": "Pinned test fixture: explicitly asserts default-brand, legacy-service, or anti-leak behavior",
+      "reason": "Upstream-sync tooling: rebrand, diff-guard, or identity-scanner infrastructure",
       "maxMatches": 2
     },
     {
-      "path": "packages/shared/src/branding.test.ts",
+      "path": "papilot/scripts/check-identity.test.ts",
+      "token": "pingdotgg",
+      "reason": "Upstream-sync tooling: rebrand, diff-guard, or identity-scanner infrastructure",
+      "maxMatches": 2
+    },
+    {
+      "path": "papilot/scripts/check-identity.test.ts",
+      "token": "run-t3",
+      "reason": "Upstream-sync tooling: rebrand, diff-guard, or identity-scanner infrastructure",
+      "maxMatches": 2
+    },
+    {
+      "path": "papilot/scripts/check-identity.test.ts",
       "token": "T3 Code",
-      "reason": "Pinned test fixture: explicitly asserts default-brand, legacy-service, or anti-leak behavior",
+      "reason": "Upstream-sync tooling: rebrand, diff-guard, or identity-scanner infrastructure",
+      "maxMatches": 15
+    },
+    {
+      "path": "papilot/scripts/check-identity.test.ts",
+      "token": "t3-scheme",
+      "reason": "Upstream-sync tooling: rebrand, diff-guard, or identity-scanner infrastructure",
       "maxMatches": 3
     },
     {
-      "path": "packages/shared/src/branding.test.ts",
-      "token": "t3code",
-      "reason": "Pinned test fixture: explicitly asserts default-brand, legacy-service, or anti-leak behavior",
-      "maxMatches": 7
-    },
-    {
-      "path": "packages/shared/src/branding.ts",
-      "token": "pingdotgg",
-      "reason": "Default-brand seam: upstream DEFAULT_APP_BRANDING fallback overridden by @papilot/branding",
-      "maxMatches": 5
-    },
-    {
-      "path": "packages/shared/src/branding.ts",
-      "token": "T3 Code",
-      "reason": "Default-brand seam: upstream DEFAULT_APP_BRANDING fallback overridden by @papilot/branding",
-      "maxMatches": 13
-    },
-    {
-      "path": "packages/shared/src/branding.ts",
+      "path": "papilot/scripts/check-identity.test.ts",
       "token": "t3.codes",
-      "reason": "Default-brand seam: upstream DEFAULT_APP_BRANDING fallback overridden by @papilot/branding",
+      "reason": "Upstream-sync tooling: rebrand, diff-guard, or identity-scanner infrastructure",
+      "maxMatches": 2
+    },
+    {
+      "path": "papilot/scripts/check-identity.test.ts",
+      "token": "t3code",
+      "reason": "Upstream-sync tooling: rebrand, diff-guard, or identity-scanner infrastructure",
       "maxMatches": 21
     },
     {
-      "path": "packages/shared/src/branding.ts",
-      "token": "t3code",
-      "reason": "Default-brand seam: upstream DEFAULT_APP_BRANDING fallback overridden by @papilot/branding",
-      "maxMatches": 27
-    },
-    {
-      "path": "packages/shared/src/branding.ts",
-      "token": "T3Code",
-      "reason": "Default-brand seam: upstream DEFAULT_APP_BRANDING fallback overridden by @papilot/branding",
-      "maxMatches": 6
-    },
-    {
-      "path": "packages/shared/src/branding.ts",
-      "token": "T3Tools",
-      "reason": "Default-brand seam: upstream DEFAULT_APP_BRANDING fallback overridden by @papilot/branding",
-      "maxMatches": 1
-    },
-    {
-      "path": "packages/shared/src/threadLinks.test.ts",
-      "token": "t3.codes",
-      "reason": "Pinned test fixture: explicitly asserts default-brand, legacy-service, or anti-leak behavior",
-      "maxMatches": 28
-    },
-    {
-      "path": "papilot/branding/rewrite/replace.test.ts",
-      "token": "T3 Code",
-      "reason": "Upstream-sync tooling: build-time brand vocabulary and table naming the upstream tokens they replace",
-      "maxMatches": 5
-    },
-    {
-      "path": "papilot/branding/rewrite/replace.test.ts",
-      "token": "t3.codes",
-      "reason": "Upstream-sync tooling: build-time brand vocabulary and table naming the upstream tokens they replace",
-      "maxMatches": 1
-    },
-    {
-      "path": "papilot/branding/rewrite/replace.ts",
-      "token": "pingdotgg",
-      "reason": "Upstream-sync tooling: build-time brand vocabulary and table naming the upstream tokens they replace",
-      "maxMatches": 1
-    },
-    {
-      "path": "papilot/branding/rewrite/table.json",
-      "token": ".t3-home",
-      "reason": "Upstream-sync tooling: build-time brand vocabulary and table naming the upstream tokens they replace",
-      "maxMatches": 16
-    },
-    {
-      "path": "papilot/branding/rewrite/table.json",
-      "token": "T3 Code",
-      "reason": "Upstream-sync tooling: build-time brand vocabulary and table naming the upstream tokens they replace",
-      "maxMatches": 1
-    },
-    {
-      "path": "papilot/branding/rewrite/table.json",
-      "token": "T3Code",
-      "reason": "Upstream-sync tooling: build-time brand vocabulary and table naming the upstream tokens they replace",
-      "maxMatches": 11
-    },
-    {
-      "path": "papilot/branding/rewrite/table.json",
-      "token": "T3Tools",
-      "reason": "Upstream-sync tooling: build-time brand vocabulary and table naming the upstream tokens they replace",
-      "maxMatches": 2
-    },
-    {
-      "path": "papilot/branding/rewrite/table.json",
-      "token": "pingdotgg",
-      "reason": "Upstream-sync tooling: build-time brand vocabulary and table naming the upstream tokens they replace",
-      "maxMatches": 19
-    },
-    {
-      "path": "papilot/branding/rewrite/table.json",
-      "token": "run-t3",
-      "reason": "Upstream-sync tooling: build-time brand vocabulary and table naming the upstream tokens they replace",
-      "maxMatches": 5
-    },
-    {
-      "path": "papilot/branding/rewrite/table.json",
-      "token": "t3-scheme",
-      "reason": "Upstream-sync tooling: build-time brand vocabulary and table naming the upstream tokens they replace",
-      "maxMatches": 2
-    },
-    {
-      "path": "papilot/branding/rewrite/table.json",
-      "token": "t3.codes",
-      "reason": "Upstream-sync tooling: build-time brand vocabulary and table naming the upstream tokens they replace",
-      "maxMatches": 22
-    },
-    {
-      "path": "papilot/branding/rewrite/table.json",
-      "token": "t3code",
-      "reason": "Upstream-sync tooling: build-time brand vocabulary and table naming the upstream tokens they replace",
-      "maxMatches": 222
-    },
-    {
-      "path": "papilot/branding/rewrite/vocabulary.ts",
-      "token": "T3 Code",
-      "reason": "Upstream-sync tooling: build-time brand vocabulary and table naming the upstream tokens they replace",
-      "maxMatches": 1
-    },
-    {
-      "path": "papilot/branding/rewrite/vocabulary.ts",
-      "token": "T3Code",
-      "reason": "Upstream-sync tooling: build-time brand vocabulary and table naming the upstream tokens they replace",
-      "maxMatches": 5
-    },
-    {
-      "path": "papilot/branding/rewrite/vocabulary.ts",
-      "token": "T3Tools",
-      "reason": "Upstream-sync tooling: build-time brand vocabulary and table naming the upstream tokens they replace",
-      "maxMatches": 3
-    },
-    {
-      "path": "papilot/branding/rewrite/vocabulary.ts",
-      "token": "pingdotgg",
-      "reason": "Upstream-sync tooling: build-time brand vocabulary and table naming the upstream tokens they replace",
-      "maxMatches": 3
-    },
-    {
-      "path": "papilot/branding/rewrite/vocabulary.ts",
-      "token": "t3code",
-      "reason": "Upstream-sync tooling: build-time brand vocabulary and table naming the upstream tokens they replace",
-      "maxMatches": 5
-    },
-    {
-      "path": "papilot/branding/src/index.ts",
-      "token": "T3 Code",
-      "reason": "License/attribution: explicit fork attribution or upstream trademark notice",
-      "maxMatches": 2
-    },
-    {
       "path": "papilot/scripts/check-identity.test.ts",
-      "token": ".t3-home",
-      "reason": "Upstream-sync tooling: rebrand, diff-guard, or identity-scanner infrastructure",
-      "maxMatches": 3
-    },
-    {
-      "path": "papilot/scripts/check-identity.test.ts",
-      "token": "pingdotgg",
+      "token": "T3Code",
       "reason": "Upstream-sync tooling: rebrand, diff-guard, or identity-scanner infrastructure",
       "maxMatches": 2
     },
     {
       "path": "papilot/scripts/check-identity.test.ts",
+      "token": "T3Tools",
+      "reason": "Upstream-sync tooling: rebrand, diff-guard, or identity-scanner infrastructure",
+      "maxMatches": 2
+    },
+    {
+      "path": "papilot/scripts/check-identity.ts",
+      "token": ".t3-home",
+      "reason": "Upstream-sync tooling: rebrand, diff-guard, or identity-scanner infrastructure",
+      "maxMatches": 2
+    },
+    {
+      "path": "papilot/scripts/check-identity.ts",
+      "token": "pingdotgg",
+      "reason": "Upstream-sync tooling: rebrand, diff-guard, or identity-scanner infrastructure",
+      "maxMatches": 2
+    },
+    {
+      "path": "papilot/scripts/check-identity.ts",
       "token": "run-t3",
       "reason": "Upstream-sync tooling: rebrand, diff-guard, or identity-scanner infrastructure",
       "maxMatches": 2
     },
     {
-      "path": "papilot/scripts/check-identity.test.ts",
+      "path": "papilot/scripts/check-identity.ts",
       "token": "T3 Code",
       "reason": "Upstream-sync tooling: rebrand, diff-guard, or identity-scanner infrastructure",
-      "maxMatches": 17
+      "maxMatches": 2
     },
     {
-      "path": "papilot/scripts/check-identity.test.ts",
+      "path": "papilot/scripts/check-identity.ts",
       "token": "t3-scheme",
       "reason": "Upstream-sync tooling: rebrand, diff-guard, or identity-scanner infrastructure",
       "maxMatches": 3
     },
     {
-      "path": "papilot/scripts/check-identity.test.ts",
+      "path": "papilot/scripts/check-identity.ts",
       "token": "t3.codes",
       "reason": "Upstream-sync tooling: rebrand, diff-guard, or identity-scanner infrastructure",
       "maxMatches": 2
     },
     {
-      "path": "papilot/scripts/check-identity.test.ts",
+      "path": "papilot/scripts/check-identity.ts",
       "token": "t3code",
-      "reason": "Upstream-sync tooling: rebrand, diff-guard, or identity-scanner infrastructure",
-      "maxMatches": 17
-    },
-    {
-      "path": "papilot/scripts/check-identity.test.ts",
-      "token": "T3Code",
-      "reason": "Upstream-sync tooling: rebrand, diff-guard, or identity-scanner infrastructure",
-      "maxMatches": 2
-    },
-    {
-      "path": "papilot/scripts/check-identity.test.ts",
-      "token": "T3Tools",
-      "reason": "Upstream-sync tooling: rebrand, diff-guard, or identity-scanner infrastructure",
-      "maxMatches": 2
-    },
-    {
-      "path": "papilot/scripts/check-identity.ts",
-      "token": ".t3-home",
-      "reason": "Upstream-sync tooling: rebrand, diff-guard, or identity-scanner infrastructure",
-      "maxMatches": 4
-    },
-    {
-      "path": "papilot/scripts/check-identity.ts",
-      "token": "pingdotgg",
-      "reason": "Upstream-sync tooling: rebrand, diff-guard, or identity-scanner infrastructure",
-      "maxMatches": 2
-    },
-    {
-      "path": "papilot/scripts/check-identity.ts",
-      "token": "run-t3",
-      "reason": "Upstream-sync tooling: rebrand, diff-guard, or identity-scanner infrastructure",
-      "maxMatches": 2
-    },
-    {
-      "path": "papilot/scripts/check-identity.ts",
-      "token": "T3 Code",
       "reason": "Upstream-sync tooling: rebrand, diff-guard, or identity-scanner infrastructure",
       "maxMatches": 6
-    },
-    {
-      "path": "papilot/scripts/check-identity.ts",
-      "token": "t3-scheme",
-      "reason": "Upstream-sync tooling: rebrand, diff-guard, or identity-scanner infrastructure",
-      "maxMatches": 3
-    },
-    {
-      "path": "papilot/scripts/check-identity.ts",
-      "token": "t3.codes",
-      "reason": "Upstream-sync tooling: rebrand, diff-guard, or identity-scanner infrastructure",
-      "maxMatches": 2
-    },
-    {
-      "path": "papilot/scripts/check-identity.ts",
-      "token": "t3code",
-      "reason": "Upstream-sync tooling: rebrand, diff-guard, or identity-scanner infrastructure",
-      "maxMatches": 13
     },
     {
       "path": "papilot/scripts/check-identity.ts",
@@ -856,7 +472,7 @@
       "path": "papilot/scripts/generate-install-scripts.test.ts",
       "token": "t3.codes",
       "reason": "Pinned test fixture: explicitly asserts default-brand, legacy-service, or anti-leak behavior",
-      "maxMatches": 3
+      "maxMatches": 2
     },
     {
       "path": "papilot/scripts/generate-install-scripts.test.ts",
@@ -949,72 +565,6 @@
       "maxMatches": 1
     },
     {
-      "path": "papilot/web/src/i18n/translations/de.json",
-      "token": "T3 Code",
-      "reason": "License/attribution: explicit fork attribution or upstream trademark notice",
-      "maxMatches": 1
-    },
-    {
-      "path": "papilot/web/src/i18n/translations/en.json",
-      "token": "T3 Code",
-      "reason": "License/attribution: explicit fork attribution or upstream trademark notice",
-      "maxMatches": 1
-    },
-    {
-      "path": "papilot/web/src/i18n/translations/es.json",
-      "token": "T3 Code",
-      "reason": "License/attribution: explicit fork attribution or upstream trademark notice",
-      "maxMatches": 1
-    },
-    {
-      "path": "papilot/web/src/i18n/translations/fr.json",
-      "token": "T3 Code",
-      "reason": "License/attribution: explicit fork attribution or upstream trademark notice",
-      "maxMatches": 1
-    },
-    {
-      "path": "papilot/web/src/i18n/translations/ja.json",
-      "token": "T3 Code",
-      "reason": "License/attribution: explicit fork attribution or upstream trademark notice",
-      "maxMatches": 1
-    },
-    {
-      "path": "papilot/web/src/i18n/translations/ko.json",
-      "token": "T3 Code",
-      "reason": "License/attribution: explicit fork attribution or upstream trademark notice",
-      "maxMatches": 1
-    },
-    {
-      "path": "papilot/web/src/i18n/translations/pl.json",
-      "token": "T3 Code",
-      "reason": "License/attribution: explicit fork attribution or upstream trademark notice",
-      "maxMatches": 1
-    },
-    {
-      "path": "papilot/web/src/i18n/translations/pt-BR.json",
-      "token": "T3 Code",
-      "reason": "License/attribution: explicit fork attribution or upstream trademark notice",
-      "maxMatches": 1
-    },
-    {
-      "path": "papilot/web/src/i18n/translations/ru.json",
-      "token": "T3 Code",
-      "reason": "License/attribution: explicit fork attribution or upstream trademark notice",
-      "maxMatches": 1
-    },
-    {
-      "path": "papilot/web/src/i18n/translations/sv.json",
-      "token": "T3 Code",
-      "reason": "License/attribution: explicit fork attribution or upstream trademark notice",
-      "maxMatches": 1
-    },
-    {
-      "path": "papilot/web/src/i18n/translations/zh.json",
-      "token": "T3 Code",
-      "reason": "License/attribution: explicit fork attribution or upstream trademark notice",
-      "maxMatches": 1
-    },
-    {
       "path": "README.md",
       "token": "pingdotgg",
       "reason": "License/attribution: explicit fork attribution or upstream trademark notice",
@@ -1031,36 +581,6 @@
       "token": "t3code",
       "reason": "License/attribution: explicit fork attribution or upstream trademark notice",
       "maxMatches": 1
-    },
-    {
-      "path": "scripts/build-desktop-artifact.test.ts",
-      "token": "pingdotgg",
-      "reason": "Pinned test fixture: explicitly asserts default-brand, legacy-service, or anti-leak behavior",
-      "maxMatches": 3
-    },
-    {
-      "path": "scripts/build-desktop-artifact.test.ts",
-      "token": "T3 Code",
-      "reason": "Pinned test fixture: explicitly asserts default-brand, legacy-service, or anti-leak behavior",
-      "maxMatches": 3
-    },
-    {
-      "path": "scripts/build-desktop-artifact.test.ts",
-      "token": "t3.codes",
-      "reason": "Pinned test fixture: explicitly asserts default-brand, legacy-service, or anti-leak behavior",
-      "maxMatches": 1
-    },
-    {
-      "path": "scripts/build-desktop-artifact.test.ts",
-      "token": "t3code",
-      "reason": "Pinned test fixture: explicitly asserts default-brand, legacy-service, or anti-leak behavior",
-      "maxMatches": 17
-    },
-    {
-      "path": "scripts/build-desktop-artifact.test.ts",
-      "token": "T3Code",
-      "reason": "Pinned test fixture: explicitly asserts default-brand, legacy-service, or anti-leak behavior",
-      "maxMatches": 2
     },
     {
       "path": "TRADEMARK.md",

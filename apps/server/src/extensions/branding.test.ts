@@ -17,7 +17,7 @@ import {
   getBootServiceUnitFile,
   renderBootServiceUnit,
 } from "../cloud/bootService.ts";
-import { SERVICE_LAUNCHER_CONTEXT_ENV, SERVICE_UNIT_ENV } from "../cloud/serviceProtocol.ts";
+import { SERVICE_UNIT_ENV } from "../cloud/serviceProtocol.ts";
 import { renderLoopbackAuthorizationCompleteHtml } from "../cloud/cliAuthHtml.ts";
 import { hostedAppUrlConfig } from "../cloud/publicConfig.ts";
 import { getDesktopRendererOrigins } from "../httpCors.ts";
@@ -39,7 +39,7 @@ it.layer(NodeServices.layer)("server branding seam", (it) => {
         const helpDoc = Reflect.apply(
           buildHelpDoc as (path: ReadonlyArray<string>) => unknown,
           cli,
-          [["papilot"]],
+          [["t3"]],
         );
         const serializedHelp = JSON.stringify(helpDoc);
         assert.isTrue(serializedHelp.includes("Run Papilot"));
@@ -77,11 +77,9 @@ it.layer(NodeServices.layer)("server branding seam", (it) => {
           unitPath: "/Users/alice/.config/systemd/user/papilot.service",
         });
         assert.isTrue(unit.includes("Description=Papilot server"));
-        assert.isTrue(unit.includes("Environment=PAPILOT_BOOT_SERVICE_UNIT=papilot.service"));
-        assert.isFalse(unit.includes(["T3", "BOOT_SERVICE_UNIT"].join("_")));
+        // Env names stay upstream's in source; Papilot builds brand them through the table.
+        assert.isTrue(unit.includes(`Environment=${SERVICE_UNIT_ENV}=papilot.service`));
         assert.isFalse(unit.includes("T3 Code"));
-        assert.equal(SERVICE_UNIT_ENV, "PAPILOT_BOOT_SERVICE_UNIT");
-        assert.equal(SERVICE_LAUNCHER_CONTEXT_ENV, "PAPILOT_SERVICE_LAUNCHER_CONTEXT");
         assert.deepStrictEqual(getDesktopRendererOrigins(), ["papilot://app", "papilot-dev://app"]);
         assert.equal(resolveLinuxProcessName(), "papilot");
 

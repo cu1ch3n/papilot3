@@ -66,16 +66,16 @@ describe("load balancing shared project machines", () => {
   });
 });
 const repositoryIdentity = {
-  canonicalKey: "github.com/papilotorg/papilotapp",
+  canonicalKey: "github.com/t3tools/t3code",
   locator: {
     source: "git-remote" as const,
     remoteName: "upstream",
-    remoteUrl: "https://github.com/papilotorg/papilotapp.git",
+    remoteUrl: "https://github.com/t3tools/t3code.git",
   },
   provider: SourceControlProviderKind.make("github"),
   owner: "t3tools",
-  name: "papilot",
-  displayName: "Papilot",
+  name: "t3code",
+  displayName: "T3 Code",
 };
 
 function makeProject(
@@ -165,18 +165,18 @@ describe("buildProjectGroups", () => {
 
   it("preserves every physical clone as a selectable member in repository modes", () => {
     const projects = [
-      makeProject("papilot", "/work/papilot"),
-      makeProject("papilot-2", "/work/papilot-2"),
-      makeProject("papilot-3", "/work/papilot-3"),
+      makeProject("t3code", "/work/t3code"),
+      makeProject("t3code-2", "/work/t3code-2"),
+      makeProject("t3code-3", "/work/t3code-3"),
     ];
 
     for (const mode of ["repository", "repository_path"] as const) {
       const groups = buildProjectGroups({ projects, settings: settings(mode) });
       expect(groups).toHaveLength(1);
       expect(groups[0]?.members.map((member) => member.project.id)).toEqual([
-        "papilot",
-        "papilot-2",
-        "papilot-3",
+        "t3code",
+        "t3code-2",
+        "t3code-3",
       ]);
       expect(groups[0]?.memberProjectRefs).toHaveLength(3);
     }
@@ -241,33 +241,33 @@ describe("buildProjectGroups", () => {
   });
 
   it("keeps a fork apart from its upstream checkout and labels it by its own remote", () => {
-    const fork = makeProject("fork", "/work/papilot-fork", {
+    const fork = makeProject("fork", "/work/t3code-fork", {
       repositoryIdentity: {
         ...repositoryIdentity,
         origin: {
-          canonicalKey: "github.com/julius/papilot-fork",
-          displayName: "julius/papilot-fork",
+          canonicalKey: "github.com/julius/t3code-fork",
+          displayName: "julius/t3code-fork",
         },
       },
     });
-    const forkWorktree = makeProject("fork-2", "/work/papilot-fork-2", {
+    const forkWorktree = makeProject("fork-2", "/work/t3code-fork-2", {
       repositoryIdentity: fork.repositoryIdentity,
     });
-    const projects = [makeProject("papilot", "/work/papilot"), fork, forkWorktree];
+    const projects = [makeProject("t3code", "/work/t3code"), fork, forkWorktree];
 
     const groups = buildProjectGroups({ projects, settings: settings("repository") });
     expect(groups.map((group) => group.key)).toEqual([
-      "github.com/papilotorg/papilotapp",
-      "github.com/julius/papilot-fork",
+      "github.com/t3tools/t3code",
+      "github.com/julius/t3code-fork",
     ]);
     expect(groups[1]?.members.map((member) => member.project.id)).toEqual(["fork", "fork-2"]);
-    expect(groups[1]?.label).toBe("julius/papilot-fork");
+    expect(groups[1]?.label).toBe("julius/t3code-fork");
   });
 
   it("applies a physical-project override without dropping its siblings", () => {
-    const first = makeProject("papilot", "/work/papilot");
-    const second = makeProject("papilot-2", "/work/papilot-2");
-    const third = makeProject("papilot-3", "/work/papilot-3");
+    const first = makeProject("t3code", "/work/t3code");
+    const second = makeProject("t3code-2", "/work/t3code-2");
+    const third = makeProject("t3code-3", "/work/t3code-3");
     const groups = buildProjectGroups({
       projects: [first, second, third],
       settings: settings("repository", {
@@ -277,18 +277,18 @@ describe("buildProjectGroups", () => {
 
     expect(groups).toHaveLength(2);
     expect(groups.flatMap((group) => group.members.map((member) => member.project.id))).toEqual([
-      "papilot",
-      "papilot-3",
-      "papilot-2",
+      "t3code",
+      "t3code-3",
+      "t3code-2",
     ]);
   });
 
   it("dedupes stale registrations at one physical path using the freshest project", () => {
-    const stale = makeProject("stale", "/work/papilot", {
+    const stale = makeProject("stale", "/work/t3code", {
       repositoryIdentity: null,
       updatedAt: "2026-07-01T00:00:00.000Z",
     });
-    const fresh = makeProject("fresh", "/work/papilot/", {
+    const fresh = makeProject("fresh", "/work/t3code/", {
       updatedAt: "2026-07-02T00:00:00.000Z",
     });
 
@@ -310,8 +310,8 @@ describe("project pins and archives", () => {
     buildProjectGroups({ projects, settings: settings("repository") })[0]!;
 
   it("keeps a project visible while its machines disagree", () => {
-    const local = makeProject("local", "/work/papilot");
-    const other = makeProject("remote", "/work/papilot", { environmentId: remote });
+    const local = makeProject("local", "/work/t3code");
+    const other = makeProject("remote", "/work/t3code", { environmentId: remote });
     const partial = group({ ...local, pinnedAt: at, archivedAt: at }, other);
     expect(partial).toMatchObject({ pinned: true, archived: false });
     expect(group({ ...local, archivedAt: at }, { ...other, archivedAt: at }).archived).toBe(true);

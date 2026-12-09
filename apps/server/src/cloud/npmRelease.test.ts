@@ -54,12 +54,12 @@ const makeService = Effect.fnUntraced(function* (
 it.effect.each([
   {
     spec: version,
-    stdout: JSON.stringify({ version, papilot: { databaseMigration: 42 } }),
+    stdout: JSON.stringify({ version, t3code: { databaseMigration: 42 } }),
     migration: 42,
   },
   {
     spec: "nightly",
-    stdout: JSON.stringify([{ version, papilot: { databaseMigration: 42 } }]),
+    stdout: JSON.stringify([{ version, t3code: { databaseMigration: 42 } }]),
     migration: 42,
   },
   { spec: "latest", stdout: JSON.stringify(version), migration: undefined },
@@ -79,7 +79,7 @@ it.effect.each([
     expect(calls).toHaveLength(1);
     expect(calls[0]).toMatchObject({
       command: expect.stringMatching(/[/\\]npm(?:\.cmd)?$/i),
-      args: ["view", "--global", "--json", `t3@${fixture.spec}`, "version", "papilot"],
+      args: ["view", "--global", "--json", `t3@${fixture.spec}`, "version", "t3code"],
       maxOutputBytes: 256 * 1024,
     });
     yield* TestClock.adjust("1 minute");
@@ -131,7 +131,7 @@ it.effect("falls back to public npm only when npm is not installed", () =>
       HttpClient.make((request) => {
         urls.push(request.url);
         const response = request.url.endsWith("/nightly")
-          ? new Response(JSON.stringify({ version, papilot: { databaseMigration: 42 } }))
+          ? new Response(JSON.stringify({ version, t3code: { databaseMigration: 42 } }))
           : request.url.endsWith("/latest")
             ? new Response(new ReadableStream())
             : new Response("{}", { status: 404 });

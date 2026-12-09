@@ -60,8 +60,8 @@ it.effect("doctor --dry-run leaves the data directory and uploads alone", () =>
         ConfigProvider.layer(
           ConfigProvider.fromEnv({
             env: {
-              PAPILOT_PORT: "3773",
-              PAPILOT_TRACE_FILE: path.join(baseDir, "trace", "trace.ndjson"),
+              T3CODE_PORT: "3773",
+              T3CODE_TRACE_FILE: path.join(baseDir, "trace", "trace.ndjson"),
             },
           }),
         ),
@@ -100,8 +100,8 @@ it.effect("doctor names a settings file the server rejects, and why", () =>
         ConfigProvider.layer(
           ConfigProvider.fromEnv({
             env: {
-              PAPILOT_PORT: "3773",
-              PAPILOT_TRACE_FILE: path.join(baseDir, "trace", "trace.ndjson"),
+              T3CODE_PORT: "3773",
+              T3CODE_TRACE_FILE: path.join(baseDir, "trace", "trace.ndjson"),
             },
           }),
         ),
@@ -202,7 +202,7 @@ it.effect(
       ).pipe(Effect.flip);
       assert.equal(
         refused.message,
-        `Stop Papilot server process ${state.pid}, which the background service did not start, before repairing the database.`,
+        `Stop T3 Code server process ${state.pid}, which the background service did not start, before repairing the database.`,
       );
       assert.deepEqual(calls, ["pause", "resume"]);
     }).pipe(Effect.provide(layerHost)),

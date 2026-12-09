@@ -30,7 +30,7 @@ const makeHarness = Effect.fn("VendorCliInstallation.test.makeHarness")(function
   const fs = yield* FileSystem.FileSystem;
   const home = yield* fs.makeTempDirectoryScoped({ prefix: "t3-vendor-install-" });
   const scriptPath = `${home}/install.sh`;
-  yield* fs.writeFileString(scriptPath, script.replaceAll("$PAPILOT_TEST_HOME", home));
+  yield* fs.writeFileString(scriptPath, script.replaceAll("$T3_TEST_HOME", home));
   const service = yield* VendorCliInstallation.make({
     scriptCommand: () => ({ command: "/bin/sh", args: [scriptPath] }),
   }).pipe(Effect.provideService(HostProcess.HomeDirectory, home));
@@ -91,7 +91,7 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("VendorCliInsta
   it.live("never reruns the script while a usable CLI is on PATH", () =>
     Effect.gen(function* () {
       const { fs, home, service, env, finished } = yield* makeHarness(
-        `touch "$PAPILOT_TEST_HOME/script-ran"\n`,
+        `touch "$T3_TEST_HOME/script-ran"\n`,
       );
       yield* fs.makeDirectory(`${home}/.local/bin`, { recursive: true });
       yield* fs.writeFileString(`${home}/.local/bin/claude`, claudeCli, { mode: 0o755 });
@@ -118,7 +118,7 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("VendorCliInsta
     Effect.gen(function* () {
       const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const { fs, home, service, env, finished } = yield* makeHarness(
-        `sleep 600 &\necho $! > "$PAPILOT_TEST_HOME/ready"\nwait\n`,
+        `sleep 600 &\necho $! > "$T3_TEST_HOME/ready"\nwait\n`,
       );
       // A FIFO, so the test reads the pid once the script wrote it, without polling.
       yield* spawner.exitCode(ChildProcess.make("mkfifo", [`${home}/ready`]));
@@ -239,7 +239,7 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("VendorCliInsta
     Effect.gen(function* () {
       const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const { fs, home, service, env, finished } = yield* makeHarness(
-        `[ -e "$PAPILOT_TEST_HOME/ran" ] && exit 0\ntouch "$PAPILOT_TEST_HOME/ran"\necho ready > "$PAPILOT_TEST_HOME/ready"\nread _ < "$PAPILOT_TEST_HOME/gate"\nmkdir -p "$HOME/.local/bin"\ncat > "$HOME/.local/bin/claude" <<'EOF'\n${claudeCli}EOF\nchmod +x "$HOME/.local/bin/claude"\n`,
+        `[ -e "$T3_TEST_HOME/ran" ] && exit 0\ntouch "$T3_TEST_HOME/ran"\necho ready > "$T3_TEST_HOME/ready"\nread _ < "$T3_TEST_HOME/gate"\nmkdir -p "$HOME/.local/bin"\ncat > "$HOME/.local/bin/claude" <<'EOF'\n${claudeCli}EOF\nchmod +x "$HOME/.local/bin/claude"\n`,
       );
       yield* spawner.exitCode(ChildProcess.make("mkfifo", [`${home}/gate`, `${home}/ready`]));
       const first = yield* service.start({ driver: "claudeAgent", env });

@@ -2,10 +2,10 @@ import { getAppBranding } from "@t3tools/shared/branding";
 
 export type LoopbackAuthorizationStage = "dev" | "nightly" | "latest";
 
-declare const __PAPILOT_BUILD_CHANNEL__: "nightly" | "latest" | undefined;
+declare const __T3CODE_BUILD_CHANNEL__: "nightly" | "latest" | undefined;
 
 function resolveLoopbackAuthorizationStage(): LoopbackAuthorizationStage {
-  return typeof __PAPILOT_BUILD_CHANNEL__ === "undefined" ? "dev" : __PAPILOT_BUILD_CHANNEL__;
+  return typeof __T3CODE_BUILD_CHANNEL__ === "undefined" ? "dev" : __T3CODE_BUILD_CHANNEL__;
 }
 
 function resolveStageBrand(stage: LoopbackAuthorizationStage): string {

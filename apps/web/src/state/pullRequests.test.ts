@@ -185,11 +185,11 @@ describe("pull request list answers across a reload", () => {
       provider: SourceControlProviderKind.make("github"),
       host: "github.com",
       projectId: ProjectId.make("project-1"),
-      projectTitle: "papilot",
-      repository: "cu1ch3n/papilot3",
+      projectTitle: "t3code",
+      repository: "pingdotgg/t3code",
       number,
       title: `Pull request ${number}`,
-      url: `https://github.com/cu1ch3n/papilot3/pull/${number}`,
+      url: `https://github.com/pingdotgg/t3code/pull/${number}`,
       author: { login: "octocat", name: null, avatarUrl: null },
       headBranch: `feat/branch-${number}`,
       baseBranch: "main",
@@ -217,11 +217,9 @@ describe("pull request list answers across a reload", () => {
           detail: null,
         },
       ],
-      errors: [
-        { projectId: ProjectId.make("project-1"), projectTitle: "papilot", message: "boom" },
-      ],
+      errors: [{ projectId: ProjectId.make("project-1"), projectTitle: "t3code", message: "boom" }],
       truncated: true,
-      nextCursors: { "cu1ch3n/papilot3": "cursor-1" },
+      nextCursors: { "pingdotgg/t3code": "cursor-1" },
     }) as PullRequestListResult;
   const local = EnvironmentId.make("env-local");
   const remote = EnvironmentId.make("env-remote");
@@ -232,7 +230,7 @@ describe("pull request list answers across a reload", () => {
     ...listEntry(7),
     provider: SourceControlProviderKind.make("gitlab"),
     host: "gitlab.com",
-    url: "https://gitlab.com/cu1ch3n/papilot3/-/merge_requests/7",
+    url: "https://gitlab.com/pingdotgg/t3code/-/merge_requests/7",
     workspaceRoot: "/repo",
     body: "",
     changedFiles: 1,
@@ -275,14 +273,14 @@ describe("pull request list answers across a reload", () => {
   const project: EnvironmentProject = {
     id: checkout.projectId,
     environmentId: gitlabEnvironment,
-    title: "papilot",
+    title: "t3code",
     workspaceRoot: "/repo",
     repositoryIdentity: {
-      canonicalKey: "gitlab.com/cu1ch3n/papilot3",
+      canonicalKey: "gitlab.com/pingdotgg/t3code",
       locator: {
         source: "git-remote",
         remoteName: "origin",
-        remoteUrl: "https://gitlab.com/cu1ch3n/papilot3.git",
+        remoteUrl: "https://gitlab.com/pingdotgg/t3code.git",
       },
       provider: openMergeRequest.provider,
     },

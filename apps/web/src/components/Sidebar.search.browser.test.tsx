@@ -89,7 +89,7 @@ it("keeps the search query and results after opening a result", async () => {
   await userEvent.keyboard("{Escape}");
   await expect.element(recent).not.toBeInTheDocument();
 
-  const storageKey = "papilot:thread-search-history:v1";
+  const storageKey = "t3code:thread-search-history:v1";
   localStorage.setItem(
     storageKey,
     JSON.stringify({ state: { queries: ["other tab"] }, version: 0 }),

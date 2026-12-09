@@ -16,7 +16,7 @@ const domTests = ["src/preview/PickPreload.test.ts"];
 // Install only bundle externals; the server bundle already carries its dependency tree.
 const isMainProcessExternal = (id: string) =>
   id === "electron" || id.startsWith("electron/") || isDesktopRuntimeExternalDependency(id);
-const shouldLaunchElectronAfterPack = process.env.PAPILOT_DESKTOP_DEV === "1";
+const shouldLaunchElectronAfterPack = process.env.T3CODE_DESKTOP_DEV === "1";
 // tsdown runs onSuccess through a shell. dash forks instead of exec'ing the last command, which
 // would leave an `sh` between `vp pack` and the supervisor and hide `vp pack` dying from it.
 const devElectronCommand =
@@ -24,16 +24,16 @@ const devElectronCommand =
   NodeOS.platform() === "win32"
     ? "node scripts/dev-electron.mjs"
     : "exec node scripts/dev-electron.mjs";
-const clerkPublishableKey = repoEnv.PAPILOT_CLERK_PUBLISHABLE_KEY?.trim();
-const clerkJwtTemplate = repoEnv.PAPILOT_CLERK_JWT_TEMPLATE?.trim();
-const relayUrl = repoEnv.PAPILOT_RELAY_URL?.trim();
+const clerkPublishableKey = repoEnv.T3CODE_CLERK_PUBLISHABLE_KEY?.trim();
+const clerkJwtTemplate = repoEnv.T3CODE_CLERK_JWT_TEMPLATE?.trim();
+const relayUrl = repoEnv.T3CODE_RELAY_URL?.trim();
 const connectConfig: DesktopBridge["connectConfig"] =
   clerkPublishableKey && clerkJwtTemplate && relayUrl
     ? { clerkPublishableKey, clerkJwtTemplate, relayUrl }
     : null;
 const publicConfigDefine = {
-  __PAPILOT_BUILD_CLERK_PUBLISHABLE_KEY__: JSON.stringify(clerkPublishableKey ?? ""),
-  __PAPILOT_BUILD_CONNECT_CONFIG__: JSON.stringify(connectConfig),
+  __T3CODE_BUILD_CLERK_PUBLISHABLE_KEY__: JSON.stringify(clerkPublishableKey ?? ""),
+  __T3CODE_BUILD_CONNECT_CONFIG__: JSON.stringify(connectConfig),
 };
 
 const PAGE_WORLD_MODULE = /[\\/]src[\\/]preview[\\/]PageWorld\.ts$/;
@@ -44,7 +44,7 @@ const PAGE_WORLD_MODULE = /[\\/]src[\\/]preview[\\/]PageWorld\.ts$/;
  * that text is complete on its own.
  */
 const pageWorldFunction = (): Rolldown.Plugin => ({
-  name: "papilot:preview-page-world",
+  name: "t3code:preview-page-world",
   async load(id) {
     if (!PAGE_WORLD_MODULE.test(id)) return null;
     const bundle = await Rolldown.rolldown({ input: id, platform: "browser" });
@@ -75,7 +75,7 @@ export default defineConfig({
       },
       dev: {
         command:
-          "node scripts/build-browser-secret.mjs && node scripts/build-apple-speech.mjs && node scripts/build-preview-annotation-css.mjs && cross-env PAPILOT_DESKTOP_DEV=1 vp pack --watch",
+          "node scripts/build-browser-secret.mjs && node scripts/build-apple-speech.mjs && node scripts/build-preview-annotation-css.mjs && cross-env T3CODE_DESKTOP_DEV=1 vp pack --watch",
         dependsOn: ["t3#build"],
         cache: false,
       },

@@ -58,11 +58,7 @@ test(
         );
         yield* fs.chmod(shell, 0o755);
         const client = yield* connect;
-        yield* client["terminal.open"]({
-          ...terminal,
-          cwd,
-          env: { PAPILOT_TERMINAL_SHELL: shell },
-        });
+        yield* client["terminal.open"]({ ...terminal, cwd, env: { T3CODE_TERMINAL_SHELL: shell } });
       }).pipe(Effect.scoped),
     );
 

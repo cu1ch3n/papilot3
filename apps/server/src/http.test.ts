@@ -168,7 +168,7 @@ describe("browser API CORS", () => {
         new Request("https://backend.example/api/environment", {
           method: "OPTIONS",
           headers: {
-            origin: "https://app.papilot.ai",
+            origin: "https://app.t3.codes",
             "access-control-request-method": "GET",
             "access-control-request-headers": [
               ORCHESTRATION_PROTOCOL_HEADER,
@@ -196,7 +196,7 @@ describe("browser API CORS", () => {
       const getResponse = await handler(
         new Request("https://backend.example/api/environment", {
           method: "GET",
-          headers: { origin: "https://app.papilot.ai" },
+          headers: { origin: "https://app.t3.codes" },
         }),
       );
       expect(getResponse.headers.get("access-control-expose-headers")?.toLowerCase()).toContain(

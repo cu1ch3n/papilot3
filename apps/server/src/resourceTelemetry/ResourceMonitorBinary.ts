@@ -129,7 +129,7 @@ const make = Effect.fn("resourceTelemetry.resourceMonitorBinary.make")(function*
   const platformKey = resourceMonitorPlatformKey(platform, architecture);
   const rustTarget = resourceMonitorRustTarget(platform, architecture, linuxLibc);
   const overrideCandidates = [
-    environment.PAPILOT_RESOURCE_MONITOR_PATH,
+    environment.T3CODE_RESOURCE_MONITOR_PATH,
     config.resourceMonitorPath,
   ].filter((candidate): candidate is string => Boolean(candidate));
   const cargoOutputDirectories =

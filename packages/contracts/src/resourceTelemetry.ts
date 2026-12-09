@@ -105,7 +105,7 @@ export const HostDiskSnapshot = Schema.Struct({
   label: Schema.optionalKey(TrimmedNonEmptyString),
   freeBytes: NonNegativeInt,
   totalBytes: NonNegativeInt,
-  /** True when Papilot keeps its data or worktrees on this volume. */
+  /** True when T3 Code keeps its data or worktrees on this volume. */
   isT3Storage: Schema.optionalKey(Schema.Boolean),
 });
 export type HostDiskSnapshot = typeof HostDiskSnapshot.Type;
@@ -451,10 +451,10 @@ export const ShellEnvironmentPatch = Schema.Struct({
   SSL_CERT_FILE: Schema.optionalKey(Schema.NullOr(Schema.String)),
   SSL_CERT_DIR: Schema.optionalKey(Schema.NullOr(Schema.String)),
   NODE_EXTRA_CA_CERTS: Schema.optionalKey(Schema.NullOr(Schema.String)),
-  PAPILOT_TELEMETRY_ENABLED: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  T3CODE_TELEMETRY_ENABLED: Schema.optionalKey(Schema.NullOr(Schema.String)),
   DO_NOT_TRACK: Schema.optionalKey(Schema.NullOr(Schema.String)),
-  PAPILOT_FEATURE_FLAGS: Schema.optionalKey(Schema.NullOr(Schema.String)),
-  PAPILOT_RELEASE_BASE_URL: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  T3CODE_FEATURE_FLAGS: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  T3CODE_RELEASE_BASE_URL: Schema.optionalKey(Schema.NullOr(Schema.String)),
   __MISE_DIFF: Schema.optionalKey(Schema.NullOr(Schema.String)),
   JAVA_HOME: Schema.optionalKey(Schema.NullOr(Schema.String)),
   PNPM_HOME: Schema.optionalKey(Schema.NullOr(Schema.String)),

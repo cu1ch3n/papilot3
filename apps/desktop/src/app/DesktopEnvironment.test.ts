@@ -13,9 +13,9 @@ const defaultInput = {
   platform: "darwin",
   processArch: "arm64",
   appVersion: "0.0.22",
-  appPath: "/Applications/Papilot.app/Contents/Resources/app.asar",
+  appPath: "/Applications/T3 Code.app/Contents/Resources/app.asar",
   isPackaged: false,
-  resourcesPath: "/Applications/Papilot.app/Contents/Resources",
+  resourcesPath: "/Applications/T3 Code.app/Contents/Resources",
   runningUnderArm64Translation: false,
 } satisfies DesktopEnvironment.MakeDesktopEnvironmentInput;
 
@@ -68,8 +68,8 @@ describe("DesktopEnvironment", () => {
       );
       const production = yield* makeEnvironment();
 
-      assert.equal(development.stateDir, "/Users/alice/.papilot3/dev");
-      assert.equal(production.stateDir, "/Users/alice/.papilot3/userdata");
+      assert.equal(development.stateDir, "/Users/alice/.t3/dev");
+      assert.equal(production.stateDir, "/Users/alice/.t3/userdata");
     }),
   );
 
@@ -121,7 +121,7 @@ describe("DesktopEnvironment", () => {
           shim.includes("Written by Papilot: runs the desktop app's bundled papilot CLI."),
         );
         assert.isTrue(shim.includes("Papilot has moved or been removed."));
-        assert.isFalse(shim.includes("Papilot"));
+        assert.isFalse(shim.includes("T3 Code"));
 
         assert.equal(development.appUserModelId, "ai.papilot.desktop.dev");
         assert.equal(development.linuxDesktopEntryName, "ai.papilot.desktop.Development.desktop");

@@ -134,7 +134,7 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
   ): Effect.Effect<string, TextGenerationError> =>
     fileSystem
       .makeTempFile({
-        prefix: `papilot-${prefix}-${process.pid}-`,
+        prefix: `t3code-${prefix}-${process.pid}-`,
       })
       .pipe(
         Effect.tap((filePath) =>

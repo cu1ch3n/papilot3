@@ -653,12 +653,12 @@ const layerTelemetry = Layer.unwrap(
       ? environment.appVersion
       : desktopPackageJson.version;
     const resource = {
-      serviceName: "papilot-desktop",
+      serviceName: "t3code-desktop",
       serviceVersion,
       attributes: {
-        "service.namespace": "papilot",
+        "service.namespace": "t3code",
         "service.runtime": "desktop",
-        "papilot.desktop.mode": environment.isDevelopment ? "development" : "packaged",
+        "t3code.desktop.mode": environment.isDevelopment ? "development" : "packaged",
         "service.instance.id": processServiceInstanceId(endpoints.resourceAttributes),
         ...releaseResourceAttributes(
           environment.isDevelopment ? "dev" : releaseChannelOf(serviceVersion),

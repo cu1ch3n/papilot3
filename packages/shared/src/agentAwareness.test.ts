@@ -14,7 +14,7 @@ import { projectThreadAwarenessV2, subagentUserWait } from "./agentAwareness.ts"
 const NOW = "2026-05-22T12:00:00.000Z";
 
 const project = {
-  title: "papilot",
+  title: "t3code",
 } satisfies Pick<Project, "title">;
 
 describe("projectThreadAwarenessV2", () => {

@@ -149,7 +149,7 @@ describe("ssh tunnel scripts", () => {
         { mode: 0o755 },
       );
       NodeFS.writeFileSync(NodePath.join(bin, "curl"), "#!/bin/sh\nexit 22\n", { mode: 0o755 });
-      const runner = NodePath.join(root, "run-papilot.sh");
+      const runner = NodePath.join(root, "run-t3.sh");
       NodeFS.writeFileSync(
         runner,
         SshTunnel.buildRemoteT3RunnerScript({
@@ -191,7 +191,7 @@ describe("ssh tunnel scripts", () => {
           `#!/bin/sh\ncase "$1" in --version) echo "t3 v${installed}"; exit ${status} ;; *) echo "host t3 $*" ;; esac\n`,
           { mode: 0o755 },
         );
-        const runner = NodePath.join(root, "run-papilot.sh");
+        const runner = NodePath.join(root, "run-t3.sh");
         NodeFS.writeFileSync(runner, SshTunnel.buildRemoteT3RunnerScript(ARCHIVE));
         const result = NodeChildProcess.spawnSync("sh", [runner, "serve"], {
           encoding: "utf8",
@@ -246,7 +246,7 @@ describe("ssh tunnel scripts", () => {
         yield* fs.chmod(bash, 0o755);
         yield* fs.writeFileString(
           startupFile,
-          "if shopt -q login_shell; then export PAPILOT_SSH_LOGIN_ENV=loaded; fi\n",
+          "if shopt -q login_shell; then export T3_SSH_LOGIN_ENV=loaded; fi\n",
         );
         const target = { alias: "login-test", hostname: "login-test", username: null, port: null };
         const remoteCommands: string[] = [];
@@ -265,7 +265,7 @@ describe("ssh tunnel scripts", () => {
         );
         yield* fs.writeFileString(
           `${directory}/.zprofile`,
-          "if [[ -o login ]]; then export PAPILOT_SSH_LOGIN_ENV=loaded; fi\n",
+          "if [[ -o login ]]; then export T3_SSH_LOGIN_ENV=loaded; fi\n",
         );
         const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
         const cases = [
@@ -302,13 +302,11 @@ describe("ssh tunnel scripts", () => {
                 SHELL: shell,
                 BASH_ENV: startupFile,
                 ZDOTDIR: directory,
-                PAPILOT_SSH_LOGIN_ENV: "",
+                T3_SSH_LOGIN_ENV: "",
               },
               stdin: {
                 stream: Stream.make(
-                  new TextEncoder().encode(
-                    'printf "%s:%s" "${PAPILOT_SSH_LOGIN_ENV:-missing}" "$1"',
-                  ),
+                  new TextEncoder().encode('printf "%s:%s" "${T3_SSH_LOGIN_ENV:-missing}" "$1"'),
                 ),
                 endOnDone: true,
               },
@@ -1031,7 +1029,7 @@ server.listen(Number(flag("--port") ?? 0), "127.0.0.1", () => {
         holderPort,
         sshAsLocalShell,
         staleId: staleId === "an unrelated process" ? holder.pid : tid,
-        stateDir: `${home}/.papilot3/ssh-launch/${yield* remoteStateKey(target)}`,
+        stateDir: `${home}/.t3/ssh-launch/${yield* remoteStateKey(target)}`,
       };
     });
 
@@ -1085,7 +1083,7 @@ server.listen(Number(flag("--port") ?? 0), "127.0.0.1", () => {
             launcherId,
           ).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, sshAsLocalShell));
         const runtimePid = fs
-          .readFileString(`${home}/.papilot3/userdata/server-runtime.json`)
+          .readFileString(`${home}/.t3/userdata/server-runtime.json`)
           .pipe(Effect.map((runtime) => Number(JSON.parse(runtime).pid)));
 
         assert.equal((yield* launch("a".repeat(32))).remoteServerKind, "managed");
@@ -1272,13 +1270,13 @@ const canBind = (port) =>
       const fs = yield* FileSystem.FileSystem;
       const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-archive-launch-" });
       const home = `${root}/home`;
-      const stateDir = `${home}/.papilot3/ssh-launch/test-state`;
+      const stateDir = `${home}/.t3/ssh-launch/test-state`;
       const fakeT3 = `${root}/fake-t3.cjs`;
       yield* fs.makeDirectory(stateDir, { recursive: true });
       yield* fs.writeFileString(`${stateDir}/port`, `${yield* freeLoopbackPort}\n`);
       yield* fs.writeFileString(fakeT3, FAKE_T3);
       for (const version of versions) {
-        const runtimeDir = `${home}/.papilot3/runtime/versions/${version}`;
+        const runtimeDir = `${home}/.t3/runtime/versions/${version}`;
         yield* fs.makeDirectory(runtimeDir, { recursive: true });
         // The runner gets only HOME, so `node` would resolve on sh's default PATH, which may not have it.
         yield* fs.writeFileString(
@@ -1292,7 +1290,7 @@ const canBind = (port) =>
         .readFileString(`${stateDir}/pid`)
         .pipe(Effect.map((pid) => Number(pid.trim())));
       const readServerVersion = fs
-        .readFileString(`${home}/.papilot3/userdata/server-runtime.json`)
+        .readFileString(`${home}/.t3/userdata/server-runtime.json`)
         .pipe(Effect.map((raw) => (JSON.parse(raw) as { serverVersion: string }).serverVersion));
       // Launched servers outlive the script, so stop each PID it recorded.
       const launchedPids = new Set<number>();
@@ -1473,7 +1471,7 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("remote stop sc
       const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-stop-zombie-" });
       const home = `${root}/home`;
       const target = { alias: "devbox", hostname: "devbox", username: null, port: null } as const;
-      const stateDir = `${home}/.papilot3/ssh-launch/${yield* remoteStateKey(target)}`;
+      const stateDir = `${home}/.t3/ssh-launch/${yield* remoteStateKey(target)}`;
       yield* fs.makeDirectory(stateDir, { recursive: true });
       // The shell starts the server, then becomes a sleep that never waits for it.
       const parent = yield* realSpawner.spawn(
@@ -1539,6 +1537,7 @@ describe("branded SSH remote runner and launch scripts", () => {
         ...DEFAULT_APP_BRANDING.urls,
         website: "https://github.com/cu1ch3n/papilot3",
         desktopReleaseRepository: "cu1ch3n/papilot3",
+        installShUrl: "https://raw.githubusercontent.com/cu1ch3n/papilot3/main/scripts/install.sh",
       },
     });
 
@@ -1562,7 +1561,7 @@ describe("branded SSH remote runner and launch scripts", () => {
     assert.include(launch, 'DEFAULT_SERVER_HOME="$HOME/.papilot3"');
     assert.include(launch, 'RUNNER_FILE="$STATE_DIR/run-papilot.sh"');
     assert.include(launch, 'cmp -s "$RUNNER_FILE" "$SIBLING_DIR/run-papilot.sh"');
-    assert.notInclude(launch, "run-papilot.sh");
+    assert.notInclude(launch, "run-t3.sh");
     assert.notInclude(launch, "$HOME/.t3");
     assert.notInclude(launch, "Remote T3 server");
 

@@ -427,7 +427,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
         const day = 24 * 60 * 60 * 1000;
         const issue = (peerLink: boolean) =>
           serverAuth.issueMcpClientSession({
-            label: peerLink ? "Papilot · A" : "ChatGPT",
+            label: peerLink ? "T3 Code · A" : "ChatGPT",
             access: "auto",
             peerLink,
             client: requestMetadata,
@@ -648,7 +648,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
         const paired = yield* serverAuth.exchangeBootstrapCredentialForAccessToken(
           pairing.credential,
           undefined,
-          { ...requestMetadata, label: "Papilot Desktop" },
+          { ...requestMetadata, label: "T3 Code Desktop" },
         );
         const first = yield* serverAuth.exchangeBootstrapCredentialForAccessToken(
           "desktop-bootstrap-token",
@@ -875,7 +875,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
           origin: "https://box.tail1234.ts.net",
           "x-forwarded-host": "box.tail1234.ts.net",
         });
-        yield* upgrade({ origin: "papilot://app" });
+        yield* upgrade({ origin: "t3code://app" });
         yield* upgrade({ origin: "http://localhost:5733" });
         yield* upgrade({});
 

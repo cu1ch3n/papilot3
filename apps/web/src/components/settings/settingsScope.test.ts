@@ -18,7 +18,7 @@ function member(id: string, environmentId: EnvironmentId): SidebarProjectGroupMe
   return {
     id: ProjectId.make(id),
     environmentId,
-    title: "Papilot",
+    title: "T3 Code",
     workspaceRoot: `/repos/${id}`,
     physicalProjectKey: `${environmentId}:/repos/${id}`,
     environmentLabel:
@@ -59,11 +59,11 @@ function group(
   };
 }
 
-const groups = [group("papilot", [first, second, third]), group("other", [other])];
+const groups = [group("t3code", [first, second, third]), group("other", [other])];
 
 describe("settings scope resolution", () => {
   it("keeps all physical members in a project aggregate, including several on one environment", () => {
-    expect(resolveSettingsScope({ project: "papilot" }, groups, environments)).toMatchObject({
+    expect(resolveSettingsScope({ project: "t3code" }, groups, environments)).toMatchObject({
       kind: "project",
       environmentId: null,
       members: [first, second, third],
@@ -74,7 +74,7 @@ describe("settings scope resolution", () => {
   it("narrows a checkout target to exactly one member, deriving its environment when omitted", () => {
     expect(
       resolveSettingsScope(
-        { project: "papilot", checkout: second.physicalProjectKey },
+        { project: "t3code", checkout: second.physicalProjectKey },
         groups,
         environments,
       ),
@@ -82,7 +82,7 @@ describe("settings scope resolution", () => {
       kind: "checkout",
       checkout: second,
       environmentId: laptopId,
-      label: "papilot / Laptop · /repos/second",
+      label: "t3code / Laptop · /repos/second",
       members: [second],
       environmentIds: [laptopId],
     });
@@ -91,7 +91,7 @@ describe("settings scope resolution", () => {
   it.each([
     { project: "missing" },
     { machine: "removed" },
-    { project: "papilot", checkout: "deleted" },
+    { project: "t3code", checkout: "deleted" },
     { project: "other", machine: laptopId },
   ])("never widens an invalid or stale target: %j", (search) => {
     expect(resolveSettingsScope(search, groups, environments)).toMatchObject({

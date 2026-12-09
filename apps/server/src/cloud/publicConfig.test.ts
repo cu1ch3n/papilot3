@@ -34,7 +34,7 @@ it("disables relay client tracing over compiled-in prod fallbacks when set to 'd
 
   // Baseline: compiled-in fallback is used when env vars are unset.
   assert.deepEqual(
-    resolveRelayClientTracingConfig({ PAPILOT_TELEMETRY_ENABLED: "true" }, compiledProdFallback),
+    resolveRelayClientTracingConfig({ T3CODE_TELEMETRY_ENABLED: "true" }, compiledProdFallback),
     compiledProdFallback,
   );
 
@@ -43,10 +43,10 @@ it("disables relay client tracing over compiled-in prod fallbacks when set to 'd
   assert.strictEqual(
     resolveRelayClientTracingConfig(
       {
-        PAPILOT_TELEMETRY_ENABLED: "true",
-        PAPILOT_RELAY_CLIENT_OTLP_TRACES_URL: "disabled",
-        PAPILOT_RELAY_CLIENT_OTLP_TRACES_DATASET: "disabled",
-        PAPILOT_RELAY_CLIENT_OTLP_TRACES_TOKEN: "disabled",
+        T3CODE_TELEMETRY_ENABLED: "true",
+        T3CODE_RELAY_CLIENT_OTLP_TRACES_URL: "disabled",
+        T3CODE_RELAY_CLIENT_OTLP_TRACES_DATASET: "disabled",
+        T3CODE_RELAY_CLIENT_OTLP_TRACES_TOKEN: "disabled",
       },
       compiledProdFallback,
     ),
@@ -55,8 +55,8 @@ it("disables relay client tracing over compiled-in prod fallbacks when set to 'd
   assert.strictEqual(
     resolveRelayClientTracingConfig(
       {
-        PAPILOT_TELEMETRY_ENABLED: "true",
-        PAPILOT_RELAY_CLIENT_OTLP_TRACES_TOKEN: "disabled",
+        T3CODE_TELEMETRY_ENABLED: "true",
+        T3CODE_RELAY_CLIENT_OTLP_TRACES_TOKEN: "disabled",
       },
       compiledProdFallback,
     ),
@@ -65,8 +65,8 @@ it("disables relay client tracing over compiled-in prod fallbacks when set to 'd
   assert.strictEqual(
     resolveRelayClientTracingConfig(
       {
-        PAPILOT_TELEMETRY_ENABLED: "true",
-        PAPILOT_RELAY_CLIENT_OTLP_TRACES_DATASET: "disabled",
+        T3CODE_TELEMETRY_ENABLED: "true",
+        T3CODE_RELAY_CLIENT_OTLP_TRACES_DATASET: "disabled",
       },
       compiledProdFallback,
     ),
@@ -76,7 +76,7 @@ it("disables relay client tracing over compiled-in prod fallbacks when set to 'd
   // Explicit "disabled" sentinel compiled into fallback MUST also disable export.
   assert.strictEqual(
     resolveRelayClientTracingConfig(
-      { PAPILOT_TELEMETRY_ENABLED: "true" },
+      { T3CODE_TELEMETRY_ENABLED: "true" },
       { tracesUrl: "disabled", tracesDataset: "disabled", tracesToken: "disabled" },
     ),
     null,

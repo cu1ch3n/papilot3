@@ -19,10 +19,10 @@ import { ProjectConflictError } from "./ProjectService.ts";
 const projectId = ProjectId.make("project-1");
 const startInput = {
   projectId,
-  title: "papilot",
+  title: "t3code",
   createdAt: "2026-01-01T00:00:00.000Z",
-  remoteUrl: "git@github.com:octocat/papilot.git",
-  destinationPath: "/workspace/papilot",
+  remoteUrl: "git@github.com:octocat/t3code.git",
+  destinationPath: "/workspace/t3code",
 };
 
 function makeHarness(options?: {
@@ -87,8 +87,8 @@ describe("ProjectCloneTracker", () => {
       yield* Effect.yieldNow;
 
       const result = yield* tracker.start(startInput, harness.hooks);
-      expect(result.cwd).toBe("/workspace/papilot");
-      expect(harness.created).toEqual([{ projectId, workspaceRoot: "/workspace/papilot" }]);
+      expect(result.cwd).toBe("/workspace/t3code");
+      expect(harness.created).toEqual([{ projectId, workspaceRoot: "/workspace/t3code" }]);
 
       yield* Effect.yieldNow;
       const running = yield* tracker.get(projectId);
@@ -134,7 +134,7 @@ describe("ProjectCloneTracker", () => {
       expect(failed).toMatchObject({ phase: "failed", error: "fatal: repository not found" });
 
       expect(yield* tracker.retry(projectId)).toBe(true);
-      expect(harness.discarded).toEqual(["/workspace/papilot"]);
+      expect(harness.discarded).toEqual(["/workspace/t3code"]);
       yield* Effect.yieldNow;
       expect((yield* tracker.get(projectId))?.phase).toBe("done");
       expect(protocols).toEqual(["ssh", "ssh"]);
@@ -150,7 +150,7 @@ describe("ProjectCloneTracker", () => {
 
       expect(yield* tracker.cancel(projectId)).toBe(true);
       expect((yield* tracker.get(projectId))?.phase).toBe("cancelled");
-      expect(harness.discarded).toEqual(["/workspace/papilot"]);
+      expect(harness.discarded).toEqual(["/workspace/t3code"]);
       expect(yield* tracker.cancel(projectId)).toBe(false);
       expect(yield* tracker.retry(projectId)).toBe(true);
     }).pipe(Effect.provide(harness.layer));
@@ -171,8 +171,8 @@ describe("ProjectCloneTracker", () => {
           prepareClone: (input) =>
             Effect.succeed({
               destinationPath: input.destinationPath,
-              remoteUrl: "https://github.com/octocat/papilot.git",
-              cloneUrl: "https://user:s3cret@github.com/octocat/papilot.git",
+              remoteUrl: "https://github.com/octocat/t3code.git",
+              cloneUrl: "https://user:s3cret@github.com/octocat/t3code.git",
               repository: null,
             }),
           cloneRepository: (input) =>
@@ -188,8 +188,8 @@ describe("ProjectCloneTracker", () => {
       const tracker = yield* ProjectCloneTracker.ProjectCloneTracker;
       const result = yield* tracker.start(startInput, harness.hooks);
       yield* Effect.yieldNow;
-      expect(result.remoteUrl).toBe("https://github.com/octocat/papilot.git");
-      expect(cloneUrls).toEqual(["https://user:s3cret@github.com/octocat/papilot.git"]);
+      expect(result.remoteUrl).toBe("https://github.com/octocat/t3code.git");
+      expect(cloneUrls).toEqual(["https://user:s3cret@github.com/octocat/t3code.git"]);
     }).pipe(Effect.provide(layer));
   });
 
@@ -201,7 +201,7 @@ describe("ProjectCloneTracker", () => {
       yield* Effect.yieldNow;
       yield* tracker.discard(projectId);
       expect(yield* tracker.get(projectId)).toBeNull();
-      expect(harness.discarded).toEqual(["/workspace/papilot"]);
+      expect(harness.discarded).toEqual(["/workspace/t3code"]);
     }).pipe(Effect.provide(harness.layer));
   });
 

@@ -153,7 +153,7 @@ function pushServerSettings(settings: ServerSettings): void {
 function setupPapilotServerFlag(
   initialOverrides: Readonly<Record<string, boolean>> = {},
 ): Disposable {
-  window.localStorage.removeItem("papilot.extensionFeatureFlags");
+  window.localStorage.removeItem("t3code.extensionFeatureFlags");
   serverState.updateCalls = [];
   appAtomRegistry.set(pendingScopedWritesAtom, []);
   pushServerSettings({
@@ -252,7 +252,7 @@ describe("extension feature flags and pull-requests/issues gating", () => {
     expect(serverState.serverSettings.extensionFeatureFlags).toEqual({
       [PULL_REQUESTS_AND_ISSUES_FLAG_ID]: true,
     });
-    expect(window.localStorage.getItem("papilot.extensionFeatureFlags")).toBeNull();
+    expect(window.localStorage.getItem("t3code.extensionFeatureFlags")).toBeNull();
 
     const resetButton = screen.getByRole("button", {
       name: "Reset Show pull requests and issues to default",

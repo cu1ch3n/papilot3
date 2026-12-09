@@ -23,7 +23,7 @@ export const allowedFor = (
   policy: ManagedPolicySummary | undefined,
 ) =>
   policy?.limits?.telemetry !== false &&
-  env.PAPILOT_DESKTOP_SHELL_DISCOVERY_PENDING !== "1" &&
+  env.T3CODE_DESKTOP_SHELL_DISCOVERY_PENDING !== "1" &&
   isRelayTracingEnabled(env);
 
 /** Relay traces leave the machine for T3 Connect, so a policy with `telemetry: false` stops them. */
@@ -46,14 +46,14 @@ export const relayLayer = (
   );
 
 export const layerHeadlessRelayClient = relayLayer({
-  serviceName: "papilot-server",
+  serviceName: "t3code-server",
   runtime: "node",
   attributes: nodeProcessRuntimeAttributes(),
   client: "headless-cli",
 });
 
 export const layerServerRelayBroker = relayLayer({
-  serviceName: "papilot-server",
+  serviceName: "t3code-server",
   runtime: "node",
   attributes: nodeProcessRuntimeAttributes(),
   client: "environment-server",

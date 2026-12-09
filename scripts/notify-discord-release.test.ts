@@ -21,17 +21,17 @@ import {
 const latestAnnouncement = {
   target: "latest",
   roleId: "222222222222222222",
-  releaseName: "Papilot v1.2.3",
+  releaseName: "T3 Code v1.2.3",
   version: "1.2.3",
   tag: "v1.2.3",
-  releaseUrl: new URL("https://github.com/cu1ch3n/papilot3/releases/tag/v1.2.3"),
+  releaseUrl: new URL("https://github.com/pingdotgg/t3code/releases/tag/v1.2.3"),
   timestamp: "2026-05-01T01:41:00.000Z",
 } as const;
 const nightlyAnnouncement = { ...latestAnnouncement, target: "prerelease" } as const;
 const webhookUrl = new URL("https://discord.com/api/webhooks/123456/test-secret-token");
-const intro = "A new Papilot prerelease is available for nightly testers.";
-const notes = `## What's Changed\n* Fix remote reconnection by @contributor in https://github.com/cu1ch3n/papilot3/pull/10\n* Improve thread search in https://github.com/cu1ch3n/papilot3/pull/11\n\n**Full Changelog**: https://github.com/cu1ch3n/papilot3/compare/v1.2.2...v1.2.3`;
-const formattedNotes = `## What's Changed\n* [Fix remote reconnection](https://github.com/cu1ch3n/papilot3/pull/10) by [@contributor](https://github.com/contributor)\n* [Improve thread search](https://github.com/cu1ch3n/papilot3/pull/11)\n\n[Full Changelog](https://github.com/cu1ch3n/papilot3/compare/v1.2.2...v1.2.3)`;
+const intro = "A new T3 Code prerelease is available for nightly testers.";
+const notes = `## What's Changed\n* Fix remote reconnection by @contributor in https://github.com/pingdotgg/t3code/pull/10\n* Improve thread search in https://github.com/pingdotgg/t3code/pull/11\n\n**Full Changelog**: https://github.com/pingdotgg/t3code/compare/v1.2.2...v1.2.3`;
+const formattedNotes = `## What's Changed\n* [Fix remote reconnection](https://github.com/pingdotgg/t3code/pull/10) by [@contributor](https://github.com/contributor)\n* [Improve thread search](https://github.com/pingdotgg/t3code/pull/11)\n\n[Full Changelog](https://github.com/pingdotgg/t3code/compare/v1.2.2...v1.2.3)`;
 const runCli = Command.runWith(notifyDiscordReleaseCommand, { version: "0.0.0" });
 const configLayer = ConfigProvider.layer(
   ConfigProvider.fromEnv({ env: { DISCORD_WEBHOOK_URL: webhookUrl.href } }),
@@ -104,7 +104,7 @@ it("splits long notes at line boundaries without dropping changes or the compari
   const longNotes =
     Array.from(
       { length: 150 },
-      (_, i) => `* Change ${i} in https://github.com/cu1ch3n/papilot3/pull/${i}\n`,
+      (_, i) => `* Change ${i} in https://github.com/pingdotgg/t3code/pull/${i}\n`,
     ).join("") + notes;
   const payloads = buildDiscordReleaseAnnouncement({
     ...nightlyAnnouncement,
@@ -113,7 +113,7 @@ it("splits long notes at line boundaries without dropping changes or the compari
   assert.ok(payloads.length > 2);
   const formattedChanges = Array.from(
     { length: 150 },
-    (_, i) => `* [Change ${i}](https://github.com/cu1ch3n/papilot3/pull/${i})\n`,
+    (_, i) => `* [Change ${i}](https://github.com/pingdotgg/t3code/pull/${i})\n`,
   ).join("");
   assert.equal(payloadDescription(payloads), `${intro}\n\n${formattedChanges}${formattedNotes}`);
   assertDiscordLimits(payloads);
@@ -250,7 +250,7 @@ it.layer(NodeServices.layer)("Discord release CLI and workflow", (it) => {
         "needs.preflight.outputs.release_name": latestAnnouncement.releaseName,
         "needs.preflight.outputs.version": latestAnnouncement.version,
         "needs.preflight.outputs.tag": latestAnnouncement.tag,
-        "github.repository": "cu1ch3n/papilot3",
+        "github.repository": "pingdotgg/t3code",
       };
       const announce = workflowRun(workflow, "Announce prerelease on Discord").replace(
         /\$\{\{ (.*?) \}\}/g,

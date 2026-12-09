@@ -18,20 +18,20 @@ import {
 
 describe("normalizeGitRemoteUrl", () => {
   it("canonicalizes equivalent GitHub remotes across protocol variants", () => {
-    expect(normalizeGitRemoteUrl("git@github.com:PapilotOrg/PapilotApp.git")).toBe(
-      "github.com/papilotorg/papilotapp",
+    expect(normalizeGitRemoteUrl("git@github.com:T3Tools/T3Code.git")).toBe(
+      "github.com/t3tools/t3code",
     );
-    expect(normalizeGitRemoteUrl("https://github.com/PapilotOrg/PapilotApp.git")).toBe(
-      "github.com/papilotorg/papilotapp",
+    expect(normalizeGitRemoteUrl("https://github.com/T3Tools/T3Code.git")).toBe(
+      "github.com/t3tools/t3code",
     );
-    expect(normalizeGitRemoteUrl("ssh://git@github.com/PapilotOrg/PapilotApp")).toBe(
-      "github.com/papilotorg/papilotapp",
+    expect(normalizeGitRemoteUrl("ssh://git@github.com/T3Tools/T3Code")).toBe(
+      "github.com/t3tools/t3code",
     );
-    expect(normalizeGitRemoteUrl("https://github.com/PapilotOrg/PapilotApp.git?view=compact")).toBe(
-      "github.com/papilotorg/papilotapp",
+    expect(normalizeGitRemoteUrl("https://github.com/T3Tools/T3Code.git?view=compact")).toBe(
+      "github.com/t3tools/t3code",
     );
-    expect(normalizeGitRemoteUrl("https://github.com/PapilotOrg/PapilotApp.git#section")).toBe(
-      "github.com/papilotorg/papilotapp",
+    expect(normalizeGitRemoteUrl("https://github.com/T3Tools/T3Code.git#section")).toBe(
+      "github.com/t3tools/t3code",
     );
     expect(normalizeGitRemoteUrl("https://code.example.test/team/%C3%84pp.git")).toBe(
       normalizeGitRemoteUrl("git@code.example.test:team/Äpp.git"),
@@ -42,11 +42,11 @@ describe("normalizeGitRemoteUrl", () => {
   });
 
   it("preserves nested group paths for providers like GitLab", () => {
-    expect(normalizeGitRemoteUrl("git@gitlab.com:Papilot/platform/Papilot.git")).toBe(
-      "gitlab.com/papilotorg/platform/papilotapp",
+    expect(normalizeGitRemoteUrl("git@gitlab.com:T3Tools/platform/T3Code.git")).toBe(
+      "gitlab.com/t3tools/platform/t3code",
     );
-    expect(normalizeGitRemoteUrl("https://gitlab.com/Papilot/platform/Papilot.git")).toBe(
-      "gitlab.com/papilotorg/platform/papilotapp",
+    expect(normalizeGitRemoteUrl("https://gitlab.com/T3Tools/platform/T3Code.git")).toBe(
+      "gitlab.com/t3tools/platform/t3code",
     );
   });
 
@@ -154,12 +154,12 @@ describe("parseOriginUrlFromGitConfig", () => {
       '[remote "upstream"]',
       "\turl = https://github.com/other/repo.git",
       '[remote "origin"]',
-      "\turl = git@github.com:cu1ch3n/papilot3.git",
+      "\turl = git@github.com:pingdotgg/t3code.git",
       "\tfetch = +refs/heads/*:refs/remotes/origin/*",
       '[branch "main"]',
       "\tremote = origin",
     ].join("\n");
-    expect(parseOriginUrlFromGitConfig(config)).toBe("git@github.com:cu1ch3n/papilot3.git");
+    expect(parseOriginUrlFromGitConfig(config)).toBe("git@github.com:pingdotgg/t3code.git");
   });
 
   it.each(["upstream"])(
@@ -287,7 +287,7 @@ describe("formatGeneratedBranchName", () => {
     expect(
       formatGeneratedBranchName("feat/Add Search", {
         mode: "semantic",
-        prefix: "papilot",
+        prefix: "t3code",
         instructions: "",
       }),
     ).toBe("feat/add-search");

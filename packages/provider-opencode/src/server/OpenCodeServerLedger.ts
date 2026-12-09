@@ -260,7 +260,7 @@ export const make = Effect.fn("OpenCodeServerLedger.make")(function* (input: {
     ) {
       return;
     }
-    yield* Effect.logInfo("Stopping an OpenCode server left by a previous Papilot server", {
+    yield* Effect.logInfo("Stopping an OpenCode server left by a previous T3 Code server", {
       pid: entry.pgid,
       port: entry.port,
     });

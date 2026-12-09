@@ -1,13 +1,13 @@
 import type { DesktopBridge, DesktopUpdateState } from "@t3tools/contracts";
 
-const DEFAULT_CLI_COMMAND = "papilot";
-const FALLBACK_TRIAGE_COMMAND = "papilot triage";
+const DEFAULT_CLI_COMMAND = "t3";
+const FALLBACK_TRIAGE_COMMAND = "npx t3 triage";
 // The boot script runs before the app bundle, so it reads branding stamped onto <html> at build
 // time instead of importing the branding registry.
-const DEFAULT_APP_NAME = "Papilot";
-const DEFAULT_DOWNLOAD_URL = "https://github.com/cu1ch3n/papilot3/releases";
-const DEFAULT_ISSUE_URL = "https://github.com/cu1ch3n/papilot3/issues/new";
-const LAST_FAILURE_KEY = "papilot:boot-failed-at";
+const DEFAULT_APP_NAME = "T3 Code";
+const DEFAULT_DOWNLOAD_URL = "https://t3.codes/download";
+const DEFAULT_ISSUE_URL = "https://github.com/pingdotgg/t3code/issues/new";
+const LAST_FAILURE_KEY = "t3code:boot-failed-at";
 const REPEAT_FAILURE_MS = 5 * 60_000;
 const MAX_CAUSES = 3;
 const MAX_ERROR_CHARS = 6_000;
@@ -27,7 +27,7 @@ function launcherCommand(launcherPath: string) {
     : `'${launcherPath.replaceAll("'", `'"'"'`)}'`;
 }
 
-/** Desktop can run its bundled launcher without Node; everything else falls back to the stamped CLI command. */
+/** Desktop can run its bundled launcher without Node; everything else falls back to npx. */
 export async function resolveTriageCommand(bridge: DesktopBridge | undefined) {
   const { cliCommand, triageCommand } = readBootBranding();
   try {

@@ -50,7 +50,9 @@ describe("generate-install-scripts", () => {
     expect(sh).toContain('repo="pingdotgg/t3code"');
     expect(sh).toContain('app_home="${T3CODE_HOME:-$HOME/.t3}"');
     expect(sh).toContain('stem="t3-${version}-${platform}-${arch}"');
-    expect(sh).toContain("https://t3.codes/install.sh");
+    expect(sh).toContain(
+      `https://raw.githubusercontent.com/${DEFAULT_APP_BRANDING.urls.desktopReleaseRepository}/main/scripts/install.sh`,
+    );
 
     const ps1 = renderInstallPs1(DEFAULT_APP_BRANDING);
     expect(ps1).toContain('$repo = "pingdotgg/t3code"');

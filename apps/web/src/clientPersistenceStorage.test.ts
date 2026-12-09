@@ -41,17 +41,17 @@ describe("clientPersistenceStorage", () => {
     "does not treat invalid saved settings as absent: %s",
     async (value) => {
       const testWindow = getTestWindow();
-      testWindow.localStorage.setItem("papilot:client-settings:v1", value);
+      testWindow.localStorage.setItem("t3code:client-settings:v1", value);
       const { readBrowserClientSettings } = await import("./clientPersistenceStorage");
 
       expect(() => readBrowserClientSettings()).toThrow(
         expect.objectContaining({
           _tag: "LocalStorageOperationError",
           operation: "decode",
-          storageKey: "papilot:client-settings:v1",
+          storageKey: "t3code:client-settings:v1",
         }),
       );
-      expect(testWindow.localStorage.getItem("papilot:client-settings:v1")).toBe(value);
+      expect(testWindow.localStorage.getItem("t3code:client-settings:v1")).toBe(value);
     },
   );
 });

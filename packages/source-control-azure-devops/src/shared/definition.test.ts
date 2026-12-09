@@ -12,17 +12,17 @@ const parse = (url: string) => definition.parseChangeRequestUrl(new URL(url));
 
 describe("Azure DevOps change request URLs", () => {
   it("reads both hosted URL forms", () => {
-    expect(parse("https://dev.azure.com/acme/platform/_git/papilot/pullrequest/17")).toEqual({
+    expect(parse("https://dev.azure.com/acme/platform/_git/t3code/pullrequest/17")).toEqual({
       host: "dev.azure.com",
-      repository: "acme/platform/_git/papilot",
+      repository: "acme/platform/_git/t3code",
       number: 17,
-      repositoryUrl: "https://dev.azure.com/acme/platform/_git/papilot",
+      repositoryUrl: "https://dev.azure.com/acme/platform/_git/t3code",
     });
     expect(
-      parse("https://acme.visualstudio.com/platform/_git/papilot/pullrequest/17"),
+      parse("https://acme.visualstudio.com/platform/_git/t3code/pullrequest/17"),
     ).toMatchObject({
       host: "acme.visualstudio.com",
-      repository: "platform/_git/papilot",
+      repository: "platform/_git/t3code",
       number: 17,
     });
   });
@@ -92,12 +92,12 @@ describe("Azure DevOps repository keys", () => {
 
   it("gives a repository the same key over SSH as over HTTPS", () => {
     for (const remote of [
-      "git@ssh.dev.azure.com:v3/PapilotOrg/Platform/PapilotApp",
-      "ssh://git@ssh.dev.azure.com:22/v3/PapilotOrg/Platform/PapilotApp",
-      "https://Papilot@dev.azure.com/Papilot/Platform/_git/Papilot",
+      "git@ssh.dev.azure.com:v3/T3Tools/Platform/T3Code",
+      "ssh://git@ssh.dev.azure.com:22/v3/T3Tools/Platform/T3Code",
+      "https://T3Tools@dev.azure.com/T3Tools/Platform/_git/T3Code",
     ]) {
       expect(registry.repositoryKeyFromRemote(remote), remote).toBe(
-        "dev.azure.com/t3tools/platform/_git/papilot",
+        "dev.azure.com/t3tools/platform/_git/t3code",
       );
     }
   });

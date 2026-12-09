@@ -287,7 +287,7 @@ const findWindowsShims = Effect.fn("cli.update.find_windows_shims")(function* (
   const environment = yield* HostProcess.Environment;
   const shimName = `${getAppBranding().cliCommand}.cmd`;
   const candidates = [
-    ...(environment["PAPILOT_INSTALL_BIN_DIR"] ? [environment["PAPILOT_INSTALL_BIN_DIR"]] : []),
+    ...(environment["T3CODE_INSTALL_BIN_DIR"] ? [environment["T3CODE_INSTALL_BIN_DIR"]] : []),
     ...(environment["PATH"] ?? environment["Path"] ?? "").split(";"),
   ]
     .filter((entry) => entry.trim().length > 0)
@@ -575,8 +575,8 @@ export const runUpdate = Effect.fn("cli.update.run")(function* (input: {
         : executableCurrent
           ? `Updating the background service ${serviceVersion ?? "(unknown version)"} -> ${targetVersion} (${targetChannel}).`
           : alreadyOnDisk
-            ? "Switching Papilot"
-            : "Updating Papilot",
+            ? "Switching T3 Code"
+            : "Updating T3 Code",
     ),
     executableCurrent
       ? ""
@@ -684,7 +684,7 @@ export const runUpdate = Effect.fn("cli.update.run")(function* (input: {
       }
       return Effect.fail(
         new CliUpdateError({
-          reason: `No release archive was found for t3@${targetVersion}. Make sure the release exists and your GitHub token has access to cu1ch3n/papilot3.`,
+          reason: `No release archive was found for t3@${targetVersion}. Make sure the release exists and your GitHub token has access to pingdotgg/t3code.`,
         }),
       );
     }),
@@ -739,7 +739,7 @@ export const runUpdate = Effect.fn("cli.update.run")(function* (input: {
     });
   }
 
-  progress.success(applyBrandProductNames(`Installed Papilot ${targetVersion}`));
+  progress.success(applyBrandProductNames(`Installed T3 Code ${targetVersion}`));
   if (Option.isSome(repointed)) {
     yield* Console.log(`  Run ${cliCommand} to get started.\n`);
   } else {

@@ -13,9 +13,9 @@ import { Route as ProvidersRoute } from "../../routes/_chat.settings.providers";
 import { validateScheduledTasksSearch } from "./scheduledTasksSettings.logic";
 
 const checkoutSearch = {
-  project: "repository:papilot",
+  project: "repository:t3code",
   machine: "remote-server",
-  checkout: "remote-server:/home/user/Papilot",
+  checkout: "remote-server:/home/user/T3 Code",
 };
 
 function createSettingsRouter(initialEntry = "/settings/general") {
@@ -104,7 +104,7 @@ describe("settings scope navigation", () => {
       const router = createSettingsRouter();
       await router.navigate({ to, search: checkoutSearch });
 
-      const regroupedCheckout = { ...checkoutSearch, project: "separate:papilot" };
+      const regroupedCheckout = { ...checkoutSearch, project: "separate:t3code" };
       await router.navigate({
         from: "/settings",
         to: router.state.location.pathname,

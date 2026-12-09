@@ -63,7 +63,7 @@ const makeServerSettingsLayer = (baseDir?: string) =>
     Layer.provideMerge(Layer.fresh(SqlitePersistence.layerMemory)),
     Layer.provideMerge(
       Layer.fresh(
-        ServerConfig.layerTest(process.cwd(), baseDir ?? { prefix: "papilot-feature-flag-test-" }),
+        ServerConfig.layerTest(process.cwd(), baseDir ?? { prefix: "t3code-feature-flag-test-" }),
       ),
     ),
   );
@@ -229,7 +229,7 @@ describe("server extension feature flags", () => {
       it.effect("saves overrides to settings.json, reloads them, and clears on null", () =>
         Effect.gen(function* () {
           const fs = yield* FileSystem.FileSystem;
-          const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "papilot-flag-persist-" });
+          const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3code-flag-persist-" });
 
           const firstRun = Effect.gen(function* () {
             const settings = yield* ServerSettings.ServerSettingsService;

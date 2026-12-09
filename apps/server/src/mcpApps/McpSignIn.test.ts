@@ -482,17 +482,17 @@ it.effect("lists a server's saved address, never one its variables expanded", ()
           enabled: true,
           transport: {
             type: "http",
-            url: "https://keyed.example/mcp?key=${PAPILOT_TEST_MCP_KEY}",
+            url: "https://keyed.example/mcp?key=${T3_TEST_MCP_KEY}",
             headers: [],
           },
         },
       },
     }).signIn;
     const listed = yield* service.gatewayServers.pipe(
-      Effect.provideService(HostProcess.Environment, { PAPILOT_TEST_MCP_KEY: "key-secret" }),
+      Effect.provideService(HostProcess.Environment, { T3_TEST_MCP_KEY: "key-secret" }),
     );
     const keyed = listed.servers.find((server) => server.name === "keyed");
-    assert.strictEqual(keyed?.summary, "https://keyed.example/mcp?key=${PAPILOT_TEST_MCP_KEY}");
+    assert.strictEqual(keyed?.summary, "https://keyed.example/mcp?key=${T3_TEST_MCP_KEY}");
     assert.notInclude(JSON.stringify(listed), "key-secret");
   }),
 );
@@ -531,7 +531,7 @@ it.effect(
             mcpServers: {
               shared: {
                 enabled: true,
-                transport: { type: "http", url: "${PAPILOT_TEST_SHARED_URL}", headers: [] },
+                transport: { type: "http", url: "${T3_TEST_SHARED_URL}", headers: [] },
               },
             },
           },
@@ -545,7 +545,7 @@ it.effect(
         yield* service.saveServer({ threadId: undefined, name, config: shared });
         const listed = (yield* service.gatewayServers).servers.find((s) => s.name === "shared");
         assert.strictEqual(listed?.signIn, "signed-in");
-      }).pipe(Effect.provideService(HostProcess.Environment, { PAPILOT_TEST_SHARED_URL: url }));
+      }).pipe(Effect.provideService(HostProcess.Environment, { T3_TEST_SHARED_URL: url }));
     }),
 );
 
@@ -563,12 +563,12 @@ it.effect("keeps the sign-in when a server's address is saved as the variable na
         name,
         config: {
           enabled: true,
-          transport: { type: "http", url: "${PAPILOT_TEST_NAMED_URL}", headers: [] },
+          transport: { type: "http", url: "${T3_TEST_NAMED_URL}", headers: [] },
         },
       });
       const listed = (yield* service.gatewayServers).servers.find((s) => s.name === "named");
       assert.strictEqual(listed?.signIn, "signed-in");
-    }).pipe(Effect.provideService(HostProcess.Environment, { PAPILOT_TEST_NAMED_URL: url }));
+    }).pipe(Effect.provideService(HostProcess.Environment, { T3_TEST_NAMED_URL: url }));
   }),
 );
 

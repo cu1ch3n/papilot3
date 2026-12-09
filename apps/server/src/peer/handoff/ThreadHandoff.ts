@@ -145,7 +145,7 @@ const fromRemote = (cause: OrchestratorMcpFailure) =>
   new ThreadHandoffError({
     reason: "failed",
     message: refusesArgument(cause, "subagentBranches")
-      ? "Update Papilot on the other machine before moving a thread with subagent branches."
+      ? "Update T3 Code on the other machine before moving a thread with subagent branches."
       : cause.message,
     cause,
   });
@@ -416,7 +416,7 @@ const make = Effect.gen(function* () {
         ? [
             names.length <= 4_000
               ? `Branches carried by this move: ${names}.`
-              : `This move carried ${branches.length} branches. List them with git branch --list 'papilot/moved/*'.`,
+              : `This move carried ${branches.length} branches. List them with git branch --list 't3code/moved/*'.`,
           ]
         : []),
       ...(missing.length

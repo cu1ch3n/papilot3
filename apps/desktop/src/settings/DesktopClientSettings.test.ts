@@ -87,7 +87,7 @@ function layer(baseDir: string) {
       Layer.mergeAll(
         NodeServices.layer,
         NodeCrypto.layer,
-        DesktopConfig.layerTest({ PAPILOT_HOME: baseDir }),
+        DesktopConfig.layerTest({ T3CODE_HOME: baseDir }),
       ),
     ),
   );

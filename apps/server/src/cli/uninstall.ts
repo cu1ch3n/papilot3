@@ -146,9 +146,7 @@ const findUnrecordedLaunchers = Effect.fn("cli.uninstall.find_unrecorded_launche
   const home = yield* HostProcess.HomeDirectory;
   const candidates = [
     // Resolved as `t3 install` resolves it.
-    path.resolve(
-      environment["PAPILOT_INSTALL_BIN_DIR"]?.trim() || path.join(home, ".local", "bin"),
-    ),
+    path.resolve(environment["T3CODE_INSTALL_BIN_DIR"]?.trim() || path.join(home, ".local", "bin")),
     // A relative PATH entry names a different folder in every working directory.
     ...(environment["PATH"] ?? environment["Path"] ?? "")
       .split(platform === "win32" ? ";" : ":")
@@ -177,15 +175,15 @@ export function spawnWindowsRemoval(environment: NodeJS.ProcessEnv, dir: string)
       "/v:off",
       "/s",
       "/c",
-      '"start "" /wait "%PAPILOT_UNINSTALL_CONHOST%" --headless "%PAPILOT_UNINSTALL_PING%" -n 3 127.0.0.1 >nul & rmdir /s /q "%PAPILOT_UNINSTALL_RUNTIME%""',
+      '"start "" /wait "%T3_UNINSTALL_CONHOST%" --headless "%T3_UNINSTALL_PING%" -n 3 127.0.0.1 >nul & rmdir /s /q "%T3_UNINSTALL_RUNTIME%""',
     ],
     {
       cwd: NodePath.win32.dirname(ping),
       env: {
         ...process.env,
-        PAPILOT_UNINSTALL_CONHOST: conhost,
-        PAPILOT_UNINSTALL_PING: ping,
-        PAPILOT_UNINSTALL_RUNTIME: dir,
+        T3_UNINSTALL_CONHOST: conhost,
+        T3_UNINSTALL_PING: ping,
+        T3_UNINSTALL_RUNTIME: dir,
       },
       windowsVerbatimArguments: true,
       detached: true,

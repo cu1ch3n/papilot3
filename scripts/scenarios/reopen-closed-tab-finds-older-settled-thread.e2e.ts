@@ -62,7 +62,7 @@ test(
     await browser.evaluate(
       () =>
         new Promise<null>((resolve, reject) => {
-          const open = indexedDB.open("papilot:connection-runtime");
+          const open = indexedDB.open("t3code:connection-runtime");
           open.onerror = () => reject(open.error);
           open.onsuccess = () => {
             const tx = open.result.transaction("shell", "readwrite");

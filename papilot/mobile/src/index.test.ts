@@ -7,7 +7,11 @@ import {
   resolveFeatureFlagAcrossSettings,
   resolveFeatureFlagEnabled,
 } from "@t3tools/client-runtime/feature-flags";
-import { getAppBranding, resetAppBrandingForTests } from "@t3tools/shared/branding";
+import {
+  getAppBranding,
+  isCustomBrandingRegistered,
+  resetAppBrandingForTests,
+} from "@t3tools/shared/branding";
 
 import { PAPILOT_MOBILE_PULL_REQUESTS_AND_ISSUES_FLAG, registerPapilotMobile } from "./index.ts";
 
@@ -34,7 +38,7 @@ describe("@papilot/mobile", () => {
     ).toBe(true);
 
     unregister();
-    expect(getAppBranding().baseName).toBe("Papilot");
+    expect(isCustomBrandingRegistered()).toBe(false);
     expect(resolveFeatureFlagEnabled(PULL_REQUESTS_AND_ISSUES_FLAG_ID)).toBe(true);
   });
 });

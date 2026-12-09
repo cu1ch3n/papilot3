@@ -16,6 +16,7 @@ import { Command, Flag } from "effect/cli";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { brandInstalledStage } from "@papilot/branding/build/stage";
 import { getAppBranding, resourceMonitorExecutableName } from "@t3tools/shared/branding";
 import { fromYaml } from "@t3tools/shared/schemaYaml";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
@@ -209,6 +210,7 @@ const stageRuntimeExternals = Effect.fn("stageRuntimeExternals")(function* (inpu
     }),
     "vp install --prod (cli archive runtime externals)",
   );
+  brandInstalledStage(input.stageDir, patchedDependencies);
 
   const platformKey = cliArchivePlatformKey(input.platform, input.arch);
   const prebuildsDir = path.join(input.stageDir, "node_modules/node-pty/prebuilds");
@@ -254,6 +256,30 @@ const removeNestedBinDirectories = Effect.fn("build-cli-archive.removeNestedBinD
     }
   },
 );
+
+/** Cargo names the helper after its crate; the archive ships it under the CLI's name. */
+const CARGO_RESOURCE_MONITOR_BINARY = "t3-resource-monitor";
+
+const stageResourceMonitor = Effect.fn("stageResourceMonitor")(function* (
+  source: string,
+  target: string,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  yield* fs.copy(source, target);
+  for (const entry of yield* fs.readDirectory(target, { recursive: true })) {
+    const name = path.basename(entry);
+    const branded =
+      name === CARGO_RESOURCE_MONITOR_BINARY
+        ? resourceMonitorExecutableName("darwin")
+        : name === `${CARGO_RESOURCE_MONITOR_BINARY}.exe`
+          ? resourceMonitorExecutableName("win")
+          : name;
+    if (branded !== name) {
+      yield* fs.rename(path.join(target, entry), path.join(target, path.dirname(entry), branded));
+    }
+  }
+});
 
 const stageWebClient = Effect.fn("stageWebClient")(function* (source: string, target: string) {
   const fs = yield* FileSystem.FileSystem;
@@ -331,7 +357,7 @@ const bundleLinuxLibatomic = Effect.fn("bundleLinuxLibatomic")(function* (input:
 });
 
 const MacSigningConfig = Config.all({
-  identity: Config.String("PAPILOT_CLI_MAC_SIGN_IDENTITY").pipe(Config.option),
+  identity: Config.String("T3CODE_CLI_MAC_SIGN_IDENTITY").pipe(Config.option),
   appleApiKey: Config.String("APPLE_API_KEY").pipe(Config.option),
   appleApiKeyId: Config.String("APPLE_API_KEY_ID").pipe(Config.option),
   appleApiIssuer: Config.String("APPLE_API_ISSUER").pipe(Config.option),
@@ -457,7 +483,7 @@ export const signMacArchiveContents = Effect.fn("signMacArchiveContents")(functi
     );
   }
   if (identity === "-") {
-    yield* Effect.log("[cli-archive] Signed ad hoc (no PAPILOT_CLI_MAC_SIGN_IDENTITY).");
+    yield* Effect.log("[cli-archive] Signed ad hoc (no T3CODE_CLI_MAC_SIGN_IDENTITY).");
     return;
   }
   if (Option.isNone(credentials)) {
@@ -498,7 +524,7 @@ export const awaitCliNotarization = Effect.fn("awaitCliNotarization")(function* 
   if (Option.isNone(credentials)) {
     if (submitted) {
       return yield* new CliArchiveInputMissingError({
-        inputPath: "PAPILOT_CLI_MAC_SIGN_IDENTITY and APPLE_API_KEY*",
+        inputPath: "T3CODE_CLI_MAC_SIGN_IDENTITY and APPLE_API_KEY*",
         hint: `${submissionFile} names a submission, but its credentials are not set.`,
       });
     }
@@ -663,7 +689,7 @@ const buildCliArchive = Effect.fn("buildCliArchive")(function* (input: {
   yield* Effect.log(`[cli-archive] Staging ${stem}...`);
   yield* fs.copyFile(builtExecutable, path.join(contentDir, executableName));
   yield* stageWebClient(webClient, path.join(contentDir, "client"));
-  yield* fs.copy(resourceMonitorDir, path.join(contentDir, "resource-monitor"));
+  yield* stageResourceMonitor(resourceMonitorDir, path.join(contentDir, "resource-monitor"));
   yield* stageRuntimeExternals({
     repoRoot,
     stageDir: contentDir,

@@ -69,7 +69,7 @@ const prepareBenchProject = (forge: FakeGitHub) =>
   Effect.fn("mobileMetrics.prepareProject")(function* (workspace: string) {
     const fs = yield* FileSystem.FileSystem;
     const git = (args: ReadonlyArray<string>) => run("git", args, { cwd: workspace });
-    const author = ["-c", "user.email=bench@papilot.ai", "-c", "user.name=bench"];
+    const author = ["-c", "user.email=bench@t3.codes", "-c", "user.name=bench"];
     yield* git(["branch", "-M", "main"]);
     yield* fs.makeDirectory(NodePath.join(workspace, "src"), { recursive: true });
     for (let index = 0; index < DIFF_FILES; index++)
@@ -168,7 +168,7 @@ const measureOnce = Effect.fn("mobileMetrics.measureOnce")(function* (options: M
       ? SCROLL_HOME_THREAD_COUNT
       : 0,
     checkout: options.checkout,
-    metroEnv: options.renders ? { EXPO_PUBLIC_PAPILOT_RENDER_COUNTER: "1" } : {},
+    metroEnv: options.renders ? { EXPO_PUBLIC_T3_RENDER_COUNTER: "1" } : {},
     build: options.build,
     environment: {
       serverEnv: forge.env,

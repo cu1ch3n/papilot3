@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+// Registered before brand-assets.ts loads, which picks the web icon set at import time.
+import "@papilot/server";
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Effect from "effect/Effect";
@@ -129,9 +131,9 @@ const buildExeCmd = Command.make(
             cwd: serverDir,
             env: {
               ...process.env,
-              PAPILOT_PACK_EXE: packMode,
-              PAPILOT_CLI_ASSET_DIR: cliAssetDir,
-              PAPILOT_PACK_EXE_TARGET: target ?? "",
+              T3CODE_PACK_EXE: packMode,
+              T3CODE_CLI_ASSET_DIR: cliAssetDir,
+              T3CODE_PACK_EXE_TARGET: target ?? "",
             },
             stdout: config.verbose ? "inherit" : "ignore",
             stderr: "inherit",

@@ -4,8 +4,8 @@ import type { CustomFrontendSource } from "../app/DesktopCustomFrontend.ts";
 import { m } from "../i18n/messages.ts";
 
 export const PICKER_ORIGIN = "https://frontend-picker.invalid";
-export const GUIDE = "https://papilot.ai/docs/custom-frontends";
-export const TERMS = "https://papilot.ai/terms-of-service#liability";
+export const GUIDE = "https://t3.codes/docs/custom-frontends";
+export const TERMS = "https://t3.codes/terms-of-service#liability";
 
 const escapeHtml = (value: string) =>
   value.replace(
@@ -77,7 +77,7 @@ footer a:hover { color: var(--text); text-decoration: underline; }
 <form action="${PICKER_ORIGIN}/use">
 <header>
 <h1>${escapeHtml(m(msg("Custom frontend")))}</h1>
-<p>${escapeHtml(m(msg("Papilot will load this frontend at startup. Switch back anytime from View.")))}</p>
+<p>${escapeHtml(m(msg("T3 Code will load this frontend at startup. Switch back anytime from View.")))}</p>
 </header>
 <div>
 <div class="field">

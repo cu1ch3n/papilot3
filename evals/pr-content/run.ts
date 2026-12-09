@@ -98,7 +98,7 @@ const fixtures = [
   },
   {
     id: "conventional-commits-title",
-    source: "cu1ch3n/papilot3#40562: Conventional Commits style dropped the prefix from PR titles",
+    source: "pingdotgg/t3code#40562: Conventional Commits style dropped the prefix from PR titles",
     launchArgs: undefined,
     titlePrefix: undefined,
     producedBy: undefined,
@@ -125,7 +125,7 @@ const fixtures = [
   {
     id: "empty-body-instructions",
     source:
-      "cu1ch3n/papilot3#48743: custom instructions for an empty description still got Summary and Testing",
+      "pingdotgg/t3code#48743: custom instructions for an empty description still got Summary and Testing",
     launchArgs: undefined,
     titlePrefix: undefined,
     producedBy: undefined,

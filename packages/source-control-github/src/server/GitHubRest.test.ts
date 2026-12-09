@@ -278,7 +278,7 @@ describe("GitHubRest", () => {
             expect(request.headers).toMatchObject({
               host: apiHost,
               authorization: "Bearer placeholder",
-              "user-agent": "papilot",
+              "user-agent": "t3code",
               "x-github-api-version": "2022-11-28",
             });
           }

@@ -20,8 +20,8 @@ import * as GitHubRequestPolicy from "./GitHubRequestPolicy.ts";
 
 const DEFAULT_MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 /** Added to the answer, never sent: names the credential an errored answer was given to. */
-const CREDENTIAL_SOURCE_HEADER = "x-papilot-credential-source";
-const CREDENTIAL_ACCOUNT_HEADER = "x-papilot-credential-account";
+const CREDENTIAL_SOURCE_HEADER = "x-t3code-credential-source";
+const CREDENTIAL_ACCOUNT_HEADER = "x-t3code-credential-account";
 const isCredentialSource = Schema.is(GitHubCredentials.GitHubCredentialSource);
 
 /**

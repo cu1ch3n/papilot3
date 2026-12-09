@@ -40,6 +40,7 @@ export class NpmLauncherCommandFailedError extends Schema.TaggedError<NpmLaunche
   }
 }
 
+/** engines requires import.meta.dirname and fetch. `t3code` is read back by npmReleaseDatabaseMigration. */
 export function npmLauncherPackageManifest(version: string, databaseMigration: number) {
   const branding = getAppBranding();
   const packageName = branding.urls.npmPackageName ?? branding.cliCommand;
@@ -53,7 +54,7 @@ export function npmLauncherPackageManifest(version: string, databaseMigration: n
     bin: { [branding.cliCommand]: binScript },
     files: ["bin", "dist"],
     engines: { node: ">=20.11" },
-    papilot: { databaseMigration },
+    t3code: { databaseMigration },
     branding: {
       baseName: branding.baseName,
       cliCommand: branding.cliCommand,

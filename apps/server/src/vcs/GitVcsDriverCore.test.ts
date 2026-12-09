@@ -6256,7 +6256,7 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
             GIT_TERMINAL_PROMPT: "1",
             SSH_ASKPASS: "ssh-askpass",
             SSH_ASKPASS_REQUIRE: "force",
-            PAPILOT_TEST_SSH_ASKPASS_LOG: sshLogPath,
+            T3_TEST_SSH_ASKPASS_LOG: sshLogPath,
           }),
         );
       }),
@@ -7884,47 +7884,47 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
         yield* initRepoWithCommit(cwd);
         const driver = yield* GitVcsDriver.GitVcsDriver;
 
-        yield* git(cwd, ["remote", "add", "origin", "https://github.com/cu1ch3n/papilot3.git"]);
+        yield* git(cwd, ["remote", "add", "origin", "https://github.com/pingdotgg/t3code.git"]);
 
         const reusedForSsh = yield* driver.ensureRemote({
           cwd,
-          preferredName: "cu1ch3n",
-          url: "git@github.com:cu1ch3n/papilot3.git",
+          preferredName: "pingdotgg",
+          url: "git@github.com:pingdotgg/t3code.git",
         });
         assert.equal(reusedForSsh, "origin");
 
         const reusedForSshScheme = yield* driver.ensureRemote({
           cwd,
-          preferredName: "cu1ch3n",
-          url: "ssh://git@github.com/cu1ch3n/papilot3",
+          preferredName: "pingdotgg",
+          url: "ssh://git@github.com/pingdotgg/t3code",
         });
         assert.equal(reusedForSshScheme, "origin");
 
         const reusedForBareSshScheme = yield* driver.ensureRemote({
           cwd,
-          preferredName: "cu1ch3n",
-          url: "ssh://github.com/cu1ch3n/papilot3",
+          preferredName: "pingdotgg",
+          url: "ssh://github.com/pingdotgg/t3code",
         });
         assert.equal(reusedForBareSshScheme, "origin");
 
         const reusedForSshPort = yield* driver.ensureRemote({
           cwd,
-          preferredName: "cu1ch3n",
-          url: "ssh://git@github.com:22/cu1ch3n/papilot3",
+          preferredName: "pingdotgg",
+          url: "ssh://git@github.com:22/pingdotgg/t3code",
         });
         assert.equal(reusedForSshPort, "origin");
 
         const reusedForSshWithPort = yield* driver.ensureRemote({
           cwd,
-          preferredName: "cu1ch3n",
-          url: "ssh://git@github.com:22/cu1ch3n/papilot3.git",
+          preferredName: "pingdotgg",
+          url: "ssh://git@github.com:22/pingdotgg/t3code.git",
         });
         assert.equal(reusedForSshWithPort, "origin");
 
         const addedForFork = yield* driver.ensureRemote({
           cwd,
           preferredName: "octocat",
-          url: "git@github.com:octocat/papilot.git",
+          url: "git@github.com:octocat/t3code.git",
         });
         assert.equal(addedForFork, "octocat");
         assert.equal(yield* git(cwd, ["remote"]), "octocat\norigin");
@@ -8640,7 +8640,7 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
           cwd,
           path: worktreePath,
           refName: resolvedBase.commitSha,
-          newRefName: "papilot/fetched-origin",
+          newRefName: "t3code/fetched-origin",
           baseRefName: resolvedBase.remoteRefName,
         });
 
@@ -8654,7 +8654,7 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
           remoteHead,
         );
         assert.equal(
-          yield* driver.readConfigValue(worktreePath, "branch.papilot/fetched-origin.remote"),
+          yield* driver.readConfigValue(worktreePath, "branch.t3code/fetched-origin.remote"),
           null,
         );
         const status = yield* driver.statusDetails(worktreePath);

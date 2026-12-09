@@ -1,7 +1,7 @@
 /**
  * Records a Kiro ACP replay transcript through the real orchestrator and
  * KiroAdapterV2, teeing only the protocol logger. Run from apps/server, signed in
- * with `kiro-cli login`, with `kiro-cli` on PATH (or PAPILOT_KIRO_BIN):
+ * with `kiro-cli login`, with `kiro-cli` on PATH (or T3_KIRO_BIN):
  *   node scripts/record-kiro-acp-replay-fixture.ts --scenario simple
  */
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
@@ -406,11 +406,11 @@ function normalizeEntries(input: {
 
 const KIRO_RECORDING_SETTINGS = Schema.decodeSync(KiroSettings)({
   enabled: true,
-  binaryPath: process.env.PAPILOT_KIRO_BIN ?? "kiro-cli",
+  binaryPath: process.env.T3_KIRO_BIN ?? "kiro-cli",
 });
 
 const RecorderEnv = Config.all({
-  PAPILOT_KIRO_VERSION: Config.String("PAPILOT_KIRO_VERSION").pipe(
+  T3_KIRO_VERSION: Config.String("T3_KIRO_VERSION").pipe(
     Config.option,
     Config.map(Option.getOrUndefined),
   ),
@@ -556,7 +556,7 @@ const recordScenario = Effect.fn("recordKiroScenario")(function* (fixtureName: s
     scenario: fixtureName,
     metadata: {
       generatedBy: "live-kiro-recorder",
-      kiroVersion: recorderEnv.PAPILOT_KIRO_VERSION ?? "unknown",
+      kiroVersion: recorderEnv.T3_KIRO_VERSION ?? "unknown",
       normalization:
         "Session ids are fixed sess_ UUIDs and other UUIDs (message and request ids) are numbered in first-seen order, the workspace is <workspace>, HOME is /home/kiro-replay and the recording user is kiro-replay. T3-owned prompt text, MCP servers and initialize params other than clientCapabilities and _meta are <any>. Kiro's log directory, user-scoped commands and agents, and the _kiro/* broadcasts T3 ignores (governance, steering documents, powers, tools, hooks, MCP status, session roster, memory sync) are removed. Timestamps are kept as recorded.",
       droppedFrames,

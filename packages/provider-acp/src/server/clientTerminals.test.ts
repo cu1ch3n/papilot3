@@ -60,32 +60,32 @@ describe("AcpClientTerminals", () => {
           sessionId === "unknown"
             ? undefined
             : {
-                PAPILOT_ACP_MCP_AUTHORIZATION: sessionId === "session-a" ? "token-a" : "token-b",
-                PAPILOT_THREAD_ID: sessionId,
+                T3_ACP_MCP_AUTHORIZATION: sessionId === "session-a" ? "token-a" : "token-b",
+                T3CODE_THREAD_ID: sessionId,
               },
       });
       yield* Effect.addFinalizer(() => terminals.disposeAll);
-      inheritedEnvironment.PAPILOT_TEST_INHERITED = "refreshed";
+      inheritedEnvironment.T3_TEST_INHERITED = "refreshed";
 
       for (const [sessionId, expected] of [
-        ["session-a", "token-a||session-a|refreshed|PAPILOT_TEST_OVERRIDE=request"],
-        ["session-b", "token-b||session-b|refreshed|PAPILOT_TEST_OVERRIDE=request"],
-        ["unknown", "|||refreshed|PAPILOT_TEST_OVERRIDE=inherited"],
+        ["session-a", "token-a||session-a|refreshed|T3_TEST_OVERRIDE=request"],
+        ["session-b", "token-b||session-b|refreshed|T3_TEST_OVERRIDE=request"],
+        ["unknown", "|||refreshed|T3_TEST_OVERRIDE=inherited"],
       ] as const) {
         const created = yield* terminals.create({
           sessionId,
           command: process.execPath,
           args: [
             "-e",
-            "const env = process.env; process.stdout.write([env.PAPILOT_ACP_MCP_AUTHORIZATION ?? '', env.papilot_Acp_Mcp_Endpoint ?? '', env.PAPILOT_THREAD_ID ?? '', env.PAPILOT_TEST_INHERITED, ...Object.keys(env).filter((name) => name.toUpperCase() === 'PAPILOT_TEST_OVERRIDE').map((name) => name + '=' + env[name])].join('|'))",
+            "const env = process.env; process.stdout.write([env.T3_ACP_MCP_AUTHORIZATION ?? '', env.t3_Acp_Mcp_Endpoint ?? '', env.T3CODE_THREAD_ID ?? '', env.T3_TEST_INHERITED, ...Object.keys(env).filter((name) => name.toUpperCase() === 'T3_TEST_OVERRIDE').map((name) => name + '=' + env[name])].join('|'))",
           ],
           ...(sessionId === "unknown"
             ? {}
             : {
                 env: [
-                  { name: "PAPILOT_TEST_OVERRIDE", value: "first" },
-                  { name: "papilot_Test_Override", value: "second" },
-                  { name: "PAPILOT_TEST_OVERRIDE", value: "request" },
+                  { name: "T3_TEST_OVERRIDE", value: "first" },
+                  { name: "t3_Test_Override", value: "second" },
+                  { name: "T3_TEST_OVERRIDE", value: "request" },
                 ],
               }),
         });
@@ -96,11 +96,11 @@ describe("AcpClientTerminals", () => {
     }).pipe(
       Effect.provideService(HostProcess.Environment, {
         ...process.env,
-        PAPILOT_ACP_MCP_AUTHORIZATION: "launching-thread-token",
-        papilot_Acp_Mcp_Endpoint: "launching-thread-endpoint",
-        PAPILOT_THREAD_ID: "launching-thread",
-        PAPILOT_TEST_INHERITED: "kept",
-        PAPILOT_TEST_OVERRIDE: "inherited",
+        T3_ACP_MCP_AUTHORIZATION: "launching-thread-token",
+        t3_Acp_Mcp_Endpoint: "launching-thread-endpoint",
+        T3CODE_THREAD_ID: "launching-thread",
+        T3_TEST_INHERITED: "kept",
+        T3_TEST_OVERRIDE: "inherited",
       }),
       // Exercise Windows' case-insensitive variable names on every OS.
       Effect.provideService(HostProcess.Platform, "win32"),
@@ -113,12 +113,12 @@ describe("AcpClientTerminals", () => {
       const terminals = yield* makeAcpClientTerminals({
         defaultCwd: process.cwd(),
         shellCommands: true,
-        environmentForSession: () => ({ PAPILOT_ACP_MCP_NODE: "mailbox-probe" }),
+        environmentForSession: () => ({ T3_ACP_MCP_NODE: "mailbox-probe" }),
       });
       yield* Effect.addFinalizer(() => terminals.disposeAll);
       const terminal = yield* terminals.create({
         sessionId: "devin",
-        command: 'printf "%s\\n" "$PAPILOT_ACP_MCP_NODE" | tr a-z A-Z',
+        command: 'printf "%s\\n" "$T3_ACP_MCP_NODE" | tr a-z A-Z',
       });
       const exit = yield* terminals.waitForExit({ sessionId: "devin", ...terminal });
       const output = yield* terminals.output({ sessionId: "devin", ...terminal });

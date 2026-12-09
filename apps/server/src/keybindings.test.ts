@@ -21,7 +21,7 @@ const layerKeybindings = () => {
     Layer.provideMerge(
       Layer.fresh(
         ServerConfig.layerTest(process.cwd(), {
-          prefix: "papilot-keybindings-test-",
+          prefix: "t3code-keybindings-test-",
         }),
       ),
     ),

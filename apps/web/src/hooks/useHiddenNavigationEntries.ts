@@ -7,7 +7,7 @@ const DEFAULT_HIDDEN_ENTRIES: typeof HiddenNavigationEntries.Type = [];
 
 export function useHiddenNavigationEntries() {
   return useLocalStorage(
-    "papilot.hiddenNavigationEntries",
+    "t3code.hiddenNavigationEntries",
     DEFAULT_HIDDEN_ENTRIES,
     HiddenNavigationEntries,
   );

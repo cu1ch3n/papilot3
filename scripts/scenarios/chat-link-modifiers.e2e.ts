@@ -6,13 +6,13 @@ import { test, WEB } from "./t3.ts";
 const MESSAGE = "See [the docs](https://example.com/) for details.";
 
 test(
-  "Shift-click and Alt-click on a chat link stay with the browser when links open in Papilot",
+  "Shift-click and Alt-click on a chat link stay with the browser when links open in T3 Code",
   WEB,
   async ({ t3, app, browser, screen }) => {
     // The setting's control is desktop-only, so seed the stored web preference.
     await browser.addInitScript(() => {
       localStorage.setItem(
-        "papilot:client-settings:v1",
+        "t3code:client-settings:v1",
         JSON.stringify({ browserLinkTarget: "app" }),
       );
     });

@@ -187,7 +187,7 @@ export const make = Effect.gen(function* () {
         HttpClientRequest.bearerToken(Redacted.value(credential.token)),
         HttpClientRequest.setHeaders({
           accept: input.accept ?? "application/json",
-          "user-agent": "papilot",
+          "user-agent": "t3code",
         }),
       );
       return Effect.gen(function* () {

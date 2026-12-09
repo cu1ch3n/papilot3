@@ -99,8 +99,8 @@ const CLIENT_WIRE_CEILINGS = {
   "pr-unrelated-refresh-refetches": 0,
 } as const;
 
-const CLIENT_WIRE_REPORT_PATH_ENV = "PAPILOT_CLIENT_WIRE_BENCHMARK_REPORT_PATH";
-const CLIENT_WIRE_RESULT_PATH_ENV = "PAPILOT_CLIENT_WIRE_BENCHMARK_RESULT_PATH";
+const CLIENT_WIRE_REPORT_PATH_ENV = "T3CODE_CLIENT_WIRE_BENCHMARK_REPORT_PATH";
+const CLIENT_WIRE_RESULT_PATH_ENV = "T3CODE_CLIENT_WIRE_BENCHMARK_RESULT_PATH";
 
 const ENV_ID = EnvironmentId.make("environment-wire-efficiency");
 const PROJECT_ID = ProjectId.make("project-wire-efficiency");
@@ -961,10 +961,10 @@ const measurePullRequestUnrelatedRefreshRefetches = Effect.fn(
   const makeSummary = (number: number): PullRequestSummary => ({
     provider: SourceControlProviderKind.make("github"),
     projectId: PROJECT_ID,
-    repository: "papilotorg/papilotapp",
+    repository: "t3tools/t3code",
     number,
     title: `PR #${number}`,
-    url: `https://github.com/papilotorg/papilotapp/pull/${number}`,
+    url: `https://github.com/t3tools/t3code/pull/${number}`,
     state: "open",
     headBranch: `feat/pr-${number}`,
     baseBranch: "main",
@@ -992,7 +992,7 @@ const measurePullRequestUnrelatedRefreshRefetches = Effect.fn(
   const linkedSummaries = createLinkedPullRequestSummaryAtomFamily(runtime);
   const refs = prNumbers.map((number): PullRequestRef => ({
     projectId: PROJECT_ID,
-    repository: "papilotorg/papilotapp",
+    repository: "t3tools/t3code",
     number,
   }));
   const atoms = refs.map((input) => linkedSummaries({ environmentId: ENV_ID, input }));
@@ -1014,7 +1014,7 @@ const measurePullRequestUnrelatedRefreshRefetches = Effect.fn(
           scope: {
             projectId: PROJECT_ID,
             projectIds: [PROJECT_ID],
-            repositories: [{ host: "github.com", repository: "papilotorg/papilotapp" }],
+            repositories: [{ host: "github.com", repository: "t3tools/t3code" }],
             reference: refs[0],
           },
           reason: "mutation",

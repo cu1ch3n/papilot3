@@ -17,7 +17,7 @@ function relaunchWhileRestarting(environmentId: EnvironmentId, updateId?: string
   vi.useFakeTimers({ now });
   const store = new Map([
     [
-      "papilot:update-everything-result:v1",
+      "t3code:update-everything-result:v1",
       JSON.stringify({
         savedAt: now,
         localVersion: null,

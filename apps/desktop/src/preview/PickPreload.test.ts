@@ -120,7 +120,7 @@ it("keeps the tool while typing a tool key in the comment", () => {
   comment.focus();
   comment.dispatchEvent(new KeyboardEvent("keydown", { key: "r", bubbles: true, composed: true }));
 
-  expect(document.documentElement.getAttribute("data-papilot-annotation-tool")).toBe("select");
+  expect(document.documentElement.getAttribute("data-t3code-annotation-tool")).toBe("select");
 });
 
 it("keeps only the well-typed fields of what the page reports about an element", async () => {

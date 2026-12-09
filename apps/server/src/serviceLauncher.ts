@@ -346,8 +346,8 @@ async function pathExists(target: string): Promise<boolean> {
 
 const MANAGED_SERVICE_ENV_NAMES = new Set([
   "PATH",
-  "PAPILOT_HOME",
-  "PAPILOT_BOOT_SERVICE_UNIT",
+  "T3CODE_HOME",
+  "T3_BOOT_SERVICE_UNIT",
   SERVICE_LAUNCHER_CONTEXT_ENV,
 ]);
 
@@ -1082,7 +1082,7 @@ export class Launcher {
       if (lock !== undefined) return lock;
       if (attempt >= LOCK_ATTEMPTS) {
         throw new Error(
-          applyBrandProductNames("Another Papilot service launcher still runs for this T3 home."),
+          applyBrandProductNames("Another T3 Code service launcher still runs for this T3 home."),
         );
       }
       await new Promise((resolve) => setTimeout(resolve, LOCK_RETRY_MS));
@@ -1189,7 +1189,7 @@ export class Launcher {
     const free = Math.min(...available);
     return free < MIN_SERVICE_START_FREE_BYTES
       ? applyBrandProductNames(
-          `Papilot needs at least ${MIN_SERVICE_START_FREE_BYTES} bytes free before starting the server; ${free} bytes available.`,
+          `T3 Code needs at least ${MIN_SERVICE_START_FREE_BYTES} bytes free before starting the server; ${free} bytes available.`,
         )
       : undefined;
   }
@@ -1624,7 +1624,7 @@ export class Launcher {
     this.#releaseServing();
     this.#log(
       applyBrandProductNames(
-        "[service-launcher] Another Papilot server owns this T3 home. This service starts again once it stops.\n",
+        "[service-launcher] Another T3 Code server owns this T3 home. This service starts again once it stops.\n",
       ),
     );
     this.#stateDirFreeProbes = 0;
@@ -1696,10 +1696,10 @@ export interface LauncherOptions {
 }
 
 export async function main(options: LauncherOptions = {}): Promise<void> {
-  const baseDir = options.baseDir ?? process.env.PAPILOT_HOME;
+  const baseDir = options.baseDir ?? process.env.T3CODE_HOME;
   if (baseDir === undefined || baseDir.trim() === "") {
     throw new Error(
-      applyBrandProductNames("PAPILOT_HOME is required by the Papilot service launcher."),
+      applyBrandProductNames("T3CODE_HOME is required by the T3 Code service launcher."),
     );
   }
   const output =
@@ -1714,7 +1714,7 @@ export async function main(options: LauncherOptions = {}): Promise<void> {
     // changes only what the server gets.
     const managerEnvironment = {
       ...process.env,
-      PAPILOT_HOME: baseDir,
+      T3CODE_HOME: baseDir,
       ...(options.serviceUnit === undefined ? {} : { [SERVICE_UNIT_ENV]: options.serviceUnit }),
     };
     const environment = await readServiceEnvironment(baseDir, managerEnvironment);

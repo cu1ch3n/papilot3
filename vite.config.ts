@@ -7,7 +7,7 @@ import { cliTestFiles } from "./scripts/lib/cli-test-files.ts";
 
 const TEST_EXCLUDE = [
   "**/.repos/**",
-  "**/.papilot3/**",
+  "**/.t3/**",
   "**/node_modules/**",
   "**/dist/**",
   "**/dist-electron/**",
@@ -118,7 +118,7 @@ export default defineConfig({
   run: {
     cache: taskCacheConfig,
     tasks: {
-      ...cachedTestTasks(process.env.PAPILOT_CACHED_TESTS),
+      ...cachedTestTasks(process.env.T3_CACHED_TESTS),
     },
   },
   resolve: {
@@ -129,7 +129,7 @@ export default defineConfig({
   test: {
     environment: "node",
     // Fixture subprocesses must not inherit the outer task runner’s cache policy.
-    env: { VP_REMOTE_CACHE: "off", VP_REMOTE_CACHE_URL: "", PAPILOT_CACHED_TEST_INCLUDE: "" },
+    env: { VP_REMOTE_CACHE: "off", VP_REMOTE_CACHE_URL: "", T3_CACHED_TEST_INCLUDE: "" },
     ...(cachedInclude ? { include: cachedInclude } : {}),
     exclude: TEST_EXCLUDE,
     hookTimeout: 60_000,

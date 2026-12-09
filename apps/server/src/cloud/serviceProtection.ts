@@ -114,9 +114,9 @@ export function renderPrivilegedScript(plan: ProtectionPlan, mode: "apply" | "un
     for (const { path, contents } of plan.system) {
       lines.push(
         `mkdir -p ${quoteShell(directoryOf(path))}`,
-        `cat >${quoteShell(path)} <<'PAPILOT_PROTECT'`,
+        `cat >${quoteShell(path)} <<'T3CODE_PROTECT'`,
         contents.trimEnd(),
-        "PAPILOT_PROTECT",
+        "T3CODE_PROTECT",
       );
     }
   } else {

@@ -12,9 +12,9 @@ export function cliReleasesPageUrl(): string {
   return `https://github.com/${cliReleaseRepository()}/releases`;
 }
 
-export const CLI_RELEASES_PAGE_URL = "https://github.com/cu1ch3n/papilot3/releases";
+export const CLI_RELEASES_PAGE_URL = "https://github.com/pingdotgg/t3code/releases";
 export const CLI_RELEASE_CHECKSUMS_FILE = "SHA256SUMS";
-export const CLI_RELEASE_BASE_URL_ENV = "PAPILOT_RELEASE_BASE_URL";
+export const CLI_RELEASE_BASE_URL_ENV = "T3CODE_RELEASE_BASE_URL";
 
 // Keep archive keys aligned with the Linux matrix, Windows ARM64 build, and cli_archive rows in release.yml,
 // and with the SSH runner's host check in packages/ssh/src/tunnel.ts.
@@ -169,12 +169,12 @@ export function newestCliReleaseVersion(
 }
 
 const NpmReleaseMigrationManifest = Schema.Struct({
-  papilot: Schema.Struct({ databaseMigration: Schema.Int }),
+  t3code: Schema.Struct({ databaseMigration: Schema.Int }),
 });
 const decodeNpmReleaseMigrationManifest = Schema.decodeUnknownOption(NpmReleaseMigrationManifest);
 
 /** Highest database migration a release's server knows, from its npm manifest. */
 export function npmReleaseDatabaseMigration(manifest: unknown): number | undefined {
-  return Option.getOrUndefined(decodeNpmReleaseMigrationManifest(manifest))?.papilot
+  return Option.getOrUndefined(decodeNpmReleaseMigrationManifest(manifest))?.t3code
     .databaseMigration;
 }
