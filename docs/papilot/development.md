@@ -109,22 +109,10 @@ git merge --no-ff upstream/main
 
 1. **Resolve conflicts:** Conflicts should stay confined to seam files tracked in `papilot/UPSTREAM_PATCHES.md`. Keep seams generic and Papilot logic under `papilot/`.
 
-### Resolving catalog conflicts during upstream sync
+### Catalogs during upstream sync
 
-Papilot-only UI strings live in `papilot/web/src/i18n/translations/*.json` (with its own `papilot/web/gt.config.json`, merged at runtime via `registerExtensionTranslationLoader`), so upstream syncs never conflict on Papilot copy. Only the generic seam strings added inside `apps/web/src/` (such as the Settings `Features` section header and reset label) live in `apps/web/src/i18n/translations/*.json`.
+Papilot never edits `apps/web/src/i18n/translations/*.json`; they stay byte-identical to upstream. Papilot UI strings, including the feature-flag settings section, live under `papilot/web/src/` with their own catalogs in `papilot/web/src/i18n/translations/*.json` (`papilot/web/gt.config.json`), merged at runtime via `registerExtensionTranslationLoader`. If an upstream catalog ever conflicts, take upstream's (`git checkout --theirs -- 'apps/web/src/i18n/translations/*.json'`). Then confirm with `pnpm i18n:check` and `pnpm --filter @papilot/web run i18n:check`.
 
-`gt generate` rewrites catalog keys in its own file-scan order (reordering ~213 existing upstream keys when run), whereas `gt generate --check` validates only key sets and values, not key order. If `apps/web/src/i18n/translations/*.json` conflicts during an upstream sync:
-
-1. Take upstream's catalogs:
-   ```sh
-   git checkout --theirs -- 'apps/web/src/i18n/translations/*.json'
-   ```
-2. Regenerate in `apps/web` (`pnpm --filter @t3tools/web run i18n:generate`), then keep upstream's key order with only the new seam keys appended (or accept regenerated output) and format with `pnpm exec vp fmt apps/web/src/i18n/translations/*.json`.
-3. Verify both catalogs:
-   ```sh
-   pnpm i18n:check
-   pnpm --filter @papilot/web run i18n:check
-   ```
 4. **Verify:**
    ```sh
    node papilot/scripts/check-upstream-diff.ts

@@ -15,8 +15,10 @@ import { mFallback, msg, useMessages, type Msg } from "gt-react";
 import { TYPOGRAPHY_ADVANCED_STORAGE_KEY } from "../../appearanceFonts";
 import { writeLocalStorageValue } from "../../hooks/useLocalStorage";
 import type { MessageResolver } from "../../i18n/messages";
-import type { FeatureFlagDefinition } from "../../extensions/featureFlags";
-import { extensionFeatureFlagSearchId } from "./ExtensionFeatureFlagsSection";
+import {
+  extensionFeatureFlagSearchId,
+  type FeatureFlagDefinition,
+} from "../../extensions/featureFlags";
 import { commandLabel } from "./KeybindingsSettings.logic";
 import type { ResolvedSettingsScope } from "./settingsScope";
 

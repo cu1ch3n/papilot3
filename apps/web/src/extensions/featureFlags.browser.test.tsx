@@ -126,11 +126,11 @@ vi.mock(import("~/state/use-atom-command"), async (original) => {
 
 import { PullRequestContextDetails } from "~/components/PullRequestContextDetails";
 import { RightPanelTabs, type RightPanelTabsProps } from "~/components/RightPanelTabs";
-import { ExtensionFeatureFlagsSection } from "~/components/settings/ExtensionFeatureFlagsSection";
 import { pendingScopedWritesAtom } from "~/components/settings/scopedSettings";
 import { DiffsSettingsPanel } from "~/components/settings/SettingsPanels";
 import { SettingsScopeProvider } from "~/components/settings/SettingsScopeContext";
 import { filterAvailableSettingsSearchItems } from "~/components/settings/settingsSearch";
+import { ExtensionSettingsSections } from "~/extensions/settingsSections";
 import {
   isFeatureFlagEnabled,
   PULL_REQUESTS_AND_ISSUES_FLAG_ID,
@@ -232,7 +232,7 @@ describe("extension feature flags and pull-requests/issues gating", () => {
     using _flag = setupPapilotServerFlag();
     await using screen = await render(
       <AppAtomRegistryProvider>
-        <ExtensionFeatureFlagsSection placement="general" />
+        <ExtensionSettingsSections placement="general" />
       </AppAtomRegistryProvider>,
     );
 

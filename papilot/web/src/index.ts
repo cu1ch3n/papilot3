@@ -8,6 +8,7 @@ import {
 } from "@t3tools/client-runtime/feature-flags";
 import { msg } from "gt-i18n";
 import { createElement, lazy, Suspense, type ComponentType } from "react";
+import { registerSettingsSection } from "~/extensions/settingsSections";
 import {
   notifyThreadLayoutsChanged,
   registerThreadLayout,
@@ -90,11 +91,37 @@ const renderPaperThreadLayout = createPaperThreadLayoutRenderer(() =>
   })),
 );
 
+const LazyExtensionFeatureFlagsSection = lazy(() =>
+  import("./settings/ExtensionFeatureFlagsSection").then((module) => ({
+    default: module.ExtensionFeatureFlagsSection,
+  })),
+);
+
+function featureFlagsSettingsSection(placement: "general" | "labs"): ComponentType {
+  return function FeatureFlagsSettingsSection() {
+    return createElement(
+      Suspense,
+      { fallback: null },
+      createElement(LazyExtensionFeatureFlagsSection, { placement }),
+    );
+  };
+}
+
 export function registerPapilotWeb(): () => void {
   const unregisterBranding = registerPapilotBranding();
   const unregisterPrFlag = registerFeatureFlag(PAPILOT_PULL_REQUESTS_AND_ISSUES_FLAG);
   const unregisterPaperFlag = registerFeatureFlag(PAPILOT_PAPER_WORKSPACE_FLAG);
   const unregisterTranslations = registerExtensionTranslationLoader(loadPapilotTranslations);
+  const unregisterGeneralSettings = registerSettingsSection(
+    "papilot-feature-flags-general",
+    "general",
+    featureFlagsSettingsSection("general"),
+  );
+  const unregisterLabsSettings = registerSettingsSection(
+    "papilot-feature-flags-labs",
+    "labs",
+    featureFlagsSettingsSection("labs"),
+  );
   const unregisterThreadLayout = registerThreadLayout("papilot-manuscript", (context) =>
     isPaperThread(context) ? renderPaperThreadLayout : null,
   );
@@ -122,6 +149,8 @@ export function registerPapilotWeb(): () => void {
     unregisterPaperFlag();
     unregisterPrFlag();
     unregisterTranslations();
+    unregisterLabsSettings();
+    unregisterGeneralSettings();
   };
 }
 

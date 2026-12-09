@@ -87,3 +87,7 @@ export {
   type FeatureFlagDefinition,
   type FeatureFlagSettingsPlacement,
 };
+
+export function extensionFeatureFlagSearchId(flagId: string): string {
+  return `extension-feature-flag-${flagId}`;
+}
