@@ -21,6 +21,8 @@ export interface PaperDetection {
 interface ProjectDetection {
   paper: boolean;
   asking: boolean;
+  /** A trigger arrived while asking; the request out may have read the checkout before it. */
+  stale: ThreadRouteTarget | null;
 }
 
 let paperWorkspaceOverride: boolean | null = null;
@@ -87,14 +89,17 @@ async function askOnce(target: ThreadRouteTarget, projectId: ProjectId): Promise
   }
 }
 
-/** Asks unless a request for the project is already out; a failure keeps the last answer. */
+/** Asks, or once a request already out settles asks one more time; a failure keeps the last answer. */
 function detectPaper(target: ThreadRouteTarget, projectId: ProjectId): void {
   let project = projects.get(projectId);
   if (!project) {
-    project = { paper: false, asking: false };
+    project = { paper: false, asking: false, stale: null };
     projects.set(projectId, project);
   }
-  if (project.asking) return;
+  if (project.asking) {
+    project.stale = target;
+    return;
+  }
   project.asking = true;
   const asked = project;
   const current = projects;
@@ -102,9 +107,14 @@ function detectPaper(target: ThreadRouteTarget, projectId: ProjectId): void {
     .catch(() => null)
     .then((paper) => {
       asked.asking = false;
-      if (paper === null || paper === asked.paper || projects !== current) return;
-      asked.paper = paper;
-      notifyThreadLayoutsChanged();
+      if (projects !== current) return;
+      if (paper !== null && paper !== asked.paper) {
+        asked.paper = paper;
+        notifyThreadLayoutsChanged();
+      }
+      const next = asked.stale;
+      asked.stale = null;
+      if (next) detectPaper(next, projectId);
     });
 }
 

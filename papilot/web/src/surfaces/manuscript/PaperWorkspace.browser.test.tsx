@@ -8,6 +8,8 @@ import {
   ProjectId,
   ThreadId,
 } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
+import * as Exit from "effect/Exit";
 import { RpcClientError } from "effect/rpc";
 import { use, useEffect, useMemo, useRef, useState } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
@@ -4454,14 +4456,11 @@ describe("paper thread routing", () => {
 
   it("decides from the root document the project has now, not the saved paper", async () => {
     const found = { engine: "pdflatex" as const, candidates: [], paper: SAVED_PAPER };
-    const saved = async () => ({ paper: SAVED_PAPER });
+    const saved = async () => Exit.succeed({ paper: SAVED_PAPER });
+    const detect = (main: string | null) => async () => Exit.succeed({ ...found, main });
 
-    expect(await decidePaper({ detect: async () => ({ ...found, main: null }), saved })).toBe(
-      false,
-    );
-    expect(await decidePaper({ detect: async () => ({ ...found, main: "main.tex" }), saved })).toBe(
-      true,
-    );
+    expect(await decidePaper({ detect: detect(null), saved })).toBe(false);
+    expect(await decidePaper({ detect: detect("main.tex"), saved })).toBe(true);
   });
 
   it("keeps the run watcher on the thread on screen when going back to an earlier one", async () => {
@@ -4514,13 +4513,16 @@ describe("paper thread routing", () => {
       await expect.poll(() => [...watching.keys()]).toEqual(["thread-b"]);
       expect(asks).toBe(1);
 
+      paper = true;
       answerFirst(true);
       await expect.poll(paperWorkspace).not.toBeNull();
+      await expect.poll(() => asks).toBe(2);
 
+      paper = false;
       watching.get("thread-b")?.();
       await expect.poll(paperWorkspace).toBeNull();
       await expect.element(screen.getByTestId("upstream-project-new")).toBeInTheDocument();
-      expect(asks).toBe(2);
+      expect(asks).toBe(3);
     } finally {
       resetPaperThreadModeForTests();
       setManuscriptClient(null);
@@ -4528,14 +4530,14 @@ describe("paper thread routing", () => {
   });
 
   it("retries a dropped connection instead of answering from the saved paper", async () => {
-    const saved = vi.fn(async () => ({ paper: null }));
+    const saved = vi.fn(async () => Exit.succeed({ paper: null }));
     const dropped = new RpcClientError.RpcClientError({
       reason: new RpcClientError.RpcClientDefect({
         message: "socket closed",
         cause: new Error("socket closed"),
       }),
     });
-    await expect(decidePaper({ detect: () => Promise.reject(dropped), saved })).rejects.toBe(
+    await expect(decidePaper({ detect: async () => Exit.fail(dropped), saved })).rejects.toBe(
       dropped,
     );
     expect(saved).not.toHaveBeenCalled();
@@ -4546,8 +4548,8 @@ describe("paper thread routing", () => {
     });
     expect(
       await decidePaper({
-        detect: () => Promise.reject(readOnly),
-        saved: async () => ({ paper: SAVED_PAPER }),
+        detect: async () => Exit.fail(readOnly),
+        saved: async () => Exit.succeed({ paper: SAVED_PAPER }),
       }),
     ).toBe(true);
 
@@ -4555,7 +4557,47 @@ describe("paper thread routing", () => {
       code: "unavailable",
       message: "This connection cannot reach Papilot.",
     });
-    expect(await decidePaper({ detect: () => Promise.reject(noPapilot), saved })).toBe(false);
+    expect(await decidePaper({ detect: async () => Exit.fail(noPapilot), saved })).toBe(false);
+  });
+
+  it("retries a call the closing session interrupted before the protocol error arrived", async () => {
+    const saved = vi.fn(async () => Exit.succeed({ paper: null }));
+    await expect(
+      decidePaper({ detect: async () => Exit.failCause(Cause.interrupt()), saved }),
+    ).rejects.toBeDefined();
+    expect(saved).not.toHaveBeenCalled();
+  });
+
+  it("asks once more when runs finish while a detection that read the empty checkout is out", async () => {
+    await page.viewport(1280, 800);
+    setManuscriptClient(createFixtureManuscriptClient({ compileDelayMs: 0 }));
+    let paper = false;
+    let asks = 0;
+    let answerFirst = (_paper: boolean) => {};
+    const watching = watchedDetection(() => {
+      asks += 1;
+      if (asks > 1) return Promise.resolve(paper);
+      return new Promise((resolve) => {
+        answerFirst = resolve;
+      });
+    });
+
+    try {
+      await using _screen = await render(<OneThread projectId="project-new" threadId="thread-a" />);
+      await expect.poll(() => [...watching.keys()]).toEqual(["thread-a"]);
+      expect(asks).toBe(1);
+
+      paper = true;
+      for (let run = 0; run < 3; run += 1) watching.get("thread-a")?.();
+      expect(asks).toBe(1);
+
+      answerFirst(false);
+      await expect.poll(paperWorkspace).not.toBeNull();
+      expect(asks).toBe(2);
+    } finally {
+      resetPaperThreadModeForTests();
+      setManuscriptClient(null);
+    }
   });
 
   it("retries a failed detection once after five seconds and keeps the last answer", async () => {

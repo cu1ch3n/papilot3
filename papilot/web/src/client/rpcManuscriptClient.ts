@@ -7,7 +7,12 @@ import {
   type PaperProjectGetResult,
 } from "@papilot/contracts";
 import { EnvironmentSupervisor } from "@t3tools/client-runtime/connection";
-import { currentSession } from "@t3tools/client-runtime/rpc";
+import {
+  currentSession,
+  EnvironmentRpcUnavailableError,
+  isAuthorizationFailure,
+  isLostTransportCause,
+} from "@t3tools/client-runtime/rpc";
 import { resolveDeviceHubAccess } from "@t3tools/client-runtime/state/deviceHubAccess";
 import {
   createEnvironmentCommand,
@@ -22,8 +27,8 @@ import type {
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
-import * as Predicate from "effect/Predicate";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -428,20 +433,23 @@ export function createRpcManuscriptClient(
 }
 
 interface PaperQueries {
-  readonly detect: () => Promise<PaperProjectDetectResult>;
-  readonly saved: () => Promise<PaperProjectGetResult>;
+  readonly detect: () => Promise<Exit.Exit<PaperProjectDetectResult, unknown>>;
+  readonly saved: () => Promise<Exit.Exit<PaperProjectGetResult, unknown>>;
 }
 
 const isPapilotRpcError = Schema.is(PapilotRpcError);
+const isNotConnectedError = Schema.is(EnvironmentRpcUnavailableError);
 
-function settleFailure(error: unknown): false | null {
-  if (isPapilotRpcError(error) && error.code === "unavailable") return false;
+const failsWith = (cause: Cause.Cause<unknown>, test: (error: unknown) => boolean) =>
+  cause.reasons.some((reason) => reason._tag === "Fail" && test(reason.error));
+
+function settleFailure(cause: Cause.Cause<unknown>): false | null {
   // The connection isn't up or dropped the call; asking again may work.
-  if (
-    Predicate.isTagged(error, "EnvironmentRpcUnavailableError") ||
-    Predicate.isTagged(error, "RpcClientError")
-  ) {
-    throw error;
+  if (isLostTransportCause(cause) || failsWith(cause, isNotConnectedError)) {
+    throw Cause.squash(cause);
+  }
+  if (failsWith(cause, (error) => isPapilotRpcError(error) && error.code === "unavailable")) {
+    return false;
   }
   return null;
 }
@@ -452,16 +460,11 @@ function settleFailure(error: unknown): false | null {
  * unavailable here means "not a paper", a dropped connection rejects, and other failures give null.
  */
 export async function decidePaper(queries: PaperQueries): Promise<boolean | null> {
-  try {
-    return (await queries.detect()).main !== null;
-  } catch (error) {
-    if (!Predicate.isTagged(error, "EnvironmentAuthorizationError")) return settleFailure(error);
-  }
-  try {
-    return (await queries.saved()).paper !== null;
-  } catch (error) {
-    return settleFailure(error);
-  }
+  const found = await queries.detect();
+  if (Exit.isSuccess(found)) return found.value.main !== null;
+  if (!isAuthorizationFailure(found.cause)) return settleFailure(found.cause);
+  const saved = await queries.saved();
+  return Exit.isSuccess(saved) ? saved.value.paper !== null : settleFailure(saved.cause);
 }
 
 const runOf = (
@@ -486,8 +489,9 @@ export const serverPaperDetection: PaperDetection = {
         { environmentId, input: run },
         { reportFailure: false },
       );
-      if (AsyncResult.isSuccess(result)) return result.value as A;
-      throw Cause.squash(result.cause);
+      return AsyncResult.isSuccess(result)
+        ? Exit.succeed(result.value as A)
+        : Exit.failCause(result.cause);
     };
     return decidePaper({
       detect: () => call((client) => client["papilot.paper.detect"]({ projectId })),
