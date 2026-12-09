@@ -240,6 +240,10 @@ export const REBRAND_EXCLUDE_RULES: ReadonlyArray<RebrandExcludeRule> = [
   { pattern: "papilot/identity-allowlist.json", reason: "explicit upstream identity allowlist" },
   { pattern: "papilot/scripts/check-upstream-diff.ts", reason: "codemod-aware diff guard" },
   {
+    pattern: "papilot/scripts/identity-inventory.ts",
+    reason: "identity inventory spelling the upstream vocabulary it measures",
+  },
+  {
     pattern: "papilot/scripts/check-upstream-diff.test.ts",
     reason: "codemod-aware diff guard unit tests",
   },
@@ -255,6 +259,14 @@ export const REBRAND_EXCLUDE_RULES: ReadonlyArray<RebrandExcludeRule> = [
   {
     pattern: "docs/papilot/development.md",
     reason: "development guide documenting the codemod and upstream sync procedure",
+  },
+  {
+    pattern: "docs/papilot/rebrand-design.md",
+    reason: "rebrand design quoting upstream identifiers it inventories",
+  },
+  {
+    pattern: "docs/papilot/rebrand-inventory.md",
+    reason: "generated identity inventory quoting upstream identifiers",
   },
 ];
 
@@ -996,6 +1008,7 @@ const IDENTITY_REWRITE_SKIP_PATHS = new Set<string>([
   "papilot/scripts/check-identity.test.ts",
   "papilot/scripts/check-upstream-diff.ts",
   "papilot/scripts/check-upstream-diff.test.ts",
+  "papilot/scripts/identity-inventory.ts",
   "papilot/scripts/generate-install-scripts.test.ts",
   "papilot/UPSTREAM_PATCHES.md",
   "papilot/identity-allowlist.json",

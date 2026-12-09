@@ -361,6 +361,108 @@
       "maxMatches": 2
     },
     {
+      "path": "docs/papilot/rebrand-design.md",
+      "token": ".t3-home",
+      "reason": "Upstream-sync tooling: rebrand design record quoting the upstream identifiers it inventories",
+      "maxMatches": 16
+    },
+    {
+      "path": "docs/papilot/rebrand-design.md",
+      "token": "pingdotgg",
+      "reason": "Upstream-sync tooling: rebrand design record quoting the upstream identifiers it inventories",
+      "maxMatches": 8
+    },
+    {
+      "path": "docs/papilot/rebrand-design.md",
+      "token": "run-t3",
+      "reason": "Upstream-sync tooling: rebrand design record quoting the upstream identifiers it inventories",
+      "maxMatches": 3
+    },
+    {
+      "path": "docs/papilot/rebrand-design.md",
+      "token": "T3 Code",
+      "reason": "Upstream-sync tooling: rebrand design record quoting the upstream identifiers it inventories",
+      "maxMatches": 11
+    },
+    {
+      "path": "docs/papilot/rebrand-design.md",
+      "token": "t3-scheme",
+      "reason": "Upstream-sync tooling: rebrand design record quoting the upstream identifiers it inventories",
+      "maxMatches": 2
+    },
+    {
+      "path": "docs/papilot/rebrand-design.md",
+      "token": "t3.codes",
+      "reason": "Upstream-sync tooling: rebrand design record quoting the upstream identifiers it inventories",
+      "maxMatches": 11
+    },
+    {
+      "path": "docs/papilot/rebrand-design.md",
+      "token": "T3Code",
+      "reason": "Upstream-sync tooling: rebrand design record quoting the upstream identifiers it inventories",
+      "maxMatches": 1
+    },
+    {
+      "path": "docs/papilot/rebrand-design.md",
+      "token": "t3code",
+      "reason": "Upstream-sync tooling: rebrand design record quoting the upstream identifiers it inventories",
+      "maxMatches": 15
+    },
+    {
+      "path": "docs/papilot/rebrand-design.md",
+      "token": "T3Tools",
+      "reason": "Upstream-sync tooling: rebrand design record quoting the upstream identifiers it inventories",
+      "maxMatches": 1
+    },
+    {
+      "path": "docs/papilot/rebrand-inventory.md",
+      "token": ".t3-home",
+      "reason": "Upstream-sync tooling: generated identity inventory quoting upstream identifiers",
+      "maxMatches": 11
+    },
+    {
+      "path": "docs/papilot/rebrand-inventory.md",
+      "token": "pingdotgg",
+      "reason": "Upstream-sync tooling: generated identity inventory quoting upstream identifiers",
+      "maxMatches": 35
+    },
+    {
+      "path": "docs/papilot/rebrand-inventory.md",
+      "token": "run-t3",
+      "reason": "Upstream-sync tooling: generated identity inventory quoting upstream identifiers",
+      "maxMatches": 6
+    },
+    {
+      "path": "docs/papilot/rebrand-inventory.md",
+      "token": "T3 Code",
+      "reason": "Upstream-sync tooling: generated identity inventory quoting upstream identifiers",
+      "maxMatches": 42
+    },
+    {
+      "path": "docs/papilot/rebrand-inventory.md",
+      "token": "t3.codes",
+      "reason": "Upstream-sync tooling: generated identity inventory quoting upstream identifiers",
+      "maxMatches": 32
+    },
+    {
+      "path": "docs/papilot/rebrand-inventory.md",
+      "token": "T3Code",
+      "reason": "Upstream-sync tooling: generated identity inventory quoting upstream identifiers",
+      "maxMatches": 16
+    },
+    {
+      "path": "docs/papilot/rebrand-inventory.md",
+      "token": "t3code",
+      "reason": "Upstream-sync tooling: generated identity inventory quoting upstream identifiers",
+      "maxMatches": 57
+    },
+    {
+      "path": "docs/papilot/rebrand-inventory.md",
+      "token": "T3Tools",
+      "reason": "Upstream-sync tooling: generated identity inventory quoting upstream identifiers",
+      "maxMatches": 9
+    },
+    {
       "path": "docs/papilot/relay.md",
       "token": "t3-scheme",
       "reason": "Fork documentation: internal Papilot fork architecture and upstream-sync notes",
@@ -659,6 +761,36 @@
       "token": "t3code",
       "reason": "Pinned test fixture: explicitly asserts default-brand, legacy-service, or anti-leak behavior",
       "maxMatches": 4
+    },
+    {
+      "path": "papilot/scripts/identity-inventory.ts",
+      "token": ".t3-home",
+      "reason": "Upstream-sync tooling: identity inventory that spells the upstream vocabulary it measures",
+      "maxMatches": 3
+    },
+    {
+      "path": "papilot/scripts/identity-inventory.ts",
+      "token": "pingdotgg",
+      "reason": "Upstream-sync tooling: identity inventory that spells the upstream vocabulary it measures",
+      "maxMatches": 4
+    },
+    {
+      "path": "papilot/scripts/identity-inventory.ts",
+      "token": "T3 Code",
+      "reason": "Upstream-sync tooling: identity inventory that spells the upstream vocabulary it measures",
+      "maxMatches": 2
+    },
+    {
+      "path": "papilot/scripts/identity-inventory.ts",
+      "token": "t3.codes",
+      "reason": "Upstream-sync tooling: identity inventory that spells the upstream vocabulary it measures",
+      "maxMatches": 1
+    },
+    {
+      "path": "papilot/scripts/identity-inventory.ts",
+      "token": "t3code",
+      "reason": "Upstream-sync tooling: identity inventory that spells the upstream vocabulary it measures",
+      "maxMatches": 2
     },
     {
       "path": "papilot/scripts/rebrand.ts",
