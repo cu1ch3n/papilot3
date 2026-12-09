@@ -1,3 +1,4 @@
+import { PAPILOT_ENGINE_RUNTIME_ASSETS } from "@papilot/engine/assets";
 import {
   SYNCTEX_WASM_ASSET_NAME,
   SYNCTEX_WASM_LICENSE_ASSET_NAME,
@@ -7,6 +8,9 @@ import {
 import { registerServerRuntimeAsset } from "@t3tools/shared/serverExtensions";
 
 export function registerPapilotServerRuntimeAssets(): () => void {
+  const unregisterEngine = PAPILOT_ENGINE_RUNTIME_ASSETS.map((asset) =>
+    registerServerRuntimeAsset(asset),
+  );
   const unregisterWasm = registerServerRuntimeAsset({
     fileName: SYNCTEX_WASM_ASSET_NAME,
     sourcePath: SYNCTEX_WASM_PATH,
@@ -18,6 +22,7 @@ export function registerPapilotServerRuntimeAssets(): () => void {
   return () => {
     unregisterLicense();
     unregisterWasm();
+    for (const unregister of unregisterEngine) unregister();
   };
 }
 

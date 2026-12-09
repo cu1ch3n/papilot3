@@ -1,0 +1,52 @@
+{
+  "name": "@papilot/engine",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    "./pdf": {
+      "types": "./src/render/pdf.ts",
+      "default": "./src/render/pdf.ts"
+    },
+    "./pdf-adapter": {
+      "types": "./src/render/pdfAdapter.ts",
+      "default": "./src/render/pdfAdapter.ts"
+    },
+    "./synctex": {
+      "types": "./src/render/synctex.ts",
+      "default": "./src/render/synctex.ts"
+    },
+    "./diff": {
+      "types": "./src/core/diff.ts",
+      "default": "./src/core/diff.ts"
+    },
+    "./probe": {
+      "types": "./src/probe/pdfProbeWorker.d.ts",
+      "default": "./src/probe/pdfProbeWorker.ts"
+    },
+    "./assets": {
+      "types": "./src/render/runtimeAssets.d.ts",
+      "default": "./src/render/runtimeAssets.ts"
+    },
+    "./probe/spawn": {
+      "types": "./src/probe/spawnPdfProbe.d.ts",
+      "default": "./src/probe/spawnPdfProbe.ts"
+    }
+  },
+  "scripts": {
+    "typecheck": "effect-tsgo tsrs --noEmit",
+    "test": "vp test run --config ../../../vite.config.ts --dir ."
+  },
+  "dependencies": {
+    "@embedpdf/pdfium": "2.15.1",
+    "cross-spawn": "7.0.6",
+    "diff": "8.0.3",
+    "proper-lockfile": "4.1.2"
+  },
+  "devDependencies": {
+    "@cantoo/pdf-lib": "2.11.1",
+    "@types/node": "catalog:",
+    "@types/proper-lockfile": "^4.1.4",
+    "vite-plus": "catalog:"
+  }
+}

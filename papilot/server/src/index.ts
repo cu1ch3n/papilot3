@@ -1,5 +1,9 @@
+// @effect-diagnostics nodeBuiltinImport:off -- Resolves the server entry file the PDF probe worker re-invokes.
+import * as NodeURL from "node:url";
+
 import { registerPapilotBranding } from "@papilot/branding";
 import { PAPILOT_RPC_SCOPES, PapilotRpcGroup } from "@papilot/contracts";
+import { registerPdfProbeEntry } from "@papilot/engine/probe/spawn";
 import { registerClientGuardedRpcScopes } from "@t3tools/contracts";
 import * as ServerExtensions from "@t3tools/shared/serverExtensions";
 import {
@@ -89,8 +93,17 @@ export const layerPapilotRuntime = Layer.provideMerge(
   layerPapilotServices,
 ).pipe(Layer.provide(PapilotSqlite.layerFromHost));
 
+// In the bundle this module is a chunk next to bin.mjs; development and tests use the source.
+const SERVER_ENTRY_PATH = NodeURL.fileURLToPath(
+  new URL(
+    import.meta.url.endsWith(".ts") ? "../../../apps/server/src/bin.ts" : "./bin.mjs",
+    import.meta.url,
+  ),
+);
+
 export function registerPapilotServer(): () => void {
   const unregisterBranding = registerPapilotBranding();
+  const unregisterProbeEntry = registerPdfProbeEntry(SERVER_ENTRY_PATH);
   const unregisterFlag = registerServerFeatureFlag(PAPILOT_SERVER_PULL_REQUESTS_AND_ISSUES_FLAG);
   const unregisterScopes = registerClientGuardedRpcScopes(PAPILOT_RPC_SCOPES);
   const unregisterExtension = ServerExtensions.registerServerExtension({
@@ -110,6 +123,7 @@ export function registerPapilotServer(): () => void {
     unregisterScopes();
     unregisterFlag();
     unregisterBranding();
+    unregisterProbeEntry();
   };
 }
 
