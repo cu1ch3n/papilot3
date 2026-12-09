@@ -439,4 +439,59 @@ describe("AnnotationService", () => {
       }).pipe(Effect.ensuring(Effect.sync(() => workspace.cleanup())));
     },
   );
+
+  it.live.skipIf(!hasLatexmk)(
+    "puts a note on boxed text where its quote is written, not where a later macro typeset it, and keeps it there through a recompile",
+    () => {
+      const workspace = createTestWorkspace("papilot-annotations-boxed-");
+      const quote = "The tradeoff between speed and accuracy is not inevitable.";
+      const main = (body: string) =>
+        [
+          "\\documentclass{article}",
+          // Like acmart's abstract: the text is kept here and typeset where \\kept appears.
+          "\\newcommand{\\keep}[1]{\\gdef\\kept{#1}}",
+          `\\keep{${quote}}`,
+          "",
+          "",
+          "",
+          "",
+          "\\begin{document}",
+          "\\kept",
+          "",
+          body,
+          "\\end{document}",
+          "",
+        ].join("\n");
+      const paperDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "paper"), {
+        "main.tex": main("Body text that follows."),
+      });
+      const project = workspace.addProject("proj-boxed", paperDir, "Boxed Paper");
+      const projectId = project.projectId;
+      return Effect.gen(function* () {
+        const manuscripts = yield* ManuscriptService;
+        const built = yield* manuscripts.compile({ projectId });
+        expect(built.status).toBe("ready");
+        const typeset = yield* manuscripts.synctexForward({ projectId, file: "main.tex", line: 9 });
+        const note = yield* manuscripts.createAnnotation({
+          projectId,
+          key: built.key!,
+          kind: "text",
+          page: typeset.place!.page,
+          rect: typeset.place!.rect,
+          comment: "Say why.",
+          quote,
+        });
+        expect(note.source).toMatchObject({ file: "main.tex", lines: [3, 3] });
+
+        NodeFS.writeFileSync(NodePath.join(paperDir, "main.tex"), main("Revised body text."));
+        expect((yield* manuscripts.compile({ projectId })).key).not.toBe(built.key);
+        const [kept] = (yield* manuscripts.getSnapshot({ projectId })).annotations;
+        expect(kept).toMatchObject({ id: note.id, source: { file: "main.tex", lines: [3, 3] } });
+        expect(kept?.detached).toBeUndefined();
+      }).pipe(
+        Effect.provide(makePapilotTestLayer(workspace)),
+        Effect.ensuring(Effect.sync(() => workspace.cleanup())),
+      );
+    },
+  );
 });

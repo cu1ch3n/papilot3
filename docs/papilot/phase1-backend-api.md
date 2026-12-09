@@ -122,7 +122,7 @@ Every event carries a per-project monotonic `sequence: number`:
 - `{ type: "annotation_removed", sequence, annotationId: string }`
 - `{ type: "annotations_replaced", sequence, annotations: Annotation[], groupInstructions: Record<string, string> }`
 
-Notes are stored as made and placed per subscriber, on its checkout's latest build: a note made on an older build moves with its source lines (followed through the edits since its saved revision, or found again by its quote), and carries `detached: true` when its text is gone, including when the followed lines no longer read as its quote. Each ready build re-sends the notes as `annotations_replaced`.
+Notes are stored as made and placed per subscriber, on its checkout's latest build: a note made on an older build moves with its source lines (followed through the edits since its saved revision, or found again by its quote), and carries `detached: true` when its text is gone, including when the followed lines no longer read as its quote. Boxed text is typeset away from where it is written (acmart sets the abstract inside `\maketitle`), so SyncTeX points at the wrong line: a new note whose quote isn't on the SyncTeX lines takes the one place in the build's source files that holds it, and on later builds stays where it was marked while that text is still written in a file the build reads. Each ready build re-sends the notes as `annotations_replaced`.
 
 ### 3.4 Annotations & Color Groups
 

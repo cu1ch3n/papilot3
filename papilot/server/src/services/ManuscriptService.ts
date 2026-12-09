@@ -48,6 +48,7 @@ import {
 import {
   computeRevision,
   findQuoteLines,
+  quoteSpans,
   followAnchor,
   linesOf,
   opcodesWithin,
@@ -2848,7 +2849,40 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
   });
 
   /** The source lines SyncTeX finds under a mark on a build's page, with that file's text. */
+  /**
+   * The source lines under a mark. SyncTeX names where text was typeset, which for boxed text (an
+   * abstract set by \maketitle, say) is not where it is written; then the one place among the
+   * build's own source files that holds the marked quote wins.
+   */
   const linesUnder = Effect.fn("ManuscriptService.linesUnder")(function* (
+    projectId: ProjectId,
+    artifact: ResolvedBuildArtifact,
+    page: number,
+    rect: NormalizedRect,
+    quote: string | undefined,
+  ) {
+    const typeset = yield* synctexLinesUnder(projectId, artifact, page, rect);
+    if (!quote) return typeset;
+    const holds = (text: string, [start, end]: readonly [number, number]) =>
+      quoteSpans(linesOf(text), quote).some(([from, to]) => from <= end && to >= start);
+    if (typeset && holds(typeset.text, typeset.lines)) return typeset;
+    const inputs = yield* withSynctexIndex(artifact.root, artifact, (index) => index.inputs());
+    const written: Array<NonNullable<typeof typeset>> = [];
+    for (const input of inputs) {
+      const inside = /\.tex$/i.test(input) ? canonicalInside(artifact.root, input) : null;
+      if (!inside) continue;
+      const text = yield* Effect.promise(() =>
+        NodeFS.promises.readFile(inside.realPath, "utf8").catch(() => null),
+      );
+      if (text === null) continue;
+      for (const lines of quoteSpans(linesOf(text), quote)) {
+        written.push({ file: inside.relative, realPath: inside.realPath, lines, text });
+      }
+    }
+    return written.length === 1 ? written[0]! : typeset;
+  });
+
+  const synctexLinesUnder = Effect.fn("ManuscriptService.synctexLinesUnder")(function* (
     projectId: ProjectId,
     artifact: ResolvedBuildArtifact,
     page: number,
@@ -2899,7 +2933,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
     yield* requireProject(input.projectId);
     const artifact = yield* resolveBuildArtifact(input.projectId, input.buildKey ?? "latest");
     if (!artifact) return { source: null } satisfies AnchorCaptureResult;
-    const under = yield* linesUnder(input.projectId, artifact, input.page, input.rect);
+    const under = yield* linesUnder(input.projectId, artifact, input.page, input.rect, input.quote);
     if (!under) return { source: null } satisfies AnchorCaptureResult;
     const revision = computeRevision(under.text);
     yield* annotations.saveAnchorSource(input.projectId, revision, under.text);
@@ -3048,7 +3082,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
       Number.isSafeInteger(input.page) && input.page >= 0 && input.page <= MAX_SYNCTEX_PAGE;
     const under =
       artifact && validPage
-        ? yield* linesUnder(input.projectId, artifact, input.page, input.rect)
+        ? yield* linesUnder(input.projectId, artifact, input.page, input.rect, input.quote)
         : null;
     let source: AnnotationSource | null = input.source ?? null;
     if (artifact && under) {
@@ -3121,6 +3155,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
     }
 
     const placed = yield* withSynctexIndex(artifact.root, artifact, (index, cwd) => {
+      const built = new Set(index.inputs());
       const diffs = new Map<string, LineOp[] | null>();
       const result = new Map<string, Annotation>();
       for (const note of moving) {
@@ -3151,13 +3186,22 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
                 note.page,
               )
             : null;
-        if (
-          !current ||
-          !lines ||
-          !place ||
-          !landsOn(index, cwd, artifact, place, source.file, lines)
-        ) {
+        if (!current || !lines) {
           result.set(note.id, { ...note, detached: true });
+          continue;
+        }
+        if (!place || !landsOn(index, cwd, artifact, place, source.file, lines)) {
+          // Boxed text (an abstract set by \maketitle, say) is typeset away from where it's
+          // written, so SyncTeX can't draw it; while the build still reads it, it stays as marked.
+          result.set(
+            note.id,
+            built.has(current.realPath)
+              ? {
+                  ...note,
+                  source: { ...source, lines, excerpt: sourceExcerptFromText(current.text, lines) },
+                }
+              : { ...note, detached: true },
+          );
           continue;
         }
         const from = source.place;

@@ -1,17 +1,25 @@
-import { resolveFeatureFlagEnabled } from "@t3tools/client-runtime/feature-flags";
+import type { ProjectId } from "@t3tools/contracts";
 import { notifyThreadLayoutsChanged, type ThreadLayoutContext } from "~/extensions/threadLayout";
+import type { ThreadRouteTarget } from "~/threadRoutes";
 
-export const PAPER_WORKSPACE_FLAG_ID = "papilot-paper-workspace";
 export const PAPER_WORKSPACE_STORAGE_KEY = "papilot:paper-workspace";
 export const PAPER_WORKSPACE_QUERY_PARAM = "papilot-paper";
 
-let paperWorkspaceOverride: boolean | null = null;
-const claimedProjectIds = new Set<string>();
-let featureFlagReader: (id: string) => boolean = (id) => resolveFeatureFlagEnabled(id);
+const RETRY_DETECTION_MS = 5_000;
 
-export function setPaperWorkspaceFeatureFlagReader(reader: (id: string) => boolean): void {
-  featureFlagReader = reader;
-}
+export type PaperProjectDetector = (
+  target: ThreadRouteTarget,
+  projectId: ProjectId,
+) => Promise<boolean>;
+
+// The RPC client loads on first use, so the app's entry stays light.
+const detectOnServer: PaperProjectDetector = (target, projectId) =>
+  import("./rpcManuscriptClient").then((module) => module.detectPaperProject(target, projectId));
+
+let paperWorkspaceOverride: boolean | null = null;
+let detector = detectOnServer;
+/** Whether each project's checkout has a root LaTeX document; null while the server is asked. */
+const paperProjects = new Map<ProjectId, boolean | null>();
 
 function readUrlOverride(): boolean | null {
   if (typeof window === "undefined") return null;
@@ -42,28 +50,44 @@ export function setPaperWorkspaceOverride(enabled: boolean | null): void {
   notifyThreadLayoutsChanged();
 }
 
-export function claimPaperProject(projectId: string): () => void {
-  claimedProjectIds.add(projectId);
+export function setPaperProjectDetector(next: PaperProjectDetector | null): void {
+  detector = next ?? detectOnServer;
+  paperProjects.clear();
   notifyThreadLayoutsChanged();
-  return () => {
-    if (claimedProjectIds.delete(projectId)) {
-      notifyThreadLayoutsChanged();
-    }
-  };
 }
 
 export function resetPaperThreadModeForTests(): void {
   paperWorkspaceOverride = null;
-  claimedProjectIds.clear();
-  notifyThreadLayoutsChanged();
+  setPaperProjectDetector(null);
 }
 
+function isPaperProject(target: ThreadRouteTarget, projectId: ProjectId): boolean {
+  const known = paperProjects.get(projectId);
+  if (known !== undefined) return known === true;
+  paperProjects.set(projectId, null);
+  const asked = detector;
+  asked(target, projectId).then(
+    (paper) => {
+      if (detector !== asked) return;
+      paperProjects.set(projectId, paper);
+      if (paper) notifyThreadLayoutsChanged();
+    },
+    () => {
+      // Most likely the connection isn't up yet; ask again shortly.
+      setTimeout(() => {
+        if (detector !== asked || paperProjects.get(projectId) !== null) return;
+        paperProjects.delete(projectId);
+        notifyThreadLayoutsChanged();
+      }, RETRY_DETECTION_MS);
+    },
+  );
+  return false;
+}
+
+/** A project whose checkout has a root LaTeX document opens in the paper workspace. */
 export function isPaperThread(context: ThreadLayoutContext): boolean {
   if (paperWorkspaceOverride !== null) {
     return paperWorkspaceOverride;
-  }
-  if (context.projectId !== null && claimedProjectIds.has(context.projectId)) {
-    return true;
   }
   const urlOverride = readUrlOverride();
   if (urlOverride !== null) {
@@ -73,5 +97,5 @@ export function isPaperThread(context: ThreadLayoutContext): boolean {
   if (storageOverride !== null) {
     return storageOverride;
   }
-  return featureFlagReader(PAPER_WORKSPACE_FLAG_ID);
+  return context.projectId !== null && isPaperProject(context.target, context.projectId);
 }

@@ -27,8 +27,10 @@ import * as SubscriptionRef from "effect/SubscriptionRef";
 import type * as RpcClient from "effect/rpc/RpcClient";
 import type * as RpcClientError from "effect/rpc/RpcClientError";
 import type * as RpcGroup from "effect/rpc/RpcGroup";
+import { useComposerDraftStore } from "~/composerDraftStore";
 import { connectionAtomRuntime } from "~/connection/runtime";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
+import type { ThreadRouteTarget } from "~/threadRoutes";
 
 import type {
   CreateAnnotationInput,
@@ -418,6 +420,37 @@ export function createRpcManuscriptClient(
       return placed.filter((item): item is OutlineItem => item !== null);
     },
   };
+}
+
+/**
+ * Whether the project's root checkout has a root LaTeX document, by the server's discovery (which
+ * saves it as the project's paper). A connection that may only read gets the saved paper instead.
+ */
+export async function detectPaperProject(
+  target: ThreadRouteTarget,
+  projectId: ProjectId,
+): Promise<boolean> {
+  const drafts = useComposerDraftStore.getState();
+  const environmentId =
+    target.kind === "server"
+      ? target.threadRef.environmentId
+      : (drafts.getDraftSession(target.draftId)?.environmentId ??
+        drafts.getPromotedDraftRedirect(target.draftId)?.environmentId);
+  if (environmentId === undefined) throw new Error("This draft has no environment yet.");
+  const detect: PapilotRun = (client) =>
+    client["papilot.paper.detect"]({ projectId }).pipe(
+      Effect.catch(() => client["papilot.paper.get"]({ projectId })),
+    );
+  const result = await runAtomCommand(
+    appAtomRegistry,
+    papilotCommand,
+    { environmentId, input: detect },
+    { reportFailure: false },
+  );
+  if (AsyncResult.isSuccess(result)) {
+    return (result.value as { readonly paper: unknown }).paper !== null;
+  }
+  throw new Error(causeMessage(result.cause));
 }
 
 const clientsByCheckout = new Map<string, ManuscriptClient>();

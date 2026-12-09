@@ -230,17 +230,13 @@ export function settleLines(
 }
 
 /**
- * The source lines holding `quote`, text the author marked on the PDF, compared by letters and
- * digits with LaTeX comments and commands dropped. The match nearest `near` wins. Null when the
- * quote is too short to be unambiguous or is not in the source.
+ * Every run of source lines holding `quote`, text the author marked on the PDF, compared by letters
+ * and digits with LaTeX comments and commands dropped. Empty when the quote is too short to be
+ * unambiguous or is not in the source.
  */
-export function findQuoteLines(
-  source: readonly string[],
-  quote: string,
-  near: readonly [number, number],
-): [number, number] | null {
+export function quoteSpans(source: readonly string[], quote: string): Array<[number, number]> {
   const needle = letters(quote);
-  if (needle.length < 12) return null;
+  if (needle.length < 12) return [];
   let text = "";
   const owner: number[] = [];
   source.forEach((raw, index) => {
@@ -248,13 +244,23 @@ export function findQuoteLines(
     text += plain;
     for (let at = 0; at < plain.length; at++) owner.push(index + 1);
   });
+  const spans: Array<[number, number]> = [];
+  for (let at = text.indexOf(needle); at >= 0; at = text.indexOf(needle, at + 1)) {
+    spans.push([owner[at]!, owner[at + needle.length - 1]!]);
+  }
+  return spans;
+}
+
+/** The lines holding `quote` nearest `near`, or null when it isn't in the source. */
+export function findQuoteLines(
+  source: readonly string[],
+  quote: string,
+  near: readonly [number, number],
+): [number, number] | null {
   const distance = (line: number) => Math.max(0, near[0] - line, line - near[1]);
   let best: [number, number] | null = null;
-  for (let at = text.indexOf(needle); at >= 0; at = text.indexOf(needle, at + 1)) {
-    const from = owner[at]!;
-    if (best === null || distance(from) < distance(best[0])) {
-      best = [from, owner[at + needle.length - 1]!];
-    }
+  for (const span of quoteSpans(source, quote)) {
+    if (best === null || distance(span[0]) < distance(best[0])) best = span;
   }
   return best;
 }

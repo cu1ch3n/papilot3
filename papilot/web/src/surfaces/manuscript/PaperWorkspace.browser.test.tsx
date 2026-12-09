@@ -20,9 +20,18 @@ import {
   shouldTypeToFocusComposer,
 } from "~/components/chat/composerFocusRedirect";
 import { DraftId } from "~/composerDraftStore";
+import { useThreadLayout } from "~/extensions/threadLayout";
 import { render } from "../../../../../apps/web/test/render";
 import { createFixtureManuscriptClient } from "../../client/fixtureManuscriptClient";
-import type { ManuscriptBuildState, ManuscriptClient } from "../../client/manuscriptClient";
+import {
+  setManuscriptClient,
+  type ManuscriptBuildState,
+  type ManuscriptClient,
+} from "../../client/manuscriptClient";
+import {
+  resetPaperThreadModeForTests,
+  setPaperProjectDetector,
+} from "../../client/paperThreadMode";
 import { createPaperThreadLayoutRenderer } from "../../index";
 import { LIBRARY } from "../../layout/panelLayout";
 import { PaperWorkspaceLayout } from "./PaperWorkspaceLayout";
@@ -4296,5 +4305,55 @@ describe("PaperWorkspaceLayout", () => {
     expect(
       screen.container.querySelector('[role="dialog"][aria-label="New annotation"]'),
     ).toBeNull();
+  });
+});
+
+describe("paper thread routing", () => {
+  it("opens a project with a LaTeX root document in the paper workspace and others in the upstream layout", async () => {
+    await page.viewport(1280, 800);
+    setManuscriptClient(createFixtureManuscriptClient({ compileDelayMs: 0 }));
+    const asked: string[] = [];
+    setPaperProjectDetector(async (_target, projectId) => {
+      asked.push(projectId);
+      return projectId === "project-paper";
+    });
+
+    // Mirrors ThreadRouteView: an extension layout docks the chat, otherwise the upstream view shows.
+    function ThreadRoute(props: { readonly projectId: string }) {
+      const target = makeTarget(`thread-${props.projectId}`);
+      const projectId = ProjectId.make(props.projectId);
+      const layout = useThreadLayout({ target, projectId, threadTitle: props.projectId });
+      const chat = <div data-testid={`chat-${props.projectId}`}>Chat</div>;
+      if (layout === null) return <div data-testid={`upstream-${props.projectId}`}>{chat}</div>;
+      return layout({
+        chat,
+        target,
+        projectId,
+        threadTitle: props.projectId,
+        chatInstanceKey: target.threadRef.threadId,
+      });
+    }
+
+    try {
+      await using screen = await render(
+        <div style={{ width: 1280, height: 800, display: "flex", flexDirection: "column" }}>
+          <ThreadRoute projectId="project-paper" />
+          <ThreadRoute projectId="project-code" />
+        </div>,
+      );
+      await expect
+        .poll(() => screen.container.querySelector("[data-papilot-manuscript-workspace]"))
+        .not.toBeNull();
+      await expect.element(screen.getByTestId("chat-project-paper")).toBeInTheDocument();
+      expect(screen.container.querySelector('[data-testid="upstream-project-paper"]')).toBeNull();
+      await expect.element(screen.getByTestId("upstream-project-code")).toBeInTheDocument();
+      expect(screen.container.querySelectorAll("[data-papilot-manuscript-workspace]")).toHaveLength(
+        1,
+      );
+      expect([...asked].sort()).toEqual(["project-code", "project-paper"]);
+    } finally {
+      resetPaperThreadModeForTests();
+      setManuscriptClient(null);
+    }
   });
 });

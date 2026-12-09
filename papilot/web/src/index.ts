@@ -12,16 +12,11 @@ import { createElement, lazy, Suspense, type ComponentType } from "react";
 import { sourceControlHostSettingsSearchId } from "~/components/settings/settingsSearch";
 import { registerSettingsSection } from "~/extensions/settingsSections";
 import {
-  notifyThreadLayoutsChanged,
   registerThreadLayout,
   type ThreadLayoutProps,
   type ThreadLayoutRenderer,
 } from "~/extensions/threadLayout";
-import {
-  isPaperThread,
-  PAPER_WORKSPACE_FLAG_ID,
-  setPaperWorkspaceFeatureFlagReader,
-} from "./client/paperThreadMode";
+import { isPaperThread } from "./client/paperThreadMode";
 
 export const PAPILOT_PULL_REQUESTS_AND_ISSUES_FLAG = {
   id: PULL_REQUESTS_AND_ISSUES_FLAG_ID,
@@ -46,17 +41,6 @@ export const PAPILOT_PULL_REQUESTS_AND_ISSUES_FLAG = {
       sourceControlHostSettingsSearchId(definition.kind),
     ),
   ],
-} as const;
-
-export const PAPILOT_PAPER_WORKSPACE_FLAG = {
-  id: PAPER_WORKSPACE_FLAG_ID,
-  defaultEnabled: false,
-  label: msg("Paper workspace (preview)"),
-  description: msg(
-    "Open threads in the PDF-first paper workspace, compiled from the project's LaTeX source.",
-  ),
-  settingsPlacement: "labs",
-  searchTerms: ["papilot", "paper", "pdf", "manuscript", "latex", "workspace"],
 } as const;
 
 const PAPILOT_TRANSLATION_LOADERS: Readonly<
@@ -113,59 +97,32 @@ const LazyExtensionFeatureFlagsSection = lazy(() =>
   })),
 );
 
-function featureFlagsSettingsSection(placement: "general" | "labs"): ComponentType {
-  return function FeatureFlagsSettingsSection() {
-    return createElement(
-      Suspense,
-      { fallback: null },
-      createElement(LazyExtensionFeatureFlagsSection, { placement }),
-    );
-  };
+function FeatureFlagsSettingsSection() {
+  return createElement(
+    Suspense,
+    { fallback: null },
+    createElement(LazyExtensionFeatureFlagsSection, { placement: "general" }),
+  );
 }
 
 export function registerPapilotWeb(): () => void {
   const unregisterBranding = registerPapilotBranding();
   const unregisterPrFlag = registerFeatureFlag(PAPILOT_PULL_REQUESTS_AND_ISSUES_FLAG);
-  const unregisterPaperFlag = registerFeatureFlag(PAPILOT_PAPER_WORKSPACE_FLAG);
   const unregisterTranslations = registerExtensionTranslationLoader(loadPapilotTranslations);
   const unregisterGeneralSettings = registerSettingsSection(
     "papilot-feature-flags-general",
     "general",
-    featureFlagsSettingsSection("general"),
-  );
-  const unregisterLabsSettings = registerSettingsSection(
-    "papilot-feature-flags-labs",
-    "labs",
-    featureFlagsSettingsSection("labs"),
+    FeatureFlagsSettingsSection,
   );
   const unregisterThreadLayout = registerThreadLayout("papilot-manuscript", (context) =>
     isPaperThread(context) ? renderPaperThreadLayout : null,
   );
 
-  let disposed = false;
-  let unsubscribeWebFeatureFlags: (() => void) | null = null;
-  if (typeof window !== "undefined") {
-    void import("~/extensions/featureFlags")
-      .then(({ isFeatureFlagEnabled, subscribeFeatureFlags }) => {
-        if (disposed) return;
-        setPaperWorkspaceFeatureFlagReader(isFeatureFlagEnabled);
-        unsubscribeWebFeatureFlags = subscribeFeatureFlags(() => {
-          notifyThreadLayoutsChanged();
-        });
-        notifyThreadLayoutsChanged();
-      })
-      .catch(() => undefined);
-  }
-
   return () => {
-    disposed = true;
-    unsubscribeWebFeatureFlags?.();
     unregisterThreadLayout();
     unregisterBranding();
-    unregisterPaperFlag();
     unregisterPrFlag();
     unregisterTranslations();
-    unregisterLabsSettings();
     unregisterGeneralSettings();
   };
 }
