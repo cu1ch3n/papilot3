@@ -204,6 +204,8 @@ export const REBRAND_EXCLUDE_RULES: ReadonlyArray<RebrandExcludeRule> = [
   { pattern: "**/_generated/**", reason: "generated source files" },
   // Generated workspace lockfile.
   { pattern: "pnpm-lock.yaml", reason: "generated workspace lockfile" },
+  // Dependency patches stay upstream bytes so the lockfile's patch hashes match (D1).
+  { pattern: "patches/**", reason: "dependency patches pinned by sha256 in pnpm-lock.yaml" },
   // Disabled upstream GitHub Actions workflows stay untouched per docs/papilot/development.md so
   // weekly upstream syncs never conflict on unused T3 CI workflows. Papilot workflows, shared
   // actions, and .github/scripts remain in scope.

@@ -174,6 +174,7 @@ const SCAN_EXCLUDE_RULES: ReadonlyArray<ScanExcludeRule> = [
   { pattern: "**/Vendor/**", reason: "vendored third-party native dependencies" },
   { pattern: "**/_generated/**", reason: "generated protocol/schema code" },
   { pattern: "pnpm-lock.yaml", reason: "generated workspace lockfile" },
+  { pattern: "patches/**", reason: "dependency patches pinned by sha256 in pnpm-lock.yaml" },
   {
     pattern: ".github/workflows/*.yml",
     except: ".github/workflows/papilot-*.yml",
