@@ -1444,6 +1444,91 @@ describe("@papilot/latex compiler", () => {
       // 5. Complete FDB with ONLY the `# Fdb version 4` header line removed MUST fail closed.
       const headerlessFdb = lines.slice(1).join("\n");
       expect((await collectWithFdb("headerless.fdb_latexmk", headerlessFdb)).cacheable).toBe(false);
+
+      // 6. Earlier rule missing its `(rewritten before read)` end marker while final rule is complete
+      // MUST fail closed (kills removing between-rule completeness validation).
+      const firstRewrittenIdx = lines.indexOf("  (rewritten before read)");
+      const missingEarlierEndMarker = [
+        ...lines.slice(0, firstRewrittenIdx),
+        ...lines.slice(firstRewrittenIdx + 1),
+      ].join("\n");
+      expect(
+        (await collectWithFdb("missing-earlier-end.fdb_latexmk", missingEarlierEndMarker))
+          .cacheable,
+      ).toBe(false);
+    } finally {
+      NodeFS.rmSync(temp, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects FDB truncated before a referenced producer rule using a real LuaLaTeX + makeindex fixture", async () => {
+    const temp = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-lualatex-makeindex-"));
+    const workspace = NodePath.join(temp, "workspace");
+    const outDir = NodePath.join(workspace, "out");
+    const fakeTexRoot = NodePath.join(temp, "texlive");
+    NodeFS.mkdirSync(outDir, { recursive: true });
+    try {
+      NodeFS.writeFileSync(
+        NodePath.join(workspace, "main.tex"),
+        "\\documentclass{article}\n\\usepackage{makeidx}\n\\makeindex\n\\begin{document}\nHello\\index{alpha}.\n\\printindex\n\\end{document}\n",
+      );
+      NodeFS.writeFileSync(NodePath.join(workspace, "layout.ist"), 'delim_0 ", "\n');
+      NodeFS.writeFileSync(NodePath.join(outDir, "main.aux"), "\\relax\n");
+      NodeFS.writeFileSync(NodePath.join(outDir, "main.idx"), "\\indexentry{alpha}{1}\n");
+      NodeFS.writeFileSync(
+        NodePath.join(outDir, "main.ind"),
+        "\\begin{theindex}\n\\item alpha, 1\n\\end{theindex}\n",
+      );
+
+      const fixturePath = NodePath.join(
+        import.meta.dirname,
+        "__fixtures__",
+        "real-lualatex-makeindex.fdb_latexmk",
+      );
+      const completeFdb = NodeFS.readFileSync(fixturePath, "utf8").replaceAll(
+        "/usr/local/texlive/2026",
+        fakeTexRoot,
+      );
+      for (const match of completeFdb.matchAll(/^\s*"([^"]+)"\s+-?\d/gm)) {
+        const p = match[1]!;
+        if (p.startsWith(fakeTexRoot)) {
+          NodeFS.mkdirSync(NodePath.dirname(p), { recursive: true });
+          NodeFS.writeFileSync(p, "dist\n");
+        }
+      }
+
+      const flsPath = NodePath.join(outDir, "main.fls");
+      NodeFS.writeFileSync(flsPath, [`PWD ${workspace}`, "INPUT ./main.tex", ""].join("\n"));
+
+      const fullFdbPath = NodePath.join(outDir, "main.fdb_latexmk");
+      NodeFS.writeFileSync(fullFdbPath, completeFdb);
+      const fullCollected = await collectBuildDependencies({
+        flsPath,
+        fdbPath: fullFdbPath,
+        cwd: workspace,
+        workspaceRoot: workspace,
+        outDir,
+        exemptRoots: [fakeTexRoot],
+      });
+      expect(fullCollected.cacheable).toBe(true);
+      expect(fullCollected.dependencies).toEqual(["layout.ist", "main.tex"]);
+
+      // Truncate immediately before the `["makeindex out/main.idx"]` rule while keeping original FLS:
+      // the retained `["lualatex"]` rule is syntactically complete, but references producer
+      // `"makeindex out/main.idx"` for `"out/main.ind"`, which is now missing.
+      const makeindexOffset = completeFdb.indexOf('["makeindex out/main.idx"]');
+      expect(makeindexOffset).toBeGreaterThan(0);
+      const truncatedFdbPath = NodePath.join(outDir, "truncated.fdb_latexmk");
+      NodeFS.writeFileSync(truncatedFdbPath, completeFdb.slice(0, makeindexOffset));
+      const truncatedCollected = await collectBuildDependencies({
+        flsPath,
+        fdbPath: truncatedFdbPath,
+        cwd: workspace,
+        workspaceRoot: workspace,
+        outDir,
+        exemptRoots: [fakeTexRoot],
+      });
+      expect(truncatedCollected.cacheable).toBe(false);
     } finally {
       NodeFS.rmSync(temp, { recursive: true, force: true });
     }
@@ -1557,7 +1642,7 @@ describe("@papilot/latex compiler", () => {
 
   // oxlint-disable-next-line t3code/no-global-process-runtime -- POSIX shell script fixture for pipe-holding descendant.
   it.skipIf(process.platform === "win32")(
-    "settles promptly on timeout when a persistent descendant keeps stdout/stderr pipes open after the leader exits",
+    "kills a SIGTERM-ignoring pipe-holding descendant via process-group SIGKILL on timeout even after the leader exits",
     async () => {
       const temp = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-pipe-hang-"));
       const binDir = NodePath.join(temp, "bin");
@@ -1569,7 +1654,7 @@ describe("@papilot/latex compiler", () => {
       const fakeLatexmk = NodePath.join(binDir, "latexmk");
       NodeFS.writeFileSync(
         fakeLatexmk,
-        `#!/bin/sh\nsleep 5 &\necho $! > "${childPidFile}"\nexit 0\n`,
+        `#!/bin/sh\n/bin/sh -c 'trap "" TERM; exec /bin/sleep 15' &\necho $! > "${childPidFile}"\nexit 0\n`,
         { mode: 0o755 },
       );
 
@@ -1582,7 +1667,7 @@ describe("@papilot/latex compiler", () => {
             outDir,
             engine: "pdflatex",
             compiler: "latexmk",
-            timeoutMs: 800,
+            timeoutMs: 1_200,
             killGraceMs: 150,
             env: {
               ...process.env,
@@ -1592,19 +1677,10 @@ describe("@papilot/latex compiler", () => {
         ).rejects.toThrow(/timed out/i);
         expect(NodeFS.existsSync(childPidFile)).toBe(true);
         const childPid = Number(NodeFS.readFileSync(childPidFile, "utf8").trim());
-        // Descendant must still be alive holding the pipes when compileLatex settles on timeout.
-        expect(isProcessAlive(childPid)).toBe(true);
+        expect(Number.isInteger(childPid) && childPid > 1).toBe(true);
+        // Process-group SIGKILL must have eliminated the descendant with no manual teardown kill.
+        expect(isProcessAlive(childPid)).toBe(false);
       } finally {
-        if (NodeFS.existsSync(childPidFile)) {
-          const pid = Number(NodeFS.readFileSync(childPidFile, "utf8").trim());
-          if (Number.isInteger(pid) && pid > 1) {
-            try {
-              process.kill(pid, "SIGKILL");
-            } catch {
-              // Already gone.
-            }
-          }
-        }
         NodeFS.rmSync(temp, { recursive: true, force: true });
       }
     },
@@ -1719,6 +1795,56 @@ describe("@papilot/latex compiler", () => {
             }
           }
         }
+        NodeFS.rmSync(temp, { recursive: true, force: true });
+      }
+    },
+  );
+
+  // oxlint-disable-next-line t3code/no-global-process-runtime -- POSIX shell script fixture for kpsewhich partial root resolution.
+  it.skipIf(process.platform === "win32")(
+    "does not memoize partial distribution roots when a reported directory does not exist yet",
+    async () => {
+      const temp = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-kpse-pending-dir-"));
+      const binDir = NodePath.join(temp, "bin");
+      const distExisting = NodePath.join(temp, "texmf-dist");
+      const sysDistPending = NodePath.join(temp, "texmf-sysdist-pending");
+      const modeFile = NodePath.join(temp, "mode.txt");
+      NodeFS.mkdirSync(binDir, { recursive: true });
+      NodeFS.mkdirSync(distExisting, { recursive: true });
+      const shimPath = NodePath.join(binDir, "kpsewhich");
+      NodeFS.writeFileSync(
+        shimPath,
+        [
+          "#!/bin/sh",
+          `mode=$(/bin/cat "${modeFile}")`,
+          'if [ "$mode" = "fail" ]; then exit 1; fi',
+          `if [ "$1" = "-var-value=TEXMFDIST" ]; then echo "${distExisting}"; exit 0; fi`,
+          `if [ "$1" = "-var-value=TEXMFSYSDIST" ]; then echo "${sysDistPending}"; exit 0; fi`,
+          "exit 1",
+          "",
+        ].join("\n"),
+        { mode: 0o755 },
+      );
+      const env = { ...process.env, PATH: binDir };
+
+      try {
+        NodeFS.writeFileSync(modeFile, "ok");
+        // First lookup: TEXMFSYSDIST directory does not exist yet -> returns only existing root, MUST NOT cache.
+        const beforeCreate = await getTexDistributionRoots(env, { timeoutMs: 1_000 });
+        expect(beforeCreate).toEqual([NodeFS.realpathSync(distExisting)]);
+
+        // Create TEXMFSYSDIST later in the same process -> same binary/env must now return BOTH roots.
+        NodeFS.mkdirSync(sysDistPending, { recursive: true });
+        const afterCreate = await getTexDistributionRoots(env, { timeoutMs: 1_000 });
+        expect(afterCreate).toEqual([
+          NodeFS.realpathSync(distExisting),
+          NodeFS.realpathSync(sysDistPending),
+        ]);
+
+        // Once every reported directory resolved, the complete result IS memoized.
+        NodeFS.writeFileSync(modeFile, "fail");
+        expect(await getTexDistributionRoots(env, { timeoutMs: 1_000 })).toEqual(afterCreate);
+      } finally {
         NodeFS.rmSync(temp, { recursive: true, force: true });
       }
     },

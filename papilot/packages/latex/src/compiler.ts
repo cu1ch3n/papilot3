@@ -648,7 +648,8 @@ export function startProcessTreeTermination(
   const signalGroup = (signal: NodeJS.Signals) => {
     try {
       killFn(-pid, signal);
-    } catch {
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ESRCH") return;
       try {
         killFn(pid, signal);
       } catch {}
@@ -766,17 +767,11 @@ export async function readBoundedFile(
   maxBytes: number = MAX_LOG_BYTES,
 ): Promise<{ readonly buffer: Buffer; readonly truncated: boolean }> {
   const limit = Math.max(1, maxBytes);
-  let handle: NodeFS.promises.FileHandle;
-  try {
-    handle = await NodeFS.promises.open(filePath, "r");
-  } catch {
-    return { buffer: Buffer.alloc(0), truncated: false };
-  }
+  const handle = await NodeFS.promises.open(filePath, "r").catch(() => null);
+  if (!handle) return { buffer: Buffer.alloc(0), truncated: false };
   try {
     const stat = await handle.stat();
-    if (!stat.isFile() || stat.size === 0) {
-      return { buffer: Buffer.alloc(0), truncated: false };
-    }
+    if (!stat.isFile() || stat.size === 0) return { buffer: Buffer.alloc(0), truncated: false };
     const truncated = stat.size > limit;
     const length = truncated ? limit : stat.size;
     const offset = truncated ? stat.size - limit : 0;
@@ -788,31 +783,22 @@ export async function readBoundedFile(
   }
 }
 
-function isRelativePathInside(rel: string): boolean {
-  if (!rel || NodePath.isAbsolute(rel)) return false;
-  return rel !== ".." && !rel.startsWith(`..${NodePath.sep}`);
-}
+const isRelativePathInside = (rel: string): boolean =>
+  Boolean(rel) && !NodePath.isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${NodePath.sep}`);
 
-function hasDotDotSegment(rawPath: string): boolean {
-  return rawPath.split(/[\\/]+/).includes("..");
-}
+const hasDotDotSegment = (rawPath: string): boolean => rawPath.split(/[\\/]+/).includes("..");
 
-function isStrictlyUnderDir(dir: string, absPath: string, caseInsensitive = false): boolean {
-  const lhs = caseInsensitive ? dir.toLowerCase() : dir;
-  const rhs = caseInsensitive ? absPath.toLowerCase() : absPath;
-  const rel = NodePath.relative(lhs, rhs);
-  return isRelativePathInside(rel);
-}
+const isStrictlyUnderDir = (dir: string, absPath: string, caseInsensitive = false): boolean =>
+  isRelativePathInside(
+    NodePath.relative(
+      caseInsensitive ? dir.toLowerCase() : dir,
+      caseInsensitive ? absPath.toLowerCase() : absPath,
+    ),
+  );
 
-/**
- * Joins a recorder path against `baseDir` WITHOUT lexical normalization (`path.resolve` /
- * `path.normalize`) so symlink/.. traversals such as `alias/../x.tex` reach the OS kernel
- * verbatim, matching how TeX opened the file.
- */
+// Join recorder path without lexical normalization so symlink/.. traversals reach the OS verbatim.
 export function joinRawPath(baseDir: string, rawPath: string): string {
-  if (isAbsoluteAnyPlatform(rawPath)) {
-    return rawPath;
-  }
+  if (isAbsoluteAnyPlatform(rawPath)) return rawPath;
   return baseDir.endsWith(NodePath.sep)
     ? `${baseDir}${rawPath}`
     : `${baseDir}${NodePath.sep}${rawPath}`;
@@ -849,12 +835,8 @@ async function resolveKpsewhichBinary(
         await NodeFS.promises.access(candidate, accessMode);
         const realBin = await NodeFS.promises.realpath(candidate);
         const stat = await NodeFS.promises.stat(realBin, { bigint: true });
-        if (stat.isFile()) {
-          return { realBin, identity: `${realBin}:${stat.ino}:${stat.mtimeNs}` };
-        }
-      } catch {
-        // Try next PATH entry.
-      }
+        if (stat.isFile()) return { realBin, identity: `${realBin}:${stat.ino}:${stat.mtimeNs}` };
+      } catch {}
     }
   }
   return null;
@@ -910,11 +892,7 @@ function queryKpsewhichVar(
   });
 }
 
-/**
- * Resolves immutable TeX distribution roots (`TEXMFDIST` and `TEXMFSYSDIST`) and binary
- * identity via `kpsewhich`. Caches only non-empty successful lookups keyed by `kpsewhich`
- * realpath + `(ino, mtimeNs)` so TeX upgrades behind the same `PATH` invalidate cache hits.
- */
+// Resolves TEXMFDIST/TEXMFSYSDIST via kpsewhich; caches only complete resolved lookups by binary identity.
 export async function getTexDistributionInfo(
   env: NodeJS.ProcessEnv = process.env,
   options?: { readonly timeoutMs?: number },
@@ -947,7 +925,12 @@ export async function getTexDistributionInfo(
     );
     const roots = [...new Set(realDirs.filter((dir): dir is string => dir !== null))];
     const info: TexDistributionInfo = { identity: bin.identity, roots, rawRoots };
-    if (dist !== null && sysDist !== null && roots.length > 0) {
+    if (
+      dist !== null &&
+      sysDist !== null &&
+      roots.length > 0 &&
+      realDirs.every((d) => d !== null)
+    ) {
       texDistributionCache.set(cacheKey, info);
     }
     return info;
@@ -972,7 +955,8 @@ const FDB_TEX_RULE_RE = /^(?:pdf|xe|lua|dvilua)?latex(?:\s|$)/i;
 const FDB_GENERATED_HEADER_RE = /^\s*\(generated\)\s*$/;
 const FDB_REWRITTEN_HEADER_RE = /^\s*\(rewritten before read\)\s*$/;
 const FDB_SOURCE_HEADER_RE = /^\s*\(source\)\s*$/;
-const FDB_SOURCE_ENTRY_RE = /^\s*"([^"]+)"\s+-?\d+(?:\.\d+)?\s+-?\d+(?:\s+\S+)?(?:\s+"[^"]*")?\s*$/;
+const FDB_SOURCE_ENTRY_RE =
+  /^\s*"([^"]+)"\s+-?\d+(?:\.\d+)?\s+-?\d+(?:\s+[^\s"]+)?(?:\s+"([^"]*)")?\s*$/;
 const FDB_GENERATED_ENTRY_RE = /^\s*"[^"]+"\s*$/;
 
 async function readRecorderFile(
@@ -1031,7 +1015,8 @@ export async function collectBuildDependencies(options: {
   if (fdbRead.text !== null) {
     let fdbVersion: number | null = null;
     let section: "none" | "source" | "generated" | "rewritten" = "none";
-    let ruleCount = 0;
+    const parsedRules = new Set<string>();
+    const referencedRules = new Set<string>();
     let ruleSources = 0;
     let sawGenerated = false;
     let sawRewritten = false;
@@ -1054,35 +1039,44 @@ export async function collectBuildDependencies(options: {
       if (trimmed.startsWith("#")) continue;
       const ruleMatch = FDB_RULE_RE.exec(line);
       if (ruleMatch) {
-        if (ruleCount > 0 && !isRuleComplete()) fdbParseError = true;
-        if (FDB_TEX_RULE_RE.test(ruleMatch[1]!)) sawTexRule = true;
-        ruleCount++;
+        if (parsedRules.size > 0 && !isRuleComplete()) fdbParseError = true;
+        const ruleName = ruleMatch[1]!;
+        if (parsedRules.has(ruleName)) fdbParseError = true;
+        parsedRules.add(ruleName);
+        if (FDB_TEX_RULE_RE.test(ruleName)) sawTexRule = true;
         ruleSources = 0;
         sawGenerated = false;
         sawRewritten = false;
         section = "source";
       } else if (FDB_GENERATED_HEADER_RE.test(line)) {
-        if (ruleCount === 0 || sawGenerated) fdbParseError = true;
+        if (parsedRules.size === 0 || sawGenerated) fdbParseError = true;
         sawGenerated = true;
         section = "generated";
       } else if (FDB_REWRITTEN_HEADER_RE.test(line)) {
-        if (ruleCount === 0 || !sawGenerated || sawRewritten) fdbParseError = true;
+        if (parsedRules.size === 0 || !sawGenerated || sawRewritten) fdbParseError = true;
         sawRewritten = true;
         section = "rewritten";
       } else if (FDB_SOURCE_HEADER_RE.test(line)) {
-        if (ruleCount === 0 || sawGenerated) fdbParseError = true;
+        if (parsedRules.size === 0 || sawGenerated) fdbParseError = true;
         section = "source";
       } else if (section === "source") {
-        const value = FDB_SOURCE_ENTRY_RE.exec(line)?.[1];
-        if (value?.trim()) {
-          rawPaths.add(value);
+        const srcMatch = FDB_SOURCE_ENTRY_RE.exec(line);
+        if (srcMatch?.[1]?.trim()) {
+          rawPaths.add(srcMatch[1]);
+          if (srcMatch[2]) referencedRules.add(srcMatch[2]);
           ruleSources++;
         } else fdbParseError = true;
       } else if (section === "generated" || section === "rewritten") {
         if (!FDB_GENERATED_ENTRY_RE.test(line)) fdbParseError = true;
       } else fdbParseError = true;
     }
-    if (fdbVersion === null || ruleCount === 0 || !sawTexRule || !isRuleComplete()) {
+    if (
+      fdbVersion === null ||
+      parsedRules.size === 0 ||
+      !sawTexRule ||
+      !isRuleComplete() ||
+      [...referencedRules].some((rule) => !parsedRules.has(rule))
+    ) {
       fdbParseError = true;
     }
   }
@@ -1129,21 +1123,17 @@ export async function collectBuildDependencies(options: {
 
   const isUnderAnyRoot = (roots: ReadonlyArray<string>, absPath: string): boolean =>
     roots.some(
-      (root) => absPath === root || isStrictlyUnderDir(root, absPath, caseInsensitivePlatform),
+      (root) =>
+        (caseInsensitivePlatform
+          ? absPath.toLowerCase() === root.toLowerCase()
+          : absPath === root) || isStrictlyUnderDir(root, absPath, caseInsensitivePlatform),
     );
 
   const isDirectAbsoluteExternalPath = (rawPath: string): boolean => {
     const isWinAbs = rawPath.startsWith("\\\\") || /^[A-Za-z]:[\\/]/u.test(rawPath);
     if ((!rawPath.startsWith("/") && !isWinAbs) || hasDotDotSegment(rawPath)) return false;
     const normalized = isWinAbs ? NodePath.win32.resolve(rawPath) : NodePath.resolve(rawPath);
-    const sameRoot = (a: string, b: string) =>
-      caseInsensitivePlatform ? a.toLowerCase() === b.toLowerCase() : a === b;
-    return (
-      !sameRoot(normalized, resolvedWorkspaceRoot) &&
-      !sameRoot(normalized, realRoot) &&
-      !isStrictlyUnderDir(resolvedWorkspaceRoot, normalized, caseInsensitivePlatform) &&
-      !isStrictlyUnderDir(realRoot, normalized, caseInsensitivePlatform)
-    );
+    return !isUnderAnyRoot([resolvedWorkspaceRoot, realRoot], normalized);
   };
 
   const isMissingOutDirArtifact = (rawPath: string): boolean => {
@@ -1324,17 +1314,19 @@ export async function compileLatex(options: CompileOptions): Promise<CompileResu
       reject(error);
     };
 
+    // oxlint-disable-next-line t3code/no-global-process-runtime -- Pure non-Effect latexmk runner.
+    const isPosix = process.platform !== "win32";
     const child = NodeChildProcess.spawn(command, args, {
       cwd,
       env,
-      // oxlint-disable-next-line t3code/no-global-process-runtime -- Pure non-Effect latexmk runner.
-      detached: process.platform !== "win32",
+      detached: isPosix,
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
     });
 
     let aborted = false;
     let leaderReaped = false;
+    let pipesClosed = false;
     let termination: ProcessTerminationHandle | null = null;
 
     const cleanupMainTimer = () => {
@@ -1352,13 +1344,15 @@ export async function compileLatex(options: CompileOptions): Promise<CompileResu
     const onAbort = () => {
       if (aborted) return;
       aborted = true;
-      if (leaderReaped || !child.pid) {
+      const doneReaped = () => leaderReaped && (!isPosix || pipesClosed);
+      if (!child.pid || doneReaped() || (leaderReaped && isPosix && !isProcessAlive(-child.pid))) {
         forceSettleAborted();
         return;
       }
       termination = startProcessTreeTermination(child.pid, killGraceMs, {
-        isAlreadyReaped: () => leaderReaped,
+        isAlreadyReaped: doneReaped,
       });
+      if (leaderReaped) termination.markReaped();
       void termination.settled.then((result) => {
         if (result.status === "failed") terminationFailure = result.message;
         forceSettleAborted();
@@ -1388,6 +1382,7 @@ export async function compileLatex(options: CompileOptions): Promise<CompileResu
 
     child.once("error", (error: NodeJS.ErrnoException) => {
       leaderReaped = true;
+      pipesClosed = true;
       cleanupMainTimer();
       termination?.markReaped();
       if (error.code === "ENOENT") {
@@ -1405,6 +1400,7 @@ export async function compileLatex(options: CompileOptions): Promise<CompileResu
 
     child.once("close", (code) => {
       leaderReaped = true;
+      pipesClosed = true;
       cleanupMainTimer();
       if (termination !== null) {
         termination.markReaped();
@@ -1414,9 +1410,7 @@ export async function compileLatex(options: CompileOptions): Promise<CompileResu
     });
   });
 
-  if (terminationFailure !== null) {
-    throw new BuildError(terminationFailure);
-  }
+  if (terminationFailure !== null) throw new BuildError(terminationFailure);
   if (signal?.aborted) throw new BuildCancelledError();
   if (timedOut) {
     throw new BuildError(`LaTeX compilation timed out after ${Math.round(timeoutMs / 1000)}s.`);
@@ -1454,15 +1448,14 @@ export async function compileLatex(options: CompileOptions): Promise<CompileResu
     );
   }
 
+  const fileExists = (p: string) =>
+    NodeFS.promises.access(p).then(
+      () => true,
+      () => false,
+    );
   const [hasSynctexGz, hasSynctexPlain] = await Promise.all([
-    NodeFS.promises.access(synctexGzPath).then(
-      () => true,
-      () => false,
-    ),
-    NodeFS.promises.access(synctexPlainPath).then(
-      () => true,
-      () => false,
-    ),
+    fileExists(synctexGzPath),
+    fileExists(synctexPlainPath),
   ]);
   const synctexPath = hasSynctexGz ? synctexGzPath : hasSynctexPlain ? synctexPlainPath : null;
 
