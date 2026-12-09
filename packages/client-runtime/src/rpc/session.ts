@@ -37,6 +37,7 @@ import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import type * as Rpc from "effect/rpc/Rpc";
+import type * as RpcGroup from "effect/rpc/RpcGroup";
 import * as RpcClient from "effect/rpc/RpcClient";
 import * as RpcClientError from "effect/rpc/RpcClientError";
 import * as RpcSerialization from "effect/rpc/RpcSerialization";
@@ -165,6 +166,9 @@ function withIdleOnlyClientPings(
 
 export interface RpcSession {
   readonly client: WsRpcProtocolClient;
+  readonly makeExtensionClient?: <Rpcs extends Rpc.Any>(
+    group: RpcGroup.RpcGroup<Rpcs>,
+  ) => Effect.Effect<RpcClient.RpcClient<Rpcs, RpcClientError.RpcClientError>, never, Scope.Scope>;
   readonly initialConfig: Effect.Effect<ServerConfig, ConnectionAttemptError>;
   readonly subscribeServerConfig: (
     input?: ServerConfigSubscriptionInput,
@@ -907,6 +911,7 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
 
     return {
       client: protocolClient,
+      makeExtensionClient: (group) => RpcClient.make(group).pipe(Effect.provide(protocolContext)),
       initialConfig,
       subscribeServerConfig,
       ready: initialConfig.pipe(Effect.asVoid),

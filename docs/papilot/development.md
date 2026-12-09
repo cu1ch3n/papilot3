@@ -196,3 +196,9 @@ the GCC runtime library `libatomic` bundled with the Linux CLI (GPL-3.0-or-later
 GCC-exception-3.1, which exempts programs linked against it) and Electron's dynamically linked,
 replaceable `libffmpeg` (LGPL). The copyleft guard allowlists only these four entries; adding to
 that list requires an explicit maintainer decision.
+
+## Platform caveats
+
+- **Windows:** latexmk's process tree is killed with `taskkill /PID <pid> /T /F`, awaited, and a failure is reported to the caller. `/T` finds descendants through the leader, so the kill only runs while latexmk itself is still alive. This is unit-tested with a fake `taskkill` only, and is unverified on native Windows until Windows CI covers it.
+- **POSIX process-group kill:** latexmk spawns with `detached: true`, so it leads its own process group. Cancel and timeout send one `SIGKILL` to the group (`kill(-pgid)`). If a descendant still holds stdio 2 s after latexmk exits, the group is killed too.
+- **Build freshness:** Papilot trusts latexmk's own dependency tracking (see [Compiling manuscripts](compile-cache-design.md)). Changes latexmk can't see need **Clean rebuild** (`papilot.manuscript.compile` with `force: true`).
