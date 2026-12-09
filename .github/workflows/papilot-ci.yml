@@ -154,9 +154,10 @@ jobs:
         with:
           save-pnpm-store: "false"
 
-      # Runs affected workspace package tests (including t3code-relay and papilot/* packages).
-      # Excludes apps/server (own cached job), apps/web (unit project below), apps/desktop
-      # (needs Electron binary + libsecret), and evals.
+      # Runs affected workspace package tests (including t3code-relay and papilot/* unit packages).
+      # Excludes apps/server (own cached job), apps/web and papilot/web (unit suites below;
+      # browser suites run in dedicated Chromium-provisioned jobs), apps/desktop (needs Electron
+      # binary + libsecret), and evals.
       - name: Test packages and relay
         if: needs.changes.outputs.test != 'false'
         env:
@@ -168,6 +169,7 @@ jobs:
             --filter '!t3'
             --filter '!@t3tools/monorepo'
             --filter '!@t3tools/web'
+            --filter '!@papilot/web'
             --filter '!@t3tools/desktop'
             --filter '!@t3tools/evals'
           )
@@ -175,7 +177,7 @@ jobs:
             filters=()
             for pkg in $TEST_PACKAGES; do
               case "$pkg" in
-                t3|@t3tools/monorepo|@t3tools/web|@t3tools/desktop|@t3tools/evals) continue ;;
+                t3|@t3tools/monorepo|@t3tools/web|@papilot/web|@t3tools/desktop|@t3tools/evals) continue ;;
                 *) filters+=(--filter "$pkg") ;;
               esac
             done
@@ -186,10 +188,114 @@ jobs:
           fi
           vp run --parallel --concurrency-limit 2 "${filters[@]}" test
 
+      - name: Test @papilot/web unit suite
+        if: needs.changes.outputs.test != 'false' || needs.changes.outputs.test_web != 'false'
+        working-directory: papilot/web
+        run: vp test run --passWithNoTests --project papilot-web-unit
+
       - name: Test web unit suite
         if: needs.changes.outputs.test_web != 'false'
         working-directory: apps/web
         run: vp test run --passWithNoTests --project unit
+
+  # Playwright Chromium browser suite for @papilot/web and Seam W9 web tests.
+  test_papilot_browser:
+    name: Test Papilot Web Browser
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.outputs.test != 'false' || needs.changes.outputs.test_web != 'false') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          sparse-checkout: |
+            /*
+            !/.repos/
+            !/apps/mobile/modules/t3-terminal/Vendor/**/*.a
+          sparse-checkout-cone-mode: false
+
+      - name: Setup Vite+ and dependencies
+        uses: ./.github/actions/setup-ci-deps
+        with:
+          save-pnpm-store: "false"
+
+      - name: Resolve Playwright version
+        id: playwright_version
+        run: echo "version=$(node -p "require('./apps/web/node_modules/playwright/package.json').version")" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Chromium
+        id: chromium_cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-shell-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright_version.outputs.version }}
+
+      - name: Install Chromium
+        if: steps.chromium_cache.outputs.cache-hit != 'true'
+        run: node apps/web/node_modules/playwright/cli.js install --only-shell chromium
+
+      - name: Install missing Chromium system dependencies
+        run: |
+          browser=$(find "$HOME/.cache/ms-playwright" -name chrome-headless-shell -type f -print -quit)
+          test -n "$browser"
+          if ldd "$browser" | grep '=> not found'; then
+            node apps/web/node_modules/playwright/cli.js install-deps chromium
+          fi
+
+      - name: Test @papilot/web browser suite
+        working-directory: papilot/web
+        run: vp test run --passWithNoTests --project papilot-web-browser
+
+      - name: Test Seam W9 browser suite
+        working-directory: apps/web
+        run: vp test run --project browser src/components/ThreadRouteView.threadLayout.browser.test.tsx src/components/chat/ChatRightPanel.browser.test.tsx
+
+  # Playwright WebKit browser suite for @papilot/web to cover Safari / iOS WebKit behaviour.
+  test_papilot_browser_webkit:
+    name: Test Papilot Web Browser (WebKit)
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.outputs.test != 'false' || needs.changes.outputs.test_web != 'false') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          sparse-checkout: |
+            /*
+            !/.repos/
+            !/apps/mobile/modules/t3-terminal/Vendor/**/*.a
+          sparse-checkout-cone-mode: false
+
+      - name: Setup Vite+ and dependencies
+        uses: ./.github/actions/setup-ci-deps
+        with:
+          save-pnpm-store: "false"
+
+      - name: Resolve Playwright version
+        id: playwright_version
+        run: echo "version=$(node -p "require('./apps/web/node_modules/playwright/package.json').version")" >> "$GITHUB_OUTPUT"
+
+      - name: Cache WebKit
+        id: webkit_cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-webkit-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright_version.outputs.version }}
+
+      - name: Install WebKit
+        if: steps.webkit_cache.outputs.cache-hit != 'true'
+        run: node apps/web/node_modules/playwright/cli.js install webkit
+
+      - name: Install WebKit system dependencies
+        run: node apps/web/node_modules/playwright/cli.js install-deps webkit
+
+      - name: Test @papilot/web browser suite (WebKit)
+        working-directory: papilot/web
+        env:
+          PAPILOT_BROWSER: webkit
+        run: vp test run --project papilot-web-browser
 
   # Server tests (550 files, serial per file) run only when apps/server or its workspace deps
   # change, or when explicitly requested. Caching node_modules/.vite/task-cache and .vitest-cache

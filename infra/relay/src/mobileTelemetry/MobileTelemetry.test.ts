@@ -45,6 +45,7 @@ interface Harness {
   ) => Effect.Effect<HttpClientResponse.HttpClientResponse, HttpClientError.HttpClientError>;
   /** The source maps bucket, by key. */
   readonly objects?: Readonly<Record<string, string>>;
+  readonly deploymentEnvironment?: string;
 }
 
 const makeHarness = (options: Harness = {}) => {
@@ -64,6 +65,9 @@ const makeHarness = (options: Harness = {}) => {
         Layer.succeed(MobileTelemetry.MobileTelemetrySettings, {
           axiomToken: Redacted.make("axiom-ingest-token"),
           destinations,
+          ...(options.deploymentEnvironment === undefined
+            ? {}
+            : { deploymentEnvironment: options.deploymentEnvironment }),
         }),
         Layer.succeed(MobileTelemetry.MobileTelemetryRateLimiter, {
           allow: () => Effect.succeed(true),
@@ -220,6 +224,70 @@ describe("MobileTelemetry", () => {
         symbolicated(`ios/build/${BUILD_ID}.map`),
       ]);
     }),
+  );
+
+  it.effect(
+    "stamps deployment.environment onto forwarded traces, logs, and metrics when configured",
+    () =>
+      Effect.gen(function* () {
+        const harness = makeHarness({ deploymentEnvironment: "staging" });
+        const tracesBody = encodeJson({
+          resourceSpans: [{ resource: { attributes: [str("service.name", "papilot-mobile")] } }],
+        });
+        const logsBody = encodeJson({
+          resourceLogs: [exceptionResource([str("os.type", "ios")])],
+        });
+        const metricsBody = encodeJson({
+          resourceMetrics: [{}],
+        });
+        expect((yield* harness.send(ingest("traces", tracesBody))).status).toBe(200);
+        expect((yield* harness.send(ingest("logs", logsBody))).status).toBe(200);
+        expect((yield* harness.send(ingest("metrics", metricsBody))).status).toBe(200);
+
+        const forwardedTraces = decodeJson(sentText(harness.sent[0]!)) as {
+          resourceSpans: Array<{ resource: { attributes: Array<ReturnType<typeof str>> } }>;
+        };
+        const forwardedLogs = decodeJson(sentText(harness.sent[1]!)) as {
+          resourceLogs: Array<{ resource: { attributes: Array<ReturnType<typeof str>> } }>;
+        };
+        const forwardedMetrics = decodeJson(sentText(harness.sent[2]!)) as {
+          resourceMetrics: Array<{ resource: { attributes: Array<ReturnType<typeof str>> } }>;
+        };
+        expect(forwardedTraces.resourceSpans[0]!.resource.attributes).toContainEqual(
+          str("deployment.environment", "staging"),
+        );
+        expect(forwardedTraces.resourceSpans[0]!.resource.attributes).toContainEqual(
+          str("deployment.environment.name", "staging"),
+        );
+        expect(forwardedLogs.resourceLogs[0]!.resource.attributes).toContainEqual(
+          str("deployment.environment", "staging"),
+        );
+        expect(forwardedLogs.resourceLogs[0]!.resource.attributes).toContainEqual(
+          str("deployment.environment.name", "staging"),
+        );
+        expect(forwardedMetrics.resourceMetrics[0]!.resource.attributes).toContainEqual(
+          str("deployment.environment", "staging"),
+        );
+        expect(forwardedMetrics.resourceMetrics[0]!.resource.attributes).toContainEqual(
+          str("deployment.environment.name", "staging"),
+        );
+      }),
+  );
+
+  it.effect(
+    "drops untaggable payloads instead of forwarding them untagged when deploymentEnvironment is set",
+    () =>
+      Effect.gen(function* () {
+        const harness = makeHarness({ deploymentEnvironment: "staging" });
+        expect((yield* harness.send(ingest("traces", "not-valid-json"))).status).toBe(400);
+        expect((yield* harness.send(ingest("logs", encodeJson({ unexpected: true })))).status).toBe(
+          400,
+        );
+        expect(
+          (yield* harness.send(ingest("metrics", encodeJson({ resourceMetrics: ["bad"] })))).status,
+        ).toBe(400);
+        expect(harness.sent).toEqual([]);
+      }),
   );
 
   it.effect("answers 413 for a body over the cap without forwarding it", () =>

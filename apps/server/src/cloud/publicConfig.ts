@@ -81,6 +81,10 @@ const buildTimeRelayClientTracing = {
   ),
 } as const;
 
+function isDisabledTracingSentinel(value: string | undefined): boolean {
+  return value?.trim().toLowerCase() === "disabled";
+}
+
 export function resolveRelayClientTracingConfig(
   env: Readonly<Record<string, string | undefined>> = process.env,
   fallback = buildTimeRelayClientTracing,
@@ -88,11 +92,25 @@ export function resolveRelayClientTracingConfig(
   if (!isRelayTracingEnabled(env)) {
     return null;
   }
+  if (
+    isDisabledTracingSentinel(env.PAPILOT_RELAY_CLIENT_OTLP_TRACES_URL) ||
+    isDisabledTracingSentinel(env.PAPILOT_RELAY_CLIENT_OTLP_TRACES_DATASET) ||
+    isDisabledTracingSentinel(env.PAPILOT_RELAY_CLIENT_OTLP_TRACES_TOKEN)
+  ) {
+    return null;
+  }
 
   const tracesUrl = env.PAPILOT_RELAY_CLIENT_OTLP_TRACES_URL?.trim() || fallback.tracesUrl;
   const tracesDataset =
     env.PAPILOT_RELAY_CLIENT_OTLP_TRACES_DATASET?.trim() || fallback.tracesDataset;
   const tracesToken = env.PAPILOT_RELAY_CLIENT_OTLP_TRACES_TOKEN?.trim() || fallback.tracesToken;
+  if (
+    isDisabledTracingSentinel(tracesUrl) ||
+    isDisabledTracingSentinel(tracesDataset) ||
+    isDisabledTracingSentinel(tracesToken)
+  ) {
+    return null;
+  }
   const normalizedTracesUrl = normalizeSecureUrl(tracesUrl);
   return normalizedTracesUrl && tracesDataset && tracesToken
     ? { tracesUrl: normalizedTracesUrl, tracesDataset, tracesToken }

@@ -34,6 +34,8 @@
     "check:identity": "node papilot/scripts/check-identity.ts",
     "check:parity": "node papilot/scripts/check-parity.ts",
     "rebrand": "node papilot/scripts/rebrand.ts",
+    "relay:plan": "node papilot/scripts/relay-deploy.ts plan",
+    "relay:deploy": "node papilot/scripts/relay-deploy.ts deploy",
     "report:server": "node scripts/metrics/server/server-metrics.ts",
     "report:client": "node scripts/metrics/web/client-metrics.ts",
     "report:wire": "node scripts/metrics/wire/wire-metrics.ts",

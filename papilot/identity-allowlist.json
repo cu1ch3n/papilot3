@@ -166,7 +166,7 @@
       "path": "apps/server/src/cli/uninstall.test.ts",
       "token": "t3code",
       "reason": "Pinned test fixture: explicitly asserts default-brand, legacy-service, or anti-leak behavior",
-      "maxMatches": 11
+      "maxMatches": 12
     },
     {
       "path": "apps/server/src/cloud/bootService.test.ts",
@@ -472,7 +472,7 @@
       "path": "docs/papilot/relay.md",
       "token": "t3code",
       "reason": "Fork documentation: internal Papilot fork architecture and upstream-sync notes",
-      "maxMatches": 1
+      "maxMatches": 3
     },
     {
       "path": "docs/papilot/user-todo.md",

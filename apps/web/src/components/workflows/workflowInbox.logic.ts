@@ -15,6 +15,7 @@ import {
   type WorkflowRunsSnapshot,
 } from "@t3tools/contracts";
 import { getAppBranding } from "@t3tools/shared/branding";
+import { parseUrl } from "@t3tools/shared/url";
 
 export function getWorkflowsGuideUrl(): string {
   const repository = getAppBranding().urls.repository.replace(/\/+$/, "");
@@ -65,7 +66,7 @@ const itemOf = (run: WorkflowRun | null): WorkflowInboxRow["item"] => {
   if (subject === undefined) return "other";
   if (subject.kind === "pullRequest") return "pr";
   if (subject.kind === "issue") return "issue";
-  const path = subject.url === null ? "" : (URL.parse(subject.url)?.pathname ?? "");
+  const path = subject.url === null ? "" : (parseUrl(subject.url)?.pathname ?? "");
   if (/\/pulls?\/\d+/.test(path)) return "pr";
   if (/\/issues\/\d+/.test(path)) return "issue";
   return "other";
