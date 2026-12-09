@@ -1590,6 +1590,28 @@ end`;
     expect(failsClosed(valid, [4, 5, 6]), "PDFium orders pages differently").toBe(true);
     expect(failsClosed(valid, [5, 6]), "PDFium sees fewer pages").toBe(true);
 
+    const indirect: Record<string, ReadonlyArray<string>> = {
+      "indirect /Count": [
+        `1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj`,
+        `2 0 obj << /Type /Pages /Kids [3 0 R] /Count 4 0 R >> endobj`,
+        leaf(3, 2),
+        `4 0 obj 1 endobj`,
+      ],
+      "indirect /Kids": [
+        `1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj`,
+        `2 0 obj << /Type /Pages /Kids 4 0 R /Count 1 >> endobj`,
+        leaf(3, 2),
+        `4 0 obj [3 0 R] endobj`,
+      ],
+    };
+    for (const [label, objects] of Object.entries(indirect)) {
+      const bytes = buildRawPdf(objects);
+      const doc = openPdf(bytes);
+      expect(doc.length, label).toBe(1);
+      expect(pdfium.EPDFDoc_GetPageObjectNumberByIndex(doc.docHandle, 0), label).toBe(3);
+      expect(failsClosed(bytes, [3]), label).toBe(false);
+    }
+
     const malformed: Record<string, ReadonlyArray<string>> = {
       "root /Count too high": [
         `1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj`,
@@ -1619,5 +1641,24 @@ end`;
     for (const [label, objects] of Object.entries(malformed)) {
       expect(failsClosed(buildRawPdf(objects)), label).toBe(true);
     }
+  });
+
+  it("evicts a closed page so the document reopens it instead of returning closed handles", () => {
+    const doc = buildPdfFixture((builder) => {
+      const mono = builder.standardFont("Courier");
+      builder.addPage({
+        resources: { Font: { F1: mono } },
+        content: "BT /F1 12 Tf 72 500 Td (Reopened page text) Tj ET",
+      });
+    });
+    docs.push(doc);
+
+    const first = doc.page(0);
+    first.close();
+    first.close();
+    const reopened = doc.page(0);
+    expect(reopened).not.toBe(first);
+    expect(reopened.lines.map((line) => line.text).join(" ")).toContain("Reopened page text");
+    expect(doc.page(0)).toBe(reopened);
   });
 });

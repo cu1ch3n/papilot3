@@ -66,6 +66,12 @@
     "reason": "No license field in package.json; the bundled LICENCE file is MIT."
   },
   {
+    "name": "pause-stream",
+    "version": "0.0.11",
+    "license": "MIT OR Apache-2.0",
+    "reason": "package.json lists the non-SPDX id \"Apache2\"; the bundled LICENSE dual-licenses MIT and Apache 2.0."
+  },
+  {
     "name": "@nornagon/put",
     "version": "0.0.8",
     "license": "MIT",

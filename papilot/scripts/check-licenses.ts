@@ -2,6 +2,9 @@
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
+import spdxExpressionParse from "spdx-expression-parse";
+import spdxLicenseIds from "spdx-license-ids" with { type: "json" };
+import spdxDeprecatedLicenseIds from "spdx-license-ids/deprecated.json" with { type: "json" };
 
 export type LicenseClass = "permissive" | "weak-copyleft" | "unknown" | "strong-copyleft";
 
@@ -56,6 +59,21 @@ const RANKED_CLASSES: ReadonlyArray<LicenseClass> = [
   "strong-copyleft",
 ];
 
+type SpdxExpression =
+  | { readonly license: string; readonly plus?: true; readonly exception?: string }
+  | {
+      readonly left: SpdxExpression;
+      readonly conjunction: "and" | "or";
+      readonly right: SpdxExpression;
+    };
+
+const parseSpdx: (expression: string) => SpdxExpression = spdxExpressionParse;
+
+// The parser takes identifiers only in their canonical case; package metadata often lowercases them.
+const CANONICAL_IDS = new Map(
+  [...spdxLicenseIds, ...spdxDeprecatedLicenseIds].map((id) => [id.toUpperCase(), id]),
+);
+
 function classifyId(id: string): number {
   const upper = id.toUpperCase();
   if (STRONG_COPYLEFT.test(upper)) return 3;
@@ -63,53 +81,21 @@ function classifyId(id: string): number {
   return PERMISSIVE.has(upper) ? 0 : 2;
 }
 
-/** Classifies an SPDX expression; anything that does not parse is `unknown`. */
+function rank(expression: SpdxExpression): number {
+  if ("license" in expression) return classifyId(expression.license);
+  const left = rank(expression.left);
+  const right = rank(expression.right);
+  return expression.conjunction === "or" ? Math.min(left, right) : Math.max(left, right);
+}
+
+/** Classifies an SPDX expression; one that does not parse, or names an unknown id, is `unknown`. */
 export function classifyLicense(expression: string): LicenseClass {
-  const tokens = expression.match(/[()]|[^\s()]+/gu) ?? [];
-  let position = 0;
-  const peek = () => tokens[position]?.toUpperCase();
-  const isOperator = (token: string | undefined) =>
-    token === "AND" || token === "OR" || token === "WITH";
-
-  const primary = (): number => {
-    const token = tokens[position++];
-    if (token === "(") {
-      const rank = anyOf();
-      if (tokens[position++] !== ")") throw new Error("unbalanced");
-      return rank;
-    }
-    if (token === undefined || token === ")" || isOperator(token.toUpperCase())) {
-      throw new Error("expected license id");
-    }
-    if (peek() === "WITH") {
-      const exception = tokens[position + 1];
-      if (exception === undefined || exception === "(" || exception === ")") {
-        throw new Error("expected exception id");
-      }
-      position += 2;
-    }
-    return classifyId(token);
-  };
-  const allOf = (): number => {
-    let rank = primary();
-    while (peek() === "AND") {
-      position += 1;
-      rank = Math.max(rank, primary());
-    }
-    return rank;
-  };
-  const anyOf = (): number => {
-    let rank = allOf();
-    while (peek() === "OR") {
-      position += 1;
-      rank = Math.min(rank, allOf());
-    }
-    return rank;
-  };
-
+  const canonical = expression.replace(
+    /[A-Za-z0-9.-]+/gu,
+    (token) => CANONICAL_IDS.get(token.toUpperCase()) ?? token,
+  );
   try {
-    const rank = anyOf();
-    return position === tokens.length ? RANKED_CLASSES[rank]! : "unknown";
+    return RANKED_CLASSES[rank(parseSpdx(canonical))]!;
   } catch {
     return "unknown";
   }

@@ -23,6 +23,8 @@ import {
   BuildCommandFailedError,
   readWorkspaceConfig,
   createBuildConfig,
+  installPinnedStage,
+  StageLockfileDriftError,
   resolveDesktopBuildIconAssets,
   resolveDesktopProductName,
   DESKTOP_FILE_EXCLUSIONS,
@@ -433,6 +435,66 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
           `allowBuilds names a missing tarball: ${key}`,
         );
       }
+    }),
+  );
+
+  it.effect("installs a stage frozen only when its lockfile adds or changes nothing", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const repoRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-stage-lockfile-" });
+      const stageDir = path.join(repoRoot, "stage");
+      yield* fs.makeDirectory(stageDir);
+      const lockfile = (...packages: ReadonlyArray<string>) =>
+        [
+          "---",
+          "lockfileVersion: '9.0'",
+          "packages:",
+          "  pnpm@12.26.0:",
+          "    resolution: {integrity: sha512-pm}",
+          "---",
+          "lockfileVersion: '9.0'",
+          "packages:",
+          ...packages.map((entry) => `  ${entry}`),
+          "",
+        ].join("\n");
+      const leftPad = "left-pad@1.3.0:\n    resolution: {integrity: sha512-lp}";
+      const ms = "ms@2.1.3:\n    resolution: {integrity: sha512-ms}";
+      yield* fs.writeFileString(path.join(repoRoot, "pnpm-lock.yaml"), lockfile(leftPad, ms));
+
+      const runStage = (derivedLockfile: string) => {
+        const commands: Array<string> = [];
+        return installPinnedStage({
+          repoRoot,
+          stageDir,
+          label: "test stage",
+          run: (command, label) =>
+            Effect.gen(function* () {
+              commands.push(label);
+              if (label.includes("--lockfile-only")) {
+                assert.isTrue(yield* fs.exists(path.join(stageDir, "pnpm-lock.yaml")));
+                yield* fs.writeFileString(path.join(stageDir, "pnpm-lock.yaml"), derivedLockfile);
+              }
+            }),
+        }).pipe(Effect.provideService(HostProcess.Platform, "linux"), Effect.as(commands));
+      };
+
+      assert.deepStrictEqual(yield* runStage(lockfile(ms)), [
+        "vp install --lockfile-only --no-frozen-lockfile (test stage)",
+        "vp install --prod --frozen-lockfile (test stage)",
+      ]);
+
+      const drift = yield* runStage(
+        lockfile(ms, "ms@3.0.0:\n    resolution: {integrity: sha512-new}"),
+      ).pipe(Effect.flip);
+      assert.instanceOf(drift, StageLockfileDriftError);
+      assert.deepStrictEqual(drift.packages, ["ms@3.0.0"]);
+
+      const changed = yield* runStage(
+        lockfile("ms@2.1.3:\n    resolution: {integrity: sha512-tampered}"),
+      ).pipe(Effect.flip);
+      assert.instanceOf(changed, StageLockfileDriftError);
+      assert.deepStrictEqual(changed.packages, ["ms@2.1.3"]);
     }),
   );
 

@@ -1084,6 +1084,7 @@ export class PdfPage implements PdfPageAdapter {
   drawings: Rect[] = [];
   label: string;
   number: number;
+  private readonly onClose: (() => void) | undefined;
 
   constructor(
     docHandle: number,
@@ -1091,11 +1092,13 @@ export class PdfPage implements PdfPageAdapter {
     label: string,
     shapeCache = new Map<string, string>(),
     pageMeta: PagePdfMetadata = EMPTY_PAGE_METADATA,
+    onClose?: () => void,
   ) {
     this.docHandle = docHandle;
     this.number = number;
     this.label = label;
     this.pageMeta = pageMeta;
+    this.onClose = onClose;
 
     let pageHandle = 0;
     let textPageHandle = 0;
@@ -1381,6 +1384,7 @@ export class PdfPage implements PdfPageAdapter {
     this.closed = true;
     pdfium.FPDFText_ClosePage(this.textPageHandle);
     pdfium.FPDF_ClosePage(this.pageHandle);
+    this.onClose?.();
   }
 }
 
@@ -1615,6 +1619,9 @@ export class PdfDocument implements PdfDocumentAdapter {
         this.pageLabel(number),
         this.shapeCache,
         this.inspector.inspectPage(number),
+        () => {
+          if (this.pages.get(number) === page) this.pages.delete(number);
+        },
       );
       this.pageTransforms.set(number, page.displayTransform);
       this.pages.set(number, page);

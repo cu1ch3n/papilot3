@@ -79,7 +79,7 @@ Avoid running repo-wide `pnpm test` or `vp check` locally unless requested; CI r
 | Scope                          | Command                                                                                                                 | Notes                                                                                     |
 | ------------------------------ | ----------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
 | Any branch (default pre-push)  | `pnpm check:changed && node papilot/scripts/check-upstream-diff.ts`                                                     | Runs format, lint, knip, i18n, affected typechecks, adjacent tests, React Compiler, guard |
-| Dependency licenses            | `node papilot/scripts/check-licenses.ts`                                                                                | Needs `vp` on `PATH`; run after adding or upgrading production dependencies               |
+| Dependency licenses            | `node papilot/scripts/check-licenses.ts`                                                                                | Needs `vp` on `PATH`; run after changing production dependencies. Checks the host only    |
 | Specific test file(s)          | `pnpm exec vp test run <path/to/file.test.ts>`                                                                          | Fast iteration from repo root                                                             |
 | Single package typecheck       | `pnpm exec vp run --filter <pkg> typecheck`                                                                             | Uses `effect-tsgo tsrs --noEmit`                                                          |
 | Format & lint changed files    | `pnpm exec vp fmt --check <files> && pnpm exec vp lint <files>`                                                         | Pass `vp fmt <files>` to auto-format                                                      |
@@ -161,7 +161,7 @@ Papilot-only UI strings live in `papilot/web/src/i18n/translations/*.json` (with
 
 | Workflow                                      | Triggers                                                                    | Runner         | Purpose                                                                                                                                                                                                                                                                            |
 | --------------------------------------------- | --------------------------------------------------------------------------- | -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `.github/workflows/papilot-ci.yml`            | `pull_request`, `push` (`main`), weekly Monday 07:17 UTC (`parity`), manual | `ubuntu-24.04` | Change-gated CI: upstream-diff guard, license check, `fmt`, `lint`, `knip`, `i18n`, `typecheck`, web build, package + `infra/relay` + web unit tests, cached server tests, opt-in web browser tests, plus weekly/manual `parity` coverage check against `PapilotAI/papilot` `main` |
+| `.github/workflows/papilot-ci.yml`            | `pull_request`, `push` (`main`), weekly Monday 07:17 UTC (`parity`), manual | `ubuntu-24.04` | Change-gated CI: upstream-diff guard, all-platform license check, `fmt`, `lint`, `knip`, `i18n`, `typecheck`, web build, package + `infra/relay` + web unit tests, cached server tests, opt-in browser tests, plus weekly/manual `parity` check against `PapilotAI/papilot` `main` |
 | `.github/workflows/papilot-upstream-sync.yml` | Weekly Monday 06:17 UTC, manual                                             | `ubuntu-24.04` | Merges `pingdotgg/t3code` `main` into `sync/upstream-YYYYMMDD` (never pushes to `main`), opens PR with conflict list / clean summary and new upstream workflows                                                                                                                    |
 | `.github/workflows/papilot-relay-deploy.yml`  | Manual (`workflow_dispatch`, `staging`/`prod`)                              | `ubuntu-24.04` | Deploys `infra/relay` unchanged with Alchemy into Papilot's own accounts using `PAPILOT_RELAY_*` vars/secrets                                                                                                                                                                      |
 
@@ -236,7 +236,9 @@ generator already includes the license text and a source link; when a package's 
 them (as `@breezystack/lamejs` lacks the LGPL text), add the smallest fix to
 `third-party-licenses.config.json`.
 
-CI checks production dependencies with `node papilot/scripts/check-licenses.ts`. It fails on strong
-copyleft and on any license it cannot classify. If the metadata is wrong, or a reviewer accepts the
-license, add the exact package name and version to `papilot/license-exceptions.json`. See
+CI checks production dependencies for every shipping platform with
+`node papilot/scripts/check-licenses.ts`. It fails on strong copyleft and on any license it cannot
+classify, including identifiers that are not on the SPDX list. If the metadata is wrong, or a
+reviewer accepts the license, add the exact package name and version to
+`papilot/license-exceptions.json`. See
 [engine-runtime-design.md](./engine-runtime-design.md) for details.

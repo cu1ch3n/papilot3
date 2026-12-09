@@ -11,7 +11,10 @@ import {
 export interface SpawnPdfProbeOptions extends PdfProbeOptions {
   /** Executable to spawn (defaults to process.execPath). */
   readonly executablePath?: string | undefined;
-  /** Server entrypoint script to pass before the subcommand; omit for SEA executables. */
+  /**
+   * Script that dispatches the probe subcommand, ignored for SEA executables. Defaults to the
+   * running script, so a server started as `node bin.mjs` re-invokes itself like a SEA does.
+   */
   readonly entryPath?: string | undefined;
   /** Whether executablePath is a standalone SEA binary (omit entryPath). */
   readonly isExecutable?: boolean | undefined;
@@ -54,11 +57,13 @@ export async function spawnPdfProbe(options: SpawnPdfProbeOptions): Promise<Spaw
   }
   if (options.skipSynctex) subcommandArgs.push("--skip-synctex");
 
-  const args = [
-    ...(isExecutable || !options.entryPath ? [] : [options.entryPath]),
-    PAPILOT_PDF_PROBE_SUBCOMMAND,
-    ...subcommandArgs,
-  ];
+  const entryPath = isExecutable ? undefined : (options.entryPath ?? process.argv[1]);
+  if (!isExecutable && !entryPath) {
+    throw new Error(
+      `spawnPdfProbe needs an entryPath that dispatches ${PAPILOT_PDF_PROBE_SUBCOMMAND}.`,
+    );
+  }
+  const args = [...(entryPath ? [entryPath] : []), PAPILOT_PDF_PROBE_SUBCOMMAND, ...subcommandArgs];
 
   const timeoutMs = options.timeoutMs ?? 30_000;
   const start = NodePerfHooks.performance.now();
@@ -144,9 +149,10 @@ if (import.meta.main) {
     else if (arg === "--skip-synctex") skipSynctex = true;
   }
 
-  if (!pdfPath) {
+  // This script cannot dispatch the subcommand itself, so it must not default to re-running itself.
+  if (!pdfPath || (!entryPath && !isExecutable)) {
     throw new Error(
-      "Usage: spawnPdfProbe.ts --pdf <path> [--exec <bin>] [--entry <bin.ts|bin.mjs>] [--sea] [--tex <file>] [--line <n>] [--cwd <dir>] [--min-pages <n>] [--min-text <n>] [--expect-text <str>] [--min-inverse <n>] [--min-forward <n>] [--expect-inverse-file <suffix>] [--skip-synctex]",
+      "Usage: spawnPdfProbe.ts --pdf <path> (--entry <server bin.ts|bin.mjs> | --sea) [--exec <bin>] [--tex <file>] [--line <n>] [--cwd <dir>] [--min-pages <n>] [--min-text <n>] [--expect-text <str>] [--min-inverse <n>] [--min-forward <n>] [--expect-inverse-file <suffix>] [--skip-synctex]",
     );
   }
 

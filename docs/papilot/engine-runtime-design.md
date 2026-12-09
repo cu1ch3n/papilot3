@@ -11,19 +11,23 @@
 
 ## The check
 
-`node papilot/scripts/check-licenses.ts` runs in the `quality` job of `papilot-ci.yml`. It runs
+`node papilot/scripts/check-licenses.ts` runs in the `licenses` job of `papilot-ci.yml`. It runs
 `pnpm licenses list --prod --json` (through `vp pm`) for two sets of importers:
 
 - **app:** `apps/desktop`, `apps/server`, `apps/web` and their workspace dependencies;
 - **mobile:** `apps/mobile` and `apps/mobile-nitro`.
 
-It skips first-party `@t3tools/*` and `@papilot/*` packages and reads each license as an SPDX
-expression. `OR` takes the most permissive branch, `AND` takes the least, and `X WITH exception`
-counts as `X`. Permissive and weak copyleft licenses pass. Strong copyleft fails, and so does
-anything else: missing metadata, proprietary text and non-SPDX values.
+It skips first-party `@t3tools/*` and `@papilot/*` packages and parses each license with
+`spdx-expression-parse`, which accepts only identifiers on the SPDX list (`spdx-license-ids`,
+matched case-insensitively). `OR` takes the most permissive branch, `AND` takes the least, and
+`X WITH exception` counts as `X`. Permissive and weak copyleft licenses pass. Strong copyleft fails,
+and so does anything else: missing metadata, proprietary text, unknown identifiers and non-SPDX
+values.
 
-pnpm reports only the platform packages installed on the machine running it. CI on Linux and a
-Mac therefore list slightly different platform binaries.
+pnpm lists only the platform packages it is configured to install. The `licenses` job sets
+`pnpm_config_supported_architectures` to every shipping target (macOS, Linux and Windows on arm64
+and x64), so it installs and lists every platform's binaries; a target package that is missing lists
+as `Unknown` and fails. A local run checks only the host platform.
 
 ## Exceptions
 
@@ -49,9 +53,11 @@ An entry matches only its exact name and version, so an upgrade needs a fresh re
   stages them next to `dist` and the SEA.
 - **Fixes over the port:**
   - The column classifier keeps tables and three-column layouts from being read as two columns.
-  - Page-tree validation requires every `/Pages` node's `/Count` to equal its real leaves, rejects
+  - Page-tree validation (reading `/Count` and `/Kids` directly or through an indirect reference)
+    requires every `/Pages` node's `/Count` to equal its real leaves, rejects
     cycles and duplicate kids, and requires the walked page list to match PDFium's page object
     numbers. Otherwise page metadata fails closed.
   - Time budgets: the inspector gives each page a step and wall-clock budget. The PDF probe runs as
-    a worker subprocess (`__papilot-pdf-probe`) and is killed with SIGKILL when its job budget
+    a worker subprocess (`__papilot-pdf-probe`) that re-invokes the running server entry (the SEA
+    binary, or `bin.mjs`/`bin.ts` under plain Node) and is killed with SIGKILL when its job budget
     (`timeoutMs`) runs out.

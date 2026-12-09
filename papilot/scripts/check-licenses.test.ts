@@ -49,19 +49,21 @@ describe("check-licenses", () => {
     ]);
   });
 
-  it("fails unknown and unparseable licenses", () => {
+  it("fails unknown, unparseable and made-up license identifiers", () => {
     expect(
       violationsFor({
         Unknown: [["no-metadata", "0.1.0"]],
         "SEE LICENSE IN LICENSE.md": [["proprietary", "1.0.0"]],
         "MIT/X11": [["slashed", "0.0.8"]],
         "EUPL-1.2": [["unlisted", "1.0.0"]],
+        "LGPL-nonsense": [["made-up", "1.0.0"]],
       }),
     ).toEqual([
       "no-metadata@0.1.0:unknown",
       "proprietary@1.0.0:unknown",
       "slashed@0.0.8:unknown",
       "unlisted@1.0.0:unknown",
+      "made-up@1.0.0:unknown",
     ]);
   });
 

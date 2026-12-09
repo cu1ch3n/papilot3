@@ -1321,6 +1321,12 @@ export class PdfInspector {
     return d ? parseDictEntries(d.dict) : null;
   }
 
+  /** `/Count` and `/Kids` may be indirect objects; read through one reference. */
+  private resolveIndirect(value: string | undefined): string | undefined {
+    const ref = parseRef(value);
+    return ref ? (this.readObjectText(ref.objNum) ?? undefined) : value;
+  }
+
   private readStreamByObjNum(objNum: number): PdfStream | null {
     const entry = this.xref.get(objNum);
     if (!entry || entry.kind !== "uncompressed") return null;
@@ -1363,9 +1369,9 @@ export class PdfInspector {
       }
       if (nodeType !== "Pages") return null;
 
-      const declaredCount = parseIntValue(node.get("Count"));
+      const declaredCount = parseIntValue(this.resolveIndirect(node.get("Count")));
       if (declaredCount === null || declaredCount < 0) return null;
-      const kidsRaw = node.get("Kids");
+      const kidsRaw = this.resolveIndirect(node.get("Kids"));
       if (!kidsRaw) return declaredCount === 0 ? 0 : null;
       const kids = parseArrayItems(kidsRaw);
       let leafTotal = 0;

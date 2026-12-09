@@ -224,6 +224,29 @@ describe("PDF probe assertions", () => {
     ).toThrow(/Phrase Not In Pdf/);
   });
 
+  it("runs the probe through the unpackaged server entry by default", async () => {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-probe-test-"));
+    tempDirs.push(dir);
+    const pdfPath = NodePath.join(dir, "sample.pdf");
+    NodeFS.writeFileSync(pdfPath, createMinimalPdfBytes("Unpackaged Probe"));
+    // Stand in for `node apps/server/src/bin.ts`, the plain-Node dev server.
+    const serverEntry = NodePath.resolve(import.meta.dirname, "../../../../apps/server/src/bin.ts");
+    const runningScript = process.argv.splice(1, 1, serverEntry);
+    try {
+      const { args, result } = await spawnPdfProbe({
+        pdfPath,
+        isExecutable: false,
+        skipSynctex: true,
+        expectText: "Unpackaged Probe",
+      });
+      expect(args[0]).toBe(serverEntry);
+      expect(result.ok).toBe(true);
+      expect(result.pageCount).toBe(1);
+    } finally {
+      process.argv.splice(1, 1, ...runningScript);
+    }
+  });
+
   it("kills a worker that overruns its time budget, even one that ignores SIGTERM", async () => {
     const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-probe-test-"));
     tempDirs.push(dir);
