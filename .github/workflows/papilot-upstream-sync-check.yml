@@ -1,19 +1,15 @@
 name: Papilot Upstream Sync Check
 
-# Trial-merges upstream into main and reports the result in the job summary.
-# Read-only: it never pushes, opens PRs, or edits main. Merging stays manual
-# (docs/papilot/upstream-sync.md).
+# Trial-merges upstream main into main, runs the upstream-diff guard on the
+# result and fails when the merge conflicts or the guard fails. Read-only: the
+# trial merge commit stays on the runner; nothing is pushed and no PR is opened.
+# Merging stays manual (docs/papilot/upstream-sync.md).
 
 on:
   schedule:
     # Daily at 05:41 UTC (avoids minute zero).
     - cron: "41 5 * * *"
   workflow_dispatch:
-    inputs:
-      upstream_ref:
-        description: Branch in pingdotgg/t3code to trial-merge.
-        type: string
-        default: main
 
 permissions:
   contents: read
@@ -26,27 +22,35 @@ jobs:
   check:
     name: Trial-merge upstream into main
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - name: Checkout main
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: main
-          # Full history for the merge base; only objects are needed, not a working tree.
+          # Full history for the merge base and the upstream-diff guard.
           fetch-depth: 0
           persist-credentials: false
-          sparse-checkout: .github
+          sparse-checkout: |
+            /*
+            !/.repos/
+            !/apps/mobile/modules/t3-terminal/Vendor/**/*.a
+          sparse-checkout-cone-mode: false
 
-      - name: Trial merge
-        env:
-          UPSTREAM_REF: ${{ inputs.upstream_ref || 'main' }}
+      # Node.js and pnpm only; the guard uses Node built-ins, so no install.
+      - name: Setup Vite+
+        uses: ./.github/actions/setup-ci-deps
+        with:
+          install: "false"
+
+      - name: Trial merge and upstream-diff guard
         run: |
           set -euo pipefail
-          git check-ref-format --branch "$UPSTREAM_REF" >/dev/null
 
-          UPSTREAM="refs/remotes/upstream/$UPSTREAM_REF"
-          git fetch --no-tags https://github.com/pingdotgg/t3code.git "+refs/heads/$UPSTREAM_REF:$UPSTREAM"
+          UPSTREAM=refs/remotes/upstream/main
+          git fetch --no-tags https://github.com/pingdotgg/t3code.git "+refs/heads/main:$UPSTREAM"
 
+          MAIN_SHA=$(git rev-parse HEAD)
           UPSTREAM_SHA=$(git rev-parse "$UPSTREAM")
           BASE=$(git merge-base HEAD "$UPSTREAM")
           BEHIND=$(git rev-list --count "HEAD..$UPSTREAM")
@@ -73,6 +77,19 @@ jobs:
           tail -n +2 "$RUNNER_TEMP/merge-tree.txt" | sed '/^$/d' > "$RUNNER_TEMP/conflicts.txt"
           CONFLICTS=$(wc -l < "$RUNNER_TEMP/conflicts.txt" | tr -d ' ')
 
+          # Local-only merge commit (conflicted files keep their markers) so the
+          # guard sees upstream as merged in.
+          TRIAL=$(git -c user.name=papilot-sync-check -c user.email=papilot-sync-check@users.noreply.github.com \
+            commit-tree "$MERGED_TREE" -p HEAD -p "$UPSTREAM" -m "Trial merge of upstream/main")
+          git checkout --quiet --detach "$TRIAL"
+
+          set +e
+          # pnpm 12 installs the whole workspace before `run` when node_modules is missing.
+          pnpm --config.verify-deps-before-run=false run --silent check:upstream-diff > "$RUNNER_TEMP/guard.txt" 2>&1
+          GUARD_RC=$?
+          set -e
+          cat "$RUNNER_TEMP/guard.txt"
+
           NEW_WORKFLOWS=$(git diff --name-only --diff-filter=A "$BASE" "$UPSTREAM" -- .github/workflows/)
           RELAY_FILES=$(git diff --name-only "$BASE" "$UPSTREAM" -- infra/relay/ | wc -l | tr -d ' ')
 
@@ -81,17 +98,22 @@ jobs:
             echo ""
             echo "| | |"
             echo "| --- | --- |"
-            echo "| Upstream ref | \`$UPSTREAM_REF\` @ \`$UPSTREAM_SHA\` |"
-            echo "| Main | \`$(git rev-parse HEAD)\` |"
+            echo "| Upstream main | \`$UPSTREAM_SHA\` |"
+            echo "| Papilot main | \`$MAIN_SHA\` |"
             echo "| Merge base | \`${BASE:0:10}\` |"
             echo "| Upstream commits not in main | $BEHIND |"
-            if [[ "$MERGE_RC" -eq 0 ]]; then
+            if [[ "$CONFLICTS" -eq 0 ]]; then
               echo "| Trial merge | Clean |"
             else
-              echo "| Trial merge | **$CONFLICTS conflicting file(s)** |"
+              echo "| Trial merge | **Fails: $CONFLICTS conflicting file(s)** |"
             fi
-            echo "| Upstream diff now (merge base → main) | $(diff_size "$BASE" HEAD) |"
-            echo "| Upstream diff after merge (upstream → merged tree) | $(diff_size "$UPSTREAM" "$MERGED_TREE") |"
+            if [[ "$GUARD_RC" -eq 0 ]]; then
+              echo "| Upstream-diff guard on the merge | Passes |"
+            else
+              echo "| Upstream-diff guard on the merge | **Fails** |"
+            fi
+            echo "| Upstream diff now (merge base → main) | $(diff_size "$BASE" "$MAIN_SHA") |"
+            echo "| Upstream diff after merge (upstream → merge) | $(diff_size "$UPSTREAM" "$TRIAL") |"
             echo "| Upstream \`infra/relay/\` files changed | $RELAY_FILES |"
             echo ""
             if [[ "$CONFLICTS" -gt 0 ]]; then
@@ -99,9 +121,15 @@ jobs:
               echo ""
               sed 's/.*/- `&`/' "$RUNNER_TEMP/conflicts.txt"
               echo ""
-              echo "The after-merge diff counts conflict markers, so it is approximate."
+              echo "The after-merge diff and the guard see conflict markers, so they are approximate."
               echo ""
             fi
+            echo "### Upstream-diff guard"
+            echo ""
+            echo '```'
+            cat "$RUNNER_TEMP/guard.txt"
+            echo '```'
+            echo ""
             if [[ -n "$NEW_WORKFLOWS" ]]; then
               echo "### New upstream workflows (disable after merging)"
               echo ""
@@ -111,6 +139,13 @@ jobs:
             echo "Merge by hand: \`docs/papilot/upstream-sync.md\`."
           } >> "$GITHUB_STEP_SUMMARY"
 
+          FAILED=0
           if [[ "$CONFLICTS" -gt 0 ]]; then
-            echo "::warning::Merging upstream/$UPSTREAM_REF into main conflicts in $CONFLICTS file(s); see the job summary."
+            echo "::error::Merging upstream/main into main conflicts in $CONFLICTS file(s); see the job summary."
+            FAILED=1
           fi
+          if [[ "$GUARD_RC" -ne 0 ]]; then
+            echo "::error::The upstream-diff guard fails on the trial merge; see the job summary."
+            FAILED=1
+          fi
+          exit "$FAILED"

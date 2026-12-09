@@ -6,11 +6,11 @@ Papilot changes is listed in `papilot/UPSTREAM_PATCHES.md`, and CI fails on an u
 ## Daily check
 
 `.github/workflows/papilot-upstream-sync-check.yml` runs daily (and on demand from the Actions
-tab). It trial-merges upstream `main` into `main` with `git merge-tree` and writes the result to the
-job summary: upstream commits not yet merged, conflicting files, the upstream diff size now and
-after the merge, upstream relay changes and new upstream workflows. It only reads; it never pushes,
-opens PRs or edits `main`. A conflicting trial merge adds a warning annotation but the job stays
-green.
+tab). It trial-merges upstream `main` into `main` with `git merge-tree`, runs
+`pnpm run check:upstream-diff` on the merged tree, and fails when the merge conflicts or the guard
+fails. The job summary lists upstream commits not yet merged, conflicting files, the guard output,
+the upstream diff size now and after the merge, upstream relay changes and new upstream workflows.
+The trial merge commit stays on the runner; the job never pushes, opens PRs or edits `main`.
 
 ## Merging
 
