@@ -3,7 +3,6 @@ import {
   type AppBrandingAssets,
   type AppBrandingPatch,
 } from "@t3tools/shared/branding";
-import { msg } from "gt-i18n";
 
 export const PAPILOT_RELEASES_URL = "https://github.com/cu1ch3n/papilot3/releases";
 export const PAPILOT_REPOSITORY_URL = "https://github.com/cu1ch3n/papilot3";
@@ -16,15 +15,6 @@ export const PAPILOT_STAGING_RELAY_URL = "https://relay-staging.papilot.ai";
 export const PAPILOT_CLERK_PUBLISHABLE_KEY =
   "pk_test_dXNhYmxlLXRvdWNhbi0xMjUyLmNsZXJrLmFjY291bnRzLmRldiQ";
 export const PAPILOT_CLERK_RELAY_JWT_TEMPLATE = "papilot-relay";
-
-export const PAPILOT_ATTRIBUTION_TEXT =
-  "Papilot is an unofficial fork based on the T3 Code source code. It is not affiliated with, endorsed by, or maintained by T3 Tools, Inc.";
-
-export const PAPILOT_ATTRIBUTION_LABEL_MSG = msg("Attribution");
-
-export const PAPILOT_ATTRIBUTION_MSG = msg(
-  "Papilot is an unofficial fork based on the T3 Code source code. It is not affiliated with, endorsed by, or maintained by T3 Tools, Inc.",
-);
 
 export const PAPILOT_BRAND_ASSETS = {
   web: {
@@ -84,10 +74,6 @@ export const PAPILOT_BRANDING = {
   urlScheme: "papilot",
   devUrlScheme: "papilot-dev",
   defaultHomeDirName: ".papilot3",
-  attribution: {
-    label: PAPILOT_ATTRIBUTION_LABEL_MSG,
-    text: PAPILOT_ATTRIBUTION_MSG,
-  },
   vectorMark: PAPILOT_VECTOR_MARK,
   urls: {
     website: PAPILOT_RELEASES_URL,

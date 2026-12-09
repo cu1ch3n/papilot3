@@ -3,10 +3,13 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 
-import { getAppBranding, resetAppBrandingForTests } from "@t3tools/shared/branding";
+import {
+  getAppBranding,
+  isCustomBrandingRegistered,
+  resetAppBrandingForTests,
+} from "@t3tools/shared/branding";
 
 import {
-  PAPILOT_ATTRIBUTION_TEXT,
   PAPILOT_BRAND_ASSETS,
   PAPILOT_BRANDING,
   PAPILOT_RELEASES_URL,
@@ -56,11 +59,9 @@ describe("@papilot/branding", () => {
     expect(branding.mobile.easProjectId).toBeNull();
     expect(branding.mobile.updatesUrl).toBeNull();
     expect(branding.mobile.defaultOtlpTracesUrl).toBeNull();
-    expect(PAPILOT_ATTRIBUTION_TEXT).toContain("unofficial fork");
-    expect(PAPILOT_ATTRIBUTION_TEXT).toContain("T3 Tools, Inc.");
 
     unregister();
-    expect(getAppBranding().baseName).toBe("Papilot");
+    expect(isCustomBrandingRegistered()).toBe(false);
   });
 
   it("points to brand asset files that exist on disk", () => {

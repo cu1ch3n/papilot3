@@ -13,10 +13,6 @@
       Papilot is an AI workspace for writing, reviewing, and compiling LaTeX papers
       with your existing coding agent subscriptions.
     </p>
-    <p>
-      Papilot is an unofficial fork based on the Papilot source code. It is not affiliated
-      with, endorsed by, or maintained by T3 Tools, Inc.
-    </p>
   </description>
   <launchable type="desktop-id">ai.papilot.desktop.desktop</launchable>
   <icon type="stock">papilot</icon>
