@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off -- Build-time asset registration resolves companion WASM and notice files on disk.
+// @effect-diagnostics nodeBuiltinImport:off -- Build-time asset registration resolves companion WASM files on disk.
 import * as NodeModule from "node:module";
 import * as NodePath from "node:path";
 import {
@@ -17,16 +17,8 @@ export const PAPILOT_ENGINE_RUNTIME_ASSETS: ReadonlyArray<ServerRuntimeAsset> = 
     sourcePath: resolvePdfiumWasmPath(),
   },
   {
-    fileName: "pdfium.wasm.LICENSE",
-    sourcePath: NodePath.resolve(import.meta.dirname, "pdfium.wasm.LICENSE"),
-  },
-  {
     fileName: "synctex.wasm",
     sourcePath: NodePath.resolve(import.meta.dirname, "synctex.wasm"),
-  },
-  {
-    fileName: "synctex.wasm.LICENSE",
-    sourcePath: NodePath.resolve(import.meta.dirname, "synctex.wasm.LICENSE"),
   },
 ];
 

@@ -13,6 +13,7 @@ import {
   runPdfProbe,
   type PdfProbeResult,
 } from "../src/probe/pdfProbeWorker.ts";
+import { spawnPdfProbe } from "../src/probe/spawnPdfProbe.ts";
 import { registerPapilotEngineRuntimeAssets } from "../src/render/runtimeAssets.ts";
 
 const tempDirs: string[] = [];
@@ -87,7 +88,7 @@ afterEach(() => {
   }
 });
 
-describe("engine notices and runtime assets", () => {
+describe("engine license and runtime assets", () => {
   it("preserves the original Papilot 0.15 copyright above Papilot contributors in LICENSE", () => {
     const license = NodeFS.readFileSync(
       NodePath.resolve(import.meta.dirname, "../LICENSE"),
@@ -99,25 +100,14 @@ describe("engine notices and runtime assets", () => {
     expect(contributorsIndex).toBeGreaterThan(originalIndex);
   });
 
-  it("registers pdfium.wasm, synctex.wasm, and their license notices as staged assets", () => {
+  it("registers pdfium.wasm and synctex.wasm as staged assets", () => {
     const unregister = registerPapilotEngineRuntimeAssets();
     try {
       const assets = getServerRuntimeAssets();
-      expect(assets.map((asset) => asset.fileName)).toEqual([
-        "pdfium.wasm",
-        "pdfium.wasm.LICENSE",
-        "synctex.wasm",
-        "synctex.wasm.LICENSE",
-      ]);
+      expect(assets.map((asset) => asset.fileName)).toEqual(["pdfium.wasm", "synctex.wasm"]);
       for (const asset of assets) {
         expect(NodeFS.existsSync(asset.sourcePath)).toBe(true);
       }
-      const pdfiumNotice = NodeFS.readFileSync(assets[1]!.sourcePath, "utf8");
-      expect(pdfiumNotice).toContain("PDFium");
-      expect(pdfiumNotice).toContain("Apache License");
-      const synctexNotice = NodeFS.readFileSync(assets[3]!.sourcePath, "utf8");
-      expect(synctexNotice).toContain("SyncTeX");
-      expect(synctexNotice).toContain("zlib");
     } finally {
       unregister();
     }
@@ -232,5 +222,25 @@ describe("PDF probe assertions", () => {
         expectText: "Phrase Not In Pdf",
       }),
     ).toThrow(/Phrase Not In Pdf/);
+  });
+
+  it("kills a worker that overruns its time budget, even one that ignores SIGTERM", async () => {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-probe-test-"));
+    tempDirs.push(dir);
+    const entryPath = NodePath.join(dir, "hang.mjs");
+    NodeFS.writeFileSync(
+      entryPath,
+      "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);\n",
+    );
+
+    await expect(
+      spawnPdfProbe({
+        executablePath: process.execPath,
+        entryPath,
+        isExecutable: false,
+        pdfPath: NodePath.join(dir, "missing.pdf"),
+        timeoutMs: 300,
+      }),
+    ).rejects.toThrow(/exceeded its 300 ms budget and was killed/);
   });
 });

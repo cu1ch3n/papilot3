@@ -1400,7 +1400,6 @@ export class PdfDocument implements PdfDocumentAdapter {
 
   constructor(input: string | Uint8Array) {
     const bytes = typeof input === "string" ? NodeFS.readFileSync(input) : input;
-    this.inspector = new PdfInspector(bytes);
     this.docBufPtr = allocBytes(bytes);
     let docHandle = 0;
     try {
@@ -1409,6 +1408,11 @@ export class PdfDocument implements PdfDocumentAdapter {
         throw new Error("Failed to open PDF document with PDFium.");
       }
       this.docHandle = docHandle;
+      this.inspector = new PdfInspector(bytes, {
+        pageObjectNumbers: Array.from({ length: this.length }, (_, index) =>
+          pdfium.EPDFDoc_GetPageObjectNumberByIndex(docHandle, index),
+        ),
+      });
       this.hasPageLabels = this.length > 0 && pdfium.FPDF_GetPageLabel(docHandle, 0, 0, 0) > 0;
       this.loadNamedDests();
       this.loadOutline();

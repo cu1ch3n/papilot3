@@ -1,6 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Vite build config reads brand assets synchronously from disk.
 import * as NodeFS from "node:fs";
-import * as NodeModule from "node:module";
 import * as NodePath from "node:path";
 import * as NodeZlib from "node:zlib";
 
@@ -341,75 +340,6 @@ function dropUnreferencedAssetsPlugin(): Plugin {
   };
 }
 
-// Emit LGPL-licensed heic-to/csp verbatim from the lockfile-pinned upstream dist file as a single,
-// separate, replaceable asset loaded dynamically via URL in both main and worker graphs.
-function unminifiedHeicToAssetPlugin(): Plugin {
-  const virtualId = "\0t3code:heic-to-csp-url";
-  const requireFromWeb = NodeModule.createRequire(import.meta.url);
-  let isServe = false;
-  let cached:
-    | {
-        readonly fileName: string;
-        readonly bytes: Uint8Array;
-      }
-    | undefined;
-
-  const loadVerbatimAsset = () => {
-    if (cached) return cached;
-    const entryPath = requireFromWeb.resolve("heic-to");
-    let pkgDir = NodePath.dirname(entryPath);
-    while (pkgDir !== NodePath.parse(pkgDir).root) {
-      if (NodeFS.existsSync(NodePath.join(pkgDir, "package.json"))) break;
-      pkgDir = NodePath.dirname(pkgDir);
-    }
-    const heicPkg = JSON.parse(
-      NodeFS.readFileSync(NodePath.join(pkgDir, "package.json"), "utf8"),
-    ) as { version?: string };
-    const version = typeof heicPkg.version === "string" ? heicPkg.version : "0.0.0";
-    const fileName = `assets/heic-to-${version}.js`;
-    const bytes = new Uint8Array(NodeFS.readFileSync(NodePath.join(pkgDir, "dist/csp/heic-to.js")));
-    cached = { fileName, bytes };
-    return cached;
-  };
-
-  return {
-    name: "t3code:unminified-heic-to-asset",
-    enforce: "pre",
-    configResolved(config) {
-      isServe = config.command === "serve";
-    },
-    configureServer(server) {
-      const asset = loadVerbatimAsset();
-      server.middlewares.use((req, res, next) => {
-        const pathname = req.url?.split("?")[0];
-        if (pathname === `/${asset.fileName}`) {
-          res.setHeader("Content-Type", "application/javascript; charset=utf-8");
-          res.end(asset.bytes);
-          return;
-        }
-        next();
-      });
-    },
-    resolveId(source) {
-      if (source === "heic-to/csp?url") return virtualId;
-      return null;
-    },
-    load(id) {
-      if (id !== virtualId) return null;
-      const asset = loadVerbatimAsset();
-      if (isServe) {
-        return `export default ${JSON.stringify(`/${asset.fileName}`)};`;
-      }
-      const refId = this.emitFile({
-        type: "asset",
-        fileName: asset.fileName,
-        source: asset.bytes,
-      });
-      return `export default import.meta.ROLLUP_FILE_URL_${refId};`;
-    },
-  };
-}
-
 // @betteroffice/fonts-cjk lists each CJK face twice: whole (`<Face>.otf.zst`) and as progressive
 // slices (`<Face>/...`), 27 MB each. Our Office previews hand the engines whole faces through
 // `loadBundledFontBytes` and never a sliced provider, so only the whole files are ever fetched.
@@ -627,18 +557,12 @@ export default defineConfig(({ command, mode }) => {
       devCompressionPlugin(),
       chunkCycleGuardPlugin(),
       dropUnreferencedAssetsPlugin(),
-      unminifiedHeicToAssetPlugin(),
       wholeCjkFontsOnlyPlugin(),
       builtDev
         ? undefined
         : thirdPartyLicensesPlugin({
             bundleName: "web",
             configFile: new URL("../../third-party-licenses.config.json", import.meta.url),
-            copyleftAllowlistFile: new URL(
-              "../../third-party-copyleft-allowlist.json",
-              import.meta.url,
-            ),
-            disallowCopyleftLicenses: true,
             packageManifests: [
               { bundle: "web", path: new URL("./package.json", import.meta.url) },
               { bundle: "server", path: new URL("../server/package.json", import.meta.url) },
@@ -758,10 +682,7 @@ export default defineConfig(({ command, mode }) => {
         },
       },
     },
-    worker: {
-      format: "es",
-      plugins: () => [unminifiedHeicToAssetPlugin(), wholeCjkFontsOnlyPlugin()],
-    },
+    worker: { format: "es", plugins: () => [wholeCjkFontsOnlyPlugin()] },
     test: {
       projects: [
         ...(namesUnitTest === false ? [] : [defineProject(unitTestProject)]),

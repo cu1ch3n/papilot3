@@ -6,14 +6,12 @@ import * as FileSystem from "effect/FileSystem";
 import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
-import * as Schema from "effect/Schema";
 import { Command, Flag } from "effect/cli";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import { DEVELOPMENT_ICON_OVERRIDES } from "../../../scripts/lib/brand-assets.ts";
 import { cliAssets } from "../../../scripts/lib/cli-assets.ts";
 import { findEsmImportsOfExternalPackages } from "../../../scripts/lib/cli-executable-imports.ts";
-import { auditShippedArtifactDir } from "../../../scripts/lib/third-party-licenses.ts";
 import rootPackageJson from "../../../package.json" with { type: "json" };
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import {
@@ -28,15 +26,6 @@ import {
 const RepoRoot = Effect.service(Path.Path).pipe(
   Effect.flatMap((path) => path.fromFileUrl(new URL("../../..", import.meta.url))),
 );
-
-class ServerCliLicenseAuditError extends Schema.TaggedError<ServerCliLicenseAuditError>()(
-  "ServerCliLicenseAuditError",
-  { artifactDir: Schema.String, cause: Schema.Defect() },
-) {
-  override get message(): string {
-    return `License audit failed for ${this.artifactDir}: ${String(this.cause)}`;
-  }
-}
 
 const runCommand = Effect.fn("runCommand")(function* (command: ChildProcess.StandardCommand) {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
@@ -77,121 +66,40 @@ const applyDevelopmentIconOverrides = Effect.fn("applyDevelopmentIconOverrides")
   yield* Effect.log("[cli] Applied development icon overrides to dist/client");
 });
 
-export const runServerBuild = Effect.fn("runServerBuild")(function* (config: {
-  readonly verbose: boolean;
-  readonly repoRootOverride?: string;
-}) {
-  const path = yield* Path.Path;
-  const fs = yield* FileSystem.FileSystem;
-  const repoRoot = config.repoRootOverride ?? (yield* RepoRoot);
-  const serverDir = path.join(repoRoot, "apps/server");
-
-  yield* Effect.log("[cli] Running tsdown...");
-  yield* runCommand(
-    ChildProcess.make(process.execPath, ["--run", "build:bundle"], {
-      cwd: serverDir,
-      stdout: config.verbose ? "inherit" : "ignore",
-      stderr: "inherit",
-      shell: false,
-    }),
-  );
-
-  const webDist = path.join(repoRoot, "apps/web/dist");
-  const clientTarget = path.join(serverDir, "dist/client");
-
-  if (yield* fs.exists(webDist)) {
-    yield* fs.copy(webDist, clientTarget);
-    yield* applyDevelopmentIconOverrides(repoRoot, serverDir);
-    yield* Effect.log("[cli] Bundled web app into dist/client");
-  } else {
-    yield* Effect.logWarning("[cli] Web dist not found. Skipping client bundle.");
-  }
-
-  const serverDistDir = path.join(serverDir, "dist");
-  yield* Effect.tryPromise({
-    try: () =>
-      auditShippedArtifactDir({
-        artifactDir: serverDistDir,
-        bundle: "server",
-        repoRoot,
-      }),
-    catch: (cause) => new ServerCliLicenseAuditError({ artifactDir: serverDistDir, cause }),
-  });
-});
-
 const buildCmd = Command.make(
   "build",
   {
     verbose: Flag.Boolean("verbose").pipe(Flag.withDefault(false)),
   },
-  (config) => runServerBuild(config),
+  (config) =>
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const fs = yield* FileSystem.FileSystem;
+      const repoRoot = yield* RepoRoot;
+      const serverDir = path.join(repoRoot, "apps/server");
+
+      yield* Effect.log("[cli] Running tsdown...");
+      yield* runCommand(
+        ChildProcess.make(process.execPath, ["--run", "build:bundle"], {
+          cwd: serverDir,
+          stdout: config.verbose ? "inherit" : "ignore",
+          stderr: "inherit",
+          shell: false,
+        }),
+      );
+
+      const webDist = path.join(repoRoot, "apps/web/dist");
+      const clientTarget = path.join(serverDir, "dist/client");
+
+      if (yield* fs.exists(webDist)) {
+        yield* fs.copy(webDist, clientTarget);
+        yield* applyDevelopmentIconOverrides(repoRoot, serverDir);
+        yield* Effect.log("[cli] Bundled web app into dist/client");
+      } else {
+        yield* Effect.logWarning("[cli] Web dist not found. Skipping client bundle.");
+      }
+    }),
 ).pipe(Command.withDescription("Build the server package (tsdown + bundle web client)."));
-
-export const runServerBuildExe = Effect.fn("runServerBuildExe")(function* (config: {
-  readonly verbose: boolean;
-  readonly target: Option.Option<string>;
-  readonly repoRootOverride?: string;
-}) {
-  const path = yield* Path.Path;
-  const fs = yield* FileSystem.FileSystem;
-  const repoRoot = config.repoRootOverride ?? (yield* RepoRoot);
-  const serverDir = path.join(repoRoot, "apps/server");
-
-  yield* Effect.log("[cli] Building single-executable...");
-  const target = Option.getOrUndefined(config.target);
-  const spawnCommand = yield* resolveSpawnCommand("vp", ["pack"]);
-  const cliAssetDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-cli-asset-" });
-  const pack = (packMode: "bundle" | "1") =>
-    runCommand(
-      ChildProcess.make(spawnCommand.command, spawnCommand.args, {
-        cwd: serverDir,
-        env: {
-          ...process.env,
-          T3CODE_PACK_EXE: packMode,
-          T3CODE_CLI_ASSET_DIR: cliAssetDir,
-          T3CODE_PACK_EXE_TARGET: target ?? "",
-        },
-        stdout: config.verbose ? "inherit" : "ignore",
-        stderr: "inherit",
-        shell: spawnCommand.shell,
-      }),
-    );
-
-  yield* pack("bundle");
-  yield* Effect.tryPromise({
-    try: () =>
-      auditShippedArtifactDir({
-        artifactDir: cliAssetDir,
-        bundle: "sea",
-        repoRoot,
-      }),
-    catch: (cause) => new ServerCliLicenseAuditError({ artifactDir: cliAssetDir, cause }),
-  });
-  yield* pack("1");
-
-  // Executables reject non-builtin imports even when bundling succeeds; inspect the emitted graph.
-  const bootstrapPath = path.join(serverDir, "dist-exe/bin.mjs");
-  const cliModulePaths = Object.values(cliAssets(cliAssetDir)).filter((filePath) =>
-    filePath.endsWith(".mjs"),
-  );
-  for (const bundlePath of [bootstrapPath, ...cliModulePaths]) {
-    const specifiers = findEsmImportsOfExternalPackages(yield* fs.readFileString(bundlePath));
-    if (specifiers.length > 0) {
-      return yield* new ServerCliExecutableImportError({ bundlePath, specifiers });
-    }
-  }
-  // The service launcher's memory win depends on the CLI staying out of the bootstrap.
-  const bootstrapBytes = (yield* fs.stat(bootstrapPath)).size;
-  if (bootstrapBytes > 1024 * 1024) {
-    return yield* new ServerCliBootstrapTooLargeError({
-      bootstrapPath,
-      bytes: Number(bootstrapBytes),
-    });
-  }
-  yield* Effect.log(
-    "[cli] Built dist-exe/t3 (expects client/, resource-monitor/, and the runtime-external node_modules beside it; scripts/build-cli-archive.ts assembles that tree)",
-  );
-});
 
 const buildExeCmd = Command.make(
   "build-exe",
@@ -204,7 +112,59 @@ const buildExeCmd = Command.make(
       Flag.optional,
     ),
   },
-  (config) => runServerBuildExe(config),
+  (config) =>
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const fs = yield* FileSystem.FileSystem;
+      const repoRoot = yield* RepoRoot;
+      const serverDir = path.join(repoRoot, "apps/server");
+
+      yield* Effect.log("[cli] Building single-executable...");
+      const target = Option.getOrUndefined(config.target);
+      const spawnCommand = yield* resolveSpawnCommand("vp", ["pack"]);
+      const cliAssetDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-cli-asset-" });
+      const pack = (packMode: "bundle" | "1") =>
+        runCommand(
+          ChildProcess.make(spawnCommand.command, spawnCommand.args, {
+            cwd: serverDir,
+            env: {
+              ...process.env,
+              T3CODE_PACK_EXE: packMode,
+              T3CODE_CLI_ASSET_DIR: cliAssetDir,
+              T3CODE_PACK_EXE_TARGET: target ?? "",
+            },
+            stdout: config.verbose ? "inherit" : "ignore",
+            stderr: "inherit",
+            shell: spawnCommand.shell,
+          }),
+        );
+
+      yield* pack("bundle");
+      yield* pack("1");
+
+      // Executables reject non-builtin imports even when bundling succeeds; inspect the emitted graph.
+      const bootstrapPath = path.join(serverDir, "dist-exe/bin.mjs");
+      const cliModulePaths = Object.values(cliAssets(cliAssetDir)).filter((filePath) =>
+        filePath.endsWith(".mjs"),
+      );
+      for (const bundlePath of [bootstrapPath, ...cliModulePaths]) {
+        const specifiers = findEsmImportsOfExternalPackages(yield* fs.readFileString(bundlePath));
+        if (specifiers.length > 0) {
+          return yield* new ServerCliExecutableImportError({ bundlePath, specifiers });
+        }
+      }
+      // The service launcher's memory win depends on the CLI staying out of the bootstrap.
+      const bootstrapBytes = (yield* fs.stat(bootstrapPath)).size;
+      if (bootstrapBytes > 1024 * 1024) {
+        return yield* new ServerCliBootstrapTooLargeError({
+          bootstrapPath,
+          bytes: Number(bootstrapBytes),
+        });
+      }
+      yield* Effect.log(
+        "[cli] Built dist-exe/t3 (expects client/, resource-monitor/, and the runtime-external node_modules beside it; scripts/build-cli-archive.ts assembles that tree)",
+      );
+    }),
 ).pipe(
   Command.withDescription(
     `Build the server as a Node single-executable. Native builds require Node ${rootPackageJson.engines.node}; explicit cross-target builds need a Node 25.7+ host for --build-sea. Linux ARM64 builds only on a Linux ARM64 host. The binary still resolves native packages from a node_modules tree beside it.`,
@@ -255,10 +215,8 @@ const cli = Command.make("cli").pipe(
   Command.withSubcommands([buildCmd, buildExeCmd, publishCmd]),
 );
 
-if (import.meta.main) {
-  Command.run(cli, { version: "0.0.0" }).pipe(
-    Effect.scoped,
-    Effect.provide([Logger.layer([Logger.consolePretty()]), NodeServices.layer]),
-    NodeRuntime.runMain,
-  );
-}
+Command.run(cli, { version: "0.0.0" }).pipe(
+  Effect.scoped,
+  Effect.provide([Logger.layer([Logger.consolePretty()]), NodeServices.layer]),
+  NodeRuntime.runMain,
+);

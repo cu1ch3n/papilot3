@@ -1516,4 +1516,108 @@ end`;
     expect(shortRightPage.twoColumns).toBe(true);
     expect(shortRightPage.lines.length).toBe(24);
   });
+
+  it("rejects asymmetric 3-column layouts whose wide and narrow columns could pass as two columns", () => {
+    // Courier 10pt is 6pt per char; both pages use 16pt gutters and 12 rows.
+    const pad = (text: string, width: number) => text.padEnd(width, " ").slice(0, width);
+    const threeColumnDoc = (
+      columns: ReadonlyArray<{ readonly x: number; readonly chars: number }>,
+    ) =>
+      buildPdfFixture((builder) => {
+        const mono = builder.standardFont("Courier");
+        const ops: string[] = [];
+        for (let row = 0; row < 12; row++) {
+          const y = 700 - row * 16;
+          const cells = columns.map((column, index) => {
+            const advance = index === 0 ? column.x : column.x - columns[index - 1]!.x;
+            const text = pad(
+              `Column ${index} words for row ${row + 10} and more prose here`,
+              column.chars,
+            );
+            return `${advance} 0 Td (${text}) Tj`;
+          });
+          ops.push(`BT /F1 10 Tf 0 ${y} Td ${cells.join(" ")} ET`);
+        }
+        builder.addPage({
+          bounds: [0, 0, 612, 792],
+          resources: { Font: { F1: mono } },
+          content: ops.join("\n"),
+        });
+      });
+
+    for (const columns of [
+      [
+        { x: 36, chars: 40 },
+        { x: 292, chars: 25 },
+        { x: 458, chars: 7 },
+      ],
+      [
+        { x: 112, chars: 7 },
+        { x: 170, chars: 25 },
+        { x: 336, chars: 40 },
+      ],
+    ]) {
+      const doc = threeColumnDoc(columns);
+      docs.push(doc);
+      const page = doc.page(0);
+      const label = columns.map((column) => `${column.x}+${column.chars * 6}`).join(",");
+      expect(page.twoColumns, label).toBe(false);
+      expect(page.lines.length, label).toBe(12);
+    }
+  });
+
+  it("fails closed when the page tree disagrees with its /Count or with PDFium's page order", () => {
+    const leaf = (objNum: number, parent: number) =>
+      `${objNum} 0 obj << /Type /Page /Parent ${parent} 0 R /MediaBox [0 0 200 200] >> endobj`;
+    const failsClosed = (bytes: Uint8Array, pageObjectNumbers?: ReadonlyArray<number>) => {
+      const meta = new PdfInspector(
+        bytes,
+        pageObjectNumbers ? { pageObjectNumbers } : {},
+      ).inspectPage(0);
+      return meta.allUnicodesAmbiguous && meta.hasBlendModes;
+    };
+
+    const valid = buildRawPdf([
+      `1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj`,
+      `2 0 obj << /Type /Pages /Kids [3 0 R 4 0 R] /Count 3 >> endobj`,
+      `3 0 obj << /Type /Pages /Parent 2 0 R /Kids [5 0 R 6 0 R] /Count 2 >> endobj`,
+      leaf(4, 2),
+      leaf(5, 3),
+      leaf(6, 3),
+    ]);
+    expect(failsClosed(valid)).toBe(false);
+    expect(failsClosed(valid, [5, 6, 4])).toBe(false);
+    expect(failsClosed(valid, [4, 5, 6]), "PDFium orders pages differently").toBe(true);
+    expect(failsClosed(valid, [5, 6]), "PDFium sees fewer pages").toBe(true);
+
+    const malformed: Record<string, ReadonlyArray<string>> = {
+      "root /Count too high": [
+        `1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj`,
+        `2 0 obj << /Type /Pages /Kids [3 0 R] /Count 2 >> endobj`,
+        leaf(3, 2),
+      ],
+      "nested /Count too low": [
+        `1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj`,
+        `2 0 obj << /Type /Pages /Kids [3 0 R 4 0 R] /Count 3 >> endobj`,
+        `3 0 obj << /Type /Pages /Parent 2 0 R /Kids [5 0 R 6 0 R] /Count 1 >> endobj`,
+        leaf(4, 2),
+        leaf(5, 3),
+        leaf(6, 3),
+      ],
+      "duplicate kid": [
+        `1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj`,
+        `2 0 obj << /Type /Pages /Kids [3 0 R 3 0 R] /Count 2 >> endobj`,
+        leaf(3, 2),
+      ],
+      cycle: [
+        `1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj`,
+        `2 0 obj << /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >> endobj`,
+        leaf(3, 2),
+        `4 0 obj << /Type /Pages /Parent 2 0 R /Kids [2 0 R] /Count 1 >> endobj`,
+      ],
+    };
+    for (const [label, objects] of Object.entries(malformed)) {
+      expect(failsClosed(buildRawPdf(objects)), label).toBe(true);
+    }
+  });
 });

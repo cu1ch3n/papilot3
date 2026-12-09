@@ -88,6 +88,9 @@ jobs:
       - name: Check upstream diff ledger
         run: node papilot/scripts/check-upstream-diff.ts
 
+      - name: Check production dependency licenses
+        run: node papilot/scripts/check-licenses.ts
+
       - name: Restore Vite+ task cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

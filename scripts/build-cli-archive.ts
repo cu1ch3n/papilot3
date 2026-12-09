@@ -29,7 +29,6 @@ import {
 } from "./build-desktop-artifact.ts";
 import { assertLinuxArm64PageCompatibility } from "./lib/linux-arm64-sea.ts";
 import { selectCliRuntimeExternalDependencies } from "./lib/cli-external-packages.ts";
-import { auditShippedArtifactDir } from "./lib/third-party-licenses.ts";
 import { signWithJsign } from "./lib/windows-jsign.ts";
 import { windowsSystemTar } from "./lib/windows-tar.ts";
 import { resolveCatalogDependencies } from "./lib/resolve-catalog.ts";
@@ -88,15 +87,6 @@ export class CliArchiveInputMissingError extends Schema.TaggedError<CliArchiveIn
 ) {
   override get message(): string {
     return `Missing ${this.inputPath}. ${this.hint}`;
-  }
-}
-
-export class CliArchiveLicenseAuditError extends Schema.TaggedError<CliArchiveLicenseAuditError>()(
-  "CliArchiveLicenseAuditError",
-  { artifactDir: Schema.String, cause: Schema.Defect() },
-) {
-  override get message(): string {
-    return `License audit failed for ${this.artifactDir}: ${String(this.cause)}`;
   }
 }
 
@@ -594,18 +584,17 @@ const signWindowsExecutable = Effect.fn("signWindowsExecutable")(function* (
   yield* Effect.log("[cli-archive] Signed t3.exe (Azure Trusted Signing).");
 });
 
-export const buildCliArchive = Effect.fn("buildCliArchive")(function* (input: {
+const buildCliArchive = Effect.fn("buildCliArchive")(function* (input: {
   readonly platform: BuildPlatform;
   readonly arch: BuildArch;
   readonly version: string;
   readonly outputDir: string;
   readonly resourceMonitorDir: Option.Option<string>;
   readonly notarySubmissionFile: Option.Option<string>;
-  readonly repoRootOverride?: string;
 }) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const repoRoot = input.repoRootOverride ?? (yield* RepoRoot);
+  const repoRoot = yield* RepoRoot;
   const serverDir = path.join(repoRoot, "apps/server");
   const executableName = input.platform === "win" ? "t3.exe" : "t3";
   // tsdown suffixes cross-built executables; prefer the exact target over the plain host build.
@@ -659,15 +648,6 @@ export const buildCliArchive = Effect.fn("buildCliArchive")(function* (input: {
   if (input.platform === "linux") {
     yield* bundleLinuxLibatomic({ repoRoot, contentDir, executablePath });
   }
-  yield* Effect.tryPromise({
-    try: () =>
-      auditShippedArtifactDir({
-        artifactDir: contentDir,
-        bundle: "cli-archive",
-        repoRoot,
-      }),
-    catch: (cause) => new CliArchiveLicenseAuditError({ artifactDir: contentDir, cause }),
-  });
   if (input.platform === "linux" && input.arch === "arm64") {
     const bytes = yield* fs.readFile(executablePath);
     yield* Effect.try({

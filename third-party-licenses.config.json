@@ -252,22 +252,6 @@
       "name": "SyncTeX parser (synctex.wasm) and zlib",
       "noticeFile": "papilot/packages/engine/src/render/synctex.wasm.LICENSE",
       "sourceUrl": "https://github.com/jlaurens/synctex"
-    },
-    {
-      "bundles": ["server"],
-      "license": "GPL-3.0-or-later WITH GCC-exception-3.1",
-      "name": "libatomic",
-      "noticeFile": "scripts/licenses/libatomic.LICENSE",
-      "sourceUrl": "https://gcc.gnu.org/git/?p=gcc.git;a=tree;f=libatomic",
-      "version": "GCC runtime (libatomic.so.1)"
-    },
-    {
-      "bundles": ["desktop"],
-      "license": "LGPL-2.1-or-later",
-      "name": "libffmpeg",
-      "noticeFile": "scripts/licenses/libffmpeg.LICENSE",
-      "sourceUrl": "https://github.com/electron/electron/releases/tag/v44.10.1",
-      "version": "Electron 44.10.1"
     }
   ],
   "packageOverrides": [
@@ -842,39 +826,16 @@
       "sourceUrl": "https://github.com/image-js/iobuffer"
     },
     {
-      "name": "heic-to",
-      "version": "1.5.2",
-      "license": "LGPL-3.0",
-      "sourceUrl": "https://registry.npmjs.org/heic-to/-/heic-to-1.5.2.tgz"
-    },
-    {
       "name": "@breezystack/lamejs",
       "version": "1.2.7",
-      "license": "LGPL-3.0",
-      "noticeFile": "scripts/licenses/lamejs.LICENSE",
-      "sourceUrl": "https://github.com/shijinyu/lamejs/tree/1fb0ef5fa177413107e2e107d054a9b994e3f79c/src/js"
-    },
-    {
-      "name": "@nornagon/put",
-      "version": "0.0.8",
-      "license": "MIT"
-    },
-    {
-      "name": "pause-stream",
-      "version": "0.0.11",
-      "license": "MIT OR Apache-2.0"
-    },
-    {
-      "name": "@anthropic-ai/claude-agent-sdk",
-      "license": "LicenseRef-Anthropic-Commercial"
-    },
-    {
-      "name": "@cursor/sdk",
-      "license": "LicenseRef-Cursor-SDK"
-    },
-    {
-      "name": "@cursor/sdk-darwin-arm64",
-      "license": "LicenseRef-Cursor-SDK"
+      "generatedNotices": [
+        {
+          "licenseId": "LGPL-3.0-only",
+          "preamble": [
+            "Can I use LAME in my commercial program?  \n\nYes, you can, under the restrictions of the LGPL.  The easiest\nway to do this is to:\n\n1. Link to LAME as separate jar (lame.min.js or lame.all.js)\n\n2. Fully acknowledge that you are using LAME, and give a link\n   to our web site, lame.sourceforge.net\n\n3. If you make modifications to LAME, you *must* release these\n   these modifications back to the LAME project, under the LGPL."
+          ]
+        }
+      ]
     }
   ]
 }

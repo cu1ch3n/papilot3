@@ -60,6 +60,7 @@ export async function spawnPdfProbe(options: SpawnPdfProbeOptions): Promise<Spaw
     ...subcommandArgs,
   ];
 
+  const timeoutMs = options.timeoutMs ?? 30_000;
   const start = NodePerfHooks.performance.now();
   const stdout = await new Promise<string>((resolve, reject) => {
     NodeChildProcess.execFile(
@@ -67,7 +68,9 @@ export async function spawnPdfProbe(options: SpawnPdfProbeOptions): Promise<Spaw
       args,
       {
         cwd: options.spawnCwd,
-        timeout: options.timeoutMs ?? 30_000,
+        timeout: timeoutMs,
+        // A worker stuck inside synchronous WASM never runs a SIGTERM handler.
+        killSignal: "SIGKILL",
         maxBuffer: 8 * 1024 * 1024,
         encoding: "utf8",
         windowsHide: true,
@@ -78,6 +81,10 @@ export async function spawnPdfProbe(options: SpawnPdfProbeOptions): Promise<Spaw
         },
       },
       (error, out, err) => {
+        if (error?.killed) {
+          reject(new Error(`PDF probe worker exceeded its ${timeoutMs} ms budget and was killed.`));
+          return;
+        }
         if (error) {
           const detail = [err?.trim(), out?.trim()].filter(Boolean).join("\n");
           reject(

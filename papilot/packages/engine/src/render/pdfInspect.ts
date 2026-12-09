@@ -991,7 +991,9 @@ export class PdfInspector {
   private pagesRootRef: PdfRef | null = null;
   private pageTreeValidated = false;
   private pageTreeValid = false;
+  private readonly pageObjectNumbers: ReadonlyArray<number> | undefined;
   private readonly pageEntries: Array<{
+    readonly objNum: number;
     readonly pageDict: Map<string, string>;
     readonly inheritedResources: string | undefined;
   }> = [];
@@ -1006,6 +1008,8 @@ export class PdfInspector {
       readonly maxInspectMs?: number;
       readonly maxSteps?: number;
       readonly now?: () => number;
+      /** PDFium's object number for each page index; the walked page tree must match it exactly. */
+      readonly pageObjectNumbers?: ReadonlyArray<number>;
     },
   ) {
     this.bytes = bytes;
@@ -1013,6 +1017,7 @@ export class PdfInspector {
     this.maxInspectMs = options?.maxInspectMs ?? DEFAULT_MAX_INSPECT_MS;
     this.maxSteps = options?.maxSteps ?? DEFAULT_MAX_INSPECT_STEPS;
     this.now = options?.now ?? (() => performance.now());
+    this.pageObjectNumbers = options?.pageObjectNumbers;
     this.budget = { remaining: options?.maxTotalDecodedBytes ?? MAX_TOTAL_DECODED_BYTES };
   }
 
@@ -1349,7 +1354,11 @@ export class PdfInspector {
       const nodeType = decodePdfName(node.get("Type") ?? "");
 
       if (nodeType === "Page") {
-        this.pageEntries.push({ pageDict: node, inheritedResources: nextResources });
+        this.pageEntries.push({
+          objNum: ref.objNum,
+          pageDict: node,
+          inheritedResources: nextResources,
+        });
         return 1;
       }
       if (nodeType !== "Pages") return null;
@@ -1368,11 +1377,17 @@ export class PdfInspector {
         if (subCount === null) return null;
         leafTotal += subCount;
       }
-      return leafTotal;
+      return leafTotal === declaredCount ? leafTotal : null;
     };
 
     const total = walk(this.pagesRootRef, undefined, 0);
-    this.pageTreeValid = total !== null && !this.activeGuard?.exceeded;
+    const expected = this.pageObjectNumbers;
+    this.pageTreeValid =
+      total !== null &&
+      !this.activeGuard?.exceeded &&
+      (expected === undefined ||
+        (expected.length === this.pageEntries.length &&
+          this.pageEntries.every((entry, index) => entry.objNum === expected[index])));
     return this.pageTreeValid;
   }
 

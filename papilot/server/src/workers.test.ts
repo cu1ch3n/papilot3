@@ -25,15 +25,13 @@ describe("@papilot/server worker and build-asset entry points", () => {
     expect(await runRegisteredServerWorkerSubcommand(PAPILOT_PDF_PROBE_SUBCOMMAND, [])).toBe(false);
   });
 
-  it("registers engine WASM and license runtime assets for server builds", () => {
+  it("registers engine WASM runtime assets for server builds", () => {
     resetServerWorkerSubcommandsForTests();
     const unregister = registerPapilotServerBuildAssets();
     try {
       expect(getServerRuntimeAssets().map((asset) => asset.fileName)).toEqual([
         "pdfium.wasm",
-        "pdfium.wasm.LICENSE",
         "synctex.wasm",
-        "synctex.wasm.LICENSE",
       ]);
     } finally {
       unregister();

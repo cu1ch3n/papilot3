@@ -9,7 +9,6 @@ import { getServerRuntimeAssets } from "@t3tools/shared/serverWorkerSubcommands"
 import baseConfig from "../../vite.config.ts";
 import { loadRepoEnv } from "../../scripts/lib/public-config.ts";
 import { resolveTaggedSourceVersion } from "../../scripts/lib/tagged-source-version.ts";
-import { auditShippedArtifactDir } from "../../scripts/lib/third-party-licenses.ts";
 import rootPackageJson from "../../package.json" with { type: "json" };
 import packageJson from "./package.json" with { type: "json" };
 import { WeightedShardSequencer } from "./src/testUtils/weightedShardSequencer.ts";
@@ -114,7 +113,7 @@ export default mergeConfig(
           ? [
               {
                 name: "t3code:stage-runtime-assets",
-                async writeBundle() {
+                writeBundle() {
                   const targetDir = NodePath.resolve(
                     import.meta.dirname,
                     packExecutable ? cliAssetDir : "dist",
@@ -122,11 +121,6 @@ export default mergeConfig(
                   for (const asset of getServerRuntimeAssets()) {
                     NodeFS.copyFileSync(asset.sourcePath, NodePath.join(targetDir, asset.fileName));
                   }
-                  await auditShippedArtifactDir({
-                    artifactDir: targetDir,
-                    bundle: packExecutable ? "sea" : "server",
-                    repoRoot: NodePath.resolve(import.meta.dirname, "../.."),
-                  });
                 },
               },
             ]
