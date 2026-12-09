@@ -16,7 +16,7 @@ import {
   type ThreadLayoutProps,
   type ThreadLayoutRenderer,
 } from "~/extensions/threadLayout";
-import { isPaperThread } from "./client/paperThreadMode";
+import { isPaperThread, watchPaperThread } from "./client/paperThreadMode";
 
 export const PAPILOT_PULL_REQUESTS_AND_ISSUES_FLAG = {
   id: PULL_REQUESTS_AND_ISSUES_FLAG_ID,
@@ -114,8 +114,10 @@ export function registerPapilotWeb(): () => void {
     "general",
     FeatureFlagsSettingsSection,
   );
-  const unregisterThreadLayout = registerThreadLayout("papilot-manuscript", (context) =>
-    isPaperThread(context) ? renderPaperThreadLayout : null,
+  const unregisterThreadLayout = registerThreadLayout(
+    "papilot-manuscript",
+    (context) => (isPaperThread(context) ? renderPaperThreadLayout : null),
+    watchPaperThread,
   );
 
   return () => {

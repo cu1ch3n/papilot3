@@ -4,6 +4,7 @@ import {
   type ManuscriptBuild,
   type ManuscriptStreamEvent,
   type PaperProjectDetectResult,
+  type PaperProjectGetResult,
 } from "@papilot/contracts";
 import { EnvironmentSupervisor } from "@t3tools/client-runtime/connection";
 import { currentSession } from "@t3tools/client-runtime/rpc";
@@ -24,6 +25,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import type * as RpcClient from "effect/rpc/RpcClient";
@@ -425,16 +427,42 @@ export function createRpcManuscriptClient(
   };
 }
 
-export const hasRootDocument = (found: PaperProjectDetectResult) => found.main !== null;
+interface PaperQueries {
+  readonly detect: () => Promise<PaperProjectDetectResult>;
+  readonly saved: () => Promise<PaperProjectGetResult>;
+}
 
-// Detection needs operate scope; a read-only connection falls back to whether a paper was saved.
-const paperNow = (client: PapilotClient, projectId: ProjectId) =>
-  client["papilot.paper.detect"]({ projectId }).pipe(
-    Effect.map(hasRootDocument),
-    Effect.catch(() =>
-      client["papilot.paper.get"]({ projectId }).pipe(Effect.map(({ paper }) => paper !== null)),
-    ),
-  );
+const isPapilotRpcError = Schema.is(PapilotRpcError);
+
+function settleFailure(error: unknown): false | null {
+  if (isPapilotRpcError(error) && error.code === "unavailable") return false;
+  // The connection isn't up or dropped the call; asking again may work.
+  if (
+    Predicate.isTagged(error, "EnvironmentRpcUnavailableError") ||
+    Predicate.isTagged(error, "RpcClientError")
+  ) {
+    throw error;
+  }
+  return null;
+}
+
+/**
+ * Whether the checkout has a root LaTeX document now, by the server's discovery. Discovery needs
+ * operate scope, so a read-only connection is told whether a paper was saved instead. Papilot being
+ * unavailable here means "not a paper", a dropped connection rejects, and other failures give null.
+ */
+export async function decidePaper(queries: PaperQueries): Promise<boolean | null> {
+  try {
+    return (await queries.detect()).main !== null;
+  } catch (error) {
+    if (!Predicate.isTagged(error, "EnvironmentAuthorizationError")) return settleFailure(error);
+  }
+  try {
+    return (await queries.saved()).paper !== null;
+  } catch (error) {
+    return settleFailure(error);
+  }
+}
 
 const runOf = (
   shell: {
@@ -451,22 +479,20 @@ export const serverPaperDetection: PaperDetection = {
         : (drafts.getDraftSession(target.draftId)?.environmentId ??
           drafts.getPromotedDraftRedirect(target.draftId)?.environmentId);
     if (environmentId === undefined) throw new Error("This draft has no environment yet.");
-    const result = await runAtomCommand(
-      appAtomRegistry,
-      papilotCommand,
-      { environmentId, input: (client) => paperNow(client, projectId) },
-      { reportFailure: false },
-    );
-    if (AsyncResult.isSuccess(result)) return result.value === true;
-    const error = Cause.squash(result.cause);
-    // An answer from the server, or a connection that can't reach Papilot, won't change by retrying.
-    if (
-      Predicate.isTagged(error, "PapilotRpcError") ||
-      Predicate.isTagged(error, "EnvironmentAuthorizationError")
-    ) {
-      return null;
-    }
-    throw error;
+    const call = async <A>(run: (client: PapilotClient) => Effect.Effect<A, PapilotCallError>) => {
+      const result = await runAtomCommand(
+        appAtomRegistry,
+        papilotCommand,
+        { environmentId, input: run },
+        { reportFailure: false },
+      );
+      if (AsyncResult.isSuccess(result)) return result.value as A;
+      throw Cause.squash(result.cause);
+    };
+    return decidePaper({
+      detect: () => call((client) => client["papilot.paper.detect"]({ projectId })),
+      saved: () => call((client) => client["papilot.paper.get"]({ projectId })),
+    });
   },
   watchRuns: (target, onFinished) => {
     if (target.kind !== "server") return () => undefined;
