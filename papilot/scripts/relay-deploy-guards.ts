@@ -83,31 +83,31 @@ export function assertCiDeployEnvironment(
   env: Readonly<Record<string, string | undefined>>,
 ): ValidationResult {
   const errors: Array<string> = [];
-  if (trimmed(env, "GITHUB_ACTIONS") !== "true") {
+  if (trimmed(env, "CI") !== "true" || trimmed(env, "GITHUB_ACTIONS") !== "true") {
     errors.push(
-      `Deploys are CI-only (Cloudflare HTTP state store has no cross-process lease). Run 'pnpm relay:plan --stage ${stage}' locally and deploy via GitHub Actions workflow "${EXPECTED_CI_WORKFLOW_NAME}".`,
+      `Cloud relay plan and deploy are CI-only (local runs against the cloud are disabled). Dispatch GitHub Actions workflow "${EXPECTED_CI_WORKFLOW_NAME}" on refs/heads/main with operation=plan (or operation=deploy) and stage=${stage}.`,
     );
     return { ok: false, errors };
   }
   const repo = trimmed(env, "GITHUB_REPOSITORY");
   if (repo !== EXPECTED_CI_REPOSITORY) {
     errors.push(
-      `Invalid GITHUB_REPOSITORY for relay deploy: expected ${JSON.stringify(EXPECTED_CI_REPOSITORY)}, got ${JSON.stringify(repo)}.`,
+      `Invalid GITHUB_REPOSITORY for relay operation: expected ${JSON.stringify(EXPECTED_CI_REPOSITORY)}, got ${JSON.stringify(repo)}.`,
     );
   }
   const workflow = trimmed(env, "GITHUB_WORKFLOW");
   const workflowRef = trimmed(env, "GITHUB_WORKFLOW_REF");
   if (workflow !== EXPECTED_CI_WORKFLOW_NAME && !workflowRef.includes(EXPECTED_CI_WORKFLOW_PATH)) {
     errors.push(
-      `Invalid CI workflow for relay deploy: expected "${EXPECTED_CI_WORKFLOW_NAME}" (${EXPECTED_CI_WORKFLOW_PATH}), got workflow=${JSON.stringify(workflow)} ref=${JSON.stringify(workflowRef)}.`,
+      `Invalid CI workflow for relay operation: expected "${EXPECTED_CI_WORKFLOW_NAME}" (${EXPECTED_CI_WORKFLOW_PATH}), got workflow=${JSON.stringify(workflow)} ref=${JSON.stringify(workflowRef)}.`,
     );
   }
   const gitRef = trimmed(env, "GITHUB_REF");
   if (gitRef.length === 0) {
-    errors.push("Missing GITHUB_REF in CI deploy environment.");
+    errors.push("Missing GITHUB_REF in CI environment.");
   } else if (gitRef !== "refs/heads/main") {
     errors.push(
-      `Papilot relay deploys for stage ${JSON.stringify(stage)} are allowed only from refs/heads/main (got ${JSON.stringify(gitRef)}).`,
+      `Papilot relay operations for stage ${JSON.stringify(stage)} are allowed only from refs/heads/main (got ${JSON.stringify(gitRef)}).`,
     );
   }
   return { ok: errors.length === 0, errors };
@@ -138,8 +138,6 @@ export const RELAY_EFFECTIVE_ENV_KEYS: ReadonlyArray<string> = [
   "GITHUB_WORKFLOW_REF",
   "GITHUB_REF",
   "CI",
-  "ALCHEMY_HOME",
-  "ALCHEMY_PROFILE",
 ];
 
 interface PinnedAlchemyConfigModules {
@@ -652,7 +650,9 @@ export function checkStructuredAlchemyPlan(
     const action = node.action;
     if (action === "noop") continue;
 
-    const classification = RESOURCE_TYPE_CLASSIFICATION[resourceType];
+    const classification = Object.hasOwn(RESOURCE_TYPE_CLASSIFICATION, resourceType)
+      ? RESOURCE_TYPE_CLASSIFICATION[resourceType]
+      : undefined;
     const key = `${logicalId}:${action}`;
 
     if (classification === undefined) {

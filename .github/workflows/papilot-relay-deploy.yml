@@ -1,14 +1,22 @@
 name: Papilot Relay Deploy
 
-# Deploys upstream's infra/relay into Papilot's own Cloudflare, PlanetScale, Clerk, and Axiom
-# accounts via the single-plan guarded runner (papilot/scripts/relay-deploy.ts). Raw `alchemy
-# deploy` is forbidden; see docs/papilot/relay.md.
+# Plans and deploys upstream's infra/relay into Papilot's own Cloudflare, PlanetScale, Clerk, and
+# Axiom accounts via the single-plan guarded runner (papilot/scripts/relay-deploy.ts). Both plan
+# and deploy are CI-only from refs/heads/main; see docs/papilot/relay.md.
 # Upstream's deploy-relay.yml, relay-preview.yml, and relay-preview-cleanup.yml stay disabled.
 on:
   workflow_dispatch:
     inputs:
+      operation:
+        description: Operation to run (plan previews changes without applying; deploy applies the guarded plan).
+        type: choice
+        required: true
+        default: plan
+        options:
+          - plan
+          - deploy
       stage:
-        description: Alchemy stage to deploy (deploy prod once before creating staging).
+        description: Alchemy stage to target (deploy prod once before creating staging).
         type: choice
         required: true
         default: staging
@@ -27,17 +35,12 @@ permissions:
   contents: read
   id-token: none
 
-# Single concurrency group shared by prod and staging so both stages never mutate
-# shared PlanetScale database ACLs or migrations concurrently.
-concurrency:
-  group: papilot-relay
-  cancel-in-progress: false
-
 jobs:
   refuse_non_main_ref:
-    name: Refuse non-main relay deploy (${{ inputs.stage }})
-    # Fail closed without attaching any GitHub Environment or write-capable secrets when
-    # dispatched from a non-main branch; feature branches must never receive deploy secrets.
+    name: Refuse non-main relay ${{ inputs.operation }} (${{ inputs.stage }})
+    # Fail closed without attaching concurrency, a GitHub Environment, or any secrets when
+    # dispatched from a non-main branch so feature branches never receive cloud secrets and never
+    # displace a pending main deploy.
     if: >-
       github.repository == 'cu1ch3n/papilot3' &&
       github.ref != 'refs/heads/main'
@@ -46,15 +49,20 @@ jobs:
     steps:
       - name: Fail closed on non-main ref
         run: |
-          echo "::error::Papilot relay deploys (both staging and prod) are allowed only from refs/heads/main (got ${GITHUB_REF}). Feature branches cannot receive write-capable deploy secrets."
+          echo "::error::Papilot relay plan and deploy (both staging and prod) are allowed only from refs/heads/main (got ${GITHUB_REF}). Feature branches cannot receive cloud secrets; run offline CI checks instead."
           exit 1
 
   deploy_relay:
-    name: Deploy Papilot relay (${{ inputs.stage }})
-    # Guard: run only in the Papilot repo, and allow BOTH staging and prod deploys only from main.
+    name: Papilot relay ${{ inputs.operation }} (${{ inputs.stage }})
+    # Guard: run only in the Papilot repo on refs/heads/main for BOTH staging and prod.
     if: >-
       github.repository == 'cu1ch3n/papilot3' &&
       github.ref == 'refs/heads/main'
+    # Concurrency lives on the secret-holding job so a refused non-main dispatch cannot displace a
+    # pending main deploy, while prod and staging remain serialized against shared PlanetScale ACLs.
+    concurrency:
+      group: papilot-relay
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment:
@@ -105,8 +113,8 @@ jobs:
         with:
           install-args: "--filter=t3code-relay..."
 
-      - name: Validate, guard single plan, and deploy Papilot relay (${{ inputs.stage }})
-        run: node papilot/scripts/relay-deploy.ts deploy --stage "${{ inputs.stage }}"
+      - name: Validate, guard single plan, and run Papilot relay ${{ inputs.operation }} (${{ inputs.stage }})
+        run: node papilot/scripts/relay-deploy.ts "${{ inputs.operation }}" --stage "${{ inputs.stage }}"
         env:
           # Redirect PublishClientConfig away from repo-root .env on the runner.
           T3CODE_RELAY_CLIENT_CONFIG_ENV: ${{ runner.temp }}/relay-client-config.env

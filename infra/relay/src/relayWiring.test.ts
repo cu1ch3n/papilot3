@@ -1,6 +1,7 @@
-// @effect-diagnostics nodeBuiltinImport:off unsafeEffectTypeAssertion:off anyUnknownInErrorContext:off processEnvInEffect:off - test suite checks real workflow/source wiring, Alchemy stack registration, real migrations directory, in-memory Alchemist deploys, and local PG17 integration.
+// @effect-diagnostics nodeBuiltinImport:off unsafeEffectTypeAssertion:off anyUnknownInErrorContext:off - test suite checks real workflow/source wiring, Alchemy stack registration, real migrations directory, in-memory Alchemist deploys, and local PG17 integration.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
+import * as NodeModule from "node:module";
 import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -10,8 +11,7 @@ import * as Alchemy from "alchemy";
 import * as Alchemist from "alchemy/Alchemist";
 import * as Output from "alchemy/Output";
 import * as Provider from "alchemy/Provider";
-import { State, inMemoryState } from "alchemy/State";
-import * as Provisioning from "alchemy/State/Provisioning";
+import { inMemoryState } from "alchemy/State";
 import * as Test from "@alchemy.run/test/Vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { afterAll, beforeAll, describe, expect, it } from "@effect/vitest";
@@ -43,9 +43,7 @@ import {
 import {
   parseRelayDeployArgs,
   runAlchemistGuardedDeploy,
-  verifyCloudflareStateStoreExists,
   verifyLivePlanetscaleBranchSku,
-  withPlanNoBootstrapGuard,
 } from "../../../papilot/scripts/relay-deploy.ts";
 import {
   CLIENT_CONFIG_FORMAT_VERSION,
@@ -1094,16 +1092,35 @@ describe("Papilot relay workflow deploy guards, CI-only gate, resource-TYPE clas
 
   const validCiEnv = (stage: "prod" | "staging") => ({
     ...(stage === "prod" ? validProdEnv : validStagingEnv),
+    CI: "true",
     GITHUB_ACTIONS: "true",
     GITHUB_REPOSITORY: EXPECTED_CI_REPOSITORY,
     GITHUB_WORKFLOW: EXPECTED_CI_WORKFLOW_NAME,
     GITHUB_REF: "refs/heads/main",
   });
 
-  it("enforces CI-only main-branch deploy gate for BOTH staging and prod, refuses infra/relay/.env in CI, and uses pinned Alchemy config loader for empty-shell fallback and KEY: value syntax", async () => {
-    // 1. Local deploy is refused; BOTH staging and prod require refs/heads/main in CI.
+  it("enforces CI-only (CI=true + GITHUB_ACTIONS=true + main) gate for BOTH staging and prod, refuses infra/relay/.env in CI, and uses pinned Alchemy config loader for empty-shell fallback and KEY: value syntax", async () => {
+    // 1. Local runs (missing CI=true or missing GITHUB_ACTIONS=true) are refused; BOTH staging and prod require refs/heads/main in CI.
     expect(assertCiDeployEnvironment("staging", validStagingEnv).ok).toBe(false);
     expect(assertCiDeployEnvironment("prod", validProdEnv).ok).toBe(false);
+    expect(
+      assertCiDeployEnvironment("staging", {
+        ...validCiEnv("staging"),
+        CI: "false",
+      }).ok,
+    ).toBe(false);
+    expect(
+      assertCiDeployEnvironment("prod", {
+        ...validCiEnv("prod"),
+        CI: undefined,
+      }).ok,
+    ).toBe(false);
+    expect(
+      assertCiDeployEnvironment("prod", {
+        ...validCiEnv("prod"),
+        GITHUB_ACTIONS: undefined,
+      }).ok,
+    ).toBe(false);
     expect(
       assertCiDeployEnvironment("prod", {
         ...validCiEnv("prod"),
@@ -1265,7 +1282,8 @@ describe("Papilot relay workflow deploy guards, CI-only gate, resource-TYPE clas
       }
     }
 
-    // 4. Arbitrary names (`StagingBranch`, `RelayEvents`) and unclassified types fail closed!
+    // 4. Arbitrary names (`StagingBranch`, `RelayEvents`), unclassified types, and Object.prototype
+    //    keys (`constructor`, `__proto__`, `toString`) ALL fail closed!
     expect(
       checkStructuredAlchemyPlan({
         resources: {
@@ -1284,6 +1302,19 @@ describe("Papilot relay workflow deploy guards, CI-only gate, resource-TYPE clas
         },
       }).violations,
     ).toHaveLength(3);
+
+    for (const protoType of ["constructor", "__proto__", "toString"] as const) {
+      const protoResult = checkStructuredAlchemyPlan({
+        resources: {
+          SneakyResource: {
+            resource: { LogicalId: "SneakyResource", Type: protoType },
+            action: "create",
+          },
+        },
+      });
+      expect(protoResult.ok).toBe(false);
+      expect(protoResult.violations[0]).toMatch(/Unclassified resource type/);
+    }
 
     // 5. Bare resource IDs and wildcards rejected.
     expect(parsePlanAllowlist("RelayHyperdrive").ok).toBe(false);
@@ -1373,7 +1404,7 @@ describe("Papilot relay workflow deploy guards, CI-only gate, resource-TYPE clas
   });
 
   it.effect(
-    "exercises the REAL production runAlchemistGuardedDeploy path: blocks failed SKU check, refuses destroy, prevents local plan from bootstrapping missing state store via real Provisioning.deployMissing, pins exact deletions shape, and hands identical snapshot to Alchemist.apply",
+    "exercises the REAL production runAlchemistGuardedDeploy path: refuses all local runs (plan/deploy/destroy), blocks failed SKU check, supports CI plan with zero apply, pins exact deletions shape, and hands identical snapshot to Alchemist.apply",
     () =>
       Effect.gen(function* () {
         expect(parseRelayDeployArgs(["deploy", "--stage", "staging", "--force"]).ok).toBe(false);
@@ -1413,7 +1444,7 @@ describe("Papilot relay workflow deploy guards, CI-only gate, resource-TYPE clas
         );
 
         try {
-          // 1. Finding 3: destroy mode is refused before plan or apply ever runs.
+          // 1. destroy mode is refused before plan or apply ever runs (even in CI).
           let destroyPlanCalls = 0;
           let destroyApplyCalls = 0;
           const destroyBlocked = yield* runAlchemistGuardedDeploy({
@@ -1444,42 +1475,60 @@ describe("Papilot relay workflow deploy guards, CI-only gate, resource-TYPE clas
           expect(destroyPlanCalls).toBe(0);
           expect(destroyApplyCalls).toBe(0);
 
-          // 2. Local deploy without GITHUB_ACTIONS is refused before Alchemist.plan is ever called.
-          let localPlanCalls = 0;
-          const localBlocked = yield* runAlchemistGuardedDeploy({
-            fromPromise: Effect.promise,
-            mode: "deploy",
-            stage: "staging",
-            env: validStagingEnv,
-            relayDir: tmpEmptyRelayDir,
-            verifyLiveSku: async () => ({ ok: true, errors: [] }),
-            importStack: () => Effect.succeed(makeStack(true)),
-            plan: (stack, opts) => {
-              localPlanCalls += 1;
-              return Alchemist.plan({
-                stack,
-                stage: opts.stage,
-                operation: "deploy",
-                updateStateStore: opts.updateStateStore,
+          // 2. Local runs outside CI (missing CI=true or GITHUB_ACTIONS=true) are refused for ALL
+          //    modes (plan, deploy, destroy) and point to the CI plan job, with 0 plan/apply calls.
+          for (const mode of ["plan", "deploy", "destroy"] as const) {
+            for (const nonCiEnv of [
+              validStagingEnv,
+              { ...validCiEnv("staging"), CI: "false" },
+              { ...validCiEnv("staging"), GITHUB_ACTIONS: undefined },
+            ]) {
+              let localPlanCalls = 0;
+              let localApplyCalls = 0;
+              const localBlocked = yield* runAlchemistGuardedDeploy({
+                fromPromise: Effect.promise,
+                mode,
+                stage: "staging",
+                env: nonCiEnv,
+                relayDir: tmpEmptyRelayDir,
+                verifyLiveSku: async () => ({ ok: true, errors: [] }),
+                importStack: () => Effect.succeed(makeStack(true)),
+                plan: (stack, opts) => {
+                  localPlanCalls += 1;
+                  return Alchemist.plan({
+                    stack,
+                    stage: opts.stage,
+                    operation: "deploy",
+                    updateStateStore: opts.updateStateStore,
+                  });
+                },
+                apply: () =>
+                  Effect.sync(() => {
+                    localApplyCalls += 1;
+                  }),
+                log: () => {},
+                logError: () => {},
               });
-            },
-            apply: (snap) => Alchemist.apply(snap),
-            log: () => {},
-            logError: () => {},
-          });
-          expect(localBlocked.ok).toBe(false);
-          expect(localPlanCalls).toBe(0);
+              expect(localBlocked.ok).toBe(false);
+              expect(localBlocked.applied).toBe(false);
+              expect(localPlanCalls).toBe(0);
+              expect(localApplyCalls).toBe(0);
+              if (mode !== "destroy") {
+                expect(localBlocked.errors[0]).toMatch(/operation=plan/i);
+              }
+            }
+          }
 
-          // 3. Finding 1: Failed live PlanetScale SKU check (e.g. has_replicas=true) prevents BOTH
-          //    plan and apply on both deploy and plan modes (kills any skip-SKU-check mutation!).
-          for (const mode of ["deploy", "plan"] as const) {
+          // 3. Failed live PlanetScale SKU check (e.g. has_replicas=true) prevents BOTH plan and
+          //    apply on both CI plan and CI deploy modes.
+          for (const mode of ["plan", "deploy"] as const) {
             let skuFailPlanCalls = 0;
             let skuFailApplyCalls = 0;
             const skuBlocked = yield* runAlchemistGuardedDeploy({
               fromPromise: Effect.promise,
               mode,
               stage: "staging",
-              env: mode === "deploy" ? validCiEnv("staging") : validStagingEnv,
+              env: validCiEnv("staging"),
               relayDir: tmpEmptyRelayDir,
               verifyLiveSku: (env) =>
                 verifyLivePlanetscaleBranchSku({
@@ -1495,7 +1544,6 @@ describe("Papilot relay workflow deploy guards, CI-only gate, resource-TYPE clas
                       { status: 200 },
                     ),
                 }),
-              verifyStateStoreExists: async () => ({ ok: true, errors: [] }),
               importStack: () => Effect.succeed(makeStack(true)),
               plan: (stack, opts) => {
                 skuFailPlanCalls += 1;
@@ -1519,169 +1567,24 @@ describe("Papilot relay workflow deploy guards, CI-only gate, resource-TYPE clas
             expect(skuFailApplyCalls).toBe(0);
           }
 
-          // 4. Finding 1 & 2a: Read-only Cloudflare state-store pre-check aborts local plan on:
-          //    (a) 404 missing store, (b) cold cache (existing store, no cached credentials),
-          //    (c) stale accountId in cache, (d) 401 auth failure, (e) outdated store version —
-          //    recording EVERY Cloudflare HTTP call and asserting ZERO uploads or writes!
-          const coldAlchemyHome = NodeFS.mkdtempSync(
-            NodePath.join(NodeOS.tmpdir(), "papilot-alchemy-cold-"),
-          );
-          try {
-            const missingStoreCheck = yield* Effect.promise(() =>
-              verifyCloudflareStateStoreExists({
-                env: validStagingEnv,
-                alchemyHome: coldAlchemyHome,
-                fetchImpl: async () =>
-                  new Response(JSON.stringify({ success: false }), { status: 404 }),
-              }),
-            );
-            expect(missingStoreCheck.ok).toBe(false);
-
-            // Cold-cache run against an EXISTING state store: MUST abort before credential refresh
-            // with ZERO Cloudflare uploads/writes (strictly GET only) and 0 plan/apply calls!
-            const coldOps: Array<{ readonly method: string; readonly url: string }> = [];
-            const coldFetch: typeof fetch = async (inputUrl, init) => {
-              const urlStr = typeof inputUrl === "string" ? inputUrl : inputUrl.toString();
-              coldOps.push({ method: (init?.method ?? "GET").toUpperCase(), url: urlStr });
-              return new Response(JSON.stringify({ success: true }), { status: 200 });
-            };
-            let coldPlanCalls = 0;
-            let coldApplyCalls = 0;
-            const coldCacheBlocked = yield* runAlchemistGuardedDeploy({
-              fromPromise: Effect.promise,
-              mode: "plan",
-              stage: "staging",
-              env: { ...validStagingEnv, ALCHEMY_HOME: coldAlchemyHome },
-              relayDir: tmpEmptyRelayDir,
-              verifyLiveSku: async () => ({ ok: true, errors: [] }),
-              verifyStateStoreExists: (env) =>
-                verifyCloudflareStateStoreExists({ env, fetchImpl: coldFetch }),
-              importStack: () => Effect.succeed(makeStack(true)),
-              plan: (stack, opts) => {
-                coldPlanCalls += 1;
-                return Alchemist.plan({
-                  stack,
-                  stage: opts.stage,
-                  operation: "deploy",
-                  updateStateStore: opts.updateStateStore,
-                });
-              },
-              apply: () =>
-                Effect.sync(() => {
-                  coldApplyCalls += 1;
-                }),
-              log: () => {},
-              logError: () => {},
-            });
-            expect(coldCacheBlocked.ok).toBe(false);
-            expect(coldCacheBlocked.errors[0]).toMatch(
-              /cached Cloudflare state-store credentials/i,
-            );
-            expect(coldPlanCalls).toBe(0);
-            expect(coldApplyCalls).toBe(0);
-            expect(coldOps.length).toBeGreaterThan(0);
-            expect(coldOps.every((op) => op.method === "GET")).toBe(true);
-            expect(
-              coldOps.some((op) => op.url.includes("preview") || op.url.includes("secrets-store")),
-            ).toBe(false);
-
-            // Stale accountId in cache -> aborts with zero writes!
-            const cacheDir = NodePath.join(coldAlchemyHome, "profiles", "default", "state-stores");
-            NodeFS.mkdirSync(cacheDir, { recursive: true });
-            const cacheFile = NodePath.join(cacheDir, "cloudflare.json");
-            NodeFS.writeFileSync(
-              cacheFile,
-              JSON.stringify({
-                stores: {
-                  "alchemy-state-store": {
-                    url: "https://alchemy-state-store.example.workers.dev",
-                    authToken: "cached-token",
-                    accountId: "stale-other-account",
-                  },
-                },
-              }),
-            );
-            const staleAccountRes = yield* Effect.promise(() =>
-              verifyCloudflareStateStoreExists({
-                env: { ...validStagingEnv, ALCHEMY_HOME: coldAlchemyHome },
-                fetchImpl: coldFetch,
-              }),
-            );
-            expect(staleAccountRes.ok).toBe(false);
-
-            // Matching accountId but 401 auth failure -> aborts before edge-preview refresh!
-            NodeFS.writeFileSync(
-              cacheFile,
-              JSON.stringify({
-                stores: {
-                  "alchemy-state-store": {
-                    url: "https://alchemy-state-store.example.workers.dev",
-                    authToken: "expired-token",
-                    accountId: validStagingEnv.CLOUDFLARE_ACCOUNT_ID,
-                  },
-                },
-              }),
-            );
-            const auth401Ops: Array<{ readonly method: string; readonly url: string }> = [];
-            const auth401Res = yield* Effect.promise(() =>
-              verifyCloudflareStateStoreExists({
-                env: { ...validStagingEnv, ALCHEMY_HOME: coldAlchemyHome },
-                fetchImpl: async (inputUrl, init) => {
-                  const urlStr = typeof inputUrl === "string" ? inputUrl : inputUrl.toString();
-                  auth401Ops.push({ method: (init?.method ?? "GET").toUpperCase(), url: urlStr });
-                  if (urlStr.endsWith("/settings")) {
-                    return new Response(JSON.stringify({ success: true }), { status: 200 });
-                  }
-                  if (urlStr.endsWith("/version")) {
-                    return new Response(JSON.stringify({ version: 8 }), { status: 200 });
-                  }
-                  return new Response("Unauthorized", { status: 401 });
-                },
-              }),
-            );
-            expect(auth401Res.ok).toBe(false);
-            expect(auth401Ops.every((op) => op.method === "GET")).toBe(true);
-
-            // Warm valid cache (matching accountId, v8, 200 /state/stacks) -> passes read-only!
-            const warmOps: Array<{ readonly method: string; readonly url: string }> = [];
-            const presentStoreCheck = yield* Effect.promise(() =>
-              verifyCloudflareStateStoreExists({
-                env: { ...validStagingEnv, ALCHEMY_HOME: coldAlchemyHome },
-                fetchImpl: async (inputUrl, init) => {
-                  const urlStr = typeof inputUrl === "string" ? inputUrl : inputUrl.toString();
-                  warmOps.push({ method: (init?.method ?? "GET").toUpperCase(), url: urlStr });
-                  if (urlStr.endsWith("/settings")) {
-                    return new Response(JSON.stringify({ success: true }), { status: 200 });
-                  }
-                  if (urlStr.endsWith("/version")) {
-                    return new Response(JSON.stringify({ version: 8 }), { status: 200 });
-                  }
-                  return new Response(JSON.stringify([]), { status: 200 });
-                },
-              }),
-            );
-            expect(presentStoreCheck.ok).toBe(true);
-            expect(warmOps.every((op) => op.method === "GET")).toBe(true);
-          } finally {
-            NodeFS.rmSync(coldAlchemyHome, { recursive: true, force: true });
-          }
-
-          let missingStorePlanCalls = 0;
-          const missingStoreBlocked = yield* runAlchemistGuardedDeploy({
+          // 4. Real CI plan path (`mode: "plan"` on refs/heads/main): computes 1 guarded plan
+          //    snapshot and NEVER calls Alchemist.apply.
+          let ciPlanCalls = 0;
+          let ciPlanApplyCalls = 0;
+          const ciPlanResult = yield* runAlchemistGuardedDeploy({
             fromPromise: Effect.promise,
             mode: "plan",
             stage: "staging",
-            env: validStagingEnv,
+            env: validCiEnv("staging"),
             relayDir: tmpEmptyRelayDir,
-            verifyLiveSku: async () => ({ ok: true, errors: [] }),
-            verifyStateStoreExists: (env) =>
-              verifyCloudflareStateStoreExists({
-                env,
-                fetchImpl: async () => new Response("{}", { status: 404 }),
-              }),
+            verifyLiveSku: async () => ({
+              ok: true,
+              observedClusterName: "PS_5_AWS_X86",
+              errors: [],
+            }),
             importStack: () => Effect.succeed(makeStack(true)),
             plan: (stack, opts) => {
-              missingStorePlanCalls += 1;
+              ciPlanCalls += 1;
               return Alchemist.plan({
                 stack,
                 stage: opts.stage,
@@ -1689,94 +1592,19 @@ describe("Papilot relay workflow deploy guards, CI-only gate, resource-TYPE clas
                 updateStateStore: opts.updateStateStore,
               });
             },
-            apply: (snap) => Alchemist.apply(snap),
+            apply: () =>
+              Effect.sync(() => {
+                ciPlanApplyCalls += 1;
+              }),
             log: () => {},
             logError: () => {},
           });
-          expect(missingStoreBlocked.ok).toBe(false);
-          expect(missingStorePlanCalls).toBe(0);
+          expect(ciPlanResult.ok).toBe(true);
+          expect(ciPlanResult.applied).toBe(false);
+          expect(ciPlanCalls).toBe(1);
+          expect(ciPlanApplyCalls).toBe(0);
 
-          // 5. Finding 2b: Even with the REAL pinned Provisioning.deployMissing provisioner and
-          //    CI unset locally, local plan via withPlanNoBootstrapGuard executes ZERO bootstrap calls!
-          const bracketEffect = <B, E, R>(
-            acquire: () => string | undefined,
-            use: (resource: string | undefined) => Effect.Effect<B, E, R>,
-            release: (resource: string | undefined) => void,
-          ): Effect.Effect<B, E, R> =>
-            Effect.acquireUseRelease(Effect.sync(acquire), use, (v) =>
-              Effect.sync(() => release(v)),
-            );
-
-          let bootstrapCalls = 0;
-          const prevCi = process.env.CI;
-          delete process.env.CI;
-          try {
-            const missingProvisionerState = Layer.effect(
-              State,
-              Effect.gen(function* () {
-                const ctx = yield* Effect.context<never>();
-                const fallbackService = yield* Effect.flatten(State).pipe(Effect.provide(state));
-                return Provisioning.deployMissing(
-                  {
-                    backend: "cloudflare",
-                    label: "Cloudflare State Store 'alchemy-state-store'",
-                    configured: false,
-                  },
-                  Effect.sync(() => {
-                    bootstrapCalls += 1;
-                    return fallbackService;
-                  }),
-                ).pipe(Effect.provideContext(ctx), Effect.orDie);
-              }),
-            );
-            const missingStateStack = Alchemy.Stack(
-              "T3CodeRelayMissingStoreTest",
-              { providers: fakeWorkerProvider, state: missingProvisionerState },
-              Effect.gen(function* () {
-                const api = yield* FakeWorker("Api", { label: "v1" });
-                return { workerName: api.workerName };
-              }),
-            );
-
-            const provisionerExit = yield* Effect.exit(
-              Effect.gen(() =>
-                runAlchemistGuardedDeploy({
-                  fromPromise: Effect.promise,
-                  mode: "plan",
-                  stage: "staging",
-                  env: validStagingEnv,
-                  relayDir: tmpEmptyRelayDir,
-                  verifyLiveSku: async () => ({ ok: true, errors: [] }),
-                  verifyStateStoreExists: async () => ({ ok: true, errors: [] }),
-                  importStack: () => Effect.succeed(missingStateStack),
-                  plan: (stack, opts) =>
-                    withPlanNoBootstrapGuard(
-                      () =>
-                        Alchemist.plan({
-                          stack,
-                          stage: opts.stage,
-                          operation: "deploy",
-                          updateStateStore: opts.updateStateStore,
-                        }),
-                      bracketEffect,
-                      opts.ciReadOnlyPlan,
-                    ),
-                  apply: (snap) => Alchemist.apply(snap),
-                  log: () => {},
-                  logError: () => {},
-                }),
-              ),
-            );
-            expect(Exit.isFailure(provisionerExit)).toBe(true);
-            expect(bootstrapCalls).toBe(0);
-            expect(process.env.CI).toBeUndefined();
-          } finally {
-            if (prevCi !== undefined) {
-              process.env.CI = prevCi;
-            }
-          }
-
-          // 6. Real CI deploy path: Alchemist.plan called ONCE, assertValidNativePlanShape succeeds,
+          // 5. Real CI deploy path: Alchemist.plan called ONCE, assertValidNativePlanShape succeeds,
           //    and Alchemist.apply receives the IDENTICAL snapshot object reference (`===`).
           const plannedSnapshots: Array<unknown> = [];
           const appliedSnapshots: Array<unknown> = [];
@@ -1794,22 +1622,17 @@ describe("Papilot relay workflow deploy guards, CI-only gate, resource-TYPE clas
             }),
             importStack: () => Effect.succeed(makeStack(true)),
             plan: (stack, opts) =>
-              withPlanNoBootstrapGuard(
-                () =>
-                  Alchemist.plan({
-                    stack,
-                    stage: opts.stage,
-                    operation: "deploy",
-                    updateStateStore: opts.updateStateStore,
-                  }).pipe(
-                    Effect.tap((snap) =>
-                      Effect.sync(() => {
-                        plannedSnapshots.push(snap);
-                      }),
-                    ),
-                  ),
-                bracketEffect,
-                opts.ciReadOnlyPlan,
+              Alchemist.plan({
+                stack,
+                stage: opts.stage,
+                operation: "deploy",
+                updateStateStore: opts.updateStateStore,
+              }).pipe(
+                Effect.tap((snap) =>
+                  Effect.sync(() => {
+                    plannedSnapshots.push(snap);
+                  }),
+                ),
               ),
             apply: (snap) =>
               Effect.sync(() => {
@@ -1826,7 +1649,7 @@ describe("Papilot relay workflow deploy guards, CI-only gate, resource-TYPE clas
           expect(appliedSnapshots).toHaveLength(1);
           expect(appliedSnapshots[0]).toBe(plannedSnapshots[0]);
 
-          // 7. Real deletion of Cloudflare.Worker in the same in-memory state store is BLOCKED
+          // 6. Real deletion of Cloudflare.Worker in the same in-memory state store is BLOCKED
           //    by Finding 4's guard — Alchemist.apply is NEVER invoked!
           let deleteApplyCalls = 0;
           const blockedDelete = yield* runAlchemistGuardedDeploy({
@@ -1838,17 +1661,12 @@ describe("Papilot relay workflow deploy guards, CI-only gate, resource-TYPE clas
             verifyLiveSku: async () => ({ ok: true, errors: [] }),
             importStack: () => Effect.succeed(makeStack(false)),
             plan: (stack, opts) =>
-              withPlanNoBootstrapGuard(
-                () =>
-                  Alchemist.plan({
-                    stack,
-                    stage: opts.stage,
-                    operation: "deploy",
-                    updateStateStore: opts.updateStateStore,
-                  }),
-                bracketEffect,
-                opts.ciReadOnlyPlan,
-              ),
+              Alchemist.plan({
+                stack,
+                stage: opts.stage,
+                operation: "deploy",
+                updateStateStore: opts.updateStateStore,
+              }),
             apply: () =>
               Effect.sync(() => {
                 deleteApplyCalls += 1;
@@ -1860,8 +1678,8 @@ describe("Papilot relay workflow deploy guards, CI-only gate, resource-TYPE clas
           expect(blockedDelete.applied).toBe(false);
           expect(deleteApplyCalls).toBe(0);
 
-          // 8. Finding 5: Native plan shape pin requires exact `deletions` map and fails closed on
-          //    renamed deletions, missing deletions, malformed deletion actions, or unknown top-level keys!
+          // 7. Native plan shape pin requires exact plain-record `deletions` map and fails closed on
+          //    renamed deletions, missing deletions, Map buckets, malformed deletion actions, or unknown top-level keys!
           const validNativeBase = {
             resources: {},
             actions: {},
@@ -2000,39 +1818,130 @@ describe("Papilot relay workflow deploy guards, CI-only gate, resource-TYPE clas
 });
 
 describe("end-to-end workflow, stack, provider, and worker wiring invariants", () => {
-  it("wires CI-only guarded runner in papilot-relay-deploy.yml, root package.json, and infra/relay/package.json", () => {
+  it("parses papilot-relay-deploy.yml as YAML and verifies main-only plan/deploy, job-level concurrency, zero secrets reachable from non-main refs (including workflow-level env), and package scripts", () => {
     const workflow = NodeFS.readFileSync(
       NodePath.join(REPO_ROOT, ".github/workflows/papilot-relay-deploy.yml"),
       "utf8",
     );
+    const yamlPkg = NodeModule.createRequire(
+      NodePath.join(REPO_ROOT, "packages/shared/package.json"),
+    )("yaml") as { readonly parse: (source: string) => unknown };
+    const doc = yamlPkg.parse(workflow) as {
+      readonly on?: Readonly<Record<string, unknown>>;
+      readonly env?: unknown;
+      readonly concurrency?: unknown;
+      readonly jobs?: Readonly<
+        Record<
+          string,
+          {
+            readonly if?: string;
+            readonly concurrency?: Readonly<Record<string, unknown>>;
+            readonly environment?: unknown;
+            readonly env?: unknown;
+            readonly with?: unknown;
+            readonly secrets?: unknown;
+            readonly steps?: ReadonlyArray<{
+              readonly env?: unknown;
+              readonly with?: unknown;
+              readonly run?: string;
+            }>;
+          }
+        >
+      >;
+    };
 
-    expect(workflow).not.toMatch(/^\s+force:/m);
+    const collectSecretRefs = (value: unknown, pathLabel: string): ReadonlyArray<string> => {
+      if (typeof value === "string") {
+        return /\bsecrets\./.test(value) ? [`${pathLabel}: ${value}`] : [];
+      }
+      if (Array.isArray(value)) {
+        return value.flatMap((entry, idx) => collectSecretRefs(entry, `${pathLabel}[${idx}]`));
+      }
+      if (value !== null && typeof value === "object") {
+        return Object.entries(value as Record<string, unknown>).flatMap(([k, v]) =>
+          collectSecretRefs(v, `${pathLabel}.${k}`),
+        );
+      }
+      return [];
+    };
+
+    // 1. Trigger is strictly workflow_dispatch with operation (plan|deploy, default plan), stage, allow_plan_mutations, and no force.
+    expect(Object.keys(doc.on ?? {})).toEqual(["workflow_dispatch"]);
+    const dispatchInputs = (
+      doc.on?.workflow_dispatch as { readonly inputs?: Record<string, Record<string, unknown>> }
+    )?.inputs;
+    expect(dispatchInputs?.force).toBeUndefined();
+    expect(dispatchInputs?.operation?.options).toEqual(["plan", "deploy"]);
+    expect(dispatchInputs?.operation?.default).toBe("plan");
+    expect(dispatchInputs?.stage?.options).toEqual(["staging", "prod"]);
+    expect(dispatchInputs?.allow_plan_mutations).toBeDefined();
+
+    // 2. Workflow-level env must NEVER reference secrets, and concurrency must NOT live at workflow level.
+    expect(collectSecretRefs(doc.env, "workflow.env")).toEqual([]);
+    expect(doc.concurrency).toBeUndefined();
+
+    // 3. Every job reachable from a non-main ref must have NO environment, NO concurrency, and NO secret refs anywhere!
+    const jobs = doc.jobs ?? {};
+    expect(Object.keys(jobs).sort()).toEqual(["deploy_relay", "refuse_non_main_ref"]);
+    const isStrictlyMainGated = (condition: string | undefined): boolean =>
+      typeof condition === "string" &&
+      condition.includes("github.repository == 'cu1ch3n/papilot3'") &&
+      condition.includes("github.ref == 'refs/heads/main'") &&
+      !condition.includes("||");
+
+    for (const [jobId, job] of Object.entries(jobs)) {
+      if (!isStrictlyMainGated(job.if)) {
+        expect(
+          job.environment,
+          `${jobId} reachable from non-main must not attach an environment`,
+        ).toBeUndefined();
+        expect(
+          job.concurrency,
+          `${jobId} reachable from non-main must not attach concurrency`,
+        ).toBeUndefined();
+        expect(
+          job.secrets,
+          `${jobId} reachable from non-main must not declare secrets`,
+        ).toBeUndefined();
+        expect(collectSecretRefs(job.env, `${jobId}.env`)).toEqual([]);
+        expect(collectSecretRefs(job.with, `${jobId}.with`)).toEqual([]);
+        expect(collectSecretRefs(job.secrets, `${jobId}.secrets`)).toEqual([]);
+        for (const [idx, step] of (job.steps ?? []).entries()) {
+          expect(collectSecretRefs(step.env, `${jobId}.steps[${idx}].env`)).toEqual([]);
+          expect(collectSecretRefs(step.with, `${jobId}.steps[${idx}].with`)).toEqual([]);
+          expect(collectSecretRefs(step.run, `${jobId}.steps[${idx}].run`)).toEqual([]);
+        }
+      }
+    }
+
+    // 4. deploy_relay is strictly main-gated, holds job-level concurrency, and invokes relay-deploy.ts with inputs.operation.
+    const deployJob = jobs.deploy_relay!;
+    expect(isStrictlyMainGated(deployJob.if)).toBe(true);
+    expect(deployJob.concurrency).toEqual({
+      group: "papilot-relay",
+      "cancel-in-progress": false,
+    });
+    const runStep = (deployJob.steps ?? []).find((step) =>
+      step.run?.includes("papilot/scripts/relay-deploy.ts"),
+    );
+    expect(runStep?.run).toContain(
+      `node papilot/scripts/relay-deploy.ts "\${{ inputs.operation }}" --stage "\${{ inputs.stage }}"`,
+    );
+    expect(
+      (runStep?.env as Record<string, unknown> | undefined)?.PAPILOT_RELAY_ALLOW_PLAN_MUTATIONS,
+    ).toBe("${{ inputs.allow_plan_mutations }}");
+    expect(
+      (deployJob.env as Record<string, unknown> | undefined)?.RELAY_LEGACY_TUNNEL_GRACE_MINUTES,
+    ).toBe("${{ vars.PAPILOT_RELAY_LEGACY_TUNNEL_GRACE_MINUTES }}");
+    expect(
+      (deployJob.env as Record<string, unknown> | undefined)
+        ?.RELAY_PLANETSCALE_CROSS_STAGE_RUNTIME_ROLES,
+    ).toBe("${{ vars.PAPILOT_RELAY_PLANETSCALE_CROSS_STAGE_RUNTIME_ROLES }}");
+
     expect(workflow).not.toContain("--force");
     expect(workflow).not.toContain("PAPILOT_RELAY_PLAN_ALLOWLIST");
     expect(workflow).not.toContain("alchemy deploy");
     expect(workflow).not.toContain("alchemy plan");
-    expect(workflow).not.toContain("inputs.stage != 'prod'");
-    expect(workflow).toMatch(
-      /deploy_relay:[\s\S]*?if:\s*>-\s*\n\s+github\.repository == 'cu1ch3n\/papilot3' &&\s*\n\s+github\.ref == 'refs\/heads\/main'/,
-    );
-    const refuseJobMatch = /refuse_non_main_ref:[\s\S]*?(?=\n  deploy_relay:)/.exec(workflow);
-    expect(refuseJobMatch?.[0]).toContain("github.ref != 'refs/heads/main'");
-    expect(refuseJobMatch?.[0]).not.toContain("environment:");
-    expect(refuseJobMatch?.[0]).not.toMatch(/\$\{\{\s*secrets\./);
-    expect(workflow).toMatch(/concurrency:\s*\n\s+group:\s*papilot-relay\s*\n/);
-    expect(workflow).toMatch(/^\s+allow_plan_mutations:/m);
-    expect(workflow).toContain(
-      "PAPILOT_RELAY_ALLOW_PLAN_MUTATIONS: ${{ inputs.allow_plan_mutations }}",
-    );
-    expect(workflow).toContain(
-      "RELAY_LEGACY_TUNNEL_GRACE_MINUTES: ${{ vars.PAPILOT_RELAY_LEGACY_TUNNEL_GRACE_MINUTES }}",
-    );
-    expect(workflow).toContain(
-      "RELAY_PLANETSCALE_CROSS_STAGE_RUNTIME_ROLES: ${{ vars.PAPILOT_RELAY_PLANETSCALE_CROSS_STAGE_RUNTIME_ROLES }}",
-    );
-    expect(workflow).toContain(
-      `node papilot/scripts/relay-deploy.ts deploy --stage "\${{ inputs.stage }}"`,
-    );
 
     const rootPkg = JSON.parse(
       NodeFS.readFileSync(NodePath.join(REPO_ROOT, "package.json"), "utf8"),

@@ -80,9 +80,11 @@ Tasks only the maintainer can do. Agents append to this list; the integrator kee
       added fail-closed workflow config + `alchemy plan` billed-resource guards.
 - [ ] GitHub `relay-staging` and `relay-prod` environment protection (`cu1ch3n/papilot3` → Settings →
       Environments): restrict **deployment branches** to `main` only on **both** `relay-staging` and
-      `relay-prod` as defense in depth, and add **required reviewers** on `relay-prod` (currently
-      `relay-prod` has `protection_rules: []` and `deployment_branch_policy: null`). Also optionally
-      set `PAPILOT_RELAY_PLANETSCALE_CROSS_STAGE_RUNTIME_ROLES=pscale_api_p2eq7z23l2yl` on `relay-prod`.
+      `relay-prod` as defense in depth (both `operation: plan` and `operation: deploy` run exclusively
+      in CI from `main`; there is no local cloud plan), and add **required reviewers** on `relay-prod`
+      (currently `relay-prod` has `protection_rules: []` and `deployment_branch_policy: null`). Also
+      optionally set `PAPILOT_RELAY_PLANETSCALE_CROSS_STAGE_RUNTIME_ROLES=pscale_api_p2eq7z23l2yl` on
+      `relay-prod`.
 - [ ] APNs key from the Apple Developer account for `ai.papilot.app`, and a Firebase project with an
       FCM service account for Android (currently `APNS_ENABLED=false`, no FCM).
 

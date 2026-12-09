@@ -188,41 +188,38 @@ Clerk `user.deleted` webhook URLs:
 - `prod`: `https://relay.papilot.ai/v1/webhooks/clerk`
 - `staging`: `https://relay-staging.papilot.ai/v1/webhooks/clerk`
 
-Note for local Alchemy deploys from mainland China: `*.workers.dev` is SNI-blocked / DNS-poisoned
-directly, so local `alchemy` runs reaching `alchemy-state-store.papilot.workers.dev` need
-`NODE_USE_ENV_PROXY=1 HTTPS_PROXY=<proxy> HTTP_PROXY=<proxy>` (GitHub Actions runners are
-unaffected).
-
 ## Deployment
 
-- **Deploys are CI-only (`Papilot Relay Deploy` workflow, backed by `papilot/scripts/relay-deploy.ts`). Raw `alchemy deploy` and `alchemy destroy` are forbidden, and `infra/relay/package.json`'s `plan`, `deploy`, and `destroy` scripts all route to `relay-deploy.ts`.**
+- **Both cloud `plan` and `deploy` are CI-only (`Papilot Relay Deploy` workflow, backed by `papilot/scripts/relay-deploy.ts`). There is no local cloud plan; raw `alchemy plan`, `alchemy deploy`, and `alchemy destroy` are forbidden, and `infra/relay/package.json`'s `plan`, `deploy`, and `destroy` scripts all route to `relay-deploy.ts`.**
   - Alchemy's Cloudflare HTTP state store (`Cloudflare.state()`) performs unconditional PUTs with
-    **no cross-process state lease**. To prevent concurrent state overwrites and prevent
-    branch-controlled deploy code from receiving write-capable secrets, **both `relay-staging` and
-    `relay-prod` deploy only from `refs/heads/main`**:
-    - `papilot-relay-deploy.yml` gates the `deploy_relay` job on
-      `github.repository == 'cu1ch3n/papilot3' && github.ref == 'refs/heads/main'` and fails closed
-      in a secret-free `refuse_non_main_ref` job on any other ref (feature branches never receive
-      write-capable deploy secrets).
-    - `relay-deploy.ts` independently refuses `deploy` outside GitHub Actions (`GITHUB_ACTIONS=true`
-      on `cu1ch3n/papilot3` / `Papilot Relay Deploy` / `refs/heads/main` for both `staging` and
-      `prod`), making the workflow's single shared `concurrency.group: papilot-relay` the sole
-      serialization authority. Note that these CI environment variable checks are **spoofable
-      workflow guardrails** against accidental local runs, not a cryptographic security boundary —
-      actual credential isolation relies on keeping deploy tokens scoped to GitHub Environments
-      with `main`-only deployment branch rules on **both** `relay-staging` and `relay-prod` (plus
-      required reviewers on `relay-prod`).
-  - Locally, maintainers may run **read-only plans only** (`pnpm relay:plan --stage <staging|prod>`).
-    `plan` uses pre-provisioned, read-only state access and refuses to trigger any Cloudflare write
-    or edge-preview Worker upload: before calling `Alchemist.plan`, it verifies via read-only `GET`s
-    that `alchemy-state-store` exists, that valid non-stale cached credentials exist in
-    `~/.alchemy/profiles/<profile>/state-stores/cloudflare.json` (matching `CLOUDFLARE_ACCOUNT_ID`),
-    and that the cached bearer token passes read-only `/version` (`v8`) and `/state/stacks` checks,
-    and brackets `Alchemist.plan` with `CI=true` + `updateStateStore: false`. If the local cache is
-    missing or stale, `plan` aborts instead of refreshing via a temporary edge-preview Worker — run
-    a read-only plan via CI or populate the local credential cache explicitly via a maintainer-approved
-    one-time `alchemy state` setup step.
-    Upstream's `deploy-relay.yml`, `relay-preview.yml` and `relay-preview-cleanup.yml` stay disabled.
+    **no cross-process state lease**, and its credential-refresh flow can upload a temporary
+    edge-preview Worker on cache miss. Keeping developer machines completely out of cloud Alchemy
+    runs eliminates both state overwrites and accidental local preview uploads.
+  - **Both `relay-staging` and `relay-prod` run `plan` and `deploy` only from `refs/heads/main`:**
+    - Dispatch `.github/workflows/papilot-relay-deploy.yml` (`workflow_dispatch`) from `main` with
+      `operation: plan` (default, previews changes without applying) or `operation: deploy`
+      (applies the single guarded plan), plus `stage: staging | prod`.
+    - The `deploy_relay` job is gated on
+      `github.repository == 'cu1ch3n/papilot3' && github.ref == 'refs/heads/main'` and carries the
+      shared `concurrency.group: papilot-relay` (`cancel-in-progress: false`) directly on the job
+      (not workflow-level), so a refused non-`main` dispatch cannot displace a pending `main` run.
+    - Any non-`main` dispatch hits the secret-free `refuse_non_main_ref` job (no `environment:`, no
+      `concurrency:`, no `secrets.*`) and fails closed. Feature branches never receive cloud
+      secrets; validate them with normal offline CI (typecheck, guard/wiring tests, offline config
+      validation with fakes).
+    - `relay-deploy.ts` independently refuses `plan`, `deploy`, and `destroy` outside CI
+      (`CI=true` and `GITHUB_ACTIONS=true` on `cu1ch3n/papilot3` / `Papilot Relay Deploy` /
+      `refs/heads/main` for both `staging` and `prod`), directing operators to the CI plan job. Note
+      that these CI environment variable checks are **spoofable workflow guardrails** against
+      accidental local runs, not a cryptographic security boundary — actual credential isolation
+      relies on keeping deploy tokens scoped to GitHub Environments with `main`-only deployment
+      branch rules on **both** `relay-staging` and `relay-prod` (plus required reviewers on
+      `relay-prod`).
+  - **Local developer checks (offline only):** Run `pnpm --filter t3code-relay typecheck`,
+    `pnpm --filter t3code-relay test`, and offline `relay-deploy-guards.ts` validation with fixture
+    envs. To preview live cloud diffs, merge to `main` and dispatch `Papilot Relay Deploy` with
+    `operation: plan`. Upstream's `deploy-relay.yml`, `relay-preview.yml`, and
+    `relay-preview-cleanup.yml` stay disabled.
   - **`destroy` is refused outright for managed stages (`prod`, `staging`):** `infra/relay`'s
     `destroy` script routes through `relay-deploy.ts destroy` and aborts immediately so no package
     script can tear down live infrastructure. **Manual teardown procedure** (if a managed stage
@@ -232,10 +229,11 @@ unaffected).
     3. Remove or retire resources individually via provider dashboards/CLIs (never run `alchemy destroy`
        against `prod` while `staging` still references `prod` state) and reconcile Alchemy state
        through a reviewed, temporary CI workflow change serialized under `concurrency.group: papilot-relay`.
-  - **Emergency deploy procedure:** Do **not** run a local deploy. Merge or temporarily update
-    `.github/workflows/papilot-relay-deploy.yml` on `main` (or dispatch it from `main` with an
-    explicit per-run `allow_plan_mutations` override) so every apply remains serialized under the
-    shared workflow concurrency group.
+  - **Emergency deploy procedure:** Do **not** run locally. Merge or temporarily update
+    `.github/workflows/papilot-relay-deploy.yml` on `main` (and preview first with
+    `operation: plan`, then dispatch `operation: deploy` with any explicit per-run
+    `allow_plan_mutations` override) so every apply remains serialized under the job's shared
+    concurrency group.
   - **GitHub Environment protection (required on BOTH environments):** Configure GitHub Settings →
     Environments on `cu1ch3n/papilot3` as defense in depth:
     - **`relay-staging`:** restrict **deployment branches** to `main` only so feature branches can
@@ -252,9 +250,10 @@ unaffected).
     PlanetScale API check** requiring `cluster_name` to match `PS_5*`, `has_replicas === false`,
     `has_read_only_replicas === false`, and `region.slug === "ap-northeast"` (failing closed if any
     field is missing or drifted), computes **one** `Alchemist.plan` snapshot, verifies the exact
-    pinned `snapshot.native` shape (requiring `deletions` and failing closed on unknown top-level
-    keys), guards every resource strictly by provider `resource.Type`, and passes that exact
-    `snapshot` to `Alchemist.apply(snapshot)`:
+    pinned `snapshot.native` shape (requiring plain-record `resources`/`deletions`/`actions`/`actionDeletions`
+    and failing closed on unknown top-level keys), guards every resource strictly by own-property
+    provider `resource.Type`, and on `operation: deploy` passes that exact `snapshot` to
+    `Alchemist.apply(snapshot)`:
     - Unclassified/unknown resource types **fail closed** on any non-`noop` mutation.
     - Billed PlanetScale DB/branch types (`Planetscale.PostgresDatabase`,
       `Planetscale.PostgresBranch`, etc.) and `Axiom.Dataset` block **every** mutation (including
