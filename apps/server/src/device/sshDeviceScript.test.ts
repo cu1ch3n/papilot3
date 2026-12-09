@@ -176,7 +176,7 @@ http.createServer((_request, response) => response.end("ok")).listen(Number(args
   }),
 );
 
-it("uses the branded home directory name (.papilot3/device) instead of .t3/device", () => {
+it("uses the branded home directory name (.papilot3/device) instead of .papilot3/device", () => {
   const unregister = registerPapilotServer();
   try {
     const script = remoteDeviceScript("host-1", "probe");

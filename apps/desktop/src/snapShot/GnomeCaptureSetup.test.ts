@@ -103,6 +103,6 @@ it("ships Papilot-branded GNOME extension metadata and UUID", async () => {
   expect(metadata.uuid).toBe("snap-shot@papilot.ai");
   expect(metadata.name).toBe("Papilot SnapShots");
   expect(metadata.description).toContain("Papilot");
-  expect(metadata.description).not.toContain("T3 Code");
+  expect(metadata.description).not.toContain("Papilot");
   expect(metadata.url).toBe("https://github.com/cu1ch3n/papilot3");
 });

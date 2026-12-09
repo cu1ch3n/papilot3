@@ -329,7 +329,7 @@ const withGitConfigs = (
   return env;
 };
 
-const handoffRef = (handoffId: string, name: string) => `refs/t3code/handoff/${handoffId}/${name}`;
+const handoffRef = (handoffId: string, name: string) => `refs/papilot/handoff/${handoffId}/${name}`;
 
 /**
  * The checkout holds what another machine sent, and a repository can keep its hooks in the
@@ -1028,7 +1028,7 @@ const make = Effect.gen(function* () {
           "-p",
           tip,
           "-m",
-          `T3 Code handoff ${input.handoffId}`,
+          `Papilot handoff ${input.handoffId}`,
         ],
         { env },
       )).stdout.trim();
@@ -1065,7 +1065,7 @@ const make = Effect.gen(function* () {
         return null;
       return (yield* git(
         topLevel,
-        [...NO_HOOKS_ARGS, "commit-tree", tree, "-p", tip, "-m", `T3 Code handoff index`],
+        [...NO_HOOKS_ARGS, "commit-tree", tree, "-p", tip, "-m", `Papilot handoff index`],
         { env },
       )).stdout.trim();
     }).pipe(

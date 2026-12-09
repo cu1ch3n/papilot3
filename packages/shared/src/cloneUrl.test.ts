@@ -73,11 +73,11 @@ describe("cloneUrlForProtocol", () => {
   });
 
   it("switches between scp-style SSH and HTTPS", () => {
-    expect(cloneUrlForProtocol("git@github.com:pingdotgg/t3code.git", "https")).toBe(
-      "https://github.com/pingdotgg/t3code.git",
+    expect(cloneUrlForProtocol("git@github.com:cu1ch3n/papilot3.git", "https")).toBe(
+      "https://github.com/cu1ch3n/papilot3.git",
     );
-    expect(cloneUrlForProtocol("https://github.com/pingdotgg/t3code.git", "ssh")).toBe(
-      "git@github.com:pingdotgg/t3code.git",
+    expect(cloneUrlForProtocol("https://github.com/cu1ch3n/papilot3.git", "ssh")).toBe(
+      "git@github.com:cu1ch3n/papilot3.git",
     );
     expect(cloneUrlForProtocol("ssh://git@gitlab.com/group/sub/repo.git", "https")).toBe(
       "https://gitlab.com/group/sub/repo.git",

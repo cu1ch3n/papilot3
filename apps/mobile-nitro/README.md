@@ -82,7 +82,7 @@ whose native inputs match. Install it instead of building:
 vp run mobile:install ios [simulator-udid] --app nitro
 # Or: vp run mobile:install android [emulator-or-phone-serial] --app nitro
 vp run start   # in apps/mobile-nitro
-xcrun simctl launch <udid> com.t3tools.nitrotrial.dev -NitroUIDevServerURL http://localhost:8081
+xcrun simctl launch <udid> ai.papilot.mobile.nitro.dev -NitroUIDevServerURL http://localhost:8081
 ```
 
 It works like `apps/mobile`'s `mobile:install` (see that README for the cache, `--session`,

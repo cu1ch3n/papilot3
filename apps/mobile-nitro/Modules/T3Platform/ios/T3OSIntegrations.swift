@@ -30,13 +30,13 @@ public struct LiveActivityAttributes: ActivityAttributes {
 }
 #endif
 
-/// Shared App Group container (`group.com.t3tools.nitrotrial`) for WidgetKit snapshots and Share Extension handoffs.
+/// Shared App Group container (`group.ai.papilot.mobile.nitro`) for WidgetKit snapshots and Share Extension handoffs.
 enum T3AppGroupStore {
-  static let suiteName = "group.com.t3tools.nitrotrial"
-  static let incomingShareKey = "t3.incomingShare.payloads"
+  static let suiteName = "group.ai.papilot.mobile.nitro"
+  static let incomingShareKey = "papilot.incomingShare.payloads"
 
   private static let widgetQueue = DispatchQueue(
-    label: "com.t3tools.nitrotrial.widget-snapshots",
+    label: "ai.papilot.mobile.nitro.widget-snapshots",
     qos: .utility
   )
   private static let lock = NSLock()
@@ -47,11 +47,11 @@ enum T3AppGroupStore {
   }
 
   private static func widgetKey(for kind: String) -> String {
-    "t3.widget.\(kind)"
+    "papilot.widget.\(kind)"
   }
 
   private static func widgetExpiryKey(for kind: String) -> String {
-    "t3.widget.\(kind).expiries"
+    "papilot.widget.\(kind).expiries"
   }
 
   static func hasInstalledWidget(kind: String) async -> Bool {

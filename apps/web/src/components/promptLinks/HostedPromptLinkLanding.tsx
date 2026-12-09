@@ -24,7 +24,7 @@ import { Button } from "../ui/button";
 import { Checkbox } from "../ui/checkbox";
 import { StandalonePage, StandalonePageHeader } from "../ui/standalone-page";
 
-const OPENER_STORAGE_KEY = "t3code:prompt-link-opener";
+const OPENER_STORAGE_KEY = "papilot:prompt-link-opener";
 const Opener = Schema.NullOr(Schema.Literals(["app", "browser"]));
 
 interface LinkSummary {
@@ -54,7 +54,7 @@ function summarize(
           ? {
               title: resolve(msg("Open this thread")),
               description: resolve(
-                msg("It opens in T3 Code if you're connected to the machine it runs on."),
+                msg("It opens in Papilot if you're connected to the machine it runs on."),
               ),
               prompt: null,
               details: [],
@@ -177,8 +177,8 @@ function HostedPromptLinkLanding({
             {gt`${plural(
               { count: prompt.hiddenCharacters },
               {
-                one: part`T3 Code removed ${{ count: prompt.hiddenCharacters }} hidden character. Read the prompt before you send it.`,
-                other: part`T3 Code removed ${{ count: prompt.hiddenCharacters }} hidden characters. Read the prompt before you send it.`,
+                one: part`Papilot removed ${{ count: prompt.hiddenCharacters }} hidden character. Read the prompt before you send it.`,
+                other: part`Papilot removed ${{ count: prompt.hiddenCharacters }} hidden characters. Read the prompt before you send it.`,
               },
             )}`}
           </AlertDescription>
@@ -202,7 +202,7 @@ function HostedPromptLinkLanding({
           </Button>
         ) : null}
         <Button variant="ghost" render={<a href={DESKTOP_DOWNLOAD_URL} />}>
-          <T>Get T3 Code</T>
+          <T>Get Papilot</T>
         </Button>
       </div>
       <label className="mt-4 flex items-center gap-2 text-sm text-muted-foreground">

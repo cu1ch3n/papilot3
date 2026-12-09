@@ -19,8 +19,8 @@ function escapeRegExp(value: string): string {
 }
 
 function installerScriptUrl(branding: AppBranding, fileName: "install.sh" | "install.ps1"): string {
-  if (branding.urls.website === "https://t3.codes") {
-    return `https://t3.codes/${fileName}`;
+  if (branding.urls.website === "https://papilot.ai") {
+    return `https://papilot.ai/${fileName}`;
   }
   return `https://raw.githubusercontent.com/${branding.urls.desktopReleaseRepository}/main/scripts/${fileName}`;
 }
@@ -33,7 +33,7 @@ export function renderInstallSh(branding: AppBranding): string {
   const repo = branding.urls.desktopReleaseRepository;
   const downloadUrl = branding.urls.desktopDownload;
   const scriptUrl = installerScriptUrl(branding, "install.sh");
-  const isDefaultT3 = branding.urls.website === "https://t3.codes";
+  const isDefaultT3 = branding.urls.website === "https://papilot.ai";
   const unsupportedOsHint =
     branding.urls.npmPackageName === null ? "use the desktop app" : "use the desktop app or npm";
   const missingArchive404Message =
@@ -506,7 +506,7 @@ export function renderInstallPs1(branding: AppBranding): string {
   const homeDirName = branding.defaultHomeDirName;
   const repo = branding.urls.desktopReleaseRepository;
   const scriptUrl = installerScriptUrl(branding, "install.ps1");
-  const isDefaultT3 = branding.urls.website === "https://t3.codes";
+  const isDefaultT3 = branding.urls.website === "https://papilot.ai";
   const cliExeRegex = escapeRegExp(`${cli}.exe`);
   const missingArchive404Message =
     branding.urls.npmPackageName === null

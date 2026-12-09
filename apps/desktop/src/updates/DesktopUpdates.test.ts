@@ -711,7 +711,7 @@ describe("describeUpdateErrorCause", () => {
 });
 
 describe("DesktopUpdates under a managed policy", () => {
-  const message = "Example Corp manages T3 Code updates.";
+  const message = "Example Corp manages Papilot updates.";
   const managed = (
     policy: Partial<DesktopUpdatePolicy.UpdatePolicy>,
   ): DesktopUpdatePolicy.UpdatePolicy => ({
@@ -744,7 +744,7 @@ describe("DesktopUpdates under a managed policy", () => {
     const harness = makeHarness({
       // Any user can set the mock flag; it must not redirect a managed feed.
       env: { PAPILOT_DESKTOP_MOCK_UPDATES: "true" },
-      policy: managed({ feedUrl: "https://updates.example.com/t3code" }),
+      policy: managed({ feedUrl: "https://updates.example.com/papilot" }),
     });
 
     return Effect.scoped(
@@ -753,7 +753,7 @@ describe("DesktopUpdates under a managed policy", () => {
         yield* updates.configure;
         assert.equal((yield* updates.getState).status, "idle");
         assert.deepEqual(harness.feedUrls(), [
-          { provider: "generic", url: "https://updates.example.com/t3code" },
+          { provider: "generic", url: "https://updates.example.com/papilot" },
         ]);
       }),
     ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
@@ -777,7 +777,7 @@ describe("DesktopUpdates under a managed policy", () => {
     const harness = makeHarness({
       appVersion: "1.2.3-nightly.20261028.1",
       // A managed app ignores the mock feed, so give it a real one.
-      policy: managed({ allowNightly: false, feedUrl: "https://updates.example.com/t3code" }),
+      policy: managed({ allowNightly: false, feedUrl: "https://updates.example.com/papilot" }),
     });
 
     return Effect.scoped(

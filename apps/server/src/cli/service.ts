@@ -189,19 +189,19 @@ function formatServiceStatus(
 ): string {
   if (!status.supported) {
     return applyBrandProductNames(
-      "T3 Code service\n  Status: unavailable on this machine\n  Supported on: Linux with systemd, macOS with launchd, Windows with Task Scheduler",
+      "Papilot service\n  Status: unavailable on this machine\n  Supported on: Linux with systemd, macOS with launchd, Windows with Task Scheduler",
     );
   }
   if (!status.installed) {
     return [
-      applyBrandProductNames("T3 Code service"),
+      applyBrandProductNames("Papilot service"),
       "  Status: not installed",
       `  Next: Run \`${commands.install}\`.`,
     ].join("\n");
   }
   if (status.otherBaseDir !== undefined) {
     return [
-      applyBrandProductNames("T3 Code service"),
+      applyBrandProductNames("Papilot service"),
       applyBrandProductNames("  Status: installed for another T3 home"),
       `  Base dir: ${status.otherBaseDir}`,
       `  Next: Pass \`${BootService.formatBootServiceBaseDirOption(status.otherBaseDir)}\` to manage it.`,
@@ -217,7 +217,7 @@ function formatServiceStatus(
     compareExactServiceVersions(status.installedVersion, cliVersion) > 0
   ) {
     return [
-      applyBrandProductNames("T3 Code service"),
+      applyBrandProductNames("Papilot service"),
       applyBrandProductNames(
         `  Status: installed · t3@${installedVersion} (newer than this t3@${cliVersion} CLI)`,
       ),
@@ -229,7 +229,7 @@ function formatServiceStatus(
     ].join("\n");
   }
   return [
-    applyBrandProductNames("T3 Code service"),
+    applyBrandProductNames("Papilot service"),
     status.current
       ? applyBrandProductNames(`  Status: installed · t3@${installedVersion}`)
       : "  Status: needs an update or repair",
@@ -260,7 +260,7 @@ const serviceReconcileFlags = {
 
 const serviceInstallCommand = Command.make("install", serviceReconcileFlags).pipe(
   Command.withDescription(
-    "Install T3 Code as a background service for this user. `t3 up` also chooses how your other devices reach it.",
+    "Install Papilot as a background service for this user. `t3 up` also chooses how your other devices reach it.",
   ),
   Command.withHandler((flags) =>
     runServiceCommand(
@@ -270,7 +270,7 @@ const serviceInstallCommand = Command.make("install", serviceReconcileFlags).pip
         if (!result.changed) {
           yield* Console.log(
             applyBrandProductNames(
-              `T3 Code service is already installed with t3@${packageJson.version} (${yield* resolveEntryPath}).`,
+              `Papilot service is already installed with t3@${packageJson.version} (${yield* resolveEntryPath}).`,
             ),
           );
           return;
@@ -301,7 +301,7 @@ const serviceUpdateCommand = Command.make("update", serviceReconcileFlags).pipe(
         if (!result.changed) {
           yield* Console.log(
             applyBrandProductNames(
-              `T3 Code service is already using t3@${packageJson.version} (${yield* resolveEntryPath}).`,
+              `Papilot service is already using t3@${packageJson.version} (${yield* resolveEntryPath}).`,
             ),
           );
           return;
@@ -328,14 +328,14 @@ const serviceRestartCommand = Command.make("restart", projectLocationFlags).pipe
         yield* Console.log(
           applyBrandProductNames(
             outcome === "restarted"
-              ? `Restarted the T3 Code service${onVersion}.`
+              ? `Restarted the Papilot service${onVersion}.`
               : outcome === "queued"
-                ? `Queued a restart of the T3 Code service${onVersion}. This session runs inside the service and disconnects when it goes down.\nLogs: ${status.logPath}`
+                ? `Queued a restart of the Papilot service${onVersion}. This session runs inside the service and disconnects when it goes down.\nLogs: ${status.logPath}`
                 : status.otherBaseDir !== undefined
-                  ? `The T3 Code service serves ${status.otherBaseDir}, so it was not restarted. Pass \`${BootService.formatBootServiceBaseDirOption(status.otherBaseDir)}\` to restart it.`
+                  ? `The Papilot service serves ${status.otherBaseDir}, so it was not restarted. Pass \`${BootService.formatBootServiceBaseDirOption(status.otherBaseDir)}\` to restart it.`
                   : status.installed
-                    ? `A T3 Code service definition was found, but its T3 home could not be determined, so it was not restarted. Check ${status.unitPath}.`
-                    : "T3 Code service is not installed.",
+                    ? `A Papilot service definition was found, but its T3 home could not be determined, so it was not restarted. Check ${status.unitPath}.`
+                    : "Papilot service is not installed.",
           ),
         );
       }),
@@ -344,7 +344,7 @@ const serviceRestartCommand = Command.make("restart", projectLocationFlags).pipe
 );
 
 const serviceUninstallCommand = Command.make("uninstall", projectLocationFlags).pipe(
-  Command.withDescription("Stop and remove the T3 Code background service."),
+  Command.withDescription("Stop and remove the Papilot background service."),
   Command.withHandler((flags) =>
     runServiceCommand(
       flags,
@@ -358,7 +358,7 @@ const serviceUninstallCommand = Command.make("uninstall", projectLocationFlags).
         if (otherBaseDir !== undefined) {
           yield* Console.log(
             applyBrandProductNames(
-              `The T3 Code service serves ${otherBaseDir}, so it was not removed. Pass \`${BootService.formatBootServiceBaseDirOption(otherBaseDir)}\` to remove it.`,
+              `The Papilot service serves ${otherBaseDir}, so it was not removed. Pass \`${BootService.formatBootServiceBaseDirOption(otherBaseDir)}\` to remove it.`,
             ),
           );
           return;
@@ -366,7 +366,7 @@ const serviceUninstallCommand = Command.make("uninstall", projectLocationFlags).
         const removed = yield* service.uninstall;
         yield* Console.log(
           applyBrandProductNames(
-            removed ? "Removed the T3 Code service." : "T3 Code service is not installed.",
+            removed ? "Removed the Papilot service." : "Papilot service is not installed.",
           ),
         );
       }),
@@ -375,7 +375,7 @@ const serviceUninstallCommand = Command.make("uninstall", projectLocationFlags).
 );
 
 const serviceStatusCommand = Command.make("status", projectLocationFlags).pipe(
-  Command.withDescription("Show whether the T3 Code background service is installed."),
+  Command.withDescription("Show whether the Papilot background service is installed."),
   Command.withHandler((flags) =>
     runServiceCommand(
       flags,
@@ -422,7 +422,7 @@ const serviceProtectCommand = Command.make("protect", {
   ),
 }).pipe(
   Command.withDescription(
-    "Protect the T3 Code server from agents under memory pressure (Linux with systemd). Asks for sudo.",
+    "Protect the Papilot server from agents under memory pressure (Linux with systemd). Asks for sudo.",
   ),
   Command.withHandler((flags) =>
     Effect.gen(function* () {
@@ -432,7 +432,7 @@ const serviceProtectCommand = Command.make("protect", {
       if ((yield* HostProcess.UserId) === 0) {
         return yield* Console.log(
           applyBrandProductNames(
-            "Run `t3 service protect` as the user that runs T3 Code, without sudo. It asks for sudo when it needs root.",
+            "Run `t3 service protect` as the user that runs Papilot, without sudo. It asks for sudo when it needs root.",
           ),
         );
       }
@@ -457,7 +457,7 @@ const serviceProtectCommand = Command.make("protect", {
             );
             if (installed === undefined) {
               return yield* Console.log(
-                applyBrandProductNames("T3 Code service protection is not set up."),
+                applyBrandProductNames("Papilot service protection is not set up."),
               );
             }
             yield* Console.log(
@@ -472,14 +472,14 @@ const serviceProtectCommand = Command.make("protect", {
             if (
               !(yield* confirm(
                 flags.yes,
-                applyBrandProductNames("Remove T3 Code service protection?"),
+                applyBrandProductNames("Remove Papilot service protection?"),
               ))
             )
               return;
             yield* ServiceProtection.removeProtection(installed);
             return yield* Console.log(
               applyBrandProductNames(
-                "Removed T3 Code service protection. The server's OOM score returns to normal after `t3 service restart`.",
+                "Removed Papilot service protection. The server's OOM score returns to normal after `t3 service restart`.",
               ),
             );
           }
@@ -487,8 +487,8 @@ const serviceProtectCommand = Command.make("protect", {
           yield* Console.log(
             applyBrandProductNames(
               [
-                "Keeps T3 Code running when agents fill this machine's memory:",
-                "  - reserves memory for the T3 Code server, so the kernel takes memory from agents first",
+                "Keeps Papilot running when agents fill this machine's memory:",
+                "  - reserves memory for the Papilot server, so the kernel takes memory from agents first",
                 "  - makes the out-of-memory killer pick agents before the server",
                 "It adds systemd drop-in files and changes nothing else. Undo with `t3 service protect --undo`.",
               ].join("\n"),
@@ -523,8 +523,8 @@ const serviceProtectCommand = Command.make("protect", {
           yield* Console.log(
             applyBrandProductNames(
               memoryController
-                ? "Protected T3 Code. Memory protection applies now; the server takes its OOM score after `t3 service restart`. Undo with `t3 service protect --undo`."
-                : "Protected T3 Code's OOM score; the server takes it after `t3 service restart`. Memory protection applies once the kernel's memory controller is enabled. Undo with `t3 service protect --undo`.",
+                ? "Protected Papilot. Memory protection applies now; the server takes its OOM score after `t3 service restart`. Undo with `t3 service protect --undo`."
+                : "Protected Papilot's OOM score; the server takes it after `t3 service restart`. Memory protection applies once the kernel's memory controller is enabled. Undo with `t3 service protect --undo`.",
             ),
           );
         }).pipe(Effect.provide(ProcessRunner.layer)),
@@ -534,7 +534,7 @@ const serviceProtectCommand = Command.make("protect", {
 );
 
 export const serviceCommand = Command.make("service").pipe(
-  Command.withDescription("Manage the T3 Code background service."),
+  Command.withDescription("Manage the Papilot background service."),
   Command.withSubcommands([
     serviceInstallCommand,
     serviceRestartCommand,

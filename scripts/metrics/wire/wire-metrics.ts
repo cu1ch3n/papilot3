@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Runs and compares T3 Code's bidirectional server wire transfer benchmark and client wire
+// Runs and compares Papilot's bidirectional server wire transfer benchmark and client wire
 // efficiency suite. See docs/internals/16_performance-regressions.md.
 
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
@@ -113,7 +113,7 @@ const runCommand = Command.make(
         const runServer = input.only === "all" || input.only === "server";
         const runClient = input.only === "all" || input.only === "client";
 
-        const workDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3code-wire-metrics-" });
+        const workDir = yield* fs.makeTempDirectoryScoped({ prefix: "papilot-wire-metrics-" });
         const serverJsonPath = path.join(workDir, "wire-transfer-benchmark.json");
         const serverMdPath = path.join(workDir, "wire-transfer-benchmark.md");
         const clientJsonPath = path.join(workDir, "client-wire-benchmark.json");
@@ -242,7 +242,7 @@ const summaryCommand = Command.make(
 
 const wireMetricsCommand = Command.make("wire-metrics").pipe(
   Command.withDescription(
-    `Measure and compare T3 Code wire bytes (RX + TX) and client wire efficiency.
+    `Measure and compare Papilot wire bytes (RX + TX) and client wire efficiency.
 
 Examples:
   vp run report:wire run --out /tmp/wire-before.json

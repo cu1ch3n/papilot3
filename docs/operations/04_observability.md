@@ -1,14 +1,14 @@
 # Observability
 
-Server observability has three outputs: pretty stdout logs (not persisted locally, except SSH-managed launches at `~/.t3/ssh-launch/<state>/server.log`), a local NDJSON trace file (always on), and optional OTLP export (traces, metrics, logs).
+Server observability has three outputs: pretty stdout logs (not persisted locally, except SSH-managed launches at `~/.papilot3/ssh-launch/<state>/server.log`), a local NDJSON trace file (always on), and optional OTLP export (traces, metrics, logs).
 
 ## Local traces and event-loop stalls
 
 Default trace paths (`server.trace.ndjson`):
 
 - Production / explicit `--home-dir` / `PAPILOT_HOME`: `<home>/userdata/logs/server.trace.ndjson`
-- Linked worktree dev run: `<worktree>/.t3/userdata/logs/server.trace.ndjson`
-- Non-worktree dev run: `~/.t3/dev/logs/server.trace.ndjson`
+- Linked worktree dev run: `<worktree>/.papilot3/userdata/logs/server.trace.ndjson`
+- Non-worktree dev run: `~/.papilot3/dev/logs/server.trace.ndjson`
 
 Summarize counts, rates, and latency percentiles offline (even while a server is stalled or stopped):
 
@@ -42,7 +42,7 @@ vp run dev
 ## OTLP configuration and kill switches
 
 - **Endpoints:** `PAPILOT_OTLP_{TRACES,METRICS,LOGS}_URL` outrank standard `OTEL_EXPORTER_OTLP_{TRACES,METRICS,LOGS}_ENDPOINT` and `OTEL_EXPORTER_OTLP_ENDPOINT`. `PAPILOT_OTLP_HEADERS` / `PAPILOT_OTLP_PROTOCOL` (`http/json` default) apply only to `PAPILOT_OTLP_*` endpoints; `OTEL_EXPORTER_OTLP_*` endpoints read `OTEL_EXPORTER_OTLP_*` headers/protocol (`http/protobuf` default). See [user telemetry](../user/telemetry.md#export-diagnostics-to-your-own-receiver) for Settings precedence.
-- **Service names are fixed:** `t3code-server` (backend), `t3code-desktop` (Electron main, traces/logs only), and `t3code-web` (UI). `OTEL_SERVICE_NAME` is ignored—distinguish installs with `OTEL_RESOURCE_ATTRIBUTES` (e.g. `deployment.environment.name=staging`).
+- **Service names are fixed:** `papilot-server` (backend), `papilot-desktop` (Electron main, traces/logs only), and `papilot-web` (UI). `OTEL_SERVICE_NAME` is ignored—distinguish installs with `OTEL_RESOURCE_ATTRIBUTES` (e.g. `deployment.environment.name=staging`).
 - **Kill switches:** `PAPILOT_OTEL_SDK_DISABLED` (outranks `OTEL_SDK_DISABLED`, accepts standard boolean spellings; `OTEL_SDK_DISABLED` only accepts `true`) disables all OTLP export in server and desktop while keeping local traces and stdout intact. `OTEL_{TRACES,METRICS,LOGS}_EXPORTER=none` disables a single signal unless overridden by `PAPILOT_OTLP_*_URL`.
 - **Trace tuning:** `PAPILOT_TRACE_FILE`, `PAPILOT_TRACE_MAX_BYTES`, `PAPILOT_TRACE_MAX_FILES`, `PAPILOT_TRACE_MIN_LEVEL`, `PAPILOT_TRACE_TIMING_ENABLED`.
 - **Instrumentation rules:** Trace operation boundaries via `Effect.fn("Service.operation")` (see [Effect services](../internals/02_effect-services.md)). Put high-cardinality IDs/paths on span attributes, never on metric labels.

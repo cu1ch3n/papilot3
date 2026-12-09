@@ -15,8 +15,8 @@ import { m } from "../i18n/messages";
 import * as MobileSecureStorage from "../persistence/mobile-secure-storage";
 import { migrateLegacyConnectionCatalog } from "./migration";
 
-export const CONNECTION_CATALOG_KEY = "t3code.connection-catalog.v1";
-export const LEGACY_CONNECTIONS_KEY = "t3code.connections";
+export const CONNECTION_CATALOG_KEY = "papilot.connection-catalog.v1";
+export const LEGACY_CONNECTIONS_KEY = "papilot.connections";
 
 const CATALOG_ERROR_MESSAGES = {
   decode: ({ cause }: { cause: string }) =>

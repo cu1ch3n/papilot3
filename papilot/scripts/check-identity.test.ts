@@ -82,6 +82,14 @@ describe("scanContentForIdentityTokens", () => {
     );
   });
 
+  it("counts every occurrence on a single line rather than stopping after the first match", () => {
+    const hits = scanContentForIdentityTokens(
+      "apps/server/src/example.ts",
+      'const a = "T3 Code"; const b = "T3 Code"; const c = "T3 Code";',
+    );
+    expect(hits.filter((hit) => hit.token === "T3 Code")).toHaveLength(3);
+  });
+
   it("does not flag Papilot-branded text", () => {
     const content = [
       'const svc = "papilot";',
@@ -145,6 +153,20 @@ describe("parseIdentityAllowlist", () => {
         }),
       ),
     ).toThrow(/generic catch-all reason is disallowed/);
+    expect(() =>
+      parseIdentityAllowlist(
+        JSON.stringify({
+          entries: [
+            {
+              path: "**/*.test.*",
+              token: "T3 Code",
+              reason: "wildcard test fixture",
+              maxMatches: 10,
+            },
+          ],
+        }),
+      ),
+    ).toThrow(/wildcard paths are disallowed/);
   });
 });
 
@@ -171,11 +193,17 @@ describe("runIdentityCheck", () => {
       expect(missingCheck.missingArtifacts).toEqual([
         "apps/server/dist/bin.mjs",
         "apps/web/dist/manifest.webmanifest",
+        "apps/server/dist (no emitted modules found)",
       ]);
 
-      // Adding the remaining required artifacts clears missingArtifacts, while HTML and CLI leaks still fail.
+      // Adding the remaining required artifacts clears missingArtifacts, while HTML, CLI, and secondary dist chunks still fail.
       repo.write("apps/web/dist/manifest.webmanifest", '{"name":"Papilot"}\n');
+      repo.write("apps/web/dist/assets/chunk-secondary.js", 'export const label = "T3 Code";\n');
       repo.write("apps/server/dist/bin.mjs", 'console.log("T3 Code CLI");\n');
+      repo.write(
+        "apps/server/dist/chunk-worker.mjs",
+        'export const err = "edit ~/.t3/settings";\n',
+      );
       const withArtifacts = runIdentityCheck({
         cwd: repo.dir,
         allowlistEntries: [],
@@ -186,17 +214,23 @@ describe("runIdentityCheck", () => {
         "apps/server/dist/bin.mjs",
         "apps/web/dist/index.html",
         "apps/web/dist/manifest.webmanifest",
+        "apps/server/dist/chunk-worker.mjs",
+        "apps/web/dist/assets/chunk-secondary.js",
       ]);
       expect(withArtifacts.hits.map((hit) => `${hit.path}:L${hit.line}:${hit.token}`)).toEqual([
         "apps/server/dist/bin.mjs:L1:T3 Code",
+        "apps/server/dist/chunk-worker.mjs:L1:.t3-home",
         "apps/server/src/leak.ts:L1:t3code",
         "apps/server/src/leak.ts:L2:t3code",
         "apps/server/src/leak.ts:L2:t3-scheme",
+        "apps/web/dist/assets/chunk-secondary.js:L1:T3 Code",
         "apps/web/dist/index.html:L1:T3 Code",
       ]);
 
-      // Clean CLI bundle + pinning only L1 comment via matchPattern + maxMatches:1 still catches L2 leak!
+      // Clean CLI + secondary chunks + pinning only L1 comment via matchPattern + maxMatches:1 still catches L2 leak!
       repo.write("apps/server/dist/bin.mjs", 'console.log("Papilot CLI");\n');
+      repo.write("apps/server/dist/chunk-worker.mjs", 'export const err = "edit ~/.papilot3";\n');
+      repo.write("apps/web/dist/assets/chunk-secondary.js", 'export const label = "Papilot";\n');
       const pinnedOnlyComment = runIdentityCheck({
         cwd: repo.dir,
         requireArtifacts: true,
@@ -259,7 +293,7 @@ describe("runIdentityCheck", () => {
 
   it("renders and scans generated GNOME extension, install scripts, and mobile app.config variants with zero leaks", () => {
     const repoRoot = NodePath.resolve(import.meta.dirname, "../..");
-    const artifacts = collectGeneratedArtifacts(repoRoot);
+    const artifacts = collectGeneratedArtifacts(repoRoot, { includeCliRuntime: false });
     const names = artifacts.map(([name]) => name);
     expect(names).toContain("generated:gnome-extension/captureService.js");
     expect(names).toContain("generated:gnome-extension/captureFeedback.js");
@@ -293,21 +327,35 @@ describe("runIdentityCheck", () => {
       });
       expect(missingAsar.missingArtifacts).toEqual(["release/app.asar"]);
 
-      // Build a minimal valid ASAR containing a leaked package.json.
-      const payload = Buffer.from('{"name":"papilot","productName":"T3 Code"}\n', "utf8");
+      // Build a minimal valid ASAR containing both package.json and a leaked dist-electron/main.js.
+      const pkgPayload = Buffer.from('{"name":"papilot","productName":"Papilot"}\n', "utf8");
+      const mainPayload = Buffer.from('console.log("T3 Code Desktop");\n', "utf8");
+      const combinedPayload = Buffer.concat([pkgPayload, mainPayload]);
       const headerJson = Buffer.from(
-        JSON.stringify({ files: { "package.json": { size: payload.byteLength, offset: "0" } } }),
+        JSON.stringify({
+          files: {
+            "package.json": { size: pkgPayload.byteLength, offset: "0" },
+            "dist-electron": {
+              files: {
+                "main.js": {
+                  size: mainPayload.byteLength,
+                  offset: String(pkgPayload.byteLength),
+                },
+              },
+            },
+          },
+        }),
         "utf8",
       );
       const pad = (4 - (headerJson.byteLength % 4)) % 4;
       const headerPickleSize = 8 + headerJson.byteLength + pad;
-      const asar = Buffer.alloc(8 + headerPickleSize + payload.byteLength);
+      const asar = Buffer.alloc(8 + headerPickleSize + combinedPayload.byteLength);
       asar.writeUInt32LE(4, 0);
       asar.writeUInt32LE(headerPickleSize, 4);
       asar.writeUInt32LE(4 + headerJson.byteLength + pad, 8);
       asar.writeUInt32LE(headerJson.byteLength, 12);
       headerJson.copy(asar, 16);
-      payload.copy(asar, 8 + headerPickleSize);
+      combinedPayload.copy(asar, 8 + headerPickleSize);
       const asarFile = NodePath.join(repo.dir, "release/app.asar");
       NodeFS.mkdirSync(NodePath.dirname(asarFile), { recursive: true });
       NodeFS.writeFileSync(asarFile, asar);
@@ -319,9 +367,35 @@ describe("runIdentityCheck", () => {
         desktopAsarPath: "release/app.asar",
       });
       expect(leakedAsar.missingArtifacts).toEqual([]);
-      expect(leakedAsar.builtArtifactsChecked).toContain("asar:package.json");
+      expect(leakedAsar.builtArtifactsChecked).toContain("asar:dist-electron/main.js");
       expect(leakedAsar.hits.map((hit) => `${hit.path}:L${hit.line}:${hit.token}`)).toEqual([
-        "asar:package.json:L1:T3 Code",
+        "asar:dist-electron/main.js:L1:T3 Code",
+      ]);
+    } finally {
+      repo.cleanup();
+    }
+  });
+
+  it("flags upstream binary/SVG marketing assets and drifted SECURITY.md reporting URLs", () => {
+    const repo = makeTempRepo();
+    try {
+      repo.write(
+        "apps/marketing/src/layouts/Layout.astro",
+        '<meta name="twitter:site" content="@t3dotgg" />\n<path d="M33.4509 93V47.56H15.5309V37H64.3309" />\n',
+      );
+      repo.write("SECURITY.md", "# Security\nReport bugs to nobody@example.com.\n");
+      repo.write(".github/SECURITY.md", "# Security policy\nNo URL here.\n");
+
+      const result = runIdentityCheck({
+        cwd: repo.dir,
+        allowlistEntries: [],
+        includeBuiltArtifacts: false,
+      });
+      expect(result.hits.map((hit) => `${hit.path}:${hit.token}`)).toEqual([
+        "apps/marketing/src/layouts/Layout.astro:upstream-asset",
+        "apps/marketing/src/layouts/Layout.astro:upstream-asset",
+        "SECURITY.md:security-url-drift",
+        ".github/SECURITY.md:security-url-drift",
       ]);
     } finally {
       repo.cleanup();

@@ -77,7 +77,6 @@ describe("isRebrandTargetPath", () => {
     expect(isRebrandTargetPath(".github/workflows/ci.yml")).toBe(false);
     expect(isRebrandTargetPath(".github/workflows/release.yml")).toBe(false);
     expect(isRebrandTargetPath("apps/desktop/src/i18n/translations/en.json")).toBe(false);
-    expect(isRebrandTargetPath("apps/desktop/src/backend/DesktopHomeOwner.ts")).toBe(false);
     expect(isRebrandTargetPath("packages/shared/src/branding.ts")).toBe(false);
     expect(isRebrandTargetPath("papilot/scripts/rebrand.ts")).toBe(false);
     expect(isRebrandTargetPath("papilot/scripts/generate-install-scripts.test.ts")).toBe(false);
@@ -251,14 +250,18 @@ describe("rebrandContent", () => {
 
     const windowsRegistry = [
       '$key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment")',
+      '$prefs = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Software\\Acme\\Prefs")',
       '$v = $key.GetValue("T3_WIN_HOME")',
+      '$p = $prefs.GetValue("T3_PREF")',
       'reg query "HKCU\\Environment" /v T3_WIN_PORT',
       '[System.Environment]::GetEnvironmentVariable("T3_WIN_TOKEN", "User")',
     ].join("\n");
     expect(rebrandContent(windowsRegistry)).toBe(
       [
         '$key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment")',
+        '$prefs = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Software\\Acme\\Prefs")',
         '$v = $key.GetValue("PAPILOT_WIN_HOME")',
+        '$p = $prefs.GetValue("T3_PREF")',
         'reg query "HKCU\\Environment" /v PAPILOT_WIN_PORT',
         '[System.Environment]::GetEnvironmentVariable("PAPILOT_WIN_TOKEN", "User")',
       ].join("\n"),

@@ -2563,7 +2563,7 @@ export function AboutSettingsPanel() {
             {...setting("privacy-policy")}
             description={applyBrandProductNames(
               telemetryOff === undefined
-                ? gt`How we handle your data, including the pseudonymous product usage data T3 Code collects.`
+                ? gt`How we handle your data, including the pseudonymous product usage data Papilot collects.`
                 : gt`How we handle your data. ${{ telemetryOff }}`,
             )}
             control={
@@ -2580,7 +2580,7 @@ export function AboutSettingsPanel() {
         <SettingsRow
           {...setting("open-source-licenses")}
           description={applyBrandProductNames(
-            gt`Notices for dependencies, assets, and optional tools used by T3 Code.`,
+            gt`Notices for dependencies, assets, and optional tools used by Papilot.`,
           )}
           control={
             <Button

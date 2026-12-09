@@ -224,8 +224,8 @@ const formatNextSteps = (routes: Routes, serviceInstalled: boolean, hints: Hints
         ? []
         : [
             serviceInstalled
-              ? "Remote access is off. T3 Code still runs here in the background."
-              : `Remote access is off. Run \`${hints.run}\` to use T3 Code here.`,
+              ? "Remote access is off. Papilot still runs here in the background."
+              : `Remote access is off. Run \`${hints.run}\` to use Papilot here.`,
           ]),
     ].join("\n"),
   );
@@ -333,7 +333,7 @@ const setUp = Effect.fn("cli.up")(function* (flags: {
     const confirmed = yield* Prompt.run(
       Prompt.Confirm({
         message: update
-          ? applyBrandProductNames("Update and restart T3 Code? Running agent turns will stop.")
+          ? applyBrandProductNames("Update and restart Papilot? Running agent turns will stop.")
           : "Apply changes and restart? Running agent turns will stop.",
         initial: true,
       }),
@@ -413,7 +413,7 @@ const setUp = Effect.fn("cli.up")(function* (flags: {
     }
     if (update && !interactive) {
       yield* Console.log(
-        applyBrandProductNames("Updating T3 Code. Running agent turns will stop."),
+        applyBrandProductNames("Updating Papilot. Running agent turns will stop."),
       );
     }
     const result = newer
@@ -454,7 +454,7 @@ const setUp = Effect.fn("cli.up")(function* (flags: {
       } else {
         if (!interactive && !stopped) {
           yield* Console.log(
-            applyBrandProductNames("Restarting T3 Code. Running agent turns will stop."),
+            applyBrandProductNames("Restarting Papilot. Running agent turns will stop."),
           );
         }
         const outcome = yield* service.restart.pipe(Effect.tapError(() => rollBack));
@@ -507,9 +507,9 @@ export const upCommand = Command.make("up", {
   ),
   headless: headlessFlag,
 }).pipe(
-  Command.withShortDescription("Set up remote access and the T3 Code background service."),
+  Command.withShortDescription("Set up remote access and the Papilot background service."),
   Command.withDescription(
-    "Set up remote access and the T3 Code background service. Access flags skip the question, and routes not named keep their settings. Without a terminal, a needed restart runs without asking and stops running agent turns.",
+    "Set up remote access and the Papilot background service. Access flags skip the question, and routes not named keep their settings. Without a terminal, a needed restart runs without asking and stops running agent turns.",
   ),
   Command.withExamples([
     { command: "t3 up", description: "Choose remote access." },

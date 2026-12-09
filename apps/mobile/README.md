@@ -1,4 +1,4 @@
-# T3 Code Mobile
+# Papilot Mobile
 
 > [!NOTE]
 > To install the released app from the App Store or Google Play, see [Mobile app](../../docs/user/install.md#mobile-app). This guide covers building it from source.
@@ -10,9 +10,9 @@
 
 This app has three variants:
 
-- `development`: Expo dev client, installable side-by-side as `T3 Code Dev`
-- `preview`: persistent internal preview build, installable side-by-side as `T3 Code Preview`
-- `production`: store/release build as `T3 Code`
+- `development`: Expo dev client, installable side-by-side as `Papilot Dev`
+- `preview`: persistent internal preview build, installable side-by-side as `Papilot Preview`
+- `production`: store/release build as `Papilot`
 
 Run commands from `apps/mobile`.
 
@@ -34,10 +34,10 @@ vp run dev:client
 The device argument can be omitted when exactly one device is booted or connected. The helper
 compares this checkout's Expo fingerprint and the installed binary with its last install record,
 and reuses a matching client. Otherwise it installs the build for that fingerprint from
-`~/.cache/t3code/native-clients/artifacts`, then the shared task cache, and builds only when
+`~/.cache/papilot/native-clients/artifacts`, then the shared task cache, and builds only when
 neither has it. A build runs in the `Mobile Dev Client` workflow (Blacksmith runners with warm
 Gradle and ccache state, and a macOS runner for iOS) when `gh` may dispatch workflows on
-`pingdotgg/t3code` and HEAD is pushed; the helper waits for the client in the shared cache.
+`cu1ch3n/papilot3` and HEAD is pushed; the helper waits for the client in the shared cache.
 Otherwise, or when HEAD lacks your native edits or `PAPILOT_NATIVE_CLIENT_BUILD=local` is set, it builds
 on this machine. Main's client is built there on every native change, so most checkouts hit. One
 iOS simulator build serves every iPhone and iPad simulator, and one APK per ABI (x86_64 or
@@ -101,7 +101,7 @@ entitlement, and native Sign in with Apple entitlement; builds without this opt-
 
 ```bash
 PAPILOT_IOS_PERSONAL_TEAM=1 \
-PAPILOT_IOS_PERSONAL_TEAM_BUNDLE_ID=com.example.t3code.dev \
+PAPILOT_IOS_PERSONAL_TEAM_BUNDLE_ID=com.example.papilot.dev \
 vp run ios:dev
 ```
 
@@ -115,7 +115,7 @@ The Personal Team equivalent also needs a unique bundle identifier:
 
 ```bash
 PAPILOT_IOS_PERSONAL_TEAM=1 \
-PAPILOT_IOS_PERSONAL_TEAM_BUNDLE_ID=com.example.t3code \
+PAPILOT_IOS_PERSONAL_TEAM_BUNDLE_ID=com.example.papilot \
 vp run ios:release
 ```
 

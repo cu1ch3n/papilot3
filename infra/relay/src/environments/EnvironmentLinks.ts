@@ -156,7 +156,7 @@ export class EnvironmentLinks extends Context.Service<
       readonly environmentId: string;
     }) => Effect.Effect<boolean, EnvironmentLinkRevokePersistenceError>;
   }
->()("t3code-relay/environments/EnvironmentLinks") {}
+>()("papilot-relay/environments/EnvironmentLinks") {}
 
 export function agentAwarenessDeliveryUserKeyCondition(input: {
   readonly environmentId: string;

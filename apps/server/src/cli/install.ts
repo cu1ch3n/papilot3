@@ -62,8 +62,8 @@ export const installCli = Effect.fn("cli.install.install")(function* () {
   const cliCommand = branding.cliCommand;
   if (Option.isNone(runtime)) {
     const script = windows
-      ? "irm https://t3.codes/install.ps1 | iex"
-      : "curl -fsSL https://t3.codes/install.sh | sh";
+      ? `irm ${branding.urls.installPs1Url} | iex`
+      : `curl -fsSL ${branding.urls.installShUrl} | sh`;
     return yield* new CliInstallError({
       reason: isCustomBrandingRegistered()
         ? `Only the standalone ${cliCommand} can install itself. Use Settings in the desktop app, or download a release from ${branding.urls.desktopDownload}.`

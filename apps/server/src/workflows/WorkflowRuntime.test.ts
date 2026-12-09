@@ -662,8 +662,9 @@ it.effect(
         const definitions = Context.get(context, WorkflowRuntime.WorkflowDefinitions);
         const start = workflows.start("hold", {}, { idempotencyKey: "h" });
 
-        assert.equal((yield* Effect.flip(start)).message, Workflows.OFF);
-        assert.equal((yield* Effect.flip(workflows.list())).message, Workflows.OFF);
+        const expectedOff = Workflows.workflowsOffMessage();
+        assert.equal((yield* Effect.flip(start)).message, expectedOff);
+        assert.equal((yield* Effect.flip(workflows.list())).message, expectedOff);
         assert.deepStrictEqual((yield* definitions.read).files, []);
         assert.equal(loads(), 0);
 
@@ -674,7 +675,7 @@ it.effect(
 
         yield* turn(false);
         const signal = workflows.signal({ runId: held.runId, wait: "go" }, "go on", { id: "s1" });
-        assert.equal((yield* Effect.flip(signal)).message, Workflows.OFF);
+        assert.equal((yield* Effect.flip(signal)).message, Workflows.workflowsOffMessage());
 
         yield* turn(true);
         yield* signal;

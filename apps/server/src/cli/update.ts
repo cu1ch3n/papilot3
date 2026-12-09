@@ -557,8 +557,8 @@ export const runUpdate = Effect.fn("cli.update.run")(function* (input: {
         : executableCurrent
           ? `Updating the background service ${serviceVersion ?? "(unknown version)"} -> ${targetVersion} (${targetChannel}).`
           : alreadyOnDisk
-            ? "Switching T3 Code"
-            : "Updating T3 Code",
+            ? "Switching Papilot"
+            : "Updating Papilot",
     ),
     executableCurrent
       ? ""
@@ -666,7 +666,7 @@ export const runUpdate = Effect.fn("cli.update.run")(function* (input: {
       }
       return Effect.fail(
         new CliUpdateError({
-          reason: `No release archive was found for t3@${targetVersion}. Make sure the release exists and your GitHub token has access to pingdotgg/t3code.`,
+          reason: `No release archive was found for t3@${targetVersion}. Make sure the release exists and your GitHub token has access to cu1ch3n/papilot3.`,
         }),
       );
     }),
@@ -721,7 +721,7 @@ export const runUpdate = Effect.fn("cli.update.run")(function* (input: {
     });
   }
 
-  progress.success(applyBrandProductNames(`Installed T3 Code ${targetVersion}`));
+  progress.success(applyBrandProductNames(`Installed Papilot ${targetVersion}`));
   if (Option.isSome(repointed)) {
     yield* Console.log(`  Run ${cliCommand} to get started.\n`);
   } else {

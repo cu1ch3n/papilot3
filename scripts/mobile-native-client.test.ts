@@ -85,7 +85,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, FetchHttpClient.la
         });
         const directory = path.join(
           home,
-          ".cache/t3code/native-clients/artifacts/android/development-x86_64",
+          ".cache/papilot/native-clients/artifacts/android/development-x86_64",
           fingerprint,
         );
         yield* fs.makeDirectory(directory, { recursive: true });

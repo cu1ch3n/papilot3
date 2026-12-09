@@ -127,7 +127,16 @@ function appSchemePattern(): RegExp {
 }
 
 function hostedUniversalLinkPrefix(trimmed: string): string | null {
-  const host = getAppBranding().urls.hostedAppHost || "app.papilot.ai";
+  const { hostedAppHost, threadLinkOrigin } = getAppBranding().urls;
+  let host = hostedAppHost.trim();
+  if (!host && threadLinkOrigin.trim()) {
+    try {
+      host = new URL(threadLinkOrigin).host;
+    } catch {
+      host = "";
+    }
+  }
+  if (!host) return null;
   const pattern = new RegExp(`^https:\\/\\/${escapeRegExp(host)}(?:\\/|$|\\?|#)`, "i");
   if (!pattern.test(trimmed)) return null;
   return trimmed.replace(new RegExp(`^https:\\/\\/${escapeRegExp(host)}\\/?`, "i"), "");

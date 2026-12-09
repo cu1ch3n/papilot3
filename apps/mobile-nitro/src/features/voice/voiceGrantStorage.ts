@@ -3,7 +3,7 @@ import * as Schema from "effect/Schema";
 
 import { t3Platform } from "../../platform/native.ts";
 
-const KEY = "t3code.voice.audio-grant.v1";
+const KEY = "papilot.voice.audio-grant.v1";
 // Both Keychain and cache marker must name the same grant; clearing either revokes it on relaunch.
 const MARKER_FILE = "voice-audio-grant-id";
 

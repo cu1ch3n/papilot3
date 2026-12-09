@@ -159,7 +159,7 @@ private enum AttachmentPicker {
     }
   }
 
-  /// Copies each pick under Caches/t3code/composer-attachments, fitting images to the options.
+  /// Copies each pick under Caches/papilot/composer-attachments, fitting images to the options.
   static func copy(
     _ picks: [PendingPick], options: AttachmentPickerOptions, fromDocuments: Bool
   ) async -> AttachmentPickResult {
@@ -336,11 +336,11 @@ private enum AttachmentPicker {
     (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
   }
 
-  /// Caches/t3code, the root T3Platform's cache file APIs resolve paths against.
+  /// Caches/papilot, the root T3Platform's cache file APIs resolve paths against.
   private static func cacheRoot() throws -> URL {
     try FileManager.default
       .url(for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
-      .appendingPathComponent("t3code", isDirectory: true)
+      .appendingPathComponent("papilot", isDirectory: true)
   }
 
   private static func attachmentDirectory() throws -> URL {

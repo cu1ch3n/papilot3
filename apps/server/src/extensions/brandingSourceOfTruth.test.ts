@@ -1,7 +1,12 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Reads static GNOME extension template files in sync unit test.
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
-import { describe, expect, it } from "vite-plus/test";
+import { MCP_PEER_LINK_SOFTWARE_ID } from "@t3tools/contracts";
+import { describe, expect, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import {
   DEFAULT_APP_BRANDING,
   getAppBranding,
@@ -22,15 +27,24 @@ import {
 } from "@t3tools/shared/managedPolicyFile";
 import { buildRemoteLaunchScript, buildRemoteT3RunnerScript } from "@t3tools/ssh/tunnel";
 
+import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
+import * as McpOAuth from "../auth/McpOAuth.ts";
+import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import { resolveLinuxProcessName } from "../bin.ts";
 import {
   renderBootServicePlist,
   renderBootServiceTask,
   renderBootServiceUnit,
 } from "../cloud/bootService.ts";
+import * as ServerConfig from "../config.ts";
 import { remoteDeviceScript } from "../device/sshDeviceScript.ts";
+import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import { getDesktopRendererOrigins } from "../httpCors.ts";
+import * as Sqlite from "../persistence/Sqlite.ts";
+import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import { macosProfile, windowsAdml, windowsAdmx } from "../policy/policyTemplates.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import * as Workflows from "../workflows/Workflows.ts";
 import { deletionNotice } from "../../../../infra/relay/src/accounts/AccountEmails.ts";
 import { stackRebaseCommitterEnv } from "../../../../packages/source-control-github/src/server/githubStackRebase.ts";
 import { scanContentForIdentityTokens } from "../../../../papilot/scripts/check-identity.ts";
@@ -63,6 +77,10 @@ const SYNTHETIC_BRAND_PATCH: AppBrandingPatch = {
     clerkPublishableKey: "pk_test_quasar_synthetic",
     clerkRelayJwtTemplate: "quasar-relay",
     defaultHostedAppUrl: "https://app.quasar.example",
+    threadLinkOrigin: "https://app.quasar.example",
+    subscriptionUrl: "https://billing.quasar.example/plans",
+    installShUrl: "https://quasar.example/install.sh",
+    installPs1Url: "https://quasar.example/install.ps1",
     hostedAppHost: "app.quasar.example",
     relyingPartyHost: "quasar.example",
     repository: "https://github.com/acme/quasar",
@@ -280,4 +298,52 @@ describe("branding-as-source-of-truth under a synthetic brand", () => {
       unregister();
     }
   });
+
+  it.effect(
+    "returns branded home-dir error messages from disabled Workflows and McpOAuth services under a synthetic brand",
+    () =>
+      Effect.acquireUseRelease(
+        Effect.sync(() => registerAppBranding(SYNTHETIC_BRAND_PATCH)),
+        () =>
+          Effect.gen(function* () {
+            const workflowError = yield* Effect.flip(Workflows.off.list());
+            expect(workflowError.message).toContain("~/.quasar");
+            expect(workflowError.message).toContain("Quasar home");
+            expect(workflowError.message).not.toContain("~/.t3");
+            expect(workflowError.message).not.toContain("T3 home");
+
+            const configLayer = ServerConfig.layerTest(process.cwd(), {
+              prefix: "papilot-brand-oauth-",
+            });
+            const authLayer = EnvironmentAuth.layer.pipe(
+              Layer.provide(ManagedPolicy.layerTest()),
+              Layer.provide(Sqlite.layerMemory),
+              Layer.provideMerge(ServerSecretStore.layer),
+              Layer.provideMerge(ServerEnvironment.layerIdentity),
+              Layer.provide(configLayer),
+            );
+            const layer = McpOAuth.layer.pipe(
+              Layer.provide(authLayer),
+              Layer.provide(ServerSettings.layerTest({ linkedEnvironmentsEnabled: false })),
+              Layer.provide(configLayer),
+              Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+            );
+            const oauthError = yield* Effect.gen(function* () {
+              const oauth = yield* McpOAuth.McpOAuth;
+              return yield* Effect.flip(
+                oauth.register({
+                  client_name: "Peer",
+                  redirect_uris: ["https://peer.example/callback"],
+                  software_id: MCP_PEER_LINK_SOFTWARE_ID,
+                }),
+              );
+            }).pipe(Effect.provide(layer));
+            expect(oauthError.error_description).toContain("~/.quasar");
+            expect(oauthError.error_description).toContain("Quasar home");
+            expect(oauthError.error_description).not.toContain("~/.t3");
+            expect(oauthError.error_description).not.toContain("T3 home");
+          }),
+        (unregister) => Effect.sync(unregister),
+      ),
+  );
 });

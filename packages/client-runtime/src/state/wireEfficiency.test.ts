@@ -961,10 +961,10 @@ const measurePullRequestUnrelatedRefreshRefetches = Effect.fn(
   const makeSummary = (number: number): PullRequestSummary => ({
     provider: SourceControlProviderKind.make("github"),
     projectId: PROJECT_ID,
-    repository: "t3tools/t3code",
+    repository: "papilotorg/papilotapp",
     number,
     title: `PR #${number}`,
-    url: `https://github.com/t3tools/t3code/pull/${number}`,
+    url: `https://github.com/papilotorg/papilotapp/pull/${number}`,
     state: "open",
     headBranch: `feat/pr-${number}`,
     baseBranch: "main",
@@ -992,7 +992,7 @@ const measurePullRequestUnrelatedRefreshRefetches = Effect.fn(
   const linkedSummaries = createLinkedPullRequestSummaryAtomFamily(runtime);
   const refs = prNumbers.map((number): PullRequestRef => ({
     projectId: PROJECT_ID,
-    repository: "t3tools/t3code",
+    repository: "papilotorg/papilotapp",
     number,
   }));
   const atoms = refs.map((input) => linkedSummaries({ environmentId: ENV_ID, input }));
@@ -1014,7 +1014,7 @@ const measurePullRequestUnrelatedRefreshRefetches = Effect.fn(
           scope: {
             projectId: PROJECT_ID,
             projectIds: [PROJECT_ID],
-            repositories: [{ host: "github.com", repository: "t3tools/t3code" }],
+            repositories: [{ host: "github.com", repository: "papilotorg/papilotapp" }],
             reference: refs[0],
           },
           reason: "mutation",

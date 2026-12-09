@@ -21,7 +21,7 @@ Add `"$schema": "https://papilot.ai/schema/t3.json"` for editor autocomplete and
   "iconPath": "assets/logo.svg",
   "defaultThreadEnvMode": "worktree",
   "worktreeSubmodules": "top-level",
-  "worktreeSparsePatternsPath": ".t3/sparse-checkout",
+  "worktreeSparsePatternsPath": ".papilot3/sparse-checkout",
   "ignoreRepositories": ["vendor/big"],
   "scripts": [
     {

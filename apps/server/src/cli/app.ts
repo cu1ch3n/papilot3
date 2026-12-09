@@ -64,7 +64,7 @@ export class DesktopAppUnreachableError extends Schema.TaggedError<DesktopAppUnr
 ) {
   override get message(): string {
     return applyBrandProductNames(
-      "Could not reach the T3 Code desktop app. Start or update the desktop app on this machine, then run `t3 app` again. A running T3 Code server is not enough.",
+      "Could not reach the Papilot desktop app. Start or update the desktop app on this machine, then run `t3 app` again. A running Papilot server is not enough.",
     );
   }
 }
@@ -281,6 +281,6 @@ export const appCommand = Command.make("app", {
     Argument.optional,
   ),
 }).pipe(
-  Command.withDescription("Open a project in the running T3 Code desktop app."),
+  Command.withDescription("Open a project in the running Papilot desktop app."),
   Command.withHandler(runAppCommand),
 );

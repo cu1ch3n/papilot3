@@ -1082,7 +1082,7 @@ export class Launcher {
       if (lock !== undefined) return lock;
       if (attempt >= LOCK_ATTEMPTS) {
         throw new Error(
-          applyBrandProductNames("Another T3 Code service launcher still runs for this T3 home."),
+          applyBrandProductNames("Another Papilot service launcher still runs for this T3 home."),
         );
       }
       await new Promise((resolve) => setTimeout(resolve, LOCK_RETRY_MS));
@@ -1189,7 +1189,7 @@ export class Launcher {
     const free = Math.min(...available);
     return free < MIN_SERVICE_START_FREE_BYTES
       ? applyBrandProductNames(
-          `T3 Code needs at least ${MIN_SERVICE_START_FREE_BYTES} bytes free before starting the server; ${free} bytes available.`,
+          `Papilot needs at least ${MIN_SERVICE_START_FREE_BYTES} bytes free before starting the server; ${free} bytes available.`,
         )
       : undefined;
   }
@@ -1624,7 +1624,7 @@ export class Launcher {
     this.#releaseServing();
     this.#log(
       applyBrandProductNames(
-        "[service-launcher] Another T3 Code server owns this T3 home. This service starts again once it stops.\n",
+        "[service-launcher] Another Papilot server owns this T3 home. This service starts again once it stops.\n",
       ),
     );
     this.#stateDirFreeProbes = 0;
@@ -1699,7 +1699,7 @@ export async function main(options: LauncherOptions = {}): Promise<void> {
   const baseDir = options.baseDir ?? process.env.PAPILOT_HOME;
   if (baseDir === undefined || baseDir.trim() === "") {
     throw new Error(
-      applyBrandProductNames("PAPILOT_HOME is required by the T3 Code service launcher."),
+      applyBrandProductNames("PAPILOT_HOME is required by the Papilot service launcher."),
     );
   }
   const output =

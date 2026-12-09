@@ -664,7 +664,7 @@ it.layer(layer)("handing a thread's git work to another checkout", (it) => {
           assert.match(failed.message, /Push the submodule commits/);
           assert.isFalse(yield* fileSystem.exists(worktree));
           assert.equal(yield* sh(box, ["for-each-ref", "refs/heads/unpushed-module"]), "");
-          assert.equal(yield* sh(box, ["for-each-ref", "refs/t3code"]), "");
+          assert.equal(yield* sh(box, ["for-each-ref", "refs/papilot"]), "");
           assert.equal(
             yield* fileSystem.readFileString(path.join(box, ".git", "config")),
             boxConfigBefore,
@@ -1165,7 +1165,7 @@ it.layer(layer)("handing a thread's git work to another checkout", (it) => {
         assert.equal(packed.branch, "fix/login");
         // Packing leaves the laptop's own staging and refs as they were.
         assert.equal(yield* sh(laptop, ["diff", "--cached", "--name-only"]), stagedBefore);
-        assert.equal(yield* sh(laptop, ["for-each-ref", "refs/t3code"]), "");
+        assert.equal(yield* sh(laptop, ["for-each-ref", "refs/papilot"]), "");
 
         const worktree = path.join(root, "box-worktree");
         const applied = yield* handoff.apply({
@@ -1199,7 +1199,7 @@ it.layer(layer)("handing a thread's git work to another checkout", (it) => {
         ]);
         // Ignored files stay where they were.
         assert.isFalse(yield* fileSystem.exists(path.join(worktree, ".env")));
-        assert.equal(yield* sh(box, ["for-each-ref", "refs/t3code"]), "");
+        assert.equal(yield* sh(box, ["for-each-ref", "refs/papilot"]), "");
       }),
     ),
   );
@@ -1304,7 +1304,7 @@ it.layer(layer)("handing a thread's git work to another checkout", (it) => {
 
         // The first try got as far as fetching its snapshot, then the app quit.
         const first = yield* handoff.pack({ cwd: laptop, handoffId: "retry", outDir });
-        const ref = "refs/t3code/handoff/retry/snapshot";
+        const ref = "refs/papilot/handoff/retry/snapshot";
         yield* sh(box, ["fetch", "--quiet", "--no-tags", first.bundlePath, `${ref}:${ref}`]);
         assert.equal(yield* sh(box, ["rev-parse", ref]), first.snapshot);
 
@@ -1330,7 +1330,7 @@ it.layer(layer)("handing a thread's git work to another checkout", (it) => {
           yield* fileSystem.readFileString(path.join(worktree, "app.ts")),
           "export const version = 4;\n",
         );
-        assert.equal(yield* sh(box, ["for-each-ref", "refs/t3code"]), "");
+        assert.equal(yield* sh(box, ["for-each-ref", "refs/papilot"]), "");
       }),
     ),
   );
@@ -1368,7 +1368,7 @@ it.layer(layer)("handing a thread's git work to another checkout", (it) => {
         assert.equal(refused._tag, "HandoffBranchDivergedError");
         assert.equal(yield* sh(box, ["rev-parse", "fix/login"]), boxBranch);
         assert.equal(yield* sh(box, ["worktree", "list", "--porcelain"]), worktreesBefore);
-        assert.equal(yield* sh(box, ["for-each-ref", "refs/t3code"]), "");
+        assert.equal(yield* sh(box, ["for-each-ref", "refs/papilot"]), "");
         assert.isFalse(yield* fileSystem.exists(path.join(root, "box-worktree")));
       }),
     ),
@@ -1404,7 +1404,7 @@ it.layer(layer)("handing a thread's git work to another checkout", (it) => {
           .pipe(Effect.flip);
         assert.equal(failed._tag, "HandoffGitStepError");
         assert.equal(yield* sh(box, ["rev-parse", "fix/login"]), before);
-        assert.equal(yield* sh(box, ["for-each-ref", "refs/t3code"]), "");
+        assert.equal(yield* sh(box, ["for-each-ref", "refs/papilot"]), "");
         assert.equal(yield* fileSystem.readFileString(path.join(taken, "keep.txt")), "mine\n");
 
         // With a free path it moves forward and applies.

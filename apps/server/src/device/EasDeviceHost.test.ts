@@ -149,7 +149,7 @@ const fakeExpo = (
               app: {
                 byId: {
                   ownerAccount: {
-                    name: "pingdotgg",
+                    name: "cu1ch3n",
                     accountFeatureGates: { "device-run-sessions": false },
                   },
                 },
@@ -181,7 +181,7 @@ const fakeExpo = (
                           node: {
                             id: "someone-else",
                             status: "IN_PROGRESS",
-                            name: "T3 Code · Expo Simulators · 000000",
+                            name: "Papilot · Expo Simulators · 000000",
                           },
                         },
                         ...(options.active ?? []).map((node) => ({ node })),

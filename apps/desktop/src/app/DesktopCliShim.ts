@@ -14,7 +14,7 @@ const { logInfo, logWarning } = makeComponentLogger("desktop-cli-shim");
 export const getCliShimMarker = (branding = getAppBranding()) =>
   `Written by ${branding.baseName}: runs the desktop app's bundled ${branding.cliCommand} CLI.`;
 
-export const MARKER = "Written by T3 Code: runs the desktop app's bundled t3 CLI.";
+export const MARKER = "Written by Papilot: runs the desktop app's bundled t3 CLI.";
 
 const SERVER_ENTRY = "apps/server/dist/bin.mjs";
 

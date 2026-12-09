@@ -12,14 +12,14 @@ const project = (environmentId: string, id: string, canonicalKey: string) =>
   }) as unknown as EnvironmentProject;
 
 const projects = [
-  project("laptop", "t3", "github.com/pingdotgg/t3code"),
-  project("desktop", "other", "github.com/pingdotgg/other"),
-  project("server", "t3-copy", "github.com/pingdotgg/t3code"),
+  project("laptop", "t3", "github.com/cu1ch3n/papilot3"),
+  project("desktop", "other", "github.com/cu1ch3n/other"),
+  project("server", "t3-copy", "github.com/cu1ch3n/papilot3"),
 ];
 const target = {
   environmentId: "laptop",
   projectId: "t3",
-  repository: "pingdotgg/t3code",
+  repository: "cu1ch3n/papilot3",
   host: "github.com",
 };
 const environment = (

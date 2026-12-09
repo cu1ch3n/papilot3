@@ -76,7 +76,7 @@ const WINDOWS_TASK_NOT_FOUND = 0x80070002;
 const getBootServiceName = (): string => getAppBranding().serviceName;
 export const getBootServiceUnitFile = (): string => `${getBootServiceName()}.service`;
 export const getBootServiceLaunchdLabel = (): string => `${getAppBranding().desktop.appId}.service`;
-const getBootServicePlistFile = (): string => `${getBootServiceLaunchdLabel()}.plist`;
+export const getBootServicePlistFile = (): string => `${getBootServiceLaunchdLabel()}.plist`;
 /** Task Scheduler keeps its own copy; this one lets status and repair read the task back. */
 const getBootServiceTaskFile = (): string => `${getBootServiceName()}-task.xml`;
 
@@ -843,7 +843,7 @@ export class BootServiceInstallError extends Schema.TaggedError<BootServiceInsta
   { cause: Schema.Defect() },
 ) {
   override get message(): string {
-    return applyBrandProductNames("Could not set up the T3 Code background service.");
+    return `Could not set up the ${getAppBranding().baseName} background service.`;
   }
 }
 
@@ -872,9 +872,7 @@ export function formatBootServiceProblem(
     case "linger-unavailable":
       return 'Cannot check whether this user can run services after logout. Run `loginctl show-user "$(id -un)" --property=Linger` and check that systemd-logind is available.';
     case "linger-disabled":
-      return applyBrandProductNames(
-        'Lingering is disabled. T3 Code will stop when your last login session ends and will not start at boot. Run `sudo loginctl enable-linger "$(id -un)"` on this machine, then retry the service command as your normal user.',
-      );
+      return `Lingering is disabled. ${getAppBranding().baseName} will stop when your last login session ends and will not start at boot. Run \`sudo loginctl enable-linger "$(id -un)"\` on this machine, then retry the service command as your normal user.`;
     case "service-disabled":
       return `The service is not enabled to start automatically. Run \`${commands.install}\` to repair it.`;
     case "service-stopped":

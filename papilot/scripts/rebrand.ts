@@ -35,10 +35,35 @@ const REBRAND_EXPO_SHORT_ENV_PATTERN = new RegExp(
   "gu",
 );
 
+const UPSTREAM_LOWER_TOKEN = ["t3", "code"].join("");
+const UPSTREAM_PASCAL_TOKEN = ["T3", "Code"].join("");
+const UPSTREAM_DISPLAY_TOKEN = ["T3", "Code"].join(" ");
+const UPSTREAM_ORG_TOKEN = ["T3", "Tools"].join("");
+const UPSTREAM_GH_ORG = ["ping", "dotgg"].join("");
+const UPSTREAM_DOMAIN = ["t3", "codes"].join(".");
+
+const UPSTREAM_HOME_DOT = [".", "t3"].join("");
+const UPSTREAM_RUN_SCRIPT = ["run", "t3"].join("-");
+const UPSTREAM_SCHEME_T3 = ["t3", "://"].join("");
+const UPSTREAM_SCHEME_T3_DEV = ["t3", "-dev://"].join("");
+const UPSTREAM_SCHEME_T3_NITRO = ["t3", "nitro://"].join("");
+const UPSTREAM_SCHEME_T3_NITRO_DEV = ["t3", "nitro-dev://"].join("");
+
 const CANDIDATE_FIXED_STRINGS: ReadonlyArray<string> = [
   UPSTREAM_ENV_PREFIX,
   UPSTREAM_SHORT_ENV_PREFIX,
   UPSTREAM_EXPO_SHORT_ENV_PREFIX,
+  UPSTREAM_LOWER_TOKEN,
+  UPSTREAM_PASCAL_TOKEN,
+  UPSTREAM_DISPLAY_TOKEN,
+  UPSTREAM_ORG_TOKEN,
+  UPSTREAM_GH_ORG,
+  UPSTREAM_DOMAIN,
+  UPSTREAM_HOME_DOT,
+  UPSTREAM_RUN_SCRIPT,
+  UPSTREAM_SCHEME_T3,
+  UPSTREAM_SCHEME_T3_DEV,
+  UPSTREAM_SCHEME_T3_NITRO,
 ];
 
 const SHORT_ENV_TOKEN = `${UPSTREAM_SHORT_ENV_PREFIX}[A-Z0-9_]+`;
@@ -83,19 +108,36 @@ const SHORT_ENV_USAGE_PATTERNS: ReadonlyArray<RegExp> = [
   new RegExp(`\\.startsWith\\(\\s*["'](${UPSTREAM_SHORT_ENV_PREFIX}[A-Z0-9_]+_)["']\\s*\\)`, "gu"),
 ];
 
-const REGISTRY_ENV_CONTEXT_PATTERN =
-  /(?:\\Environment\b|OpenSubKey\(\s*["'][^"'\r\n]*Environment["']|(?:Get|Set|Remove)-ItemProperty(?:Value)?[^\r\n]*Environment\b)/iu;
-const REGISTRY_ENV_VALUE_PATTERNS: ReadonlyArray<RegExp> = [
-  new RegExp(`\\b(?:Get|Set|Delete)Value\\(\\s*["'](${SHORT_ENV_TOKEN})["']`, "giu"),
+const REGISTRY_ENV_KEY_BINDING_PATTERN =
+  /(?:\$|(?:\b(?:const|let|var)\s+))([A-Za-z_][A-Za-z0-9_]*)\s*=\s*[^\r\n]{0,240}OpenSubKey\(\s*["'](?:[^"'\r\n]*[\\/])?Environment["']/giu;
+const REGISTRY_DIRECT_ENV_VALUE_PATTERNS: ReadonlyArray<RegExp> = [
   new RegExp(
-    `\\b(?:Get|Set|Remove)-ItemProperty(?:Value)?[^\\r\\n]{0,200}-Name\\s+["']?(${SHORT_ENV_TOKEN})["']?`,
+    `OpenSubKey\\(\\s*["'](?:[^"'\\r\\n]*[\\\\/])?Environment["'][^\\r\\n]{0,80}\\)(?:\\?\\.)?\\.(?:Get|Set|Delete)Value\\(\\s*["'](${SHORT_ENV_TOKEN})["']`,
     "giu",
   ),
   new RegExp(
-    `\\bGet-ItemProperty[^\\r\\n]{0,200}Environment[^\\r\\n]{0,80}\\)\\??\\.(${SHORT_ENV_TOKEN})\\b`,
+    `\\b(?:Get|Set|Remove)-ItemProperty(?:Value)?[^\\r\\n]{0,200}(?:[\\\\/]|\\b)Environment\\b[^\\r\\n]{0,200}-Name\\s+["']?(${SHORT_ENV_TOKEN})["']?`,
+    "giu",
+  ),
+  new RegExp(
+    `\\bGet-ItemProperty[^\\r\\n]{0,200}(?:[\\\\/]|\\b)Environment\\b[^\\r\\n]{0,80}\\)\\??\\.(${SHORT_ENV_TOKEN})\\b`,
     "giu",
   ),
 ];
+const REGISTRY_RECEIVER_VALUE_CALL_PATTERN = new RegExp(
+  `(?:\\$|\\b)([A-Za-z_][A-Za-z0-9_]*)\\s*\\.\\s*(?:Get|Set|Delete)Value\\(\\s*["'](${SHORT_ENV_TOKEN})["']`,
+  "giu",
+);
+const REGISTRY_NON_ENV_VALUE_PREFIX_PATTERN =
+  /(?:\$|\b)([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*(?:Get|Set|Delete)Value\(\s*["']$/iu;
+
+function scanRegistryEnvKeyVars(content: string): ReadonlySet<string> {
+  const vars = new Set<string>();
+  for (const match of content.matchAll(REGISTRY_ENV_KEY_BINDING_PATTERN)) {
+    if (match[1]) vars.add(match[1].toLowerCase());
+  }
+  return vars;
+}
 
 const CONST_STRING_BINDING_PATTERN = new RegExp(
   `\\bconst\\s+([A-Za-z_$][A-Za-z0-9_$]*)\\s*(?::\\s*[\\w.<>| ]{1,60})?=\\s*["'](${SHORT_ENV_TOKEN})["']`,
@@ -175,18 +217,10 @@ export const REBRAND_EXCLUDE_RULES: ReadonlyArray<RebrandExcludeRule> = [
     pattern: ".github/scripts/relay-state-output.test.cjs",
     reason: "asserts output of excluded upstream .github/workflows/release.yml",
   },
-  // Generated gt-react / gt-i18n translation catalogs are keyed by a hash of the upstream English
-  // source text. Env vars, product names, and CLI commands are rewritten at runtime through
-  // @t3tools/shared/branding so non-English translations are never orphaned.
+  // Generated gt-react / gt-i18n translation catalogs are synced via `gt generate` + locale key remap.
   {
     pattern: "apps/*/src/i18n/translations/*.json",
-    reason: "hash-keyed upstream i18n catalogs rewritten at runtime by the branding seam",
-  },
-  // DesktopHomeOwner.ts contains 5 msg(...) source literals mentioning the home env var whose
-  // hashes key all 11 upstream desktop translation catalogs; rewritten at runtime via branding.
-  {
-    pattern: "apps/desktop/src/backend/DesktopHomeOwner.ts",
-    reason: "upstream i18n source strings rewritten at runtime to preserve locale hashes",
+    reason: "hash-keyed i18n catalogs synchronized via gt generate",
   },
   // The branding registry defines the upstream default envPrefix used by runtime catalog/message
   // rewriting and tests it against custom Papilot overrides.
@@ -487,7 +521,7 @@ export function extractUsedT3EnvVars(content: string): ReadonlySet<string> {
   const discovered = new Set<string>();
   const batchCandidates = new Set<string>();
   const shellCandidates = new Set<string>();
-  const hasRegistryEnvContext = REGISTRY_ENV_CONTEXT_PATTERN.test(content);
+  const registryEnvKeyVars = scanRegistryEnvKeyVars(content);
 
   // 1. Plist keys strictly inside `<key>EnvironmentVariables</key><dict>...</dict>`.
   const shortEnvExact = new RegExp(`^${SHORT_ENV_TOKEN}$`, "u");
@@ -539,10 +573,16 @@ export function extractUsedT3EnvVars(content: string): ReadonlySet<string> {
           if (match[1]) discovered.add(match[1]);
         }
       }
-      if (hasRegistryEnvContext) {
-        for (const pattern of REGISTRY_ENV_VALUE_PATTERNS) {
-          for (const match of cleanLine.matchAll(pattern)) {
-            if (match[1]) discovered.add(match[1]);
+      for (const pattern of REGISTRY_DIRECT_ENV_VALUE_PATTERNS) {
+        for (const match of cleanLine.matchAll(pattern)) {
+          if (match[1]) discovered.add(match[1]);
+        }
+      }
+      if (registryEnvKeyVars.size > 0) {
+        for (const match of cleanLine.matchAll(REGISTRY_RECEIVER_VALUE_CALL_PATTERN)) {
+          const receiver = match[1]?.toLowerCase();
+          if (receiver && registryEnvKeyVars.has(receiver) && match[2]) {
+            discovered.add(match[2]);
           }
         }
       }
@@ -808,6 +848,7 @@ function replaceUsedShortEnvVars(
   const { quotedRanges, templateExprRanges } = scanQuotedTextRanges(afterDestructure);
   const inlineEnvRanges = scanInlineEnvBlockRanges(afterDestructure);
   const { localBatchVars, localShellVars } = scanLocalVars(afterDestructure);
+  const registryEnvKeyVars = scanRegistryEnvKeyVars(afterDestructure);
 
   const rewritten = afterDestructure.replace(
     pattern,
@@ -856,6 +897,11 @@ function replaceUsedShortEnvVars(
           !before.endsWith("$env:") &&
           localShellVars.has(matched)
         ) {
+          return matched;
+        }
+        // Never rewrite GetValue/SetValue/DeleteValue on a registry key variable not bound to Environment.
+        const registryCall = REGISTRY_NON_ENV_VALUE_PREFIX_PATTERN.exec(before);
+        if (registryCall?.[1] && !registryEnvKeyVars.has(registryCall[1].toLowerCase())) {
           return matched;
         }
         replacements += 1;
@@ -929,56 +975,282 @@ function replaceUsedShortEnvVars(
   return { rewritten, replacements };
 }
 
+/**
+ * Files whose intentional upstream tokens (upstream-sync tooling, fork attribution, deliberate
+ * legacy-service/storage detection, third-party audio.cpp repo, `papilot/relay-staging`
+ * boundary, or individually pinned default-brand tests) must NOT be rewritten by Phase 3.
+ * Env-var rebranding (Phases 1–2) still runs on files not in `REBRAND_EXCLUDE_RULES`.
+ */
+const IDENTITY_REWRITE_SKIP_PATHS = new Set<string>([
+  "README.md",
+  "TRADEMARK.md",
+  "LICENSE",
+  ".github/workflows/papilot-ci.yml",
+  ".github/workflows/papilot-upstream-sync.yml",
+  ".github/workflows/papilot-relay-deploy.yml",
+  ".github/actions/setup-ci-deps/action.yml",
+  "papilot/branding/src/index.ts",
+  "papilot/scripts/rebrand.ts",
+  "papilot/scripts/rebrand.test.ts",
+  "papilot/scripts/check-identity.ts",
+  "papilot/scripts/check-identity.test.ts",
+  "papilot/scripts/check-upstream-diff.ts",
+  "papilot/scripts/check-upstream-diff.test.ts",
+  "papilot/scripts/generate-install-scripts.test.ts",
+  "papilot/UPSTREAM_PATCHES.md",
+  "papilot/identity-allowlist.json",
+  "packages/shared/src/branding.ts",
+  "packages/shared/src/branding.test.ts",
+  "packages/shared/src/threadLinks.test.ts",
+  "packages/audio-cpp/src/runtime.ts",
+  "apps/server/src/speech/LocalSpeechSynthesis.ts",
+  "apps/server/src/cloud/bootService.ts",
+  "apps/server/src/cloud/bootService.test.ts",
+  "apps/server/src/cli/uninstall.test.ts",
+  "apps/server/src/project/AgentSessionScanner.ts",
+  "apps/server/src/project/AgentSessionScanner.test.ts",
+  "apps/server/src/extensions/branding.test.ts",
+  "apps/server/src/extensions/brandingSourceOfTruth.test.ts",
+  "apps/server/src/policy/policyTemplates.test.ts",
+  "apps/server/src/triage/triagePrompt.test.ts",
+  "apps/server/src/triage/TriageService.test.ts",
+  "apps/desktop/src/app/DesktopLegacyLocalStorage.ts",
+  "apps/desktop/src/app/DesktopPreReadyPlatform.test.ts",
+  "apps/desktop/src/app/DesktopLinuxUrlHandler.test.ts",
+  "apps/desktop/src/snapShot/DesktopSnapShot.test.ts",
+  "apps/mobile/app.config.test.ts",
+  "apps/mobile-nitro/src/navigation/appLinks.test.ts",
+  "apps/mobile-nitro/src/cloud/config.test.ts",
+  "scripts/build-desktop-artifact.test.ts",
+  // Owned by the parallel `papilot/relay-staging` branch to avoid merge conflicts.
+  "infra/relay/package.json",
+  "infra/relay/alchemy.run.ts",
+  "infra/relay/src/monitoring.ts",
+  "infra/relay/src/mobileTelemetry/monitoring.ts",
+  "infra/relay/src/observability.ts",
+  "infra/relay/src/worker.ts",
+  // Internal dev-only oxlint plugin registration name ("t3code").
+  "oxlint-plugin-t3code/index.ts",
+  "oxlint-plugin-t3code/test/utils.ts",
+  "oxlint-plugin-t3code/rules/no-unreasoned-state-sync.test.ts",
+]);
+
+const IDENTITY_REWRITE_SKIP_PREFIXES: ReadonlyArray<string> = [
+  "papilot/web/src/i18n/translations/",
+  "docs/papilot/",
+];
+
+export function shouldRebrandIdentityForPath(filePath: string | undefined): boolean {
+  if (filePath === undefined) return false;
+  const normalized = normalizeRepoPath(filePath);
+  if (IDENTITY_REWRITE_SKIP_PATHS.has(normalized)) return false;
+  for (const prefix of IDENTITY_REWRITE_SKIP_PREFIXES) {
+    if (normalized.startsWith(prefix)) return false;
+  }
+  return true;
+}
+
+const IDENTITY_REPLACEMENT_RULES: ReadonlyArray<readonly [RegExp, string]> = [
+  // Custom URL schemes.
+  [new RegExp(`\\b${UPSTREAM_LOWER_TOKEN}-preview:\\/\\/`, "gu"), "papilot-preview://"],
+  [new RegExp(`\\b${UPSTREAM_LOWER_TOKEN}-dev:\\/\\/`, "gu"), "papilot-dev://"],
+  [new RegExp(`\\b${UPSTREAM_LOWER_TOKEN}:\\/\\/`, "gu"), "papilot://"],
+  [new RegExp(`\\b${escapeRegExp(UPSTREAM_SCHEME_T3_NITRO_DEV)}`, "gu"), "papilot-nitro-dev://"],
+  [new RegExp(`\\b${escapeRegExp(UPSTREAM_SCHEME_T3_NITRO)}`, "gu"), "papilot-nitro://"],
+  [new RegExp(`\\b${escapeRegExp(UPSTREAM_SCHEME_T3_DEV)}`, "gu"), "papilot-dev://"],
+  [new RegExp(`\\b${escapeRegExp(UPSTREAM_SCHEME_T3)}`, "gu"), "papilot://"],
+  // Upstream GitHub repositories & org/repo tokens (never touch audio.cpp).
+  [
+    new RegExp(`(?<![A-Za-z0-9_-])${UPSTREAM_GH_ORG}\\/${UPSTREAM_LOWER_TOKEN}\\b`, "gu"),
+    "cu1ch3n/papilot3",
+  ],
+  [
+    new RegExp(`(?<![A-Za-z0-9_-])PingDotGG\\/${UPSTREAM_PASCAL_TOKEN}\\b`, "gu"),
+    "Cu1ch3n/Papilot3",
+  ],
+  [new RegExp(`(?<![A-Za-z0-9_-])${UPSTREAM_GH_ORG}\\b(?!\\/audio\\.cpp)`, "gu"), "cu1ch3n"],
+  [
+    new RegExp(
+      `(?<![A-Za-z0-9_-])${UPSTREAM_ORG_TOKEN}\\/Platform\\/${UPSTREAM_PASCAL_TOKEN}\\b`,
+      "gu",
+    ),
+    "PapilotOrg/Platform/PapilotApp",
+  ],
+  [
+    new RegExp(`(?<![A-Za-z0-9_-])t3tools\\/platform\\/${UPSTREAM_LOWER_TOKEN}\\b`, "gu"),
+    "papilotorg/platform/papilotapp",
+  ],
+  [
+    new RegExp(`(?<![A-Za-z0-9_-])${UPSTREAM_ORG_TOKEN}\\/${UPSTREAM_PASCAL_TOKEN}\\b`, "gu"),
+    "PapilotOrg/PapilotApp",
+  ],
+  [
+    new RegExp(`(?<![A-Za-z0-9_@-])t3tools\\/${UPSTREAM_LOWER_TOKEN}\\b`, "gu"),
+    "papilotorg/papilotapp",
+  ],
+  [new RegExp(`\\b${UPSTREAM_ORG_TOKEN}\\b`, "gu"), "Papilot"],
+  // Bundle / reverse-DNS identifiers.
+  [new RegExp(`com\\.t3tools\\.${UPSTREAM_LOWER_TOKEN}\\b`, "gu"), "ai.papilot.desktop"],
+  [new RegExp(`com\\.t3tools\\.${UPSTREAM_PASCAL_TOKEN}\\b`, "gu"), "ai.papilot.desktop"],
+  // Domains.
+  [
+    new RegExp(`https:\\/\\/nightly\\.app\\.${escapeRegExp(UPSTREAM_DOMAIN)}\\b`, "gu"),
+    "https://nightly.app.papilot.ai",
+  ],
+  [
+    new RegExp(`https:\\/\\/app\\.${escapeRegExp(UPSTREAM_DOMAIN)}\\b`, "gu"),
+    "https://app.papilot.ai",
+  ],
+  [
+    new RegExp(`https:\\/\\/relay\\.${escapeRegExp(UPSTREAM_DOMAIN)}\\b`, "gu"),
+    "https://relay.papilot.ai",
+  ],
+  [new RegExp(`https:\\/\\/${escapeRegExp(UPSTREAM_DOMAIN)}\\b`, "gu"), "https://papilot.ai"],
+  [new RegExp(`\\bapp\\.${escapeRegExp(UPSTREAM_DOMAIN)}\\b`, "gu"), "app.papilot.ai"],
+  [new RegExp(`\\b${escapeRegExp(UPSTREAM_DOMAIN)}\\b`, "gu"), "papilot.ai"],
+  // Upstream home dir and remote runner script.
+  [
+    new RegExp(`~\\/${escapeRegExp(UPSTREAM_HOME_DOT)}(?=\\/|(?![A-Za-z0-9_.-]))`, "gu"),
+    "~/.papilot3",
+  ],
+  [new RegExp(`(?<![A-Za-z0-9_.-])${escapeRegExp(UPSTREAM_HOME_DOT)}\\/`, "gu"), ".papilot3/"],
+  [new RegExp(`\\b${escapeRegExp(UPSTREAM_RUN_SCRIPT)}\\b`, "gu"), "run-papilot"],
+  // Product display names and PascalCase identifiers.
+  [new RegExp(`\\b${UPSTREAM_DISPLAY_TOKEN}\\b`, "gu"), "Papilot"],
+  [new RegExp(`\\b${UPSTREAM_PASCAL_TOKEN}\\b`, "gu"), "Papilot"],
+  // Lowercase upstream compatibility keys, DOM attributes, CSS vars, storage keys, Effect tags,
+  // and internal identifiers — while preserving oxlint plugin and rule names.
+  [
+    new RegExp(
+      `(?<!oxlint-plugin-)\\b${UPSTREAM_LOWER_TOKEN}\\b(?!\\/(?:no-|require-|prefer-|max-|namespace-))`,
+      "gu",
+    ),
+    "papilot",
+  ],
+];
+
+function rebrandIdentityLine(line: string): {
+  readonly rewritten: string;
+  readonly replacements: number;
+} {
+  const disableIndex = line.indexOf("oxlint-disable");
+  const head = disableIndex === -1 ? line : line.slice(0, disableIndex);
+  const tail = disableIndex === -1 ? "" : line.slice(disableIndex);
+
+  let next = head;
+  let replacements = 0;
+  for (const [pattern, replacement] of IDENTITY_REPLACEMENT_RULES) {
+    pattern.lastIndex = 0;
+    next = next.replace(pattern, () => {
+      replacements += 1;
+      return replacement;
+    });
+  }
+  return { rewritten: next + tail, replacements };
+}
+
+function rebrandIdentityTokens(content: string): {
+  readonly rewritten: string;
+  readonly replacements: number;
+} {
+  let replacements = 0;
+  const lines = content.split("\n");
+  let changed = false;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
+    if (line.length === 0) continue;
+    const res = rebrandIdentityLine(line);
+    if (res.replacements > 0) {
+      lines[i] = res.rewritten;
+      replacements += res.replacements;
+      changed = true;
+    }
+  }
+  return { rewritten: changed ? lines.join("\n") : content, replacements };
+}
+
+function hasAnyRebrandCandidate(content: string, includeIdentity: boolean): boolean {
+  if (hasCandidatePrefix(content)) return true;
+  if (!includeIdentity) return false;
+  return (
+    content.includes(UPSTREAM_LOWER_TOKEN) ||
+    content.includes(UPSTREAM_PASCAL_TOKEN) ||
+    content.includes(UPSTREAM_DISPLAY_TOKEN) ||
+    content.includes(UPSTREAM_ORG_TOKEN) ||
+    content.includes(UPSTREAM_GH_ORG) ||
+    content.includes(UPSTREAM_DOMAIN) ||
+    content.includes(UPSTREAM_HOME_DOT) ||
+    content.includes(UPSTREAM_RUN_SCRIPT) ||
+    content.includes(UPSTREAM_SCHEME_T3) ||
+    content.includes(UPSTREAM_SCHEME_T3_DEV) ||
+    content.includes(UPSTREAM_SCHEME_T3_NITRO)
+  );
+}
+
 function rewriteContentWithCounts(
   content: string,
   extraEnvVars?: ReadonlySet<string>,
   excludedEnvVars?: ReadonlySet<string>,
+  filePath?: string,
 ): { readonly rewritten: string; readonly replacements: number } {
-  if (!hasCandidatePrefix(content)) return { rewritten: content, replacements: 0 };
-
-  const usedEnvVars = new Set<string>(extractUsedT3EnvVars(content));
-  if (extraEnvVars !== undefined) {
-    for (const token of extraEnvVars) {
-      usedEnvVars.add(token);
-    }
-  }
-  if (excludedEnvVars !== undefined) {
-    for (const token of excludedEnvVars) {
-      usedEnvVars.delete(token);
-    }
+  const includeIdentity = shouldRebrandIdentityForPath(filePath);
+  if (!hasAnyRebrandCandidate(content, includeIdentity)) {
+    return { rewritten: content, replacements: 0 };
   }
 
   let replacements = 0;
-  let next = content
-    .replace(REBRAND_TOKEN_PATTERN, (_match, prefix = "") => {
-      replacements += 1;
-      return `${prefix}${PAPILOT_ENV_PREFIX}`;
-    })
-    .replace(REBRAND_EXPO_SHORT_ENV_PATTERN, () => {
-      replacements += 1;
-      return PAPILOT_EXPO_ENV_PREFIX;
-    });
+  let next = content;
 
-  if (usedEnvVars.size > 0) {
-    const shortResult = replaceUsedShortEnvVars(next, usedEnvVars);
-    next = shortResult.rewritten;
-    replacements += shortResult.replacements;
+  if (hasCandidatePrefix(content)) {
+    const usedEnvVars = new Set<string>(extractUsedT3EnvVars(content));
+    if (extraEnvVars !== undefined) {
+      for (const token of extraEnvVars) {
+        usedEnvVars.add(token);
+      }
+    }
+    if (excludedEnvVars !== undefined) {
+      for (const token of excludedEnvVars) {
+        usedEnvVars.delete(token);
+      }
+    }
+
+    next = next
+      .replace(REBRAND_TOKEN_PATTERN, (_match, prefix = "") => {
+        replacements += 1;
+        return `${prefix}${PAPILOT_ENV_PREFIX}`;
+      })
+      .replace(REBRAND_EXPO_SHORT_ENV_PATTERN, () => {
+        replacements += 1;
+        return PAPILOT_EXPO_ENV_PREFIX;
+      });
+
+    if (usedEnvVars.size > 0) {
+      const shortResult = replaceUsedShortEnvVars(next, usedEnvVars);
+      next = shortResult.rewritten;
+      replacements += shortResult.replacements;
+    }
+  }
+
+  if (includeIdentity) {
+    const identityResult = rebrandIdentityTokens(next);
+    next = identityResult.rewritten;
+    replacements += identityResult.replacements;
   }
 
   return { rewritten: next, replacements };
 }
 
 /**
- * Deterministically and idempotently rewrites complete upstream env tokens (`T3CODE_*`),
- * explicitly listed internal marker families (`VITE_T3CODE_*`, `__T3CODE_*`),
- * `EXPO_PUBLIC_T3_*`, and any `T3_*` token used as an environment variable to `PAPILOT_`.
+ * Rewrites upstream env tokens to `PAPILOT_` and (when `filePath` is provided outside skip paths)
+ * rebrands upstream product/key/identifier tokens, domains, home dirs, and URL schemes.
  */
 export function rebrandContent(
   content: string,
   extraEnvVars?: ReadonlySet<string>,
   excludedEnvVars?: ReadonlySet<string>,
+  filePath?: string,
 ): string {
-  return rewriteContentWithCounts(content, extraEnvVars, excludedEnvVars).rewritten;
+  return rewriteContentWithCounts(content, extraEnvVars, excludedEnvVars, filePath).rewritten;
 }
 
 export interface RebrandFileChange {
@@ -1108,15 +1380,18 @@ export function runRebrand(options?: {
     if (buffer.includes(0)) continue;
 
     const current = buffer.toString("utf8");
-    if (!hasCandidatePrefix(current)) continue;
+    const includeIdentity = shouldRebrandIdentityForPath(file);
+    if (!hasAnyRebrandCandidate(current, includeIdentity)) continue;
 
     loadedCandidates.push({ file, absolutePath, current });
-    const { localShellVars } = scanLocalVars(current);
-    for (const token of localShellVars) {
-      repoLocalShellVars.add(token);
-    }
-    for (const token of extractUsedT3EnvVars(current)) {
-      repoUsedEnvVars.add(token);
+    if (hasCandidatePrefix(current)) {
+      const { localShellVars } = scanLocalVars(current);
+      for (const token of localShellVars) {
+        repoLocalShellVars.add(token);
+      }
+      for (const token of extractUsedT3EnvVars(current)) {
+        repoUsedEnvVars.add(token);
+      }
     }
   }
   for (const localVar of repoLocalShellVars) {
@@ -1128,6 +1403,7 @@ export function runRebrand(options?: {
       current,
       repoUsedEnvVars,
       repoLocalShellVars,
+      file,
     );
     if (rewritten === current) continue;
 

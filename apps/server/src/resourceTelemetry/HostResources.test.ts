@@ -256,7 +256,7 @@ describe("HostResources.layer", () => {
       };
       host.realPaths = {
         [config.baseDir]: "/work/.t3",
-        [config.worktreesDir]: "/work/.t3/worktrees",
+        [config.worktreesDir]: "/work/.papilot3/worktrees",
       };
       const mountInfo = [
         "34 48 0:30 / /run rw,nosuid,nodev - tmpfs tmpfs rw",
@@ -460,7 +460,10 @@ describe("host mount parsers", () => {
     ].join("\n");
 
     expect(
-      HostResources.parseLinuxMounts(mountInfo, ["/home/theo/.t3", "/home/theo/.t3/worktrees"]),
+      HostResources.parseLinuxMounts(mountInfo, [
+        "/home/theo/.t3",
+        "/home/theo/.papilot3/worktrees",
+      ]),
     ).toEqual([
       { mount: "/", isT3Storage: false },
       { mount: "/work", isT3Storage: true },
@@ -600,7 +603,7 @@ describe("pressure levels", () => {
 });
 
 describe("HostResources pressure on Linux", () => {
-  const scope = "/agents/owned/t3code-claude-0123abcd.scope";
+  const scope = "/agents/owned/papilot-claude-0123abcd.scope";
   const pressured = (overrides: Record<string, ReadonlyArray<string>>) =>
     linuxHost({
       "/proc/pressure/memory": ["some avg10=0.00 avg60=0.00\nfull avg10=0.00 avg60=0.00\n"],

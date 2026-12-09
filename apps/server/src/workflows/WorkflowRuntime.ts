@@ -906,21 +906,21 @@ export const gate = Effect.fn("WorkflowRuntime.gate")(function* <E, R>(
   const services = yield* Effect.context<R>();
   const target = path.resolve(where);
   const single = DEFINITION_FILE.test(path.basename(target));
-  const off = { message: Workflows.OFF };
+  const offProblem = () => ({ message: Workflows.workflowsOffMessage() });
   const offDefinitions = WorkflowDefinitions.of({
-    read: Effect.succeed({
+    read: Effect.sync(() => ({
       directory: single ? path.dirname(target) : target,
       single,
       files: [],
-      problems: [off],
+      problems: [offProblem()],
       revision: 0,
       problem: null,
-    }),
+    })),
     save: Effect.fn("WorkflowDefinitions.save")(function* () {
-      return yield* Effect.succeed({ changed: false, problems: [off] });
+      return yield* Effect.succeed({ changed: false, problems: [offProblem()] });
     }),
     remove: Effect.fn("WorkflowDefinitions.remove")(function* () {
-      return yield* Effect.succeed({ changed: false, problems: [off] });
+      return yield* Effect.succeed({ changed: false, problems: [offProblem()] });
     }),
   });
   const offContext = Context.make(Workflows.Workflows, Workflows.off).pipe(

@@ -53,7 +53,7 @@ export function npmLauncherPackageManifest(version: string, databaseMigration: n
     bin: { [branding.cliCommand]: binScript },
     files: ["bin", "dist"],
     engines: { node: ">=20.11" },
-    t3code: { databaseMigration },
+    papilot: { databaseMigration },
     branding: {
       baseName: branding.baseName,
       cliCommand: branding.cliCommand,

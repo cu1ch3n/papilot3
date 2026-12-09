@@ -16,13 +16,8 @@ export function InstallT3Commands({
   readonly className?: string;
 }) {
   const branding = getAppBranding();
-  const isDefaultT3 = branding.urls.website === "https://t3.codes";
-  const shUrl = isDefaultT3
-    ? "https://t3.codes/install.sh"
-    : `https://raw.githubusercontent.com/${branding.urls.desktopReleaseRepository}/main/scripts/install.sh`;
-  const ps1Url = isDefaultT3
-    ? "https://t3.codes/install.ps1"
-    : `https://raw.githubusercontent.com/${branding.urls.desktopReleaseRepository}/main/scripts/install.ps1`;
+  const shUrl = branding.urls.installShUrl;
+  const ps1Url = branding.urls.installPs1Url;
   return (
     <div className={cn("space-y-2", className)}>
       <p className="text-xs text-muted-foreground">macOS, Linux</p>

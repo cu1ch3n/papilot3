@@ -235,12 +235,12 @@ describe("root reopen shortcut", () => {
       kind: "panel-tab",
       threadRef: PULL_REQUESTS_PANEL_REF,
       surface: {
-        id: "pull-request:remote:project-1:github.com:pingdotgg/t3code#42",
+        id: "pull-request:remote:project-1:github.com:cu1ch3n/papilot3#42",
         kind: "pull-request",
         environmentId: "remote",
         projectId: "project-1",
         host: "github.com",
-        repository: "pingdotgg/t3code",
+        repository: "cu1ch3n/papilot3",
         number: 42,
       },
     });
@@ -277,7 +277,7 @@ describe("root reopen shortcut", () => {
     expect(router.state.location.search).toEqual({
       involvement: "reviewing",
       state: "merged",
-      repository: "pingdotgg/t3code",
+      repository: "cu1ch3n/papilot3",
       number: 42,
       selectedProjectId: "project-1",
       selectedHost: "github.com",

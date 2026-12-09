@@ -40,7 +40,7 @@ if (
     !IOS_BUNDLE_IDENTIFIER_PATTERN.test(personalTeamBundleIdentifier))
 ) {
   throw new Error(
-    "PAPILOT_IOS_PERSONAL_TEAM_BUNDLE_ID must be a reverse-DNS identifier such as com.example.t3code when PAPILOT_IOS_PERSONAL_TEAM=1.",
+    "PAPILOT_IOS_PERSONAL_TEAM_BUNDLE_ID must be a reverse-DNS identifier such as com.example.papilot when PAPILOT_IOS_PERSONAL_TEAM=1.",
   );
 }
 

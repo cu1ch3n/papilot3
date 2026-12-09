@@ -38,7 +38,7 @@ export function MultipleAccountsNote({
       <AlertDescription>
         <p>
           <T>
-            We do not recommend managing multiple <Var>{providerName}</Var> accounts in T3 Code.{" "}
+            We do not recommend managing multiple <Var>{providerName}</Var> accounts in Papilot.{" "}
             <a
               href={multipleAccountsFaqUrl()}
               target="_blank"

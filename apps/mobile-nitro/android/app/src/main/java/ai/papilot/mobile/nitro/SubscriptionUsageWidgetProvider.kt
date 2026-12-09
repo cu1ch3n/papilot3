@@ -1,4 +1,4 @@
-package com.t3tools.nitrotrial
+package ai.papilot.mobile.nitro
 
 import android.app.PendingIntent
 import android.appwidget.AppWidgetManager

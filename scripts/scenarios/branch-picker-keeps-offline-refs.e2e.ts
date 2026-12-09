@@ -13,7 +13,7 @@ test(
     // Read in a readwrite transaction so earlier app writes to the store have committed.
     const topicSaved = () =>
       browser.evaluate(async () => {
-        const open = indexedDB.open("t3code:connection-runtime");
+        const open = indexedDB.open("papilot:connection-runtime");
         await new Promise((resolve) => (open.onsuccess = resolve));
         const tx = open.result.transaction("vcs-refs", "readwrite");
         const all = tx.objectStore("vcs-refs").getAll();

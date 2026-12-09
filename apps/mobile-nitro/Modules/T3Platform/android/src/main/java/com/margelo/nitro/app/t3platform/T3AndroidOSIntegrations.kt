@@ -25,9 +25,9 @@ import java.util.concurrent.Executors
 internal object T3AndroidWidgetStore {
   const val PREFS_NAME = "t3-widgets"
   const val EXPIRY_PREFS_NAME = "t3-widget-expiry"
-  const val ACTION_EXPIRE_PREFIX = "com.t3tools.nitrotrial.WIDGET_EXPIRE."
-  const val EXTRA_KIND = "com.t3tools.nitrotrial.WIDGET_KIND"
-  const val EXTRA_DEADLINES = "com.t3tools.nitrotrial.WIDGET_DEADLINES"
+  const val ACTION_EXPIRE_PREFIX = "ai.papilot.mobile.nitro.WIDGET_EXPIRE."
+  const val EXTRA_KIND = "ai.papilot.mobile.nitro.WIDGET_KIND"
+  const val EXTRA_DEADLINES = "ai.papilot.mobile.nitro.WIDGET_DEADLINES"
 
   private val ioExecutor = Executors.newSingleThreadExecutor { r ->
     Thread(r, "t3-widget-sync").apply { isDaemon = true }
@@ -170,7 +170,7 @@ internal object T3AndroidIncomingShareStore {
     }
 
     if (uris.isNotEmpty()) {
-      val rootDir = File(File(appContext.cacheDir, "t3code"), SHARE_REL_DIR)
+      val rootDir = File(File(appContext.cacheDir, "papilot"), SHARE_REL_DIR)
       pruneStaleBatches(rootDir)
       val batchDir = File(rootDir, batchId).apply { mkdirs() }
       uris.forEachIndexed { index, uri ->
@@ -242,7 +242,7 @@ internal object T3AndroidIncomingShareStore {
     val parsed = runCatching { Uri.parse(uriString) }.getOrNull() ?: return
     val path = parsed.path ?: return
     val target = File(path).canonicalFile
-    val ownedRoot = File(File(context.applicationContext.cacheDir, "t3code"), SHARE_REL_DIR).canonicalFile
+    val ownedRoot = File(File(context.applicationContext.cacheDir, "papilot"), SHARE_REL_DIR).canonicalFile
     val prefix = if (ownedRoot.path.endsWith(File.separator)) ownedRoot.path else ownedRoot.path + File.separator
     if (target.path.startsWith(prefix) && target.path.length > prefix.length) {
       target.delete()
@@ -326,7 +326,7 @@ internal object T3AndroidIncomingShareStore {
 }
 
 internal object T3AndroidAppShortcutsStore {
-  const val EXTRA_SHORTCUT_HREF = "com.t3tools.nitrotrial.SHORTCUT_HREF"
+  const val EXTRA_SHORTCUT_HREF = "ai.papilot.mobile.nitro.SHORTCUT_HREF"
 
   private val ioExecutor = Executors.newSingleThreadExecutor { r ->
     Thread(r, "t3-shortcuts").apply { isDaemon = true }
@@ -372,7 +372,7 @@ internal object T3AndroidAppShortcutsStore {
           ?: return@mapNotNull null
         launchIntent.action = Intent.ACTION_VIEW
         val cleanHref = if (item.href.startsWith("/")) item.href else "/${item.href}"
-        launchIntent.data = Uri.parse("t3nitro:/$cleanHref")
+        launchIntent.data = Uri.parse("papilot-nitro:/$cleanHref")
         launchIntent.putExtra(EXTRA_SHORTCUT_HREF, cleanHref)
         launchIntent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
 

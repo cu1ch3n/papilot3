@@ -118,13 +118,13 @@ jobs:
         if: needs.changes.outputs.typecheck != 'false'
         run: vp run typecheck
 
-      - name: Build web client and CLI bundle
+      - name: Build web client, CLI bundle, and desktop ASAR
         run: |
-          vp run --filter @t3tools/web build
-          vp run --filter t3 build:bundle
+          vp run --filter @t3tools/desktop build:bundle
+          node papilot/scripts/pack-desktop-asar.ts --out /tmp/papilot-desktop-app.asar
 
-      - name: Check upstream identity leaks (source + built & generated artifacts)
-        run: node papilot/scripts/check-identity.ts --require-artifacts
+      - name: Check upstream identity leaks (source + built, desktop ASAR & generated artifacts)
+        run: node papilot/scripts/check-identity.ts --require-artifacts --desktop-asar /tmp/papilot-desktop-app.asar
 
       - name: Save Vite+ task cache
         if: github.event_name == 'push'

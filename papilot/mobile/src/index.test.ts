@@ -34,7 +34,7 @@ describe("@papilot/mobile", () => {
     ).toBe(true);
 
     unregister();
-    expect(getAppBranding().baseName).toBe("T3 Code");
+    expect(getAppBranding().baseName).toBe("Papilot");
     expect(resolveFeatureFlagEnabled(PULL_REQUESTS_AND_ISSUES_FLAG_ID)).toBe(true);
   });
 });

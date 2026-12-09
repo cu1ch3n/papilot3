@@ -182,7 +182,7 @@ export function AgentActivityWidget(
             lineLimit(1),
           ]}
         >
-          {summary || (accessory ? props.title || "T3 Code" : "")}
+          {summary || (accessory ? props.title || "Papilot" : "")}
         </Text>
         <Spacer minLength={0} />
       </HStack>

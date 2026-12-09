@@ -113,9 +113,13 @@ export const PAPILOT_BRANDING = {
     npmPackageName: null,
     analyticsIngest: "",
     defaultHostedAppUrl: "",
+    threadLinkOrigin: "https://app.papilot.ai",
     nightlyHostedAppUrl: "",
     hostedAppHost: "",
     relyingPartyHost: "",
+    subscriptionUrl: null,
+    installShUrl: "https://raw.githubusercontent.com/cu1ch3n/papilot3/main/scripts/install.sh",
+    installPs1Url: "https://raw.githubusercontent.com/cu1ch3n/papilot3/main/scripts/install.ps1",
   },
   desktop: {
     appId: "ai.papilot.desktop",

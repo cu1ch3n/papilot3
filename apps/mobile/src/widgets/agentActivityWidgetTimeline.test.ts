@@ -70,7 +70,7 @@ function row(phase: Row["phase"], status: string): Row {
   return {
     environmentId: "env-1" as EnvironmentId,
     threadId: `thread-${phase}` as ThreadId,
-    projectTitle: "t3code",
+    projectTitle: "papilot",
     threadTitle: `Thread ${phase}`,
     modelTitle: "GPT-5.5",
     phase,
@@ -82,7 +82,7 @@ function row(phase: Row["phase"], status: string): Row {
 
 function aggregate(activities: ReadonlyArray<Row>): RelayAgentActivityAggregateState {
   return {
-    title: "T3 Code",
+    title: "Papilot",
     subtitle: "Agent work in progress",
     activeCount: activities.length,
     updatedAt: "2026-10-18T09:59:00.000Z",
@@ -151,7 +151,7 @@ describe("agentActivityWidgetTimeline", () => {
         widgetRenderingMode: "fullColor",
       } as never);
       expect(widgetUrlCalls).toContain("papilot-dev://threads/env-1/thread-running");
-      expect(widgetUrlCalls.some((url) => url.startsWith("t3code://"))).toBe(false);
+      expect(widgetUrlCalls.some((url) => url.startsWith("papilot://"))).toBe(false);
 
       widgetUrlCalls.length = 0;
       AgentActivity({ ...baseProps, urlScheme: undefined }, {
@@ -161,7 +161,7 @@ describe("agentActivityWidgetTimeline", () => {
         widgetRenderingMode: "fullColor",
       } as never);
       expect(widgetUrlCalls).toContain("papilot://threads/env-1/thread-running");
-      expect(widgetUrlCalls.some((url) => url.startsWith("t3code://"))).toBe(false);
+      expect(widgetUrlCalls.some((url) => url.startsWith("papilot://"))).toBe(false);
 
       widgetUrlCalls.length = 0;
       AgentActivityWidget({ ...baseProps, urlScheme: "papilot" }, {
@@ -170,7 +170,7 @@ describe("agentActivityWidgetTimeline", () => {
         widgetRenderingMode: "fullColor",
       } as never);
       expect(widgetUrlCalls).toContain("papilot://threads/env-1/thread-running");
-      expect(widgetUrlCalls.some((url) => url.startsWith("t3code://"))).toBe(false);
+      expect(widgetUrlCalls.some((url) => url.startsWith("papilot://"))).toBe(false);
     } finally {
       unregister();
     }

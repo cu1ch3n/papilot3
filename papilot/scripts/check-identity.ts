@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off globalConsole:off -- Standalone Node CLI identity guard script.
 import * as NodeChildProcess from "node:child_process";
+import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
@@ -19,7 +20,9 @@ export type IdentityTokenId =
   | "t3.codes"
   | ".t3-home"
   | "run-t3"
-  | "t3-scheme";
+  | "t3-scheme"
+  | "upstream-asset"
+  | "security-url-drift";
 
 export interface IdentityTokenRule {
   readonly id: IdentityTokenId;
@@ -101,6 +104,9 @@ const CANDIDATE_FIXED_STRINGS: ReadonlyArray<string> = [
   "t3nitro://",
 ];
 
+/** Built artifact directories scanned recursively when present on disk. */
+export const BUILT_ARTIFACT_DIRS: ReadonlyArray<string> = ["apps/server/dist", "apps/web/dist"];
+
 /** Built artifacts scanned automatically when present on disk. */
 export const BUILT_ARTIFACT_PATHS: ReadonlyArray<string> = [
   "apps/server/dist/bin.mjs",
@@ -116,6 +122,46 @@ export const REQUIRED_BUILT_ARTIFACT_PATHS: ReadonlyArray<string> = [
   "apps/web/dist/index.html",
   "apps/web/dist/manifest.webmanifest",
 ];
+
+/** SHA-256 hashes of upstream T3 binary/SVG brand icons that must never ship in published surfaces. */
+export const UPSTREAM_BINARY_ASSET_SHA256: Readonly<Record<string, string>> = {
+  "3fb92cb9fba9f29d0d9c008850fba011520301da67285d35156c9498005cf6d6": "upstream favicon-16x16.png",
+  "018496bdb0909955181e735e42689ae9b9b0c7500d6ca453d423880947437f8f": "upstream favicon-32x32.png",
+  efe32d57042144f4a7e02f2551b7e50ef6f5be5a5c8c7419d343f5f51de1730d: "upstream favicon.ico",
+  d3f2bd6ffd7d255e7254136da1a3b4d52f76ed2395da60c6c5a71cd4d0ca020d: "upstream apple-touch-icon.png",
+  "02aa5341d28f0dc1f5cb90390a0f142962f9089d31b3cf6c1c3acd614228f7d8": "upstream docs logo.svg",
+};
+
+const UPSTREAM_VECTOR_MARK_SIGNATURE = "M33.4509 93V47.56H15.5309V37H64.3309";
+const UPSTREAM_TWITTER_HANDLE = "@t3dotgg";
+
+const PUBLISHED_ICON_DIRECTORIES: ReadonlyArray<string> = [
+  "apps/marketing/public",
+  "apps/docs/public",
+  "apps/web/dist",
+  "apps/server/dist/client",
+  "apps/mobile-nitro/ios/ReactNitro/Assets.xcassets",
+  "apps/mobile-nitro/ios/ReactNitroWidgets/Assets.xcassets",
+  "apps/mobile-nitro/ios/ReactNitro/AppIcon.icon/Assets",
+  "apps/mobile-nitro/android/app/src/main/res",
+];
+
+const PUBLISHED_MARKETING_MARKUP_PATHS: ReadonlyArray<string> = [
+  "apps/marketing/src/layouts/Layout.astro",
+  "apps/docs/public/logo.svg",
+];
+
+const BUILT_TEXT_EXTENSIONS = new Set([
+  ".js",
+  ".mjs",
+  ".cjs",
+  ".html",
+  ".css",
+  ".json",
+  ".webmanifest",
+]);
+
+const PUBLISHED_ASSET_EXTENSIONS = new Set([".ico", ".png", ".svg", ".webp", ".icns"]);
 
 interface ScanExcludeRule {
   readonly pattern: string;
@@ -280,6 +326,11 @@ export function parseIdentityAllowlist(rawJson: string): ReadonlyArray<IdentityA
     if (path.length === 0) {
       throw new Error(`Invalid identity allowlist entry at index ${index}: missing "path".`);
     }
+    if (path.includes("*") || path.includes("?")) {
+      throw new Error(
+        `Invalid identity allowlist entry at index ${index} (${path}): wildcard paths are disallowed; pin each file explicitly.`,
+      );
+    }
     if (!VALID_TOKEN_IDS.has(token)) {
       throw new Error(
         `Invalid identity allowlist entry at index ${index}: unknown token "${token}".`,
@@ -345,11 +396,14 @@ export function scanContentForIdentityTokens(
     for (const rule of IDENTITY_TOKEN_RULES) {
       const scanLine =
         rule.id === "t3code"
-          ? line.replace(/oxlint-plugin-t3code/gu, "").replace(/oxlint-disable[^\n]*/gu, "")
+          ? line
+              .replace(/oxlint-plugin-t3code/gu, "")
+              .replace(/\bt3code\/(?:no-|require-|prefer-|max-|namespace-)[a-z-]+/gu, "")
+              .replace(/oxlint-disable[^\n]*/gu, "")
           : line;
       rule.pattern.lastIndex = 0;
-      const match = rule.pattern.exec(scanLine);
-      if (match !== null) {
+      let match = rule.pattern.exec(scanLine);
+      while (match !== null) {
         hits.push({
           path: normalizedPath,
           line: index + 1,
@@ -358,6 +412,10 @@ export function scanContentForIdentityTokens(
           lineText: line,
           snippet: line.trim().slice(0, 140),
         });
+        if (match[0].length === 0) {
+          rule.pattern.lastIndex += 1;
+        }
+        match = rule.pattern.exec(scanLine);
       }
     }
   }
@@ -431,6 +489,7 @@ function listTrackedCandidateFiles(cwd: string): ReadonlyArray<string> {
 
 export function collectGeneratedArtifacts(
   cwd: string = process.cwd(),
+  options?: { readonly includeCliRuntime?: boolean },
 ): ReadonlyArray<readonly [name: string, content: string]> {
   const artifacts: Array<readonly [string, string]> = [];
 
@@ -553,7 +612,7 @@ export function collectGeneratedArtifacts(
 
   // 5. Built CLI runtime help and version output when apps/server/dist/bin.mjs exists.
   const cliBinPath = NodePath.join(cwd, "apps/server/dist/bin.mjs");
-  if (NodeFS.existsSync(cliBinPath)) {
+  if (options?.includeCliRuntime !== false && NodeFS.existsSync(cliBinPath)) {
     for (const cliArgs of [
       ["--version"],
       ["--help"],
@@ -590,10 +649,247 @@ interface AsarNode {
 
 const ASAR_SCAN_TARGET_PATTERNS: ReadonlyArray<RegExp> = [
   /^package\.json$/u,
-  /^gnome-extension\/[^/]+\.(?:js|json)$/u,
-  /^dist\/client\/(?:index\.html|manifest\.webmanifest)$/u,
-  /^client\/(?:index\.html|manifest\.webmanifest)$/u,
+  /^dist-electron\/.+\.(?:js|cjs|mjs|json)$/u,
+  /^dist\/.+\.(?:js|cjs|mjs|json|html|css|webmanifest)$/u,
+  /^gnome-extension\/.+\.(?:js|json)$/u,
+  /^client\/.+\.(?:js|cjs|mjs|json|html|css|webmanifest)$/u,
 ];
+
+function isAsarScanTarget(prefix: string): boolean {
+  if (prefix.startsWith("node_modules/") || prefix.includes("/node_modules/")) return false;
+  return ASAR_SCAN_TARGET_PATTERNS.some((pattern) => pattern.test(prefix));
+}
+
+function maskSpan(text: string, start: number, end: number): string {
+  return text.slice(0, start) + text.slice(start, end).replace(/[^\r\n]/gu, " ") + text.slice(end);
+}
+
+function stripBenignBuiltBundleSpans(content: string): string {
+  // Fast linear-time short-circuit: 99% of built chunks contain none of these benign anchors.
+  const hasT3CodeDisplay = content.includes(["T3", "Code"].join(" "));
+  const hasLowerToken = content.includes(["t3", "code"].join(""));
+  const hasAudioRepo = content.includes(["ping", "dotgg/audio.cpp"].join(""));
+  const hasLegacyWorktree = content.includes("/.t3/worktrees/");
+  if (!hasT3CodeDisplay && !hasLowerToken && !hasAudioRepo && !hasLegacyWorktree) {
+    return content;
+  }
+
+  let next = content;
+
+  // 1. Third-party open-source audio.cpp binary repository.
+  if (hasAudioRepo) {
+    next = next.replaceAll(["ping", "dotgg/audio.cpp"].join(""), "                 ");
+  }
+
+  // 2. Deliberate legacy worktree detection in AgentSessionScanner.
+  if (hasLegacyWorktree) {
+    next = next.replaceAll("/.t3/worktrees/", "               ");
+  }
+
+  // 3. Explicit fork attribution notice (English + localized translations mentioning T3 Tools, Inc.).
+  if (hasT3CodeDisplay && next.includes("T3 Tools, Inc.")) {
+    let searchFrom = 0;
+    while (true) {
+      const incIdx = next.indexOf("T3 Tools, Inc.", searchFrom);
+      if (incIdx === -1) break;
+      const windowStart = Math.max(0, incIdx - 260);
+      const quoteStart = Math.max(
+        next.lastIndexOf('"', incIdx),
+        next.lastIndexOf("'", incIdx),
+        next.lastIndexOf("`", incIdx),
+      );
+      const spanStart = quoteStart >= windowStart ? quoteStart : windowStart;
+      const spanEnd = incIdx + "T3 Tools, Inc.".length;
+      if (next.slice(spanStart, spanEnd).includes(["T3", "Code"].join(" "))) {
+        next = maskSpan(next, spanStart, spanEnd);
+      }
+      searchFrom = spanEnd;
+    }
+  }
+
+  // 4. Compiled DEFAULT_APP_BRANDING fallback object and applyBrandProductNames helper from branding.ts.
+  if (hasT3CodeDisplay && next.includes("windowsRegistrySubkey")) {
+    let searchFrom = 0;
+    while (true) {
+      const endMarker = next.indexOf("windowsRegistrySubkey", searchFrom);
+      if (endMarker === -1) break;
+      const endBrace = next.indexOf("}", endMarker);
+      if (endBrace === -1 || endBrace - endMarker > 120) {
+        searchFrom = endMarker + 21;
+        continue;
+      }
+      const lookbackStart = Math.max(0, endMarker - 6000);
+      const baseNameIdx = next.lastIndexOf("baseName:", endMarker);
+      if (baseNameIdx >= lookbackStart) {
+        next = maskSpan(next, baseNameIdx, endBrace + 1);
+      }
+      searchFrom = endBrace + 1;
+    }
+  }
+  if (hasT3CodeDisplay && next.includes("T3 Connect")) {
+    next = next.replace(
+      /\.replaceAll\(\s*["'`]T3 Connect["'`][\s\S]{0,600}\.replaceAll\(\s*["'`]T3 Code["'`]/gu,
+      (matched) => matched.replace(/[^\r\n]/gu, " "),
+    );
+    next = next.replace(
+      /Rewrites upstream product names \(`T3 Connect`, `T3 Account`, `T3 Code`, `T3 home`[^\n]*/gu,
+      (matched) => matched.replace(/[^\r\n]/gu, " "),
+    );
+    next = next.replaceAll(
+      "Preserves attribution text mentioning T3 Code or T3 Tools, Inc.",
+      "                                                               ",
+    );
+  }
+
+  // 5. Deliberate legacy desktop v1 profile & pre-rename boot service detection.
+  if (hasLowerToken) {
+    next = next
+      .replace(
+        /V1_PROFILE_NAMES\s*=\s*\[\s*["'`]T3 Code \(Alpha\)["'`]\s*,\s*["'`]t3code["'`]\s*\]/gu,
+        (matched) => matched.replace(/[^\r\n]/gu, " "),
+      )
+      .replace(
+        /(?:const|let|var|,)\s*[A-Za-z_$][A-Za-z0-9_$]*\s*=\s*["'`]t3code["'`]\s*,\s*[A-Za-z_$][A-Za-z0-9_$]*\s*=\s*`\$\{[A-Za-z_$][A-Za-z0-9_$]*\}\.service`\s*,\s*[A-Za-z_$][A-Za-z0-9_$]*\s*=\s*["'`]com\.t3tools\.t3code\.service["'`]/gu,
+        (matched) => matched.replace(/[^\r\n]/gu, " "),
+      )
+      .replace(/getBootServiceUnitFile\(\)\s*!==\s*["'`]t3code\.service["'`]/gu, (matched) =>
+        matched.replace(/[^\r\n]/gu, " "),
+      )
+      .replace(
+        /getBootServicePlistFile\(\)\s*!==\s*["'`]com\.t3tools\.t3code\.service\.plist["'`]/gu,
+        (matched) => matched.replace(/[^\r\n]/gu, " "),
+      )
+      .replace(
+        /BOOT_SERVICE_NAME\s*=\s*["'`]t3code["'`][\s\S]{0,400}BOOT_SERVICE_LAUNCHD_LABEL\s*=\s*["'`]com\.t3tools\.t3code\.service["'`]/gu,
+        (matched) => matched.replace(/[^\r\n]/gu, " "),
+      );
+  }
+
+  return next;
+}
+
+function isBuiltArtifactPath(normalizedPath: string): boolean {
+  return (
+    normalizedPath.startsWith("apps/web/dist/") ||
+    normalizedPath.startsWith("apps/server/dist/") ||
+    normalizedPath.startsWith("asar:")
+  );
+}
+
+function collectBuiltArtifactFiles(cwd: string, relDir: string): ReadonlyArray<string> {
+  const rootDir = NodePath.join(cwd, relDir);
+  if (!NodeFS.existsSync(rootDir)) return [];
+  const results: Array<string> = [];
+  const walk = (absDir: string, relPrefix: string): void => {
+    for (const entry of NodeFS.readdirSync(absDir, { withFileTypes: true })) {
+      if (entry.name === "node_modules") continue;
+      const childRel = `${relPrefix}/${entry.name}`;
+      const childAbs = NodePath.join(absDir, entry.name);
+      if (entry.isDirectory()) {
+        walk(childAbs, childRel);
+      } else if (entry.isFile()) {
+        const ext = NodePath.extname(entry.name).toLowerCase();
+        if (BUILT_TEXT_EXTENSIONS.has(ext)) {
+          results.push(normalizeRepoPath(childRel));
+        }
+      }
+    }
+  };
+  walk(rootDir, normalizeRepoPath(relDir));
+  results.sort((left, right) => left.localeCompare(right));
+  return results;
+}
+
+export function checkPublishedBrandAssets(cwd: string): ReadonlyArray<IdentityHit> {
+  const hits: Array<IdentityHit> = [];
+
+  const walkAssets = (absDir: string, relPrefix: string): void => {
+    if (!NodeFS.existsSync(absDir)) return;
+    for (const entry of NodeFS.readdirSync(absDir, { withFileTypes: true })) {
+      if (entry.name === "node_modules") continue;
+      const childRel = normalizeRepoPath(`${relPrefix}/${entry.name}`);
+      const childAbs = NodePath.join(absDir, entry.name);
+      if (entry.isDirectory()) {
+        walkAssets(childAbs, childRel);
+      } else if (entry.isFile()) {
+        const ext = NodePath.extname(entry.name).toLowerCase();
+        if (!PUBLISHED_ASSET_EXTENSIONS.has(ext)) continue;
+        const bytes = NodeFS.readFileSync(childAbs);
+        const sha = NodeCrypto.createHash("sha256").update(bytes).digest("hex");
+        const matchedUpstream = UPSTREAM_BINARY_ASSET_SHA256[sha];
+        if (matchedUpstream !== undefined) {
+          hits.push({
+            path: childRel,
+            line: 1,
+            token: "upstream-asset",
+            match: sha,
+            lineText: `SHA-256 ${sha} matches ${matchedUpstream}`,
+            snippet: `Binary/SVG asset matches ${matchedUpstream} (${sha.slice(0, 12)})`,
+          });
+        }
+      }
+    }
+  };
+
+  for (const relDir of PUBLISHED_ICON_DIRECTORIES) {
+    walkAssets(NodePath.join(cwd, relDir), relDir);
+  }
+
+  for (const relPath of PUBLISHED_MARKETING_MARKUP_PATHS) {
+    const absPath = NodePath.join(cwd, relPath);
+    if (!NodeFS.existsSync(absPath)) continue;
+    const text = NodeFS.readFileSync(absPath, "utf8");
+    const lines = text.split(/\r?\n/u);
+    for (let index = 0; index < lines.length; index += 1) {
+      const line = lines[index]!;
+      if (line.includes(UPSTREAM_VECTOR_MARK_SIGNATURE)) {
+        hits.push({
+          path: normalizeRepoPath(relPath),
+          line: index + 1,
+          token: "upstream-asset",
+          match: UPSTREAM_VECTOR_MARK_SIGNATURE,
+          lineText: line,
+          snippet: line.trim().slice(0, 140),
+        });
+      }
+      if (line.includes(UPSTREAM_TWITTER_HANDLE)) {
+        hits.push({
+          path: normalizeRepoPath(relPath),
+          line: index + 1,
+          token: "upstream-asset",
+          match: UPSTREAM_TWITTER_HANDLE,
+          lineText: line,
+          snippet: line.trim().slice(0, 140),
+        });
+      }
+    }
+  }
+
+  return hits;
+}
+
+export function checkSecurityDocs(
+  cwd: string,
+  expectedUrl: string = PAPILOT_BRANDING.urls.securityReportUrl,
+): ReadonlyArray<IdentityHit> {
+  const hits: Array<IdentityHit> = [];
+  for (const relPath of ["SECURITY.md", ".github/SECURITY.md"] as const) {
+    const absPath = NodePath.join(cwd, relPath);
+    if (!NodeFS.existsSync(absPath)) continue;
+    const text = NodeFS.readFileSync(absPath, "utf8");
+    if (!text.includes(expectedUrl)) {
+      hits.push({
+        path: relPath,
+        line: 1,
+        token: "security-url-drift",
+        match: expectedUrl,
+        lineText: `Missing PAPILOT_BRANDING.urls.securityReportUrl (${expectedUrl})`,
+        snippet: `Expected security reporting URL ${expectedUrl} in ${relPath}`,
+      });
+    }
+  }
+  return hits;
+}
 
 export function readDesktopAsarArtifacts(
   asarPath: string,
@@ -621,7 +917,7 @@ export function readDesktopAsarArtifacts(
       return;
     }
     if (node.unpacked === true || node.offset === undefined || node.size === undefined) return;
-    if (!ASAR_SCAN_TARGET_PATTERNS.some((pattern) => pattern.test(prefix))) return;
+    if (!isAsarScanTarget(prefix)) return;
     const start = dataOffset + Number(node.offset);
     const slice = bytes.subarray(start, start + node.size);
     if (slice.includes(0)) return;
@@ -676,6 +972,19 @@ export function runIdentityCheck(options?: {
         missingArtifacts.push(normalized);
       }
     }
+    for (const relDir of BUILT_ARTIFACT_DIRS) {
+      const emittedFiles = collectBuiltArtifactFiles(cwd, relDir);
+      if (emittedFiles.length > 0) {
+        for (const emittedFile of emittedFiles) {
+          if (!filesToScan.has(emittedFile)) {
+            builtArtifactsChecked.push(emittedFile);
+            filesToScan.add(emittedFile);
+          }
+        }
+      } else if (options?.requireArtifacts === true) {
+        missingArtifacts.push(`${relDir} (no emitted modules found)`);
+      }
+    }
   }
 
   const unallowlistedHits: Array<IdentityHit> = [];
@@ -693,7 +1002,9 @@ export function runIdentityCheck(options?: {
     const bytes = NodeFS.readFileSync(absolutePath);
     if (bytes.includes(0)) continue;
 
-    const fileHits = scanContentForIdentityTokens(file, bytes.toString("utf8"));
+    const rawText = bytes.toString("utf8");
+    const scanText = isBuiltArtifactPath(file) ? stripBenignBuiltBundleSpans(rawText) : rawText;
+    const fileHits = scanContentForIdentityTokens(file, scanText);
     for (const hit of fileHits) {
       if (tryAllowlistHit(hit, compiledAllowlist)) {
         allowlistedHitCount += 1;
@@ -707,10 +1018,26 @@ export function runIdentityCheck(options?: {
   if (options?.desktopAsarPath !== undefined) {
     const resolvedAsar = NodePath.resolve(cwd, options.desktopAsarPath);
     if (NodeFS.existsSync(resolvedAsar)) {
-      asarArtifacts.push(...readDesktopAsarArtifacts(resolvedAsar));
+      const entries = readDesktopAsarArtifacts(resolvedAsar);
+      const hasExecutableEntry = entries.some(([name]) =>
+        /^asar:(?:dist-electron|dist|client)\/.+\.(?:js|cjs|mjs)$/u.test(name),
+      );
+      if (entries.length === 0 || !hasExecutableEntry) {
+        missingArtifacts.push(
+          `${normalizeRepoPath(options.desktopAsarPath)} (expected executable JS/MJS/CJS entries inside app.asar)`,
+        );
+      }
+      asarArtifacts.push(...entries);
     } else {
       missingArtifacts.push(normalizeRepoPath(options.desktopAsarPath));
     }
+  }
+
+  for (const assetHit of checkPublishedBrandAssets(cwd)) {
+    unallowlistedHits.push(assetHit);
+  }
+  for (const securityHit of checkSecurityDocs(cwd)) {
+    unallowlistedHits.push(securityHit);
   }
 
   const allExtraArtifacts: Array<readonly [string, string]> = [
@@ -722,7 +1049,10 @@ export function runIdentityCheck(options?: {
   for (const [artifactName, content] of allExtraArtifacts) {
     const normalized = normalizeRepoPath(artifactName);
     builtArtifactsChecked.push(normalized);
-    const fileHits = scanContentForIdentityTokens(normalized, content);
+    const scanText = isBuiltArtifactPath(normalized)
+      ? stripBenignBuiltBundleSpans(content)
+      : content;
+    const fileHits = scanContentForIdentityTokens(normalized, scanText);
     for (const hit of fileHits) {
       if (tryAllowlistHit(hit, compiledAllowlist)) {
         allowlistedHitCount += 1;

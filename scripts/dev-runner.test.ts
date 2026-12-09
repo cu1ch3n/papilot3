@@ -56,7 +56,7 @@ function mockProcess(exit: number | PlatformError.PlatformError) {
 }
 
 // The runner locks its home on disk, so tests never point it at a shared path.
-const devServerHome = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3code-dev-runner-"));
+const devServerHome = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-dev-runner-"));
 afterAll(() => NodeFS.rmSync(devServerHome, { recursive: true, force: true }));
 
 const devServerInput = {
@@ -223,9 +223,9 @@ it.layer(NodeServices.layer)("dev-runner", (it) => {
         assert.equal(yield* homeFor("~someone/t3-dev"), path.resolve("~someone/t3-dev"));
         assert.equal(yield* homeFor("relative/t3-dev"), path.resolve("relative/t3-dev"));
         assert.equal(yield* homeFor("/tmp/t3-dev"), path.resolve("/tmp/t3-dev"));
-        // An explicit ~/.t3 would put state in the live userdata; leaving it implicit selects ~/.t3/dev.
-        assert.equal(yield* homeFor("~/.t3"), undefined);
-        assert.equal(yield* homeFor("/home/dev/.t3/"), undefined);
+        // An explicit ~/.papilot3 would put state in the live userdata; leaving it implicit selects ~/.papilot3/dev.
+        assert.equal(yield* homeFor("~/.papilot3"), undefined);
+        assert.equal(yield* homeFor("/home/dev/.papilot3/"), undefined);
       }),
     );
 
@@ -394,7 +394,7 @@ it.layer(NodeServices.layer)("dev-runner", (it) => {
             Effect.provide(Layer.mergeAll(emptyConfigLayer, netServiceLayer, spawnerLayer)),
             Effect.provideService(HostProcess.Platform, "linux"),
             Effect.provideService(HostProcess.WorkingDirectory, input.cwd),
-            // No ~/.t3 here, so these runs never seed from this machine's install.
+            // No ~/.papilot3 here, so these runs never seed from this machine's install.
             Effect.provideService(HostProcess.HomeDirectory, NodePath.join(input.cwd, "home")),
             Effect.provideService(
               HostProcess.Environment,
@@ -418,7 +418,7 @@ it.layer(NodeServices.layer)("dev-runner", (it) => {
         }).pipe(Effect.scoped),
       );
 
-      it.effect("seeds a worktree database from ~/.t3 only when it has none", () =>
+      it.effect("seeds a worktree database from ~/.papilot3 only when it has none", () =>
         Effect.gen(function* () {
           const path = yield* Path.Path;
           const root = yield* makeWorktree;
@@ -467,83 +467,85 @@ it.layer(NodeServices.layer)("dev-runner", (it) => {
         }).pipe(Effect.scoped),
       );
 
-      it.effect("protects the branded ~/.papilot3 home and seeds from it rather than ~/.t3", () =>
-        Effect.gen(function* () {
-          const path = yield* Path.Path;
-          const root = yield* makeWorktree;
-          const fakeHome = path.join(root, "home");
-          const papilotHome = path.join(fakeHome, ".papilot3");
-          const upstreamDb = path.join(fakeHome, ".t3", "userdata", "statev2.sqlite");
-          const papilotDb = path.join(papilotHome, "userdata", "statev2.sqlite");
-          NodeFS.mkdirSync(path.dirname(upstreamDb), { recursive: true });
-          NodeFS.writeFileSync(upstreamDb, "");
+      it.effect(
+        "protects the branded ~/.papilot3 home and seeds from it rather than ~/.papilot3",
+        () =>
+          Effect.gen(function* () {
+            const path = yield* Path.Path;
+            const root = yield* makeWorktree;
+            const fakeHome = path.join(root, "home");
+            const papilotHome = path.join(fakeHome, ".papilot3");
+            const upstreamDb = path.join(fakeHome, ".t3", "userdata", "statev2.sqlite");
+            const papilotDb = path.join(papilotHome, "userdata", "statev2.sqlite");
+            NodeFS.mkdirSync(path.dirname(upstreamDb), { recursive: true });
+            NodeFS.writeFileSync(upstreamDb, "");
 
-          const unregister = registerAppBranding({
-            ...DEFAULT_APP_BRANDING,
-            baseName: "Papilot",
-            cliCommand: "papilot",
-            envPrefix: "PAPILOT_",
-            serviceName: "papilot",
-            defaultHomeDirName: ".papilot3",
-          });
-          try {
-            const envForLive = yield* createDevRunnerEnv({
-              mode: "dev",
-              baseEnv: {},
-              serverOffset: 0,
-              webOffset: 0,
-              t3Home: papilotHome,
-              browser: undefined,
-              autoBootstrapProjectFromCwd: undefined,
-              logWebSocketEvents: undefined,
-              host: undefined,
-              port: undefined,
-              devUrl: undefined,
-            }).pipe(Effect.provideService(HostProcess.HomeDirectory, fakeHome));
-            assert.isUndefined(envForLive.PAPILOT_HOME);
+            const unregister = registerAppBranding({
+              ...DEFAULT_APP_BRANDING,
+              baseName: "Papilot",
+              cliCommand: "papilot",
+              envPrefix: "PAPILOT_",
+              serviceName: "papilot",
+              defaultHomeDirName: ".papilot3",
+            });
+            try {
+              const envForLive = yield* createDevRunnerEnv({
+                mode: "dev",
+                baseEnv: {},
+                serverOffset: 0,
+                webOffset: 0,
+                t3Home: papilotHome,
+                browser: undefined,
+                autoBootstrapProjectFromCwd: undefined,
+                logWebSocketEvents: undefined,
+                host: undefined,
+                port: undefined,
+                devUrl: undefined,
+              }).pipe(Effect.provideService(HostProcess.HomeDirectory, fakeHome));
+              assert.isUndefined(envForLive.PAPILOT_HOME);
 
-            const collectSeedRuns = () =>
-              Effect.gen(function* () {
-                const spawned: Array<ReadonlyArray<string>> = [];
-                const spawnerLayer = Layer.succeed(
-                  ChildProcessSpawner.ChildProcessSpawner,
-                  ChildProcessSpawner.make((command) => {
-                    spawned.push(
-                      (command as unknown as { readonly args: ReadonlyArray<string> }).args,
-                    );
-                    return Effect.succeed(mockProcess(0));
-                  }),
-                );
-                yield* runDevRunnerWithInput({
-                  ...devServerInput,
-                  t3Home: undefined,
-                  seed: undefined,
-                }).pipe(
-                  Effect.provide(Layer.mergeAll(emptyConfigLayer, netServiceLayer, spawnerLayer)),
-                  Effect.provideService(HostProcess.Platform, "linux"),
-                  Effect.provideService(HostProcess.WorkingDirectory, root),
-                  Effect.provideService(HostProcess.HomeDirectory, fakeHome),
-                  Effect.provideService(HostProcess.Environment, {}),
-                  Effect.scoped,
-                );
-                return spawned.filter((args) =>
-                  args.some((arg) => arg.endsWith("migrate-dev-db.ts")),
-                );
-              });
+              const collectSeedRuns = () =>
+                Effect.gen(function* () {
+                  const spawned: Array<ReadonlyArray<string>> = [];
+                  const spawnerLayer = Layer.succeed(
+                    ChildProcessSpawner.ChildProcessSpawner,
+                    ChildProcessSpawner.make((command) => {
+                      spawned.push(
+                        (command as unknown as { readonly args: ReadonlyArray<string> }).args,
+                      );
+                      return Effect.succeed(mockProcess(0));
+                    }),
+                  );
+                  yield* runDevRunnerWithInput({
+                    ...devServerInput,
+                    t3Home: undefined,
+                    seed: undefined,
+                  }).pipe(
+                    Effect.provide(Layer.mergeAll(emptyConfigLayer, netServiceLayer, spawnerLayer)),
+                    Effect.provideService(HostProcess.Platform, "linux"),
+                    Effect.provideService(HostProcess.WorkingDirectory, root),
+                    Effect.provideService(HostProcess.HomeDirectory, fakeHome),
+                    Effect.provideService(HostProcess.Environment, {}),
+                    Effect.scoped,
+                  );
+                  return spawned.filter((args) =>
+                    args.some((arg) => arg.endsWith("migrate-dev-db.ts")),
+                  );
+                });
 
-            // Only ~/.t3 exists: must never seed from the upstream user's DB.
-            assert.deepStrictEqual(yield* collectSeedRuns(), []);
+              // Only ~/.papilot3 exists: must never seed from the upstream user's DB.
+              assert.deepStrictEqual(yield* collectSeedRuns(), []);
 
-            // Once ~/.papilot3/userdata/statev2.sqlite exists, seed reads from it.
-            NodeFS.mkdirSync(path.dirname(papilotDb), { recursive: true });
-            NodeFS.writeFileSync(papilotDb, "");
-            const [seedArgs] = yield* collectSeedRuns();
-            assert.includeMembers([...(seedArgs ?? [])], ["--source", papilotDb]);
-          } finally {
-            unregister();
-            resetAppBrandingForTests();
-          }
-        }).pipe(Effect.scoped),
+              // Once ~/.papilot3/userdata/statev2.sqlite exists, seed reads from it.
+              NodeFS.mkdirSync(path.dirname(papilotDb), { recursive: true });
+              NodeFS.writeFileSync(papilotDb, "");
+              const [seedArgs] = yield* collectSeedRuns();
+              assert.includeMembers([...(seedArgs ?? [])], ["--source", papilotDb]);
+            } finally {
+              unregister();
+              resetAppBrandingForTests();
+            }
+          }).pipe(Effect.scoped),
       );
     });
   });

@@ -46,10 +46,7 @@ export function runServicePreflight(input: {
   const { launcherProtocol } = input;
   const branding = getAppBranding();
   const cli = branding.cliCommand;
-  const installScriptUrl =
-    branding.urls.website === "https://t3.codes"
-      ? "https://t3.codes/install.sh"
-      : `https://raw.githubusercontent.com/${branding.urls.desktopReleaseRepository}/main/scripts/install.sh`;
+  const installScriptUrl = branding.urls.installShUrl;
   if (!isSupportedLauncherProtocol(launcherProtocol)) {
     return {
       status: "blocked",

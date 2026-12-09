@@ -83,7 +83,7 @@ const gitRepository = Effect.fnUntraced(function* (folder: string, unborn = fals
 const makeTempDir = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   return yield* fileSystem.realPath(
-    yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3code-workspace-folders-" }),
+    yield* fileSystem.makeTempDirectoryScoped({ prefix: "papilot-workspace-folders-" }),
   );
 });
 

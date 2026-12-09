@@ -1,4 +1,4 @@
-package com.t3tools.nitrotrial
+package ai.papilot.mobile.nitro
 
 import android.content.Intent
 import android.os.Bundle

@@ -81,7 +81,7 @@ export class EnvironmentCredentials extends Context.Service<
       readonly environmentPublicKey: string;
     }) => Effect.Effect<boolean, EnvironmentCredentialRevokePersistenceError>;
   }
->()("t3code-relay/environments/EnvironmentCredentials") {}
+>()("papilot-relay/environments/EnvironmentCredentials") {}
 
 /** Per-isolate TTL cache keyed by credential hash; Maps iterate in insertion order, so a full cache drops its oldest entry. */
 function makeIsolateCache<A>(ttlMs: number, limit: number) {

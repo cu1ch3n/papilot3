@@ -37,7 +37,7 @@ it.each([1])("blocks legacy launcher protocol %i with exact recovery steps", (la
   const reason = result.status === "blocked" ? result.reason : "";
   expect(reason).toMatch(new RegExp(`\\b${launcherProtocol}\\b`));
   expect(reason).toMatch(new RegExp(`\\b${SERVICE_LAUNCHER_PROTOCOL}\\b`));
-  expect(reason).toContain("curl -fsSL https://t3.codes/install.sh | PAPILOT_VERSION=9.8.7 sh");
+  expect(reason).toContain("curl -fsSL https://papilot.ai/install.sh | PAPILOT_VERSION=9.8.7 sh");
   expect(reason).toContain("~/.local/bin/t3 service install");
   expect(reason).toContain("t3 --version");
   expect(reason).toContain("which -a t3");
@@ -73,7 +73,7 @@ it("generates branded recovery steps without upstream URLs or commands", () => {
   expect(reason).toContain("papilot --version");
   expect(reason).toContain("which -a papilot");
   expect(reason).toContain("papilot service update");
-  expect(reason).not.toContain("t3.codes");
+  expect(reason).not.toContain("papilot.ai");
   expect(reason).not.toMatch(/\bt3\b/);
 });
 

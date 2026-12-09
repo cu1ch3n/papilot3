@@ -527,7 +527,7 @@ class HybridT3Clerk : HybridT3ClerkSpec() {
 
   private fun oauthRedirectUrl(context: Context): String {
     val isDebug = (context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
-    val scheme = if (isDebug) "t3nitro-dev" else "t3nitro"
+    val scheme = if (isDebug) "papilot-nitro-dev" else "papilot-nitro"
     return "$scheme://oauth-callback"
   }
 
@@ -915,8 +915,8 @@ private object ClerkClientState {
 
 private object ClerkTokenStore {
   private const val KEYSTORE_PROVIDER = "AndroidKeyStore"
-  private const val KEY_ALIAS = "com.t3tools.nitrotrial.clerk.v1"
-  private const val PREFS_NAME = "com.t3tools.nitrotrial.clerk"
+  private const val KEY_ALIAS = "ai.papilot.mobile.nitro.clerk.v1"
+  private const val PREFS_NAME = "ai.papilot.mobile.nitro.clerk"
   private const val KEY_CLIENT_TOKEN = "client_token"
   private const val AES_GCM = "AES/GCM/NoPadding"
   private const val IV_BYTES = 12

@@ -60,7 +60,7 @@ describe("@papilot/branding", () => {
     expect(PAPILOT_ATTRIBUTION_TEXT).toContain("T3 Tools, Inc.");
 
     unregister();
-    expect(getAppBranding().baseName).toBe("T3 Code");
+    expect(getAppBranding().baseName).toBe("Papilot");
   });
 
   it("points to brand asset files that exist on disk", () => {

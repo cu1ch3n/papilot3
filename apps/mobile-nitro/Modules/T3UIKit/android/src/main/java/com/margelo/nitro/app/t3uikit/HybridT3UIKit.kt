@@ -514,7 +514,7 @@ class HybridT3UIKit : HybridT3UIKitSpec(), ActivityAttachment {
     Promise.async {
       val bytes = withContext(Dispatchers.IO) { Base64.decode(base64, Base64.DEFAULT) }
       val safeName = fileName.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "shared-file" }
-      val dir = File(AndroidHost.context.cacheDir, "t3code/shared").apply { mkdirs() }
+      val dir = File(AndroidHost.context.cacheDir, "papilot/shared").apply { mkdirs() }
       val file = File(dir, safeName)
       withContext(Dispatchers.IO) { file.writeBytes(bytes) }
       suspendCancellableCoroutine { cont ->
@@ -924,7 +924,7 @@ class HybridT3UIKit : HybridT3UIKitSpec(), ActivityAttachment {
   override fun takePhoto(options: AttachmentPickerOptions): Promise<AttachmentPickResult> =
     Promise.async {
       if (!requestCameraPermission().await()) throw Error("Camera access was denied.")
-      val dir = File(AndroidHost.context.cacheDir, "t3code/camera").apply { mkdirs() }
+      val dir = File(AndroidHost.context.cacheDir, "papilot/camera").apply { mkdirs() }
       val file = File(dir, "photo-${System.currentTimeMillis()}.jpg")
       try {
         val taken = suspendCancellableCoroutine<Boolean> { cont ->
@@ -1281,7 +1281,7 @@ class HybridT3UIKit : HybridT3UIKitSpec(), ActivityAttachment {
     @Volatile private var confirmColors: Pair<Int, Int>? = null
     private const val CAPTURE_KEY = "t3_uikit_camera_photo"
     @Volatile private var pendingCapture: PendingCapture? = null
-    private const val PERMS_PREFS = "com.t3tools.nitrotrial.permissions"
+    private const val PERMS_PREFS = "ai.papilot.mobile.nitro.permissions"
     private const val KEY_ASKED_CAMERA = "asked_camera"
     private val requestSeq = AtomicInteger(0)
     private val mainHandler = Handler(Looper.getMainLooper())

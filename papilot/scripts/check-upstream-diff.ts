@@ -177,9 +177,10 @@ export function isCodemodOnlyDiff(
   currentContent: string,
   formatContent?: (content: string) => string | undefined,
   extraEnvVars?: ReadonlySet<string>,
+  filePath?: string,
 ): boolean {
   if (currentContent === upstreamContent) return false;
-  const expected = rebrandContent(upstreamContent, extraEnvVars);
+  const expected = rebrandContent(upstreamContent, extraEnvVars, undefined, filePath);
   if (expected === upstreamContent) return false;
   if (currentContent === expected) return true;
   if (formatContent === undefined) return false;
@@ -297,6 +298,7 @@ function isCodemodOnlyUpstreamFile(
     currentBytes.toString("utf8"),
     (content) => formatWithVp(cwd, file, content),
     upstreamEnvVars,
+    file,
   );
 }
 

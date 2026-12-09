@@ -1195,14 +1195,11 @@ export class SshMissingRunnerError extends Schema.TaggedError<SshMissingRunnerEr
 
 function remoteBrandingPlaceholders() {
   const branding = getAppBranding();
-  const isDefaultT3 = branding.urls.website === "https://t3.codes";
   return {
     T3_CLI_COMMAND: branding.cliCommand,
     T3_HOME_DIR_NAME: branding.defaultHomeDirName,
-    T3_BRAND_SHORT_NAME: isDefaultT3 ? "T3" : branding.baseName,
-    T3_INSTALL_SCRIPT_URL: isDefaultT3
-      ? "https://t3.codes/install.sh"
-      : `https://raw.githubusercontent.com/${branding.urls.desktopReleaseRepository}/main/scripts/install.sh`,
+    T3_BRAND_SHORT_NAME: branding.shortName,
+    T3_INSTALL_SCRIPT_URL: branding.urls.installShUrl,
   } as const;
 }
 

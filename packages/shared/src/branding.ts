@@ -43,12 +43,20 @@ export interface AppBrandingUrls {
   readonly analyticsIngest: string;
   /** Default hosted web app URL when `T3CODE_HOSTED_APP_URL` is unset. Empty string disables default T3-hosted endpoint. */
   readonly defaultHostedAppUrl: string;
+  /** Origin used for hosted thread links (`<origin>/threads/<env>/<thread>`). */
+  readonly threadLinkOrigin: string;
   /** Default nightly hosted web app URL. Empty string disables default T3-hosted endpoint. */
   readonly nightlyHostedAppUrl: string;
   /** Default hosted app hostname for universal links / associated domains. Empty string omits default host. */
   readonly hostedAppHost: string;
   /** Default relying party hostname for passkeys / associated domains. Empty string omits default host. */
   readonly relyingPartyHost: string;
+  /** External subscription/billing URL for managed relay upgrades, or `null` when none exists. */
+  readonly subscriptionUrl: string | null;
+  /** POSIX shell installer URL (`curl -fsSL <installShUrl> | sh`). */
+  readonly installShUrl: string;
+  /** Windows PowerShell installer URL (`irm <installPs1Url> | iex`). */
+  readonly installPs1Url: string;
 }
 
 export interface AppBrandingDmgWindow {
@@ -273,9 +281,13 @@ export const DEFAULT_APP_BRANDING: AppBranding = {
     npmPackageName: "t3",
     analyticsIngest: "https://ingest.t3.codes",
     defaultHostedAppUrl: "https://app.t3.codes",
+    threadLinkOrigin: "https://app.t3.codes",
     nightlyHostedAppUrl: "https://nightly.app.t3.codes",
     hostedAppHost: "app.t3.codes",
     relyingPartyHost: "clerk.t3.codes",
+    subscriptionUrl: "https://t3.chat/settings/subscription",
+    installShUrl: "https://t3.codes/install.sh",
+    installPs1Url: "https://t3.codes/install.ps1",
   },
   desktop: {
     appId: "com.t3tools.t3code",

@@ -81,8 +81,8 @@ runVcsDriverContractSuite<GitVcsDriver.GitVcsDriver, GitContractError>({
 
 it.effect.each([
   {
-    fetchUrl: "https://github.com/pingdotgg/t3code.git",
-    pushUrl: "git@github.com:octocat/t3code.git",
+    fetchUrl: "https://github.com/cu1ch3n/papilot3.git",
+    pushUrl: "git@github.com:octocat/papilot.git",
     lineEnding: "\n",
   },
 ])(
