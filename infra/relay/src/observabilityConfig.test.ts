@@ -1,8 +1,8 @@
+import { describe, expect, it } from "@effect/vitest";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Tracer from "effect/Tracer";
-import { describe, expect, it } from "vite-plus/test";
 
 import {
   axiomStageDatasetSource,
@@ -12,63 +12,77 @@ import {
   withDeploymentEnvironmentSpanAttribute,
 } from "./observabilityConfig.ts";
 
-const runShareConfig = (stage: string, env: Record<string, string> = {}) =>
-  Effect.runPromise(
-    relayAxiomDatasetSharingConfig(stage).pipe(
-      Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env }))),
-    ),
+const loadShareConfig = (stage: string, env: Record<string, string> = {}) =>
+  relayAxiomDatasetSharingConfig(stage).pipe(
+    Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env }))),
   );
 
 describe("relayAxiomDatasetSharingConfig", () => {
-  it("defaults to disabled on prod and staging so upstream behavior is completely unchanged", async () => {
-    expect(await runShareConfig("prod")).toEqual({
-      useProdDatasetRefs: false,
-      sharedDatasetStage: undefined,
-    });
-    expect(await runShareConfig("staging")).toEqual({
-      useProdDatasetRefs: false,
-      sharedDatasetStage: undefined,
-    });
-  });
+  it.effect(
+    "defaults to disabled on prod and staging so upstream behavior is completely unchanged",
+    () =>
+      Effect.gen(function* () {
+        expect(yield* loadShareConfig("prod")).toEqual({
+          useProdDatasetRefs: false,
+          sharedDatasetStage: undefined,
+        });
+        expect(yield* loadShareConfig("staging")).toEqual({
+          useProdDatasetRefs: false,
+          sharedDatasetStage: undefined,
+        });
+      }),
+  );
 
-  it("treats blank env vars from GitHub Actions as unset", async () => {
-    expect(await runShareConfig("staging", { RELAY_AXIOM_SHARE_PROD_DATASETS: "   " })).toEqual({
-      useProdDatasetRefs: false,
-      sharedDatasetStage: undefined,
-    });
-  });
+  it.effect("treats blank env vars from GitHub Actions as unset", () =>
+    Effect.gen(function* () {
+      expect(yield* loadShareConfig("staging", { RELAY_AXIOM_SHARE_PROD_DATASETS: "   " })).toEqual(
+        {
+          useProdDatasetRefs: false,
+          sharedDatasetStage: undefined,
+        },
+      );
+    }),
+  );
 
-  it("enables prod owner-stage filtering without self-referencing datasets, and refs prod on non-prod stages", async () => {
-    expect(await runShareConfig("prod", { RELAY_AXIOM_SHARE_PROD_DATASETS: "true" })).toEqual({
-      useProdDatasetRefs: false,
-      sharedDatasetStage: "prod",
-    });
-    expect(await runShareConfig("staging", { RELAY_AXIOM_SHARE_PROD_DATASETS: "true" })).toEqual({
-      useProdDatasetRefs: true,
-      sharedDatasetStage: "staging",
-    });
-    expect(await runShareConfig("pr-42", { RELAY_AXIOM_SHARE_PROD_DATASETS: " TRUE " })).toEqual({
-      useProdDatasetRefs: true,
-      sharedDatasetStage: "pr-42",
-    });
-    expect(await runShareConfig("staging", { RELAY_AXIOM_SHARE_PROD_DATASETS: "false" })).toEqual({
-      useProdDatasetRefs: false,
-      sharedDatasetStage: undefined,
-    });
-  });
+  it.effect(
+    "enables prod owner-stage filtering without self-referencing datasets, and refs prod on non-prod stages",
+    () =>
+      Effect.gen(function* () {
+        expect(yield* loadShareConfig("prod", { RELAY_AXIOM_SHARE_PROD_DATASETS: "true" })).toEqual(
+          {
+            useProdDatasetRefs: false,
+            sharedDatasetStage: "prod",
+          },
+        );
+        expect(
+          yield* loadShareConfig("staging", { RELAY_AXIOM_SHARE_PROD_DATASETS: "true" }),
+        ).toEqual({
+          useProdDatasetRefs: true,
+          sharedDatasetStage: "staging",
+        });
+        expect(
+          yield* loadShareConfig("pr-42", { RELAY_AXIOM_SHARE_PROD_DATASETS: " TRUE " }),
+        ).toEqual({
+          useProdDatasetRefs: true,
+          sharedDatasetStage: "pr-42",
+        });
+        expect(
+          yield* loadShareConfig("staging", { RELAY_AXIOM_SHARE_PROD_DATASETS: "false" }),
+        ).toEqual({
+          useProdDatasetRefs: false,
+          sharedDatasetStage: undefined,
+        });
+      }),
+  );
 
-  it("rejects non-boolean values", async () => {
-    const exit = await Effect.runPromiseExit(
-      relayAxiomDatasetSharingConfig("staging").pipe(
-        Effect.provide(
-          ConfigProvider.layer(
-            ConfigProvider.fromEnv({ env: { RELAY_AXIOM_SHARE_PROD_DATASETS: "yes" } }),
-          ),
-        ),
-      ),
-    );
-    expect(Exit.isFailure(exit)).toBe(true);
-  });
+  it.effect("rejects non-boolean values", () =>
+    Effect.gen(function* () {
+      const exit = yield* Effect.exit(
+        loadShareConfig("staging", { RELAY_AXIOM_SHARE_PROD_DATASETS: "yes" }),
+      );
+      expect(Exit.isFailure(exit)).toBe(true);
+    }),
+  );
 });
 
 describe("Axiom stage-aware APL queries", () => {
@@ -120,55 +134,55 @@ describe("Axiom stage-aware APL queries", () => {
 });
 
 describe("withDeploymentEnvironmentSpanAttribute", () => {
-  it("stamps deployment.environment and deployment.environment.name onto spans when set and skips when unset", async () => {
-    const recorded: Array<{ name: string; attributes: Map<string, unknown> }> = [];
-    const makeCaptureTracer = () =>
-      Tracer.make({
-        span: (options) => {
-          const attributes = new Map<string, unknown>();
-          recorded.push({ name: options.name, attributes });
-          return {
-            _tag: "Span",
-            name: options.name,
-            spanId: "span-1",
-            traceId: "trace-1",
-            parent: options.parent,
-            annotations: options.annotations,
-            status: { _tag: "Started", startTime: options.startTime },
-            attributes,
-            links: [...options.links],
-            sampled: true,
-            kind: options.kind,
-            end: () => {},
-            attribute: (key, value) => {
-              attributes.set(key, value);
+  it.effect(
+    "stamps deployment.environment and deployment.environment.name onto spans when set and skips when unset",
+    () =>
+      Effect.gen(function* () {
+        const recorded: Array<{ name: string; attributes: Map<string, unknown> }> = [];
+        const makeCaptureTracer = () =>
+          Tracer.make({
+            span: (options) => {
+              const attributes = new Map<string, unknown>();
+              recorded.push({ name: options.name, attributes });
+              return {
+                _tag: "Span",
+                name: options.name,
+                spanId: "span-1",
+                traceId: "trace-1",
+                parent: options.parent,
+                annotations: options.annotations,
+                status: { _tag: "Started", startTime: options.startTime },
+                attributes,
+                links: [...options.links],
+                sampled: true,
+                kind: options.kind,
+                end: () => {},
+                attribute: (key, value) => {
+                  attributes.set(key, value);
+                },
+                event: () => {},
+                addLinks: () => {},
+              };
             },
-            event: () => {},
-            addLinks: () => {},
-          };
-        },
-      });
+          });
 
-    await Effect.runPromise(
-      Effect.void.pipe(
-        Effect.withSpan("staging.span"),
-        withDeploymentEnvironmentSpanAttribute("staging"),
-        Effect.withTracer(makeCaptureTracer()),
-      ),
-    );
-    await Effect.runPromise(
-      Effect.void.pipe(
-        Effect.withSpan("prod.span"),
-        withDeploymentEnvironmentSpanAttribute(undefined),
-        Effect.withTracer(makeCaptureTracer()),
-      ),
-    );
+        yield* Effect.void.pipe(
+          Effect.withSpan("staging.span"),
+          withDeploymentEnvironmentSpanAttribute("staging"),
+          Effect.withTracer(makeCaptureTracer()),
+        );
+        yield* Effect.void.pipe(
+          Effect.withSpan("prod.span"),
+          withDeploymentEnvironmentSpanAttribute(undefined),
+          Effect.withTracer(makeCaptureTracer()),
+        );
 
-    expect(recorded[0]?.name).toBe("staging.span");
-    expect(recorded[0]?.attributes.get("deployment.environment")).toBe("staging");
-    expect(recorded[0]?.attributes.get("deployment.environment.name")).toBe("staging");
-    expect(recorded[1]?.name).toBe("prod.span");
-    expect(recorded[1]?.attributes.has("deployment.environment")).toBe(false);
-    expect(recorded[1]?.attributes.has("deployment.environment.name")).toBe(false);
-  });
+        expect(recorded[0]?.name).toBe("staging.span");
+        expect(recorded[0]?.attributes.get("deployment.environment")).toBe("staging");
+        expect(recorded[0]?.attributes.get("deployment.environment.name")).toBe("staging");
+        expect(recorded[1]?.name).toBe("prod.span");
+        expect(recorded[1]?.attributes.has("deployment.environment")).toBe(false);
+        expect(recorded[1]?.attributes.has("deployment.environment.name")).toBe(false);
+      }),
+  );
 });

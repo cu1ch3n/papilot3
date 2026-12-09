@@ -34,12 +34,27 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  deploy_relay:
-    name: Deploy Papilot relay (${{ inputs.stage }})
-    # Guard: run only in the Papilot repo, and allow prod deploys only from main.
+  refuse_non_main_ref:
+    name: Refuse non-main relay deploy (${{ inputs.stage }})
+    # Fail closed without attaching any GitHub Environment or write-capable secrets when
+    # dispatched from a non-main branch; feature branches must never receive deploy secrets.
     if: >-
       github.repository == 'cu1ch3n/papilot3' &&
-      (inputs.stage != 'prod' || github.ref == 'refs/heads/main')
+      github.ref != 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Fail closed on non-main ref
+        run: |
+          echo "::error::Papilot relay deploys (both staging and prod) are allowed only from refs/heads/main (got ${GITHUB_REF}). Feature branches cannot receive write-capable deploy secrets."
+          exit 1
+
+  deploy_relay:
+    name: Deploy Papilot relay (${{ inputs.stage }})
+    # Guard: run only in the Papilot repo, and allow BOTH staging and prod deploys only from main.
+    if: >-
+      github.repository == 'cu1ch3n/papilot3' &&
+      github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment:

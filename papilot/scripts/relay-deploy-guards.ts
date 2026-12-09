@@ -105,9 +105,9 @@ export function assertCiDeployEnvironment(
   const gitRef = trimmed(env, "GITHUB_REF");
   if (gitRef.length === 0) {
     errors.push("Missing GITHUB_REF in CI deploy environment.");
-  } else if (stage === "prod" && gitRef !== "refs/heads/main") {
+  } else if (gitRef !== "refs/heads/main") {
     errors.push(
-      `Prod relay deploys are allowed only from refs/heads/main (got ${JSON.stringify(gitRef)}).`,
+      `Papilot relay deploys for stage ${JSON.stringify(stage)} are allowed only from refs/heads/main (got ${JSON.stringify(gitRef)}).`,
     );
   }
   return { ok: errors.length === 0, errors };
@@ -138,6 +138,8 @@ export const RELAY_EFFECTIVE_ENV_KEYS: ReadonlyArray<string> = [
   "GITHUB_WORKFLOW_REF",
   "GITHUB_REF",
   "CI",
+  "ALCHEMY_HOME",
+  "ALCHEMY_PROFILE",
 ];
 
 interface PinnedAlchemyConfigModules {
@@ -491,8 +493,11 @@ export interface StructuredPlanGuardResult {
   readonly violations: ReadonlyArray<string>;
 }
 
-const isPlainObject = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
+const isPlainObject = (value: unknown): value is Record<string, unknown> => {
+  if (typeof value !== "object" || value === null) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+};
 
 const assertValidNativeNode = (
   label: string,

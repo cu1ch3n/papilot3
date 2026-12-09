@@ -1,5 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off globalConsole:off - standalone guarded deploy CLI for CI and local plan runs.
+import * as NodeFS from "node:fs";
 import * as NodeModule from "node:module";
+import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 
@@ -25,6 +27,7 @@ const CLOUDFLARE_API = "https://api.cloudflare.com/client/v4";
 const RELAY_DATABASE_NAME = "t3coderelay";
 const RELAY_PRIMARY_BRANCH = "main";
 export const CLOUDFLARE_STATE_STORE_WORKER_NAME = "alchemy-state-store";
+export const EXPECTED_CLOUDFLARE_STATE_STORE_VERSION = 8;
 
 export type RelayDeployMode = "plan" | "deploy" | "destroy";
 
@@ -228,13 +231,69 @@ export async function verifyLivePlanetscaleBranchSku(options: {
   };
 }
 
+interface CachedCloudflareStateCredentials {
+  readonly url?: unknown;
+  readonly authToken?: unknown;
+  readonly accountId?: unknown;
+}
+
+function readCachedCloudflareStateCredentials(options: {
+  readonly alchemyHome: string;
+  readonly profileName: string;
+  readonly workerName: string;
+}): CachedCloudflareStateCredentials | undefined {
+  const currentPath = NodePath.join(
+    options.alchemyHome,
+    "profiles",
+    options.profileName,
+    "state-stores",
+    "cloudflare.json",
+  );
+  if (NodeFS.existsSync(currentPath)) {
+    try {
+      const parsed = JSON.parse(NodeFS.readFileSync(currentPath, "utf8")) as {
+        readonly stores?: Record<string, CachedCloudflareStateCredentials> | undefined;
+      };
+      const entry = parsed?.stores?.[options.workerName];
+      if (entry && typeof entry === "object") {
+        return entry;
+      }
+    } catch {
+      return undefined;
+    }
+  }
+  if (options.workerName === CLOUDFLARE_STATE_STORE_WORKER_NAME) {
+    const legacyPath = NodePath.join(
+      options.alchemyHome,
+      "credentials",
+      options.profileName,
+      "cloudflare-state-store.json",
+    );
+    if (NodeFS.existsSync(legacyPath)) {
+      try {
+        const parsed = JSON.parse(
+          NodeFS.readFileSync(legacyPath, "utf8"),
+        ) as CachedCloudflareStateCredentials;
+        if (parsed && typeof parsed === "object") {
+          return parsed;
+        }
+      } catch {
+        return undefined;
+      }
+    }
+  }
+  return undefined;
+}
+
 /**
- * Read-only Cloudflare API check verifying the Alchemy state-store Worker exists before a local
- * or CI `plan`, preventing Alchemy's state provisioner from bootstrapping a missing store on plan.
+ * Read-only pre-plan check verifying: (1) the Cloudflare state-store Worker exists, (2) valid,
+ * non-stale local cached state-store credentials exist (never uploading an edge-preview Worker to
+ * refresh), and (3) the cached token passes read-only `/version` and `/state/stacks` probes.
  */
 export async function verifyCloudflareStateStoreExists(options: {
   readonly env: Readonly<Record<string, string | undefined>>;
   readonly workerName?: string;
+  readonly alchemyHome?: string;
   readonly fetchImpl?: typeof fetch;
 }): Promise<ValidationResult> {
   const accountId = (options.env.CLOUDFLARE_ACCOUNT_ID ?? "").trim();
@@ -243,18 +302,18 @@ export async function verifyCloudflareStateStoreExists(options: {
     return {
       ok: false,
       errors: [
-        "Missing Cloudflare credentials for state-store existence check (CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_API_TOKEN).",
+        "Missing Cloudflare credentials for state-store read-only check (CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_API_TOKEN).",
       ],
     };
   }
 
   const workerName = options.workerName ?? CLOUDFLARE_STATE_STORE_WORKER_NAME;
   const fetchFn = options.fetchImpl ?? fetch;
-  const url = `${CLOUDFLARE_API}/accounts/${encodeURIComponent(accountId)}/workers/scripts/${encodeURIComponent(workerName)}/settings`;
+  const settingsUrl = `${CLOUDFLARE_API}/accounts/${encodeURIComponent(accountId)}/workers/scripts/${encodeURIComponent(workerName)}/settings`;
 
   let response: Response;
   try {
-    response = await fetchFn(url, {
+    response = await fetchFn(settingsUrl, {
       method: "GET",
       headers: { Authorization: `Bearer ${apiToken}` },
     });
@@ -296,6 +355,94 @@ export async function verifyCloudflareStateStoreExists(options: {
       ok: false,
       errors: [
         `Cloudflare state-store existence check for ${JSON.stringify(workerName)} did not report success=true; refusing to run plan.`,
+      ],
+    };
+  }
+
+  const alchemyHome =
+    options.alchemyHome ??
+    ((options.env.ALCHEMY_HOME ?? "").trim() || NodePath.join(NodeOS.homedir(), ".alchemy"));
+  const profileName = (options.env.ALCHEMY_PROFILE ?? "").trim() || "default";
+  const cached = readCachedCloudflareStateCredentials({ alchemyHome, profileName, workerName });
+  if (!cached) {
+    return {
+      ok: false,
+      errors: [
+        `Missing cached Cloudflare state-store credentials for ${JSON.stringify(workerName)} (profile ${JSON.stringify(profileName)} under ${alchemyHome}). Local plan refuses to upload a temporary edge-preview Worker to refresh credentials; run the CI plan or populate the local credential cache first (see docs/papilot/relay.md).`,
+      ],
+    };
+  }
+  if (
+    typeof cached.accountId !== "string" ||
+    cached.accountId !== accountId ||
+    typeof cached.url !== "string" ||
+    !cached.url.startsWith("https://") ||
+    typeof cached.authToken !== "string" ||
+    cached.authToken.trim().length === 0
+  ) {
+    return {
+      ok: false,
+      errors: [
+        `Stale or incomplete cached Cloudflare state-store credentials for ${JSON.stringify(workerName)} (expected accountId ${accountId}). Local plan refuses to upload a temporary edge-preview Worker to refresh credentials; run the CI plan or refresh the local credential cache via the documented manual step (see docs/papilot/relay.md).`,
+      ],
+    };
+  }
+
+  const baseUrl = cached.url.replace(/\/+$/, "");
+
+  let versionResponse: Response;
+  try {
+    versionResponse = await fetchFn(`${baseUrl}/version`, { method: "GET" });
+  } catch (error) {
+    return {
+      ok: false,
+      errors: [
+        `Failed read-only version probe against Cloudflare state store ${JSON.stringify(workerName)}: ${error instanceof Error ? error.message : String(error)}`,
+      ],
+    };
+  }
+  if (!versionResponse.ok) {
+    return {
+      ok: false,
+      errors: [
+        `Cloudflare state store ${JSON.stringify(workerName)} version probe returned HTTP ${versionResponse.status}; refusing local plan before any bootstrap/upgrade.`,
+      ],
+    };
+  }
+  let versionBody: { readonly version?: unknown } | undefined;
+  try {
+    versionBody = (await versionResponse.json()) as { readonly version?: unknown };
+  } catch {
+    versionBody = undefined;
+  }
+  if (versionBody?.version !== EXPECTED_CLOUDFLARE_STATE_STORE_VERSION) {
+    return {
+      ok: false,
+      errors: [
+        `Cloudflare state store ${JSON.stringify(workerName)} version mismatch (expected v${EXPECTED_CLOUDFLARE_STATE_STORE_VERSION}, observed ${JSON.stringify(versionBody?.version)}); refusing local plan before any upgrade.`,
+      ],
+    };
+  }
+
+  let authResponse: Response;
+  try {
+    authResponse = await fetchFn(`${baseUrl}/state/stacks`, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${cached.authToken}` },
+    });
+  } catch (error) {
+    return {
+      ok: false,
+      errors: [
+        `Failed read-only auth probe against Cloudflare state store ${JSON.stringify(workerName)}: ${error instanceof Error ? error.message : String(error)}`,
+      ],
+    };
+  }
+  if (!authResponse.ok) {
+    return {
+      ok: false,
+      errors: [
+        `Cached Cloudflare state-store credentials for ${JSON.stringify(workerName)} failed read-only auth check (HTTP ${authResponse.status}). Local plan refuses to upload a temporary edge-preview Worker to refresh credentials; run the CI plan or follow the documented manual refresh step (see docs/papilot/relay.md).`,
       ],
     };
   }

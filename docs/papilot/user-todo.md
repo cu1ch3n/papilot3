@@ -78,10 +78,11 @@ Tasks only the maintainer can do. Agents append to this list; the integrator kee
       branchless `relay_staging` migrations, tightened Hyperdrive budget (`prod 10 + staging 5 = 15`
       of 22 usable slots), restored exact merge-base upstream defaults when seams are unset, and
       added fail-closed workflow config + `alchemy plan` billed-resource guards.
-- [ ] GitHub `relay-prod` environment protection (`cu1ch3n/papilot3` → Settings → Environments →
-      `relay-prod`): add **required reviewers** and restrict **deployment branches** to `main` only
-      (currently `protection_rules: []` and `deployment_branch_policy: null`). Also optionally set
-      `PAPILOT_RELAY_PLANETSCALE_CROSS_STAGE_RUNTIME_ROLES=pscale_api_p2eq7z23l2yl` on `relay-prod`.
+- [ ] GitHub `relay-staging` and `relay-prod` environment protection (`cu1ch3n/papilot3` → Settings →
+      Environments): restrict **deployment branches** to `main` only on **both** `relay-staging` and
+      `relay-prod` as defense in depth, and add **required reviewers** on `relay-prod` (currently
+      `relay-prod` has `protection_rules: []` and `deployment_branch_policy: null`). Also optionally
+      set `PAPILOT_RELAY_PLANETSCALE_CROSS_STAGE_RUNTIME_ROLES=pscale_api_p2eq7z23l2yl` on `relay-prod`.
 - [ ] APNs key from the Apple Developer account for `ai.papilot.app`, and a Firebase project with an
       FCM service account for Android (currently `APNS_ENABLED=false`, no FCM).
 

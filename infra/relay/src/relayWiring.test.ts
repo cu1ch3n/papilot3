@@ -1097,17 +1097,23 @@ describe("Papilot relay workflow deploy guards, CI-only gate, resource-TYPE clas
     GITHUB_ACTIONS: "true",
     GITHUB_REPOSITORY: EXPECTED_CI_REPOSITORY,
     GITHUB_WORKFLOW: EXPECTED_CI_WORKFLOW_NAME,
-    GITHUB_REF: stage === "prod" ? "refs/heads/main" : "refs/heads/papilot/relay-staging",
+    GITHUB_REF: "refs/heads/main",
   });
 
-  it("enforces CI-only deploy gate, refuses infra/relay/.env in CI, and uses pinned Alchemy config loader for empty-shell fallback and KEY: value syntax", async () => {
-    // 1. Local deploy is refused; CI deploy with valid workflow/repo/ref passes.
+  it("enforces CI-only main-branch deploy gate for BOTH staging and prod, refuses infra/relay/.env in CI, and uses pinned Alchemy config loader for empty-shell fallback and KEY: value syntax", async () => {
+    // 1. Local deploy is refused; BOTH staging and prod require refs/heads/main in CI.
     expect(assertCiDeployEnvironment("staging", validStagingEnv).ok).toBe(false);
     expect(assertCiDeployEnvironment("prod", validProdEnv).ok).toBe(false);
     expect(
       assertCiDeployEnvironment("prod", {
         ...validCiEnv("prod"),
         GITHUB_REF: "refs/heads/feature-branch",
+      }).ok,
+    ).toBe(false);
+    expect(
+      assertCiDeployEnvironment("staging", {
+        ...validCiEnv("staging"),
+        GITHUB_REF: "refs/heads/papilot/relay-staging",
       }).ok,
     ).toBe(false);
     expect(
@@ -1513,24 +1519,152 @@ describe("Papilot relay workflow deploy guards, CI-only gate, resource-TYPE clas
             expect(skuFailApplyCalls).toBe(0);
           }
 
-          // 4. Finding 2a: Read-only Cloudflare state-store pre-check aborts local plan when store is 404.
-          const missingStoreCheck = yield* Effect.promise(() =>
-            verifyCloudflareStateStoreExists({
-              env: validStagingEnv,
-              fetchImpl: async () =>
-                new Response(JSON.stringify({ success: false }), { status: 404 }),
-            }),
+          // 4. Finding 1 & 2a: Read-only Cloudflare state-store pre-check aborts local plan on:
+          //    (a) 404 missing store, (b) cold cache (existing store, no cached credentials),
+          //    (c) stale accountId in cache, (d) 401 auth failure, (e) outdated store version —
+          //    recording EVERY Cloudflare HTTP call and asserting ZERO uploads or writes!
+          const coldAlchemyHome = NodeFS.mkdtempSync(
+            NodePath.join(NodeOS.tmpdir(), "papilot-alchemy-cold-"),
           );
-          expect(missingStoreCheck.ok).toBe(false);
+          try {
+            const missingStoreCheck = yield* Effect.promise(() =>
+              verifyCloudflareStateStoreExists({
+                env: validStagingEnv,
+                alchemyHome: coldAlchemyHome,
+                fetchImpl: async () =>
+                  new Response(JSON.stringify({ success: false }), { status: 404 }),
+              }),
+            );
+            expect(missingStoreCheck.ok).toBe(false);
 
-          const presentStoreCheck = yield* Effect.promise(() =>
-            verifyCloudflareStateStoreExists({
-              env: validStagingEnv,
-              fetchImpl: async () =>
-                new Response(JSON.stringify({ success: true }), { status: 200 }),
-            }),
-          );
-          expect(presentStoreCheck.ok).toBe(true);
+            // Cold-cache run against an EXISTING state store: MUST abort before credential refresh
+            // with ZERO Cloudflare uploads/writes (strictly GET only) and 0 plan/apply calls!
+            const coldOps: Array<{ readonly method: string; readonly url: string }> = [];
+            const coldFetch: typeof fetch = async (inputUrl, init) => {
+              const urlStr = typeof inputUrl === "string" ? inputUrl : inputUrl.toString();
+              coldOps.push({ method: (init?.method ?? "GET").toUpperCase(), url: urlStr });
+              return new Response(JSON.stringify({ success: true }), { status: 200 });
+            };
+            let coldPlanCalls = 0;
+            let coldApplyCalls = 0;
+            const coldCacheBlocked = yield* runAlchemistGuardedDeploy({
+              fromPromise: Effect.promise,
+              mode: "plan",
+              stage: "staging",
+              env: { ...validStagingEnv, ALCHEMY_HOME: coldAlchemyHome },
+              relayDir: tmpEmptyRelayDir,
+              verifyLiveSku: async () => ({ ok: true, errors: [] }),
+              verifyStateStoreExists: (env) =>
+                verifyCloudflareStateStoreExists({ env, fetchImpl: coldFetch }),
+              importStack: () => Effect.succeed(makeStack(true)),
+              plan: (stack, opts) => {
+                coldPlanCalls += 1;
+                return Alchemist.plan({
+                  stack,
+                  stage: opts.stage,
+                  operation: "deploy",
+                  updateStateStore: opts.updateStateStore,
+                });
+              },
+              apply: () =>
+                Effect.sync(() => {
+                  coldApplyCalls += 1;
+                }),
+              log: () => {},
+              logError: () => {},
+            });
+            expect(coldCacheBlocked.ok).toBe(false);
+            expect(coldCacheBlocked.errors[0]).toMatch(
+              /cached Cloudflare state-store credentials/i,
+            );
+            expect(coldPlanCalls).toBe(0);
+            expect(coldApplyCalls).toBe(0);
+            expect(coldOps.length).toBeGreaterThan(0);
+            expect(coldOps.every((op) => op.method === "GET")).toBe(true);
+            expect(
+              coldOps.some((op) => op.url.includes("preview") || op.url.includes("secrets-store")),
+            ).toBe(false);
+
+            // Stale accountId in cache -> aborts with zero writes!
+            const cacheDir = NodePath.join(coldAlchemyHome, "profiles", "default", "state-stores");
+            NodeFS.mkdirSync(cacheDir, { recursive: true });
+            const cacheFile = NodePath.join(cacheDir, "cloudflare.json");
+            NodeFS.writeFileSync(
+              cacheFile,
+              JSON.stringify({
+                stores: {
+                  "alchemy-state-store": {
+                    url: "https://alchemy-state-store.example.workers.dev",
+                    authToken: "cached-token",
+                    accountId: "stale-other-account",
+                  },
+                },
+              }),
+            );
+            const staleAccountRes = yield* Effect.promise(() =>
+              verifyCloudflareStateStoreExists({
+                env: { ...validStagingEnv, ALCHEMY_HOME: coldAlchemyHome },
+                fetchImpl: coldFetch,
+              }),
+            );
+            expect(staleAccountRes.ok).toBe(false);
+
+            // Matching accountId but 401 auth failure -> aborts before edge-preview refresh!
+            NodeFS.writeFileSync(
+              cacheFile,
+              JSON.stringify({
+                stores: {
+                  "alchemy-state-store": {
+                    url: "https://alchemy-state-store.example.workers.dev",
+                    authToken: "expired-token",
+                    accountId: validStagingEnv.CLOUDFLARE_ACCOUNT_ID,
+                  },
+                },
+              }),
+            );
+            const auth401Ops: Array<{ readonly method: string; readonly url: string }> = [];
+            const auth401Res = yield* Effect.promise(() =>
+              verifyCloudflareStateStoreExists({
+                env: { ...validStagingEnv, ALCHEMY_HOME: coldAlchemyHome },
+                fetchImpl: async (inputUrl, init) => {
+                  const urlStr = typeof inputUrl === "string" ? inputUrl : inputUrl.toString();
+                  auth401Ops.push({ method: (init?.method ?? "GET").toUpperCase(), url: urlStr });
+                  if (urlStr.endsWith("/settings")) {
+                    return new Response(JSON.stringify({ success: true }), { status: 200 });
+                  }
+                  if (urlStr.endsWith("/version")) {
+                    return new Response(JSON.stringify({ version: 8 }), { status: 200 });
+                  }
+                  return new Response("Unauthorized", { status: 401 });
+                },
+              }),
+            );
+            expect(auth401Res.ok).toBe(false);
+            expect(auth401Ops.every((op) => op.method === "GET")).toBe(true);
+
+            // Warm valid cache (matching accountId, v8, 200 /state/stacks) -> passes read-only!
+            const warmOps: Array<{ readonly method: string; readonly url: string }> = [];
+            const presentStoreCheck = yield* Effect.promise(() =>
+              verifyCloudflareStateStoreExists({
+                env: { ...validStagingEnv, ALCHEMY_HOME: coldAlchemyHome },
+                fetchImpl: async (inputUrl, init) => {
+                  const urlStr = typeof inputUrl === "string" ? inputUrl : inputUrl.toString();
+                  warmOps.push({ method: (init?.method ?? "GET").toUpperCase(), url: urlStr });
+                  if (urlStr.endsWith("/settings")) {
+                    return new Response(JSON.stringify({ success: true }), { status: 200 });
+                  }
+                  if (urlStr.endsWith("/version")) {
+                    return new Response(JSON.stringify({ version: 8 }), { status: 200 });
+                  }
+                  return new Response(JSON.stringify([]), { status: 200 });
+                },
+              }),
+            );
+            expect(presentStoreCheck.ok).toBe(true);
+            expect(warmOps.every((op) => op.method === "GET")).toBe(true);
+          } finally {
+            NodeFS.rmSync(coldAlchemyHome, { recursive: true, force: true });
+          }
 
           let missingStorePlanCalls = 0;
           const missingStoreBlocked = yield* runAlchemistGuardedDeploy({
@@ -1780,6 +1914,58 @@ describe("Papilot relay workflow deploy guards, CI-only gate, resource-TYPE clas
               },
             }),
           ).toThrow(/Unexpected Alchemy native plan action/i);
+          // Non-empty Map for `deletions` (or any of the 4 plan buckets) MUST fail closed!
+          const nonEmptyDeletionMap = new Map([
+            [
+              "Api",
+              {
+                resource: { LogicalId: "Api", Type: "Cloudflare.Worker" },
+                action: "delete",
+              },
+            ],
+          ]);
+          expect(() =>
+            assertValidNativePlanShape({
+              ...validNativeBase,
+              deletions: nonEmptyDeletionMap,
+            }),
+          ).toThrow(/missing or invalid `deletions`/i);
+          expect(() =>
+            assertValidNativePlanShape({
+              ...validNativeBase,
+              resources: new Map([
+                [
+                  "Api",
+                  {
+                    resource: { LogicalId: "Api", Type: "Cloudflare.Worker" },
+                    action: "create",
+                  },
+                ],
+              ]),
+            }),
+          ).toThrow(/missing or invalid `resources`/i);
+          expect(() =>
+            assertValidNativePlanShape({
+              ...validNativeBase,
+              actions: new Map([["PublishClientConfig", { action: "run" }]]),
+            }),
+          ).toThrow(/missing or invalid `actions`/i);
+          expect(() =>
+            assertValidNativePlanShape({
+              ...validNativeBase,
+              actionDeletions: new Map([["PublishClientConfig", { action: "delete" }]]),
+            }),
+          ).toThrow(/missing or invalid `actionDeletions`/i);
+          // Null-prototype plain record is accepted.
+          const nullProtoPlan = {
+            resources: Object.create(null) as Record<string, unknown>,
+            actions: Object.create(null) as Record<string, unknown>,
+            deletions: Object.create(null) as Record<string, unknown>,
+            actionDeletions: Object.create(null) as Record<string, unknown>,
+            output: undefined,
+            cycleMembers: new Set<string>(),
+          };
+          expect(assertValidNativePlanShape(nullProtoPlan)).toBe(nullProtoPlan);
         } finally {
           NodeFS.rmSync(tmpEmptyRelayDir, { recursive: true, force: true });
         }
@@ -1825,6 +2011,14 @@ describe("end-to-end workflow, stack, provider, and worker wiring invariants", (
     expect(workflow).not.toContain("PAPILOT_RELAY_PLAN_ALLOWLIST");
     expect(workflow).not.toContain("alchemy deploy");
     expect(workflow).not.toContain("alchemy plan");
+    expect(workflow).not.toContain("inputs.stage != 'prod'");
+    expect(workflow).toMatch(
+      /deploy_relay:[\s\S]*?if:\s*>-\s*\n\s+github\.repository == 'cu1ch3n\/papilot3' &&\s*\n\s+github\.ref == 'refs\/heads\/main'/,
+    );
+    const refuseJobMatch = /refuse_non_main_ref:[\s\S]*?(?=\n  deploy_relay:)/.exec(workflow);
+    expect(refuseJobMatch?.[0]).toContain("github.ref != 'refs/heads/main'");
+    expect(refuseJobMatch?.[0]).not.toContain("environment:");
+    expect(refuseJobMatch?.[0]).not.toMatch(/\$\{\{\s*secrets\./);
     expect(workflow).toMatch(/concurrency:\s*\n\s+group:\s*papilot-relay\s*\n/);
     expect(workflow).toMatch(/^\s+allow_plan_mutations:/m);
     expect(workflow).toContain(

@@ -29,19 +29,11 @@ export interface RelayAxiomDatasetSharingConfig {
 }
 
 /**
- * When `RELAY_AXIOM_SHARE_PROD_DATASETS=true`:
- * - `prod` still owns the 3 datasets, tags all emitted/forwarded telemetry `prod`, and filters prod's
- *   view, monitors, and dashboards to prod/production (plus legacy untagged prod-only producers,
- *   excluding staging/development traffic).
- * - Non-prod stages reference prod's 3 datasets via `Axiom.Dataset.ref`, disable published direct
- *   client-tracing tokens, tag all Worker and forwarded mobile telemetry with their stage, and
- *   filter their own view, monitors, and dashboards strictly to their stage.
- * Defaults to `false` so upstream behavior is completely unchanged.
+ * Enables prod-owned shared Axiom datasets when `RELAY_AXIOM_SHARE_PROD_DATASETS=true`
+ * (defaults to `false` to preserve upstream behavior).
  */
-export const relayAxiomDatasetSharingConfig = (
-  stage: string,
-): Effect.Effect<RelayAxiomDatasetSharingConfig, Config.ConfigError> =>
-  Effect.gen(function* () {
+export const relayAxiomDatasetSharingConfig = Effect.fn("relayAxiomDatasetSharingConfig")(
+  function* (stage: string): Effect.fn.Return<RelayAxiomDatasetSharingConfig, Config.ConfigError> {
     const raw = yield* optionalTrimmedStringConfig("RELAY_AXIOM_SHARE_PROD_DATASETS");
     const enabled = Option.isSome(raw)
       ? yield* decodeBooleanLiteral(raw.value.toLowerCase()).pipe(
@@ -53,7 +45,8 @@ export const relayAxiomDatasetSharingConfig = (
       useProdDatasetRefs: stage !== "prod" && enabled,
       sharedDatasetStage: enabled ? stage : undefined,
     };
-  });
+  },
+);
 
 const escapeAplString = (value: string): string =>
   value.replaceAll("\\", "\\\\").replaceAll("'", "\\'");

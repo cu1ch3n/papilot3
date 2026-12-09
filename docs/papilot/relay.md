@@ -197,17 +197,31 @@ unaffected).
 
 - **Deploys are CI-only (`Papilot Relay Deploy` workflow, backed by `papilot/scripts/relay-deploy.ts`). Raw `alchemy deploy` and `alchemy destroy` are forbidden, and `infra/relay/package.json`'s `plan`, `deploy`, and `destroy` scripts all route to `relay-deploy.ts`.**
   - Alchemy's Cloudflare HTTP state store (`Cloudflare.state()`) performs unconditional PUTs with
-    **no cross-process state lease**. To prevent concurrent state overwrites, `relay-deploy.ts`
-    refuses `deploy` outside GitHub Actions (`GITHUB_ACTIONS=true` on `cu1ch3n/papilot3` /
-    `Papilot Relay Deploy`, and `refs/heads/main` for `prod`), making the workflow's single shared
-    `concurrency.group: papilot-relay` the sole serialization authority. Note that these CI
-    environment variable checks are **spoofable workflow guardrails** against accidental local
-    runs, not a cryptographic security boundary — actual credential isolation relies on keeping
-    deploy tokens scoped to GitHub Environments with required reviewers.
+    **no cross-process state lease**. To prevent concurrent state overwrites and prevent
+    branch-controlled deploy code from receiving write-capable secrets, **both `relay-staging` and
+    `relay-prod` deploy only from `refs/heads/main`**:
+    - `papilot-relay-deploy.yml` gates the `deploy_relay` job on
+      `github.repository == 'cu1ch3n/papilot3' && github.ref == 'refs/heads/main'` and fails closed
+      in a secret-free `refuse_non_main_ref` job on any other ref (feature branches never receive
+      write-capable deploy secrets).
+    - `relay-deploy.ts` independently refuses `deploy` outside GitHub Actions (`GITHUB_ACTIONS=true`
+      on `cu1ch3n/papilot3` / `Papilot Relay Deploy` / `refs/heads/main` for both `staging` and
+      `prod`), making the workflow's single shared `concurrency.group: papilot-relay` the sole
+      serialization authority. Note that these CI environment variable checks are **spoofable
+      workflow guardrails** against accidental local runs, not a cryptographic security boundary —
+      actual credential isolation relies on keeping deploy tokens scoped to GitHub Environments
+      with `main`-only deployment branch rules on **both** `relay-staging` and `relay-prod` (plus
+      required reviewers on `relay-prod`).
   - Locally, maintainers may run **read-only plans only** (`pnpm relay:plan --stage <staging|prod>`).
-    `plan` runs a read-only Cloudflare API check confirming `alchemy-state-store` exists before
-    calling `Alchemist.plan` and brackets `Alchemist.plan` with `CI=true` + `updateStateStore: false`
-    so a local plan can never bootstrap or upgrade a missing state store.
+    `plan` uses pre-provisioned, read-only state access and refuses to trigger any Cloudflare write
+    or edge-preview Worker upload: before calling `Alchemist.plan`, it verifies via read-only `GET`s
+    that `alchemy-state-store` exists, that valid non-stale cached credentials exist in
+    `~/.alchemy/profiles/<profile>/state-stores/cloudflare.json` (matching `CLOUDFLARE_ACCOUNT_ID`),
+    and that the cached bearer token passes read-only `/version` (`v8`) and `/state/stacks` checks,
+    and brackets `Alchemist.plan` with `CI=true` + `updateStateStore: false`. If the local cache is
+    missing or stale, `plan` aborts instead of refreshing via a temporary edge-preview Worker — run
+    a read-only plan via CI or populate the local credential cache explicitly via a maintainer-approved
+    one-time `alchemy state` setup step.
     Upstream's `deploy-relay.yml`, `relay-preview.yml` and `relay-preview-cleanup.yml` stay disabled.
   - **`destroy` is refused outright for managed stages (`prod`, `staging`):** `infra/relay`'s
     `destroy` script routes through `relay-deploy.ts destroy` and aborts immediately so no package
@@ -218,14 +232,17 @@ unaffected).
     3. Remove or retire resources individually via provider dashboards/CLIs (never run `alchemy destroy`
        against `prod` while `staging` still references `prod` state) and reconcile Alchemy state
        through a reviewed, temporary CI workflow change serialized under `concurrency.group: papilot-relay`.
-  - **Emergency deploy procedure:** Do **not** run a local deploy. Temporarily edit
-    `.github/workflows/papilot-relay-deploy.yml` (or dispatch it with an explicit per-run
-    `allow_plan_mutations` override) so every apply remains serialized under the shared workflow
-    concurrency group.
-  - **GitHub `relay-prod` environment protection (required):** Configure GitHub Settings →
-    Environments → `relay-prod` with **required reviewers** and a **`main`-only deployment branch
-    restriction** so `prod` dispatches and `allow_plan_mutations` overrides require human approval
-    from `main`.
+  - **Emergency deploy procedure:** Do **not** run a local deploy. Merge or temporarily update
+    `.github/workflows/papilot-relay-deploy.yml` on `main` (or dispatch it from `main` with an
+    explicit per-run `allow_plan_mutations` override) so every apply remains serialized under the
+    shared workflow concurrency group.
+  - **GitHub Environment protection (required on BOTH environments):** Configure GitHub Settings →
+    Environments on `cu1ch3n/papilot3` as defense in depth:
+    - **`relay-staging`:** restrict **deployment branches** to `main` only so feature branches can
+      never receive write-capable PlanetScale/Cloudflare secrets even if a workflow file is altered.
+    - **`relay-prod`:** add **required reviewers** and restrict **deployment branches** to `main`
+      only so `prod` dispatches and `allow_plan_mutations` overrides require human approval from
+      `main`.
   - **PlanetScale service token scope:** The PlanetScale service token (`PAPILOT_RELAY_PLANETSCALE_API_TOKEN`)
     is necessarily write-capable because `apply` creates and deletes short-lived temporary admin
     roles (`PostgresLogicalDatabaseProvider`) and manages per-stage runtime roles.
