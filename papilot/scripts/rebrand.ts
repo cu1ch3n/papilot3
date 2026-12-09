@@ -3,6 +3,8 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
+import { BUILD_BRANDED_AREAS, BUILD_BRANDED_AREAS_EXCEPT } from "../branding/rewrite/areas.ts";
+
 // Keep upstream prefixes split so running the codemod on this file (if ever invoked directly)
 // cannot corrupt its own source literals.
 const UPSTREAM_ENV_PREFIX = ["T3CODE", ""].join("_");
@@ -206,6 +208,16 @@ export const REBRAND_EXCLUDE_RULES: ReadonlyArray<RebrandExcludeRule> = [
   { pattern: "pnpm-lock.yaml", reason: "generated workspace lockfile" },
   // Dependency patches stay upstream bytes so the lockfile's patch hashes match (D1).
   { pattern: "patches/**", reason: "dependency patches pinned by sha256 in pnpm-lock.yaml" },
+  // Restored to main's bytes: papilot/branding/rewrite brands these areas' build output instead.
+  ...BUILD_BRANDED_AREAS.map((pattern) => ({
+    pattern,
+    except: BUILD_BRANDED_AREAS_EXCEPT,
+    reason: "upstream source branded at build time by papilot/branding/rewrite",
+  })),
+  {
+    pattern: "papilot/branding/rewrite/**",
+    reason: "build-time brand table and vocabulary naming the upstream tokens they replace",
+  },
   // Disabled upstream GitHub Actions workflows stay untouched per docs/papilot/development.md so
   // weekly upstream syncs never conflict on unused T3 CI workflows. Papilot workflows, shared
   // actions, and .github/scripts remain in scope.
@@ -311,9 +323,20 @@ function escapeRegExp(literal: string): string {
 }
 
 function globToRegExp(pattern: string): RegExp {
-  let regex = "^";
+  return new RegExp(`^${globToRegExpSource(pattern)}$`, "u");
+}
+
+function globToRegExpSource(pattern: string): string {
+  let regex = "";
   for (let index = 0; index < pattern.length; index += 1) {
     const char = pattern[index]!;
+    if (char === "{") {
+      const end = pattern.indexOf("}", index);
+      const alternatives = pattern.slice(index + 1, end).split(",");
+      regex += `(?:${alternatives.map(globToRegExpSource).join("|")})`;
+      index = end;
+      continue;
+    }
     if (char === "*" && pattern[index + 1] === "*") {
       if (pattern[index + 2] === "/") {
         regex += "(?:.*/)?";
@@ -334,8 +357,7 @@ function globToRegExp(pattern: string): RegExp {
     }
     regex += escapeRegExp(char);
   }
-  regex += "$";
-  return new RegExp(regex, "u");
+  return regex;
 }
 
 const COMPILED_EXCLUDE_RULES = REBRAND_EXCLUDE_RULES.map((rule) => ({

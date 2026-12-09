@@ -15,6 +15,18 @@
     "./build": {
       "types": "./rewrite/plugin.ts",
       "default": "./rewrite/plugin.ts"
+    },
+    "./build/metro": {
+      "types": "./rewrite/metro.ts",
+      "default": "./rewrite/metro.ts"
+    },
+    "./build/nitro": {
+      "types": "./rewrite/nitro.ts",
+      "default": "./rewrite/nitro.ts"
+    },
+    "./build/stage": {
+      "types": "./rewrite/stage.ts",
+      "default": "./rewrite/stage.ts"
     }
   },
   "scripts": {

@@ -27,6 +27,19 @@ function compile(entries: Readonly<Record<string, string>>): RegExp | undefined 
   return new RegExp(`${LEFT}(?:${keys.map(escapeRegExp).join("|")})${RIGHT}`, "gu");
 }
 
+/**
+ * Finds the upstream tokens a Papilot build replaces everywhere, with the replacer's boundaries.
+ * Kept tokens are matched too, so a caller can tell a kept identifier from a leak.
+ */
+export function createVocabularyPattern(table: BrandTable = BRAND_TABLE): RegExp {
+  const pattern = compile({
+    ...Object.fromEntries(table.keep.map((token) => [token, token])),
+    ...table.replace,
+  });
+  if (!pattern) throw new Error("The brand table has no entries.");
+  return pattern;
+}
+
 export interface Replacer {
   /** Replaces every table token in `code`; `repoPath` selects the scoped entries. */
   readonly replace: (code: string, repoPath: string) => string;

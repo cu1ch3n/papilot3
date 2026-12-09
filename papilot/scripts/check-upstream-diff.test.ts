@@ -193,17 +193,22 @@ describe("runUpstreamDiffCheck", () => {
       };
 
       git("init");
-      NodeFS.mkdirSync(NodePath.join(tempDir, "apps/server/src"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(tempDir, "infra/relay/src"), { recursive: true });
       NodeFS.writeFileSync(
-        NodePath.join(tempDir, "apps/server/src/codemodOnly.ts"),
+        NodePath.join(tempDir, "infra/relay/src/codemodOnly.ts"),
         "export const port = process.env.T3CODE_PORT;\n",
       );
       NodeFS.writeFileSync(
-        NodePath.join(tempDir, "apps/server/src/seamPlusCodemod.ts"),
+        NodePath.join(tempDir, "infra/relay/src/seamPlusCodemod.ts"),
         "export const host = process.env.T3CODE_HOST;\n",
       );
       NodeFS.writeFileSync(
-        NodePath.join(tempDir, "apps/server/src/unrecordedHandEdit.ts"),
+        NodePath.join(tempDir, "infra/relay/src/unrecordedHandEdit.ts"),
+        "export const home = process.env.T3CODE_HOME;\n",
+      );
+      NodeFS.mkdirSync(NodePath.join(tempDir, "apps/server/src"), { recursive: true });
+      NodeFS.writeFileSync(
+        NodePath.join(tempDir, "apps/server/src/buildBranded.ts"),
         "export const home = process.env.T3CODE_HOME;\n",
       );
       git("add", "-A");
@@ -217,7 +222,7 @@ describe("runUpstreamDiffCheck", () => {
         [
           "| File | Seam | Why |",
           "| --- | --- | --- |",
-          "| `apps/server/src/seamPlusCodemod.ts` | Seam | Recorded seam edit |",
+          "| `infra/relay/src/seamPlusCodemod.ts` | Seam | Recorded seam edit |",
         ].join("\n"),
       );
 
@@ -226,27 +231,40 @@ describe("runUpstreamDiffCheck", () => {
 
       // Add a real seam edit to the recorded file and an unrecorded extra edit to the third file.
       NodeFS.appendFileSync(
-        NodePath.join(tempDir, "apps/server/src/seamPlusCodemod.ts"),
+        NodePath.join(tempDir, "infra/relay/src/seamPlusCodemod.ts"),
         "export const seam = true;\n",
       );
       NodeFS.appendFileSync(
-        NodePath.join(tempDir, "apps/server/src/unrecordedHandEdit.ts"),
+        NodePath.join(tempDir, "infra/relay/src/unrecordedHandEdit.ts"),
         "export const sneaky = true;\n",
       );
 
+      // Build-branded source must stay main's bytes, so a codemod rename there needs a ledger row.
+      NodeFS.writeFileSync(
+        NodePath.join(tempDir, "apps/server/src/buildBranded.ts"),
+        "export const home = process.env.PAPILOT_HOME;\n",
+      );
+
       const result = runUpstreamDiffCheck({ cwd: tempDir });
-      expect(result.codemodOnlyFiles).toEqual(["apps/server/src/codemodOnly.ts"]);
-      expect(result.unrecordedFiles).toEqual(["apps/server/src/unrecordedHandEdit.ts"]);
+      expect(result.codemodOnlyFiles).toEqual(["infra/relay/src/codemodOnly.ts"]);
+      expect(result.unrecordedFiles).toEqual([
+        "apps/server/src/buildBranded.ts",
+        "infra/relay/src/unrecordedHandEdit.ts",
+      ]);
 
       // Reverting the extra hand edit makes the guard pass completely.
       NodeFS.writeFileSync(
-        NodePath.join(tempDir, "apps/server/src/unrecordedHandEdit.ts"),
+        NodePath.join(tempDir, "infra/relay/src/unrecordedHandEdit.ts"),
         "export const home = process.env.PAPILOT_HOME;\n",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(tempDir, "apps/server/src/buildBranded.ts"),
+        "export const home = process.env.T3CODE_HOME;\n",
       );
       const clean = runUpstreamDiffCheck({ cwd: tempDir });
       expect(clean.codemodOnlyFiles).toEqual([
-        "apps/server/src/codemodOnly.ts",
-        "apps/server/src/unrecordedHandEdit.ts",
+        "infra/relay/src/codemodOnly.ts",
+        "infra/relay/src/unrecordedHandEdit.ts",
       ]);
       expect(clean.unrecordedFiles).toEqual([]);
       expect(isCodemodOnlyDiff("T3CODE_HOME", "PAPILOT_HOME")).toBe(true);
@@ -278,11 +296,11 @@ describe("runUpstreamDiffCheck", () => {
       };
 
       git("init");
-      const scriptPath = NodePath.join(tempDir, "scripts/example.sh");
+      const scriptPath = NodePath.join(tempDir, ".github/scripts/example.sh");
       NodeFS.mkdirSync(NodePath.dirname(scriptPath), { recursive: true });
       NodeFS.writeFileSync(scriptPath, '#!/bin/sh\necho "$T3CODE_HOME"\n', { mode: 0o755 });
       git("add", "-A");
-      git("update-index", "--chmod=+x", "scripts/example.sh");
+      git("update-index", "--chmod=+x", ".github/scripts/example.sh");
       git("commit", "-m", "upstream base");
       const baseSha = git("rev-parse", "HEAD");
       git("update-ref", "refs/remotes/upstream/main", baseSha);
@@ -296,15 +314,15 @@ describe("runUpstreamDiffCheck", () => {
       // Codemod preserves mode -> accepted as codemod-only.
       runRebrand({ cwd: tempDir, check: false });
       const preserved = runUpstreamDiffCheck({ cwd: tempDir });
-      expect(preserved.codemodOnlyFiles).toEqual(["scripts/example.sh"]);
+      expect(preserved.codemodOnlyFiles).toEqual([".github/scripts/example.sh"]);
       expect(preserved.unrecordedFiles).toEqual([]);
 
       // Dropping executable bit (mode 100755 -> 100644) must fail the guard.
       NodeFS.chmodSync(scriptPath, 0o644);
-      git("update-index", "--chmod=-x", "scripts/example.sh");
+      git("update-index", "--chmod=-x", ".github/scripts/example.sh");
       const modeLost = runUpstreamDiffCheck({ cwd: tempDir });
       expect(modeLost.codemodOnlyFiles).toEqual([]);
-      expect(modeLost.unrecordedFiles).toEqual(["scripts/example.sh"]);
+      expect(modeLost.unrecordedFiles).toEqual([".github/scripts/example.sh"]);
     } finally {
       NodeFS.rmSync(tempDir, { recursive: true, force: true });
     }

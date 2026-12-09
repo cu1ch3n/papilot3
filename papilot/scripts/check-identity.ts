@@ -4,12 +4,11 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
-import {
-  renderGnomeCaptureFeedback,
-  renderGnomeCaptureService,
-} from "../../packages/shared/src/branding.ts";
+import { BUILD_BRANDED_AREAS, BUILD_BRANDED_AREAS_EXCEPT } from "../branding/rewrite/areas.ts";
+import { BRAND_TABLE, createVocabularyPattern } from "../branding/rewrite/replace.ts";
 import { PAPILOT_BRANDING } from "../branding/src/index.ts";
 import { renderInstallPs1, renderInstallSh } from "./generate-install-scripts.ts";
+import { readReleaseEntries, type ReleaseEntry } from "./release-outputs.ts";
 
 export type IdentityTokenId =
   | "t3code"
@@ -22,7 +21,14 @@ export type IdentityTokenId =
   | "run-t3"
   | "t3-scheme"
   | "upstream-asset"
-  | "security-url-drift";
+  | "security-url-drift"
+  | "vocabulary"
+  | "t3-env"
+  | "t3-session-cookie"
+  | "t3-escaped-domain"
+  | "t3-relay-db"
+  | "t3-thread-scheme"
+  | "t3-filename";
 
 export interface IdentityTokenRule {
   readonly id: IdentityTokenId;
@@ -84,7 +90,43 @@ export const IDENTITY_TOKEN_RULES: ReadonlyArray<IdentityTokenRule> = [
   },
 ];
 
-const VALID_TOKEN_IDS = new Set<string>(IDENTITY_TOKEN_RULES.map((rule) => rule.id));
+/** Release outputs only: names a Papilot build replaces that the source rules above do not cover. */
+export const RELEASE_TOKEN_RULES: ReadonlyArray<IdentityTokenRule> = [
+  {
+    id: "t3-env",
+    pattern: /(?<![A-Za-z0-9_])(?:VITE_|EXPO_PUBLIC_|__)?T3CODE_[A-Z0-9_]*/gu,
+    description: "upstream env key or build define",
+  },
+  {
+    id: "t3-session-cookie",
+    pattern: /(?<![A-Za-z0-9_])t3_session(?![A-Za-z0-9])/gu,
+    description: "upstream session cookie name",
+  },
+  {
+    id: "t3-escaped-domain",
+    pattern: new RegExp(`${["t3", "codes"].join("(?:\\\\)+\\.")}`, "gu"),
+    description: "upstream domain in an escaped spelling (regex or JSON)",
+  },
+  {
+    id: "t3-relay-db",
+    pattern: new RegExp(`\\b${["t3", "code", "relay"].join("")}\\b`, "gu"),
+    description: "upstream relay database name",
+  },
+  {
+    id: "t3-thread-scheme",
+    pattern: new RegExp(`(?<![A-Za-z0-9_-])${["t3", "thread"].join("-")}(?=:)`, "gu"),
+    description: "upstream thread link scheme",
+  },
+];
+
+const VALID_TOKEN_IDS = new Set<string>([
+  ...IDENTITY_TOKEN_RULES.map((rule) => rule.id),
+  ...RELEASE_TOKEN_RULES.map((rule) => rule.id),
+  "upstream-asset",
+  "security-url-drift",
+  "vocabulary",
+  "t3-filename",
+]);
 
 const BANNED_GENERIC_REASONS = new Set<string>([
   "upstream source comment, internal identifier, or runtime-branded i18n source literal",
@@ -104,25 +146,6 @@ const CANDIDATE_FIXED_STRINGS: ReadonlyArray<string> = [
   "t3nitro://",
 ];
 
-/** Built artifact directories scanned recursively when present on disk. */
-export const BUILT_ARTIFACT_DIRS: ReadonlyArray<string> = ["apps/server/dist", "apps/web/dist"];
-
-/** Built artifacts scanned automatically when present on disk. */
-export const BUILT_ARTIFACT_PATHS: ReadonlyArray<string> = [
-  "apps/server/dist/bin.mjs",
-  "apps/server/dist/client/index.html",
-  "apps/server/dist/client/manifest.webmanifest",
-  "apps/web/dist/index.html",
-  "apps/web/dist/manifest.webmanifest",
-];
-
-/** Default artifacts required to exist when `--require-artifacts` is enabled (CI). */
-export const REQUIRED_BUILT_ARTIFACT_PATHS: ReadonlyArray<string> = [
-  "apps/server/dist/bin.mjs",
-  "apps/web/dist/index.html",
-  "apps/web/dist/manifest.webmanifest",
-];
-
 /** SHA-256 hashes of upstream T3 binary/SVG brand icons that must never ship in published surfaces. */
 export const UPSTREAM_BINARY_ASSET_SHA256: Readonly<Record<string, string>> = {
   "3fb92cb9fba9f29d0d9c008850fba011520301da67285d35156c9498005cf6d6": "upstream favicon-16x16.png",
@@ -138,8 +161,6 @@ const UPSTREAM_TWITTER_HANDLE = "@t3dotgg";
 const PUBLISHED_ICON_DIRECTORIES: ReadonlyArray<string> = [
   "apps/marketing/public",
   "apps/docs/public",
-  "apps/web/dist",
-  "apps/server/dist/client",
   "apps/mobile-nitro/ios/ReactNitro/Assets.xcassets",
   "apps/mobile-nitro/ios/ReactNitroWidgets/Assets.xcassets",
   "apps/mobile-nitro/ios/ReactNitro/AppIcon.icon/Assets",
@@ -150,16 +171,6 @@ const PUBLISHED_MARKETING_MARKUP_PATHS: ReadonlyArray<string> = [
   "apps/marketing/src/layouts/Layout.astro",
   "apps/docs/public/logo.svg",
 ];
-
-const BUILT_TEXT_EXTENSIONS = new Set([
-  ".js",
-  ".mjs",
-  ".cjs",
-  ".html",
-  ".css",
-  ".json",
-  ".webmanifest",
-]);
 
 const PUBLISHED_ASSET_EXTENSIONS = new Set([".ico", ".png", ".svg", ".webp", ".icns"]);
 
@@ -188,6 +199,16 @@ const SCAN_EXCLUDE_RULES: ReadonlyArray<ScanExcludeRule> = [
     pattern: "papilot/identity-allowlist.json",
     reason: "explicit allowlist enumerating upstream token names by design",
   },
+  {
+    pattern: "papilot/branding/rewrite/**",
+    reason: "build-time brand table and vocabulary naming the upstream tokens they replace",
+  },
+  // Upstream source restored to main's bytes; the release-output scan reads what it builds into.
+  ...BUILD_BRANDED_AREAS.map((pattern) => ({
+    pattern,
+    except: BUILD_BRANDED_AREAS_EXCEPT,
+    reason: "upstream source branded at build time; scanned as release output",
+  })),
 ];
 
 const BINARY_EXTENSIONS = new Set([
@@ -243,6 +264,7 @@ export interface IdentityCheckResult {
   readonly missingArtifacts: ReadonlyArray<string>;
   readonly hits: ReadonlyArray<IdentityHit>;
   readonly allowlistedHitCount: number;
+  readonly staleAllowlistEntries: ReadonlyArray<string>;
 }
 
 export function normalizeRepoPath(filePath: string): string {
@@ -254,9 +276,20 @@ function escapeRegExp(literal: string): string {
 }
 
 function globToRegExp(pattern: string): RegExp {
-  let regex = "^";
+  return new RegExp(`^${globToRegExpSource(pattern)}$`, "u");
+}
+
+function globToRegExpSource(pattern: string): string {
+  let regex = "";
   for (let index = 0; index < pattern.length; index += 1) {
     const char = pattern[index]!;
+    if (char === "{") {
+      const end = pattern.indexOf("}", index);
+      const alternatives = pattern.slice(index + 1, end).split(",");
+      regex += `(?:${alternatives.map(globToRegExpSource).join("|")})`;
+      index = end;
+      continue;
+    }
     if (char === "*" && pattern[index + 1] === "*") {
       if (pattern[index + 2] === "/") {
         regex += "(?:.*/)?";
@@ -277,8 +310,7 @@ function globToRegExp(pattern: string): RegExp {
     }
     regex += escapeRegExp(char);
   }
-  regex += "$";
-  return new RegExp(regex, "u");
+  return regex;
 }
 
 const COMPILED_EXCLUDE_RULES = SCAN_EXCLUDE_RULES.map((rule) => ({
@@ -424,6 +456,7 @@ export function scanContentForIdentityTokens(
 }
 
 interface CompiledAllowlistEntry {
+  readonly path: string;
   readonly pattern: RegExp;
   readonly token: IdentityTokenId;
   readonly maxMatches?: number;
@@ -435,6 +468,7 @@ function compileAllowlist(
   entries: ReadonlyArray<IdentityAllowlistEntry>,
 ): ReadonlyArray<CompiledAllowlistEntry> {
   return entries.map((entry) => ({
+    path: entry.path,
     pattern: globToRegExp(entry.path),
     token: entry.token,
     ...(entry.maxMatches !== undefined ? { maxMatches: entry.maxMatches } : {}),
@@ -494,47 +528,13 @@ export function collectGeneratedArtifacts(
 ): ReadonlyArray<readonly [name: string, content: string]> {
   const artifacts: Array<readonly [string, string]> = [];
 
-  // 1. Packaged GNOME capture extension rendered from branding.
-  const captureServicePath = NodePath.join(cwd, "apps/desktop/gnome-extension/captureService.js");
-  if (NodeFS.existsSync(captureServicePath)) {
-    artifacts.push([
-      "generated:gnome-extension/captureService.js",
-      renderGnomeCaptureService(NodeFS.readFileSync(captureServicePath, "utf8"), PAPILOT_BRANDING),
-    ]);
-  }
-  const captureFeedbackPath = NodePath.join(cwd, "apps/desktop/gnome-extension/captureFeedback.js");
-  if (NodeFS.existsSync(captureFeedbackPath)) {
-    artifacts.push([
-      "generated:gnome-extension/captureFeedback.js",
-      renderGnomeCaptureFeedback(
-        NodeFS.readFileSync(captureFeedbackPath, "utf8"),
-        PAPILOT_BRANDING,
-      ),
-    ]);
-  }
-  const metadataPath = NodePath.join(cwd, "apps/desktop/gnome-extension/metadata.json");
-  if (NodeFS.existsSync(metadataPath)) {
-    const metadata = JSON.parse(NodeFS.readFileSync(metadataPath, "utf8")) as Record<
-      string,
-      unknown
-    >;
-    const renderedMetadata = {
-      ...metadata,
-      uuid: PAPILOT_BRANDING.desktop.gnomeExtensionUuid,
-      name: `${PAPILOT_BRANDING.baseName} Capture`,
-      description: `Captures the active window for ${PAPILOT_BRANDING.baseName} on GNOME Wayland.`,
-    };
-    artifacts.push([
-      "generated:gnome-extension/metadata.json",
-      JSON.stringify(renderedMetadata, null, 2),
-    ]);
-  }
-
-  // 2. Generated install scripts from branding.
+  // Upstream source (the GNOME extension, boot service templates) reaches users only through
+  // the branded release outputs, which `--release` scans; only Papilot-rendered files are here.
+  // 1. Generated install scripts from branding.
   artifacts.push(["generated:install-scripts/install.sh", renderInstallSh(PAPILOT_BRANDING)]);
   artifacts.push(["generated:install-scripts/install.ps1", renderInstallPs1(PAPILOT_BRANDING)]);
 
-  // 3. Evaluated Expo mobile app.config.ts for development, preview, and production variants.
+  // 2. Evaluated Expo mobile app.config.ts for development, preview, and production variants.
   const mobileConfigPath = NodePath.join(cwd, "apps/mobile/app.config.ts");
   if (NodeFS.existsSync(mobileConfigPath)) {
     for (const variant of ["development", "preview", "production"] as const) {
@@ -564,54 +564,7 @@ export function collectGeneratedArtifacts(
     }
   }
 
-  // 4. Rendered background service definitions (systemd, launchd, Windows Task Scheduler).
-  const bootServicePath = NodePath.join(cwd, "apps/server/src/cloud/bootService.ts");
-  if (NodeFS.existsSync(bootServicePath)) {
-    const rendered = NodeChildProcess.spawnSync(
-      process.execPath,
-      [
-        "--input-type=module",
-        "-e",
-        [
-          'import "../../papilot/branding/src/register.ts";',
-          'import { getAppBranding } from "@t3tools/shared/branding";',
-          'import { renderBootServicePlist, renderBootServiceTask, renderBootServiceUnit } from "./src/cloud/bootService.ts";',
-          "const b = getAppBranding();",
-          "const linuxHome = `/home/user/${b.defaultHomeDirName}`;",
-          "const macHome = `/Users/user/${b.defaultHomeDirName}`;",
-          "const winHome = `C:\\\\Users\\\\user\\\\${b.defaultHomeDirName}`;",
-          'const linuxPlan = { program: [`/usr/local/bin/${b.cliCommand}`, "service", "run"], baseDir: linuxHome, logPath: `${linuxHome}/logs/service.log`, unitPath: `/home/user/.config/systemd/user/${b.serviceName}.service` };',
-          'const macPlan = { program: [`/usr/local/bin/${b.cliCommand}`, "service", "run"], baseDir: macHome, logPath: `${macHome}/logs/service.log`, unitPath: `/Users/user/Library/LaunchAgents/${b.serviceName}.plist` };',
-          'const winPlan = { program: [`C:\\\\Users\\\\user\\\\.local\\\\bin\\\\${b.cliCommand}.exe`, "service", "run"], baseDir: winHome, logPath: `${winHome}\\\\logs\\\\service.log`, unitPath: `${b.serviceName}.xml` };',
-          "console.log(JSON.stringify({",
-          "  systemd: renderBootServiceUnit(linuxPlan),",
-          '  launchd: renderBootServicePlist(macPlan, { homeDir: "/Users/user", environmentPath: "/usr/local/bin:/usr/bin:/bin" }),',
-          '  windowsTask: renderBootServiceTask(winPlan, { userId: "S-1-5-21-0", homeDir: "C:\\\\Users\\\\user", conhostPath: "C:\\\\Windows\\\\System32\\\\conhost.exe" }),',
-          "}));",
-        ].join("\n"),
-      ],
-      {
-        cwd: NodePath.join(cwd, "apps/server"),
-        encoding: "utf8",
-        maxBuffer: 16 * 1024 * 1024,
-      },
-    );
-    if (rendered.status !== 0) {
-      throw new Error(
-        `Failed to render boot service units: ${rendered.stderr?.trim() || "unknown error"}`,
-      );
-    }
-    const units = JSON.parse(rendered.stdout) as {
-      readonly systemd: string;
-      readonly launchd: string;
-      readonly windowsTask: string;
-    };
-    artifacts.push(["generated:boot-service/systemd.service", units.systemd]);
-    artifacts.push(["generated:boot-service/launchd.plist", units.launchd]);
-    artifacts.push(["generated:boot-service/windows-task.xml", units.windowsTask]);
-  }
-
-  // 5. Built CLI runtime help and version output when apps/server/dist/bin.mjs exists.
+  // 3. Built CLI runtime help and version output when apps/server/dist/bin.mjs exists.
   const cliBinPath = NodePath.join(cwd, "apps/server/dist/bin.mjs");
   if (options?.includeCliRuntime !== false && NodeFS.existsSync(cliBinPath)) {
     for (const cliArgs of [
@@ -639,166 +592,6 @@ export function collectGeneratedArtifacts(
   }
 
   return artifacts;
-}
-
-interface AsarNode {
-  readonly files?: Readonly<Record<string, AsarNode>>;
-  readonly offset?: string;
-  readonly size?: number;
-  readonly unpacked?: boolean;
-}
-
-const ASAR_SCAN_TARGET_PATTERNS: ReadonlyArray<RegExp> = [
-  /^package\.json$/u,
-  /^dist-electron\/.+\.(?:js|cjs|mjs|json)$/u,
-  /^dist\/.+\.(?:js|cjs|mjs|json|html|css|webmanifest)$/u,
-  /^gnome-extension\/.+\.(?:js|json)$/u,
-  /^client\/.+\.(?:js|cjs|mjs|json|html|css|webmanifest)$/u,
-];
-
-function isAsarScanTarget(prefix: string): boolean {
-  if (prefix.startsWith("node_modules/") || prefix.includes("/node_modules/")) return false;
-  return ASAR_SCAN_TARGET_PATTERNS.some((pattern) => pattern.test(prefix));
-}
-
-function maskSpan(text: string, start: number, end: number): string {
-  return text.slice(0, start) + text.slice(start, end).replace(/[^\r\n]/gu, " ") + text.slice(end);
-}
-
-function stripBenignBuiltBundleSpans(content: string): string {
-  // Fast linear-time short-circuit: 99% of built chunks contain none of these benign anchors.
-  const hasT3CodeDisplay = content.includes(["T3", "Code"].join(" "));
-  const hasLowerToken = content.includes(["t3", "code"].join(""));
-  const hasAudioRepo = content.includes(["ping", "dotgg/audio.cpp"].join(""));
-  const hasLegacyWorktree = content.includes("/.t3/worktrees/");
-  if (!hasT3CodeDisplay && !hasLowerToken && !hasAudioRepo && !hasLegacyWorktree) {
-    return content;
-  }
-
-  let next = content;
-
-  // 1. Third-party open-source audio.cpp binary repository.
-  if (hasAudioRepo) {
-    next = next.replaceAll(["ping", "dotgg/audio.cpp"].join(""), "                 ");
-  }
-
-  // 2. Deliberate legacy worktree detection in AgentSessionScanner.
-  if (hasLegacyWorktree) {
-    next = next.replaceAll("/.t3/worktrees/", "               ");
-  }
-
-  // 3. Explicit fork attribution notice (English + localized translations mentioning T3 Tools, Inc.).
-  if (hasT3CodeDisplay && next.includes("T3 Tools, Inc.")) {
-    let searchFrom = 0;
-    while (true) {
-      const incIdx = next.indexOf("T3 Tools, Inc.", searchFrom);
-      if (incIdx === -1) break;
-      const windowStart = Math.max(0, incIdx - 260);
-      const quoteStart = Math.max(
-        next.lastIndexOf('"', incIdx),
-        next.lastIndexOf("'", incIdx),
-        next.lastIndexOf("`", incIdx),
-      );
-      const spanStart = quoteStart >= windowStart ? quoteStart : windowStart;
-      const spanEnd = incIdx + "T3 Tools, Inc.".length;
-      if (next.slice(spanStart, spanEnd).includes(["T3", "Code"].join(" "))) {
-        next = maskSpan(next, spanStart, spanEnd);
-      }
-      searchFrom = spanEnd;
-    }
-  }
-
-  // 4. Compiled DEFAULT_APP_BRANDING fallback object and applyBrandProductNames helper from branding.ts.
-  if (hasT3CodeDisplay && next.includes("windowsRegistrySubkey")) {
-    let searchFrom = 0;
-    while (true) {
-      const endMarker = next.indexOf("windowsRegistrySubkey", searchFrom);
-      if (endMarker === -1) break;
-      const endBrace = next.indexOf("}", endMarker);
-      if (endBrace === -1 || endBrace - endMarker > 120) {
-        searchFrom = endMarker + 21;
-        continue;
-      }
-      const lookbackStart = Math.max(0, endMarker - 6000);
-      const baseNameIdx = next.lastIndexOf("baseName:", endMarker);
-      if (baseNameIdx >= lookbackStart) {
-        next = maskSpan(next, baseNameIdx, endBrace + 1);
-      }
-      searchFrom = endBrace + 1;
-    }
-  }
-  if (hasT3CodeDisplay && next.includes("T3 Connect")) {
-    next = next.replace(
-      /\.replaceAll\(\s*["'`]T3 Connect["'`][\s\S]{0,600}\.replaceAll\(\s*["'`]T3 Code["'`]/gu,
-      (matched) => matched.replace(/[^\r\n]/gu, " "),
-    );
-    next = next.replace(
-      /Rewrites upstream product names \(`T3 Connect`, `T3 Account`, `T3 Code`, `T3 home`[^\n]*/gu,
-      (matched) => matched.replace(/[^\r\n]/gu, " "),
-    );
-    next = next.replaceAll(
-      "Preserves attribution text mentioning T3 Code or T3 Tools, Inc.",
-      "                                                               ",
-    );
-  }
-
-  // 5. Deliberate legacy desktop v1 profile & pre-rename boot service detection.
-  if (hasLowerToken) {
-    next = next
-      .replace(
-        /V1_PROFILE_NAMES\s*=\s*\[\s*["'`]T3 Code \(Alpha\)["'`]\s*,\s*["'`]t3code["'`]\s*\]/gu,
-        (matched) => matched.replace(/[^\r\n]/gu, " "),
-      )
-      .replace(
-        /(?:const|let|var|,)\s*[A-Za-z_$][A-Za-z0-9_$]*\s*=\s*["'`]t3code["'`]\s*,\s*[A-Za-z_$][A-Za-z0-9_$]*\s*=\s*`\$\{[A-Za-z_$][A-Za-z0-9_$]*\}\.service`\s*,\s*[A-Za-z_$][A-Za-z0-9_$]*\s*=\s*["'`]com\.t3tools\.t3code\.service["'`]/gu,
-        (matched) => matched.replace(/[^\r\n]/gu, " "),
-      )
-      .replace(/getBootServiceUnitFile\(\)\s*!==\s*["'`]t3code\.service["'`]/gu, (matched) =>
-        matched.replace(/[^\r\n]/gu, " "),
-      )
-      .replace(
-        /getBootServicePlistFile\(\)\s*!==\s*["'`]com\.t3tools\.t3code\.service\.plist["'`]/gu,
-        (matched) => matched.replace(/[^\r\n]/gu, " "),
-      )
-      .replace(
-        /BOOT_SERVICE_NAME\s*=\s*["'`]t3code["'`][\s\S]{0,400}BOOT_SERVICE_LAUNCHD_LABEL\s*=\s*["'`]com\.t3tools\.t3code\.service["'`]/gu,
-        (matched) => matched.replace(/[^\r\n]/gu, " "),
-      );
-  }
-
-  return next;
-}
-
-function isBuiltArtifactPath(normalizedPath: string): boolean {
-  return (
-    normalizedPath.startsWith("apps/web/dist/") ||
-    normalizedPath.startsWith("apps/server/dist/") ||
-    normalizedPath.startsWith("asar:")
-  );
-}
-
-function collectBuiltArtifactFiles(cwd: string, relDir: string): ReadonlyArray<string> {
-  const rootDir = NodePath.join(cwd, relDir);
-  if (!NodeFS.existsSync(rootDir)) return [];
-  const results: Array<string> = [];
-  const walk = (absDir: string, relPrefix: string): void => {
-    for (const entry of NodeFS.readdirSync(absDir, { withFileTypes: true })) {
-      if (entry.name === "node_modules") continue;
-      const childRel = `${relPrefix}/${entry.name}`;
-      const childAbs = NodePath.join(absDir, entry.name);
-      if (entry.isDirectory()) {
-        walk(childAbs, childRel);
-      } else if (entry.isFile()) {
-        const ext = NodePath.extname(entry.name).toLowerCase();
-        if (BUILT_TEXT_EXTENSIONS.has(ext)) {
-          results.push(normalizeRepoPath(childRel));
-        }
-      }
-    }
-  };
-  walk(rootDir, normalizeRepoPath(relDir));
-  results.sort((left, right) => left.localeCompare(right));
-  return results;
 }
 
 export function checkPublishedBrandAssets(cwd: string): ReadonlyArray<IdentityHit> {
@@ -892,52 +685,158 @@ export function checkSecurityDocs(
   return hits;
 }
 
-export function readDesktopAsarArtifacts(
-  asarPath: string,
-): ReadonlyArray<readonly [name: string, content: string]> {
-  const bytes = NodeFS.readFileSync(asarPath);
-  if (bytes.byteLength < 16) {
-    throw new Error(`Invalid ASAR archive (too small): ${asarPath}`);
-  }
-  const headerPickleSize = bytes.readUInt32LE(4);
-  const headerStringLength = bytes.readUInt32LE(12);
-  const dataOffset = 8 + headerPickleSize;
-  if (16 + headerStringLength > bytes.byteLength || dataOffset > bytes.byteLength) {
-    throw new Error(`Invalid ASAR archive header bounds: ${asarPath}`);
-  }
-  const header = JSON.parse(
-    bytes.subarray(16, 16 + headerStringLength).toString("utf8"),
-  ) as AsarNode;
-  const results: Array<readonly [string, string]> = [];
+/** Upstream brand images live under these upstream paths; their git blob ids must never ship. */
+const UPSTREAM_BRAND_ASSET_ROOTS: ReadonlyArray<string> = [
+  "assets",
+  "apps/web/public",
+  "apps/desktop/resources",
+];
 
-  const walk = (node: AsarNode, prefix: string): void => {
-    if (node.files !== undefined) {
-      for (const [name, child] of Object.entries(node.files)) {
-        walk(child, prefix.length > 0 ? `${prefix}/${name}` : name);
-      }
-      return;
+const RELEASE_IMAGE_EXTENSIONS = new Set([
+  ".ico",
+  ".icns",
+  ".png",
+  ".svg",
+  ".webp",
+  ".jpg",
+  ".jpeg",
+]);
+
+/** Archives are scanned through their expanded members, not as one blob. */
+const RELEASE_ARCHIVE_PATTERN = /\.(?:asar|tar\.gz|tgz|zip|dmg|deb|rpm|AppImage)$/u;
+
+/** Native binaries above this size are runtimes (Electron, Node); the JS they embed is scanned as built. */
+const RELEASE_BINARY_SCAN_LIMIT = 32 * 1024 * 1024;
+
+const RELEASE_FILENAME_SEGMENT = new RegExp(
+  `^(?:${[
+    "t3",
+    "t3\\.exe",
+    "t3-resource-monitor(?:\\.exe)?",
+    "t3-\\d[^/]*",
+    ["T3", "[ -]Code.*"].join(""),
+  ].join("|")})$`,
+  "u",
+);
+
+const RELEASE_QUICK_FILTER = /T3|t3|ping/u;
+
+function gitBlobId(bytes: Buffer): string {
+  return NodeCrypto.createHash("sha1")
+    .update(`blob ${bytes.byteLength}\0`)
+    .update(bytes)
+    .digest("hex");
+}
+
+/** Git blob id → upstream path, for every image under the upstream brand roots. */
+export function loadUpstreamBrandAssetBlobs(cwd: string): ReadonlyMap<string, string> {
+  const result = NodeChildProcess.spawnSync(
+    "git",
+    ["ls-files", "--stage", "-z", "--", ...UPSTREAM_BRAND_ASSET_ROOTS],
+    { cwd, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 },
+  );
+  if (result.status !== 0) {
+    throw new Error(`git ls-files failed: ${result.stderr?.trim() || "unknown git error"}`);
+  }
+  const blobs = new Map<string, string>();
+  for (const record of (result.stdout ?? "").split("\0")) {
+    const match = /^\d+ ([0-9a-f]{40}) \d+\t(.+)$/u.exec(record);
+    if (match && RELEASE_IMAGE_EXTENSIONS.has(NodePath.extname(match[2]!).toLowerCase())) {
+      blobs.set(match[1]!, match[2]!);
     }
-    if (node.unpacked === true || node.offset === undefined || node.size === undefined) return;
-    if (!isAsarScanTarget(prefix)) return;
-    const start = dataOffset + Number(node.offset);
-    const slice = bytes.subarray(start, start + node.size);
-    if (slice.includes(0)) return;
-    results.push([`asar:${prefix}`, slice.toString("utf8")]);
-  };
+  }
+  return blobs;
+}
 
-  walk(header, "");
-  return results;
+function releaseHit(
+  path: string,
+  token: IdentityTokenId,
+  match: string,
+  context: string,
+): IdentityHit {
+  return { path, line: 1, token, match, lineText: context, snippet: context.slice(0, 140) };
+}
+
+function contextAround(text: string, index: number, length: number): string {
+  return text
+    .slice(Math.max(0, index - 60), index + length + 60)
+    .replace(/\s+/gu, " ")
+    .trim();
+}
+
+const RELEASE_VOCABULARY_PATTERN = createVocabularyPattern();
+const KEPT_TOKENS = new Set(BRAND_TABLE.keep);
+
+/** Every upstream name in one shipped text: the source rules, the release rules and the table's vocabulary. */
+export function scanReleaseText(path: string, text: string): ReadonlyArray<IdentityHit> {
+  if (!RELEASE_QUICK_FILTER.test(text)) return [];
+  const hits: Array<IdentityHit> = [];
+  // A kept table token (a release gate such as an upstream-hosted service) is a reviewed exception.
+  const keptSpans: Array<readonly [number, number]> = [];
+  for (const match of text.matchAll(RELEASE_VOCABULARY_PATTERN)) {
+    if (KEPT_TOKENS.has(match[0])) {
+      keptSpans.push([match.index, match.index + match[0].length]);
+      continue;
+    }
+    hits.push(
+      releaseHit(path, "vocabulary", match[0], contextAround(text, match.index, match[0].length)),
+    );
+  }
+  const isKept = (start: number, end: number) =>
+    keptSpans.some(([keptStart, keptEnd]) => start >= keptStart && end <= keptEnd);
+  for (const rule of [...IDENTITY_TOKEN_RULES, ...RELEASE_TOKEN_RULES]) {
+    for (const match of text.matchAll(rule.pattern)) {
+      if (isKept(match.index, match.index + match[0].length)) continue;
+      hits.push(
+        releaseHit(path, rule.id, match[0], contextAround(text, match.index, match[0].length)),
+      );
+    }
+  }
+  return hits;
+}
+
+/** Hits for one staged file or archive member: its name, its image bytes and its content. */
+export function scanReleaseEntry(
+  entry: ReleaseEntry,
+  upstreamBrandBlobs: ReadonlyMap<string, string>,
+): ReadonlyArray<IdentityHit> {
+  const hits: Array<IdentityHit> = [];
+  const relative = entry.name.slice(entry.name.indexOf("/") + 1);
+  for (const segment of relative.split(/!?\//u)) {
+    if (RELEASE_FILENAME_SEGMENT.test(segment)) {
+      hits.push(releaseHit(entry.name, "t3-filename", segment, relative));
+    }
+  }
+  for (const hit of scanReleaseText(entry.name, relative)) {
+    hits.push({ ...hit, lineText: `file name: ${hit.lineText}` });
+  }
+  const bytes = entry.bytes;
+  if (bytes === undefined || RELEASE_ARCHIVE_PATTERN.test(entry.name)) return hits;
+  if (RELEASE_IMAGE_EXTENSIONS.has(NodePath.extname(entry.name).toLowerCase())) {
+    const upstreamPath = upstreamBrandBlobs.get(gitBlobId(bytes));
+    if (upstreamPath !== undefined) {
+      hits.push(
+        releaseHit(entry.name, "upstream-asset", upstreamPath, `same bytes as ${upstreamPath}`),
+      );
+    }
+  }
+  const binary = bytes.includes(0);
+  if (binary && bytes.byteLength > RELEASE_BINARY_SCAN_LIMIT) return hits;
+  hits.push(...scanReleaseText(entry.name, bytes.toString(binary ? "latin1" : "utf8")));
+  return hits;
+}
+
+export interface ReleaseInput {
+  readonly label: string;
+  readonly path: string;
 }
 
 export function runIdentityCheck(options?: {
   readonly cwd?: string;
   readonly allowlistPath?: string;
   readonly allowlistEntries?: ReadonlyArray<IdentityAllowlistEntry>;
-  readonly includeBuiltArtifacts?: boolean;
   readonly includeGeneratedArtifacts?: boolean;
-  readonly requireArtifacts?: boolean;
-  readonly requiredArtifactPaths?: ReadonlyArray<string>;
-  readonly desktopAsarPath?: string;
+  readonly releaseInputs?: ReadonlyArray<ReleaseInput>;
   readonly extraArtifacts?: ReadonlyArray<readonly [name: string, content: string]>;
 }): IdentityCheckResult {
   const cwd = options?.cwd ?? process.cwd();
@@ -950,48 +849,18 @@ export function runIdentityCheck(options?: {
       ),
     );
   const compiledAllowlist = compileAllowlist(allowlistEntries);
-
-  const candidateFiles = listTrackedCandidateFiles(cwd).filter(isIdentityScanTargetPath);
-  const builtArtifactsChecked: Array<string> = [];
-  const missingArtifacts: Array<string> = [];
-  const filesToScan = new Set<string>(candidateFiles);
-
-  const requiredSet = new Set(
-    (options?.requiredArtifactPaths ?? REQUIRED_BUILT_ARTIFACT_PATHS).map(normalizeRepoPath),
-  );
-  const artifactsToCheck = Array.from(
-    new Set([...BUILT_ARTIFACT_PATHS.map(normalizeRepoPath), ...requiredSet]),
-  );
-
-  if (options?.includeBuiltArtifacts !== false) {
-    for (const normalized of artifactsToCheck) {
-      const absolute = NodePath.join(cwd, normalized);
-      if (NodeFS.existsSync(absolute)) {
-        builtArtifactsChecked.push(normalized);
-        filesToScan.add(normalized);
-      } else if (options?.requireArtifacts === true && requiredSet.has(normalized)) {
-        missingArtifacts.push(normalized);
-      }
-    }
-    for (const relDir of BUILT_ARTIFACT_DIRS) {
-      const emittedFiles = collectBuiltArtifactFiles(cwd, relDir);
-      if (emittedFiles.length > 0) {
-        for (const emittedFile of emittedFiles) {
-          if (!filesToScan.has(emittedFile)) {
-            builtArtifactsChecked.push(emittedFile);
-            filesToScan.add(emittedFile);
-          }
-        }
-      } else if (options?.requireArtifacts === true) {
-        missingArtifacts.push(`${relDir} (no emitted modules found)`);
-      }
-    }
-  }
-
   const unallowlistedHits: Array<IdentityHit> = [];
   let allowlistedHitCount = 0;
+  const record = (hit: IdentityHit): void => {
+    if (tryAllowlistHit(hit, compiledAllowlist)) {
+      allowlistedHitCount += 1;
+    } else {
+      unallowlistedHits.push(hit);
+    }
+  };
 
-  for (const file of Array.from(filesToScan).toSorted((left, right) => left.localeCompare(right))) {
+  const candidateFiles = listTrackedCandidateFiles(cwd).filter(isIdentityScanTargetPath);
+  for (const file of candidateFiles.toSorted((left, right) => left.localeCompare(right))) {
     const absolutePath = NodePath.join(cwd, file);
     let stat: NodeFS.Stats;
     try {
@@ -1002,100 +871,82 @@ export function runIdentityCheck(options?: {
     if (!stat.isFile()) continue;
     const bytes = NodeFS.readFileSync(absolutePath);
     if (bytes.includes(0)) continue;
-
-    const rawText = bytes.toString("utf8");
-    const scanText = isBuiltArtifactPath(file) ? stripBenignBuiltBundleSpans(rawText) : rawText;
-    const fileHits = scanContentForIdentityTokens(file, scanText);
-    for (const hit of fileHits) {
-      if (tryAllowlistHit(hit, compiledAllowlist)) {
-        allowlistedHitCount += 1;
-      } else {
-        unallowlistedHits.push(hit);
-      }
-    }
+    for (const hit of scanContentForIdentityTokens(file, bytes.toString("utf8"))) record(hit);
   }
 
-  const asarArtifacts: Array<readonly [string, string]> = [];
-  if (options?.desktopAsarPath !== undefined) {
-    const resolvedAsar = NodePath.resolve(cwd, options.desktopAsarPath);
-    if (NodeFS.existsSync(resolvedAsar)) {
-      const entries = readDesktopAsarArtifacts(resolvedAsar);
-      const hasExecutableEntry = entries.some(([name]) =>
-        /^asar:(?:dist-electron|dist|client)\/.+\.(?:js|cjs|mjs)$/u.test(name),
-      );
-      if (entries.length === 0 || !hasExecutableEntry) {
-        missingArtifacts.push(
-          `${normalizeRepoPath(options.desktopAsarPath)} (expected executable JS/MJS/CJS entries inside app.asar)`,
-        );
-      }
-      asarArtifacts.push(...entries);
-    } else {
-      missingArtifacts.push(normalizeRepoPath(options.desktopAsarPath));
-    }
-  }
+  for (const assetHit of checkPublishedBrandAssets(cwd)) unallowlistedHits.push(assetHit);
+  for (const securityHit of checkSecurityDocs(cwd)) unallowlistedHits.push(securityHit);
 
-  for (const assetHit of checkPublishedBrandAssets(cwd)) {
-    unallowlistedHits.push(assetHit);
-  }
-  for (const securityHit of checkSecurityDocs(cwd)) {
-    unallowlistedHits.push(securityHit);
-  }
-
-  const allExtraArtifacts: Array<readonly [string, string]> = [
+  const extraArtifacts: Array<readonly [string, string]> = [
     ...(options?.includeGeneratedArtifacts === true ? collectGeneratedArtifacts(cwd) : []),
-    ...asarArtifacts,
     ...(options?.extraArtifacts ?? []),
   ];
-
-  for (const [artifactName, content] of allExtraArtifacts) {
-    const normalized = normalizeRepoPath(artifactName);
-    builtArtifactsChecked.push(normalized);
-    const scanText = isBuiltArtifactPath(normalized)
-      ? stripBenignBuiltBundleSpans(content)
-      : content;
-    const fileHits = scanContentForIdentityTokens(normalized, scanText);
-    for (const hit of fileHits) {
-      if (tryAllowlistHit(hit, compiledAllowlist)) {
-        allowlistedHitCount += 1;
-      } else {
-        unallowlistedHits.push(hit);
-      }
-    }
+  for (const [artifactName, content] of extraArtifacts) {
+    for (const hit of scanReleaseText(normalizeRepoPath(artifactName), content)) record(hit);
   }
 
+  const missingArtifacts: Array<string> = [];
+  const releaseEntriesChecked: Array<string> = [];
+  const releaseInputs = options?.releaseInputs ?? [];
+  const upstreamBrandBlobs =
+    releaseInputs.length > 0 ? loadUpstreamBrandAssetBlobs(cwd) : new Map<string, string>();
+  for (const input of releaseInputs) {
+    const absolute = NodePath.resolve(cwd, input.path);
+    if (!NodeFS.existsSync(absolute)) {
+      missingArtifacts.push(`${input.label}=${input.path}`);
+      continue;
+    }
+    let entryCount = 0;
+    for (const entry of readReleaseEntries(input.label, absolute)) {
+      entryCount += 1;
+      for (const hit of scanReleaseEntry(entry, upstreamBrandBlobs)) record(hit);
+    }
+    if (entryCount === 0) missingArtifacts.push(`${input.label}=${input.path} (empty)`);
+    releaseEntriesChecked.push(`${input.label}: ${entryCount} file(s)`);
+  }
+
+  // Counts are exact: an entry matching fewer hits than it pins is stale. Release-only tokens
+  // are skipped because their outputs are not always among the scanned release inputs.
+  const releaseOnlyTokens = new Set<string>(RELEASE_TOKEN_RULES.map((rule) => rule.id));
+  const staleAllowlistEntries = compiledAllowlist
+    .filter(
+      (entry) =>
+        entry.maxMatches !== undefined &&
+        entry.matchedCount < entry.maxMatches &&
+        !releaseOnlyTokens.has(entry.token),
+    )
+    .map(
+      (entry) =>
+        `${entry.path} [${entry.token}]: pins ${entry.maxMatches}, matched ${entry.matchedCount}`,
+    );
+
   return {
-    checkedFiles: filesToScan.size + allExtraArtifacts.length,
-    builtArtifactsChecked,
+    checkedFiles: candidateFiles.length + extraArtifacts.length,
+    builtArtifactsChecked: releaseEntriesChecked,
     missingArtifacts,
     hits: unallowlistedHits,
     allowlistedHitCount,
+    staleAllowlistEntries,
   };
 }
 
 if (import.meta.main) {
+  const usage =
+    "Usage: node papilot/scripts/check-identity.ts [--verify-generated] [--release <label>=<path>]...";
   const args = process.argv.slice(2);
-  let requireArtifacts = false;
   let verifyGenerated = false;
-  let desktopAsarPath: string | undefined;
-  const extraRequiredArtifacts: Array<string> = [];
+  const releaseInputs: Array<ReleaseInput> = [];
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index]!;
-    if (arg === "--require-artifacts") {
-      requireArtifacts = true;
+    const value = args[index + 1];
+    if (arg === "--verify-generated") {
       verifyGenerated = true;
-    } else if (arg === "--verify-generated") {
-      verifyGenerated = true;
-    } else if (arg === "--require-artifact" && args[index + 1]) {
-      requireArtifacts = true;
-      extraRequiredArtifacts.push(args[index + 1]!);
-      index += 1;
-    } else if (arg === "--desktop-asar" && args[index + 1]) {
-      desktopAsarPath = args[index + 1]!;
+    } else if (arg === "--release" && value !== undefined && /^[a-z0-9-]+=./u.test(value)) {
+      const separator = value.indexOf("=");
+      releaseInputs.push({ label: value.slice(0, separator), path: value.slice(separator + 1) });
       index += 1;
     } else {
-      console.error(
-        `Unknown argument: ${arg}. Usage: node papilot/scripts/check-identity.ts [--require-artifacts] [--verify-generated] [--require-artifact <path>] [--desktop-asar <path>]`,
-      );
+      console.error(`Unknown argument: ${arg}. ${usage}`);
       process.exitCode = 2;
       break;
     }
@@ -1104,52 +955,50 @@ if (import.meta.main) {
   if (process.exitCode !== 2) {
     try {
       const result = runIdentityCheck({
-        requireArtifacts,
         includeGeneratedArtifacts: verifyGenerated,
-        ...(desktopAsarPath !== undefined ? { desktopAsarPath } : {}),
-        ...(extraRequiredArtifacts.length > 0
-          ? {
-              requiredArtifactPaths: [...REQUIRED_BUILT_ARTIFACT_PATHS, ...extraRequiredArtifacts],
-            }
-          : {}),
+        releaseInputs,
       });
       if (result.missingArtifacts.length > 0) {
         console.error(
-          `Identity check failed: ${result.missingArtifacts.length} required build artifact(s) are missing (build them before scanning):`,
+          `Identity check failed: ${result.missingArtifacts.length} release input(s) are missing (build and stage them before scanning):`,
         );
-        for (const missing of result.missingArtifacts) {
-          console.error(`  - ${missing}`);
-        }
+        for (const missing of result.missingArtifacts) console.error(`  - ${missing}`);
+        process.exitCode = 1;
+      }
+      if (result.staleAllowlistEntries.length > 0) {
+        console.error(
+          `Identity check failed: ${result.staleAllowlistEntries.length} allowlist entr(ies) pin more hits than the scan found (lower maxMatches or remove the entry):`,
+        );
+        for (const stale of result.staleAllowlistEntries) console.error(`  - ${stale}`);
         process.exitCode = 1;
       }
       if (result.hits.length > 0) {
         const byFile = new Map<string, Array<IdentityHit>>();
         for (const hit of result.hits) {
-          let list = byFile.get(hit.path);
-          if (list === undefined) {
-            list = [];
-            byFile.set(hit.path, list);
-          }
-          list.push(hit);
+          byFile.set(hit.path, [...(byFile.get(hit.path) ?? []), hit]);
         }
         console.error(
           `Identity check failed: ${result.hits.length} unallowlisted upstream identity hit(s) across ${byFile.size} file(s).`,
         );
         for (const [file, hits] of byFile) {
-          const tokens = Array.from(new Set(hits.map((hit) => hit.token))).join(", ");
-          console.error(`  - ${file} [${tokens}] (${hits.length} line(s))`);
+          const tokens = Array.from(new Set(hits.map((hit) => hit.match))).join(", ");
+          console.error(`  - ${file} [${tokens}] (${hits.length})`);
           for (const hit of hits.slice(0, 3)) {
-            console.error(`      L${hit.line} (${hit.token}): ${hit.snippet}`);
+            console.error(`      ${hit.token}: ${hit.snippet}`);
           }
         }
         console.error(
-          "Fix the upstream identity leak or add a pinned { path, token, reason, maxMatches / matchPattern } entry to papilot/identity-allowlist.json.",
+          "Fix the upstream identity leak (usually a papilot/branding/rewrite/table.json entry) or add an exact { path, token, maxMatches, reason } entry to papilot/identity-allowlist.json.",
         );
         process.exitCode = 1;
-      } else if (result.missingArtifacts.length === 0) {
+      } else if (
+        result.missingArtifacts.length === 0 &&
+        result.staleAllowlistEntries.length === 0
+      ) {
         console.log(
-          `Identity check passed: 0 unallowlisted hits (${result.checkedFiles} candidate files scanned, ${result.allowlistedHitCount} allowlisted hit(s), ${result.builtArtifactsChecked.length} built artifact(s)).`,
+          `Identity check passed: 0 unallowlisted hits (${result.checkedFiles} source/generated files, ${result.allowlistedHitCount} allowlisted hit(s)).`,
         );
+        for (const line of result.builtArtifactsChecked) console.log(`  release ${line}`);
       }
     } catch (error) {
       console.error(error instanceof Error ? error.message : String(error));

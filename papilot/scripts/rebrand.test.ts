@@ -47,10 +47,12 @@ function makeTempRepo(): {
 }
 
 describe("isRebrandTargetPath", () => {
-  it("scans all tracked text files by default including devcontainer, evals, skills, agents, and cursor rules", () => {
-    expect(isRebrandTargetPath("apps/server/src/cli/config.ts")).toBe(true);
-    expect(isRebrandTargetPath("packages/shared/src/devHome.ts")).toBe(true);
-    expect(isRebrandTargetPath("scripts/dev-runner.ts")).toBe(true);
+  it("scans tracked text files outside the build-branded areas, including devcontainer and skills", () => {
+    expect(isRebrandTargetPath("scripts/install.sh")).toBe(true);
+    expect(isRebrandTargetPath("scripts/mobile-native-client.ts")).toBe(true);
+    expect(isRebrandTargetPath("apps/mobile/src/features/threads/ThreadSettingsSheet.tsx")).toBe(
+      true,
+    );
     expect(isRebrandTargetPath("infra/relay/src/clientConfig.ts")).toBe(true);
     expect(isRebrandTargetPath("docs/user/install.md")).toBe(true);
     expect(isRebrandTargetPath("docs/papilot/relay.md")).toBe(true);
@@ -59,14 +61,20 @@ describe("isRebrandTargetPath", () => {
     expect(isRebrandTargetPath(".env.example")).toBe(true);
     expect(isRebrandTargetPath("SECURITY.md")).toBe(true);
     expect(isRebrandTargetPath(".devcontainer/devcontainer.json")).toBe(true);
-    expect(isRebrandTargetPath(".agents/skills/test-t3-mobile/scripts/pair-client.sh")).toBe(true);
-    expect(isRebrandTargetPath(".cursor/rules/cursor-cloud.mdc")).toBe(true);
-    expect(isRebrandTargetPath("evals/mcp-tool-use/run.ts")).toBe(true);
-    expect(isRebrandTargetPath("evals/shared/proxy.ts")).toBe(true);
     expect(isRebrandTargetPath("skills/t3-workflows/SKILL.md")).toBe(true);
     expect(isRebrandTargetPath(".github/workflows/papilot-relay-deploy.yml")).toBe(true);
     expect(isRebrandTargetPath(".github/actions/eas-local-build/action.yml")).toBe(true);
     expect(isRebrandTargetPath(".github/scripts/set-mobile-version.cjs")).toBe(true);
+  });
+
+  it("excludes upstream source that Papilot builds brand at build time", () => {
+    expect(isRebrandTargetPath("apps/server/src/cli/config.ts")).toBe(false);
+    expect(isRebrandTargetPath("packages/shared/src/devHome.ts")).toBe(false);
+    expect(isRebrandTargetPath("scripts/dev-runner.ts")).toBe(false);
+    expect(isRebrandTargetPath(".agents/skills/test-t3-mobile/scripts/pair-client.sh")).toBe(false);
+    expect(isRebrandTargetPath(".cursor/rules/cursor-cloud.mdc")).toBe(false);
+    expect(isRebrandTargetPath("evals/mcp-tool-use/run.ts")).toBe(false);
+    expect(isRebrandTargetPath("apps/mobile/src/features/threads/ThreadFeed.tsx")).toBe(false);
   });
 
   it("excludes .repos, vendored/generated paths, disabled upstream workflows, and hash-keyed i18n", () => {
@@ -297,7 +305,7 @@ describe("rebrandContent", () => {
 });
 
 describe("runRebrand", () => {
-  it("supports --check mode without mutating files, scans devcontainer/evals, and is idempotent", () => {
+  it("supports --check mode without mutating files, skips build-branded source, and is idempotent", () => {
     const repo = makeTempRepo();
     try {
       repo.write("apps/server/src/example.ts", "export const home = process.env.T3CODE_HOME;\n");
@@ -322,23 +330,15 @@ describe("runRebrand", () => {
         { path: ".devcontainer/devcontainer.json", replacements: 1 },
         { path: ".env.example", replacements: 2 },
         { path: ".github/workflows/papilot-relay-deploy.yml", replacements: 1 },
-        { path: "apps/server/src/example.ts", replacements: 1 },
-        { path: "evals/mcp-tool-use/run.ts", replacements: 1 },
       ]);
-      expect(before.totalReplacements).toBe(6);
-      expect(repo.read("apps/server/src/example.ts")).toContain("T3CODE_HOME");
+      expect(before.totalReplacements).toBe(4);
+      expect(repo.read(".env.example")).toContain("T3CODE_PORT");
 
       // Apply mode rewrites only targeted tracked files and leaves partial identifiers alone.
       const applied = runRebrand({ cwd: repo.dir, check: false });
       expect(applied.changedFiles).toEqual(before.changedFiles);
-      expect(repo.read("apps/server/src/example.ts")).toBe(
-        "export const home = process.env.PAPILOT_HOME;\n",
-      );
       expect(repo.read(".devcontainer/devcontainer.json")).toBe(
         '{"remoteEnv":{"PAPILOT_HOME":"/tmp"}}\n',
-      );
-      expect(repo.read("evals/mcp-tool-use/run.ts")).toBe(
-        "const url = process.env.PAPILOT_EVAL_ANTHROPIC_URL;\n",
       );
       expect(repo.read(".env.example")).toBe(
         "PAPILOT_PORT=3773\nPAPILOT_HOST=127.0.0.1\nVENDOR_T3CODE_HOME=keep\n",
@@ -346,7 +346,9 @@ describe("runRebrand", () => {
       expect(repo.read(".github/workflows/papilot-relay-deploy.yml")).toBe(
         "env:\n  PAPILOT_RELAY_URL: x\n",
       );
-      // Excluded files stay untouched.
+      // Excluded files, including build-branded upstream source, stay untouched.
+      expect(repo.read("apps/server/src/example.ts")).toContain("T3CODE_HOME");
+      expect(repo.read("evals/mcp-tool-use/run.ts")).toContain("T3CODE_EVAL_ANTHROPIC_URL");
       expect(repo.read(".github/workflows/ci.yml")).toContain("T3CODE_PORT");
       expect(repo.read(".repos/upstream/sample.ts")).toContain("T3CODE_HOME");
 

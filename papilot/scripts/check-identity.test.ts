@@ -108,12 +108,18 @@ describe("scanContentForIdentityTokens", () => {
 
 describe("isIdentityScanTargetPath", () => {
   it("scans tracked source while excluding vendored, generated, and hash-keyed i18n files", () => {
-    expect(isIdentityScanTargetPath("apps/server/src/httpCors.ts")).toBe(true);
+    expect(isIdentityScanTargetPath("infra/relay/src/worker.ts")).toBe(true);
     expect(isIdentityScanTargetPath("scripts/install.sh")).toBe(true);
     expect(isIdentityScanTargetPath(".github/workflows/papilot-ci.yml")).toBe(true);
     expect(isIdentityScanTargetPath(".repos/effect/README.md")).toBe(false);
     expect(isIdentityScanTargetPath(".github/workflows/release.yml")).toBe(false);
     expect(isIdentityScanTargetPath("apps/web/src/i18n/translations/en.json")).toBe(false);
+  });
+
+  it("leaves upstream source that Papilot builds brand at build time to the release scan", () => {
+    expect(isIdentityScanTargetPath("apps/server/src/httpCors.ts")).toBe(false);
+    expect(isIdentityScanTargetPath("packages/shared/src/branding.ts")).toBe(false);
+    expect(isIdentityScanTargetPath("scripts/dev-runner.ts")).toBe(false);
   });
 });
 
@@ -171,93 +177,91 @@ describe("parseIdentityAllowlist", () => {
 });
 
 describe("runIdentityCheck", () => {
-  it("fails on unallowlisted tracked hits, built artifacts, missing required artifacts, and new hits in pinned files", () => {
+  it("fails on unallowlisted tracked hits, missing or empty release inputs, and new hits in pinned files", () => {
     const repo = makeTempRepo();
     try {
       repo.write(
-        "apps/server/src/leak.ts",
+        "infra/relay/src/leak.ts",
         ["// legacy comment mentioning t3code", 'export const origin = "t3code://app";', ""].join(
           "\n",
         ),
       );
-      repo.write("apps/server/src/ok.ts", 'export const origin = "papilot://app";\n');
+      repo.write("infra/relay/src/ok.ts", 'export const origin = "papilot://app";\n');
+      // Build-branded upstream source is main's bytes; only its release output is scanned.
+      repo.write("apps/server/src/upstream.ts", 'export const name = "T3 Code";\n');
+      repo.git("add", "-A");
+      const web = { label: "web", path: "apps/web/dist" };
+      const server = { label: "server", path: "apps/server/dist" };
+
+      // Missing and empty release inputs fail instead of passing vacuously.
+      const missing = runIdentityCheck({
+        cwd: repo.dir,
+        allowlistEntries: [],
+        releaseInputs: [web],
+      });
+      expect(missing.missingArtifacts).toEqual(["web=apps/web/dist"]);
+      NodeFS.mkdirSync(NodePath.join(repo.dir, "apps/web/dist"), { recursive: true });
+      const empty = runIdentityCheck({ cwd: repo.dir, allowlistEntries: [], releaseInputs: [web] });
+      expect(empty.missingArtifacts).toEqual(["web=apps/web/dist (empty)"]);
+
+      // Every staged file is scanned, including emitted cookie names, link paths and env names.
       repo.write("apps/web/dist/index.html", "<title>T3 Code</title>\n");
-      repo.git("add", "apps/server/src/leak.ts", "apps/server/src/ok.ts");
-
-      // Missing required manifest and CLI bundle fail instead of passing vacuously.
-      const missingCheck = runIdentityCheck({
+      repo.write("apps/web/dist/assets/chunk.js", 'document.cookie = "t3_session=1";\n');
+      repo.write("apps/server/dist/bin.mjs", 'route("/link/t3code"); env.T3CODE_HOME;\n');
+      const leaking = runIdentityCheck({
         cwd: repo.dir,
         allowlistEntries: [],
-        requireArtifacts: true,
+        releaseInputs: [web, server],
       });
-      expect(missingCheck.missingArtifacts).toEqual([
-        "apps/server/dist/bin.mjs",
-        "apps/web/dist/manifest.webmanifest",
-        "apps/server/dist (no emitted modules found)",
-      ]);
-
-      // Adding the remaining required artifacts clears missingArtifacts, while HTML, CLI, and secondary dist chunks still fail.
-      repo.write("apps/web/dist/manifest.webmanifest", '{"name":"Papilot"}\n');
-      repo.write("apps/web/dist/assets/chunk-secondary.js", 'export const label = "T3 Code";\n');
-      repo.write("apps/server/dist/bin.mjs", 'console.log("T3 Code CLI");\n');
-      repo.write(
-        "apps/server/dist/chunk-worker.mjs",
-        'export const err = "edit ~/.t3/settings";\n',
+      expect(leaking.missingArtifacts).toEqual([]);
+      expect(leaking.builtArtifactsChecked).toEqual(["web: 2 file(s)", "server: 1 file(s)"]);
+      expect(leaking.hits.map((hit) => `${hit.path}:${hit.token}`).toSorted()).toEqual(
+        [
+          "infra/relay/src/leak.ts:t3code",
+          "infra/relay/src/leak.ts:t3code",
+          "infra/relay/src/leak.ts:t3-scheme",
+          "server/bin.mjs:t3code",
+          "server/bin.mjs:t3-env",
+          "server/bin.mjs:vocabulary",
+          "server/bin.mjs:vocabulary",
+          "web/assets/chunk.js:t3-session-cookie",
+          "web/assets/chunk.js:vocabulary",
+          "web/index.html:T3 Code",
+          "web/index.html:vocabulary",
+        ].toSorted(),
       );
-      const withArtifacts = runIdentityCheck({
-        cwd: repo.dir,
-        allowlistEntries: [],
-        requireArtifacts: true,
-      });
-      expect(withArtifacts.missingArtifacts).toEqual([]);
-      expect(withArtifacts.builtArtifactsChecked).toEqual([
-        "apps/server/dist/bin.mjs",
-        "apps/web/dist/index.html",
-        "apps/web/dist/manifest.webmanifest",
-        "apps/server/dist/chunk-worker.mjs",
-        "apps/web/dist/assets/chunk-secondary.js",
-      ]);
-      expect(withArtifacts.hits.map((hit) => `${hit.path}:L${hit.line}:${hit.token}`)).toEqual([
-        "apps/server/dist/bin.mjs:L1:T3 Code",
-        "apps/server/dist/chunk-worker.mjs:L1:.t3-home",
-        "apps/server/src/leak.ts:L1:t3code",
-        "apps/server/src/leak.ts:L2:t3code",
-        "apps/server/src/leak.ts:L2:t3-scheme",
-        "apps/web/dist/assets/chunk-secondary.js:L1:T3 Code",
-        "apps/web/dist/index.html:L1:T3 Code",
-      ]);
 
-      // Clean CLI + secondary chunks + pinning only L1 comment via matchPattern + maxMatches:1 still catches L2 leak!
-      repo.write("apps/server/dist/bin.mjs", 'console.log("Papilot CLI");\n');
-      repo.write("apps/server/dist/chunk-worker.mjs", 'export const err = "edit ~/.papilot3";\n');
-      repo.write("apps/web/dist/assets/chunk-secondary.js", 'export const label = "Papilot";\n');
+      // Pinning only the L1 comment via matchPattern + maxMatches:1 still catches the L2 leak.
+      repo.write("apps/web/dist/assets/chunk.js", 'document.cookie = "papilot_session=1";\n');
+      repo.write("apps/server/dist/bin.mjs", 'route("/link/papilot"); env.PAPILOT_HOME;\n');
       const pinnedOnlyComment = runIdentityCheck({
         cwd: repo.dir,
-        requireArtifacts: true,
+        releaseInputs: [web, server],
         allowlistEntries: [
           {
-            path: "apps/server/src/leak.ts",
+            path: "infra/relay/src/leak.ts",
             token: "t3code",
             reason: "fixture comment pin",
             matchPattern: "^// legacy comment",
             maxMatches: 1,
           },
+          { path: "web/index.html", token: "T3 Code", reason: "fixture html pin", maxMatches: 1 },
           {
-            path: "apps/web/dist/index.html",
-            token: "T3 Code",
+            path: "web/index.html",
+            token: "vocabulary",
             reason: "fixture html pin",
             maxMatches: 1,
           },
         ],
       });
       expect(pinnedOnlyComment.hits.map((hit) => `${hit.path}:L${hit.line}:${hit.token}`)).toEqual([
-        "apps/server/src/leak.ts:L2:t3code",
-        "apps/server/src/leak.ts:L2:t3-scheme",
+        "infra/relay/src/leak.ts:L2:t3code",
+        "infra/relay/src/leak.ts:L2:t3-scheme",
       ]);
 
-      // Exceeding maxMatches fails immediately even when matchPattern matches every line.
+      // Exceeding maxMatches fails even when matchPattern matches every line.
       repo.write(
-        "apps/server/src/leak.ts",
+        "infra/relay/src/leak.ts",
         [
           "// legacy comment mentioning t3code",
           "// legacy comment mentioning t3code again",
@@ -266,68 +270,60 @@ describe("runIdentityCheck", () => {
       );
       const countExceeded = runIdentityCheck({
         cwd: repo.dir,
-        requireArtifacts: true,
         allowlistEntries: [
           {
-            path: "apps/server/src/leak.ts",
+            path: "infra/relay/src/leak.ts",
             token: "t3code",
             reason: "fixture count pin",
             matchPattern: "^// legacy comment",
             maxMatches: 1,
           },
-          {
-            path: "apps/web/dist/index.html",
-            token: "T3 Code",
-            reason: "fixture html pin",
-            maxMatches: 1,
-          },
         ],
       });
       expect(countExceeded.hits.map((hit) => `${hit.path}:L${hit.line}:${hit.token}`)).toEqual([
-        "apps/server/src/leak.ts:L2:t3code",
+        "infra/relay/src/leak.ts:L2:t3code",
+      ]);
+
+      // Pinning more hits than the scan finds is stale, so counts stay exact.
+      const overPinned = runIdentityCheck({
+        cwd: repo.dir,
+        allowlistEntries: [
+          { path: "infra/relay/src/leak.ts", token: "t3code", reason: "fixture", maxMatches: 3 },
+        ],
+      });
+      expect(overPinned.hits).toEqual([]);
+      expect(overPinned.staleAllowlistEntries).toEqual([
+        "infra/relay/src/leak.ts [t3code]: pins 3, matched 2",
       ]);
     } finally {
       repo.cleanup();
     }
   });
 
-  it("renders and scans generated GNOME extension, install scripts, and mobile app.config variants with zero leaks", () => {
+  it("renders and scans Papilot-generated install scripts and mobile app.config variants with zero leaks", () => {
     const repoRoot = NodePath.resolve(import.meta.dirname, "../..");
     const artifacts = collectGeneratedArtifacts(repoRoot, { includeCliRuntime: false });
-    const names = artifacts.map(([name]) => name);
-    expect(names).toContain("generated:gnome-extension/captureService.js");
-    expect(names).toContain("generated:gnome-extension/captureFeedback.js");
-    expect(names).toContain("generated:gnome-extension/metadata.json");
-    expect(names).toContain("generated:install-scripts/install.sh");
-    expect(names).toContain("generated:install-scripts/install.ps1");
-    expect(names).toContain("generated:mobile-app-config/development.json");
-    expect(names).toContain("generated:mobile-app-config/preview.json");
-    expect(names).toContain("generated:mobile-app-config/production.json");
-    expect(names).toContain("generated:boot-service/systemd.service");
-    expect(names).toContain("generated:boot-service/launchd.plist");
-    expect(names).toContain("generated:boot-service/windows-task.xml");
+    expect(artifacts.map(([name]) => name)).toEqual([
+      "generated:install-scripts/install.sh",
+      "generated:install-scripts/install.ps1",
+      "generated:mobile-app-config/development.json",
+      "generated:mobile-app-config/preview.json",
+      "generated:mobile-app-config/production.json",
+    ]);
     for (const [name, content] of artifacts) {
       expect(scanContentForIdentityTokens(name, content)).toEqual([]);
     }
   });
 
-  it("scans desktop app.asar contents and fails when missing or leaking upstream identity", () => {
+  it("expands staged archives and flags upstream file names and upstream brand images only", () => {
     const repo = makeTempRepo();
     try {
-      repo.write("apps/server/dist/bin.mjs", 'console.log("Papilot CLI");\n');
-      repo.write("apps/web/dist/index.html", "<title>Papilot</title>\n");
-      repo.write("apps/web/dist/manifest.webmanifest", '{"name":"Papilot"}\n');
+      const upstreamIcon = Buffer.from("upstream app icon bytes");
+      const providerIcon = Buffer.from("provider icon bytes");
+      repo.write("assets/prod/icon.png", upstreamIcon.toString("latin1"));
+      repo.write("apps/web/src/assets/provider.png", providerIcon.toString("latin1"));
+      repo.git("add", "-A");
 
-      // Missing desktop ASAR fails loudly instead of passing vacuously.
-      const missingAsar = runIdentityCheck({
-        cwd: repo.dir,
-        allowlistEntries: [],
-        requireArtifacts: true,
-        desktopAsarPath: "release/app.asar",
-      });
-      expect(missingAsar.missingArtifacts).toEqual(["release/app.asar"]);
-
-      // Build a minimal valid ASAR containing both package.json and a leaked dist-electron/main.js.
       const pkgPayload = Buffer.from('{"name":"papilot","productName":"Papilot"}\n', "utf8");
       const mainPayload = Buffer.from('console.log("T3 Code Desktop");\n', "utf8");
       const combinedPayload = Buffer.concat([pkgPayload, mainPayload]);
@@ -337,10 +333,7 @@ describe("runIdentityCheck", () => {
             "package.json": { size: pkgPayload.byteLength, offset: "0" },
             "dist-electron": {
               files: {
-                "main.js": {
-                  size: mainPayload.byteLength,
-                  offset: String(pkgPayload.byteLength),
-                },
+                "main.js": { size: mainPayload.byteLength, offset: String(pkgPayload.byteLength) },
               },
             },
           },
@@ -356,21 +349,34 @@ describe("runIdentityCheck", () => {
       asar.writeUInt32LE(headerJson.byteLength, 12);
       headerJson.copy(asar, 16);
       combinedPayload.copy(asar, 8 + headerPickleSize);
-      const asarFile = NodePath.join(repo.dir, "release/app.asar");
-      NodeFS.mkdirSync(NodePath.dirname(asarFile), { recursive: true });
-      NodeFS.writeFileSync(asarFile, asar);
+      const stage = NodePath.join(repo.dir, "stage");
+      NodeFS.mkdirSync(NodePath.join(stage, "resources/icons"), { recursive: true });
+      NodeFS.writeFileSync(NodePath.join(stage, "resources/app.asar"), asar);
+      NodeFS.writeFileSync(NodePath.join(stage, "resources/icons/app.png"), upstreamIcon);
+      NodeFS.writeFileSync(NodePath.join(stage, "resources/icons/provider.png"), providerIcon);
+      NodeFS.mkdirSync(NodePath.join(repo.dir, "cli/t3-1.0.0-linux-x64"), { recursive: true });
+      NodeFS.writeFileSync(NodePath.join(repo.dir, "cli/t3-1.0.0-linux-x64/papilot"), "Papilot\n");
+      NodeChildProcess.execFileSync(
+        "tar",
+        ["-czf", "../stage/cli.tar.gz", "t3-1.0.0-linux-x64/papilot"],
+        // macOS tar otherwise adds AppleDouble `._*` members.
+        { cwd: NodePath.join(repo.dir, "cli"), env: { ...process.env, COPYFILE_DISABLE: "1" } },
+      );
 
-      const leakedAsar = runIdentityCheck({
+      const result = runIdentityCheck({
         cwd: repo.dir,
         allowlistEntries: [],
-        requireArtifacts: true,
-        desktopAsarPath: "release/app.asar",
+        releaseInputs: [{ label: "desktop", path: "stage" }],
       });
-      expect(leakedAsar.missingArtifacts).toEqual([]);
-      expect(leakedAsar.builtArtifactsChecked).toContain("asar:dist-electron/main.js");
-      expect(leakedAsar.hits.map((hit) => `${hit.path}:L${hit.line}:${hit.token}`)).toEqual([
-        "asar:dist-electron/main.js:L1:T3 Code",
-      ]);
+      expect(result.missingArtifacts).toEqual([]);
+      expect(result.hits.map((hit) => `${hit.path}:${hit.token}:${hit.match}`).toSorted()).toEqual(
+        [
+          "desktop/cli.tar.gz!/t3-1.0.0-linux-x64/papilot:t3-filename:t3-1.0.0-linux-x64",
+          "desktop/resources/app.asar!/dist-electron/main.js:T3 Code:T3 Code",
+          "desktop/resources/app.asar!/dist-electron/main.js:vocabulary:T3 Code",
+          "desktop/resources/icons/app.png:upstream-asset:assets/prod/icon.png",
+        ].toSorted(),
+      );
     } finally {
       repo.cleanup();
     }
@@ -389,7 +395,6 @@ describe("runIdentityCheck", () => {
       const result = runIdentityCheck({
         cwd: repo.dir,
         allowlistEntries: [],
-        includeBuiltArtifacts: false,
       });
       expect(result.hits.map((hit) => `${hit.path}:${hit.token}`)).toEqual([
         "apps/marketing/src/layouts/Layout.astro:upstream-asset",

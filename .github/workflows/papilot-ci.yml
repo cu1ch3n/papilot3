@@ -88,6 +88,9 @@ jobs:
       - name: Check env-prefix rebrand
         run: node papilot/scripts/rebrand.ts --check
 
+      - name: Check brand table covers shipped upstream source
+        run: node papilot/branding/rewrite/generate-table.ts --check
+
       - name: Check generated install scripts
         run: node papilot/scripts/generate-install-scripts.ts --check
 
@@ -118,13 +121,17 @@ jobs:
         if: needs.changes.outputs.typecheck != 'false'
         run: vp run typecheck
 
-      - name: Build web client, CLI bundle, and desktop ASAR
-        run: |
-          vp run --filter @t3tools/desktop build:bundle
-          node papilot/scripts/pack-desktop-asar.ts --out /tmp/papilot-desktop-app.asar
+      - name: Build branded web client, server, and desktop bundles
+        env:
+          PAPILOT_BRAND: "1"
+        run: vp run --filter @t3tools/desktop build:bundle
 
-      - name: Check upstream identity leaks (source + built, desktop ASAR & generated artifacts)
-        run: node papilot/scripts/check-identity.ts --require-artifacts --desktop-asar /tmp/papilot-desktop-app.asar
+      - name: Check upstream identity leaks (source, generated artifacts & branded build outputs)
+        run: >-
+          node papilot/scripts/check-identity.ts --verify-generated
+          --release web=apps/web/dist
+          --release server=apps/server/dist
+          --release desktop=apps/desktop/dist-electron
 
       - name: Save Vite+ task cache
         if: github.event_name == 'push'
