@@ -1,4 +1,4 @@
-import type { AuthEnvironmentScope, ProjectId } from "@t3tools/contracts";
+import type { AuthEnvironmentScope, ProjectId, ThreadId } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -22,6 +22,12 @@ export interface ServerExtensionProject {
   readonly projectId: ProjectId;
   readonly workspaceRoot: string;
   readonly title: string;
+}
+
+export interface ServerExtensionThreadWorkspace {
+  readonly projectId: ProjectId;
+  /** The thread's own worktree, or null when it works in the project root. */
+  readonly worktreePath: string | null;
 }
 
 export interface ProjectLifecycleListener {
@@ -141,6 +147,9 @@ export class ServerExtensionHost extends Context.Service<
       ReadonlyArray<ServerExtensionProject>,
       ServerExtensionHostError
     >;
+    readonly getThreadWorkspace: (
+      threadId: ThreadId,
+    ) => Effect.Effect<Option.Option<ServerExtensionThreadWorkspace>>;
     readonly authenticateHttpRequest: (
       requiredScope: AuthEnvironmentScope,
     ) => Effect.Effect<

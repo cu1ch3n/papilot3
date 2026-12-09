@@ -362,6 +362,7 @@ function createWasiImports(
 export class SynctexIndex {
   private exports: WasmExports | null;
   private inputsByKey = new Map<string, string[]>();
+  private inputFiles = new Set<string>();
   // oxlint-disable-next-line t3code/no-global-process-runtime -- Pure non-Effect SyncTeX WASM wrapper.
   private windows = process.platform === "win32";
   private base: string | undefined;
@@ -442,7 +443,13 @@ export class SynctexIndex {
       add(this.windows ? resolved.toLowerCase() : resolved, recorded);
       const real = this.realPathOf(resolved);
       if (real) add(canonicalPath(real, this.windows), recorded);
+      this.inputFiles.add(real ?? resolved);
     }
+  }
+
+  /** The files the build read, as real paths where they exist. */
+  inputs(): string[] {
+    return [...this.inputFiles];
   }
 
   private viewRecorded(recorded: string, line: number): ViewResult[] {
@@ -508,6 +515,7 @@ export class SynctexIndex {
     this.exports.st_close();
     this.exports = null;
     this.inputsByKey.clear();
+    this.inputFiles.clear();
     this.realPaths.clear();
   }
 }

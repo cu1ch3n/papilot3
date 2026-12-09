@@ -1,5 +1,5 @@
 import type { ProjectId } from "@t3tools/contracts";
-import { useSyncExternalStore, type ReactNode } from "react";
+import { useEffect, useSyncExternalStore, type ReactNode } from "react";
 import type { ThreadRouteTarget } from "../threadRoutes";
 
 export interface ThreadLayoutContext {
@@ -20,9 +20,16 @@ export type ThreadLayoutRenderer = (props: ThreadLayoutProps) => ReactNode;
 
 export type ThreadLayoutResolver = (context: ThreadLayoutContext) => ThreadLayoutRenderer | null;
 
+/** Starts when a thread shows and stops (via the returned function) when another replaces it. */
+export type ThreadLayoutWatcher = (
+  target: ThreadRouteTarget,
+  projectId: ProjectId | null,
+) => () => void;
+
 interface RegisteredThreadLayout {
   readonly id: string;
   readonly resolver: ThreadLayoutResolver;
+  readonly watch: ThreadLayoutWatcher | null;
 }
 
 interface ThreadLayoutRegistrySnapshot {
@@ -64,8 +71,12 @@ function resolveThreadLayoutFromSnapshot(
   return null;
 }
 
-export function registerThreadLayout(id: string, resolver: ThreadLayoutResolver): () => void {
-  const entry: RegisteredThreadLayout = { id, resolver };
+export function registerThreadLayout(
+  id: string,
+  resolver: ThreadLayoutResolver,
+  watch: ThreadLayoutWatcher | null = null,
+): () => void {
+  const entry: RegisteredThreadLayout = { id, resolver, watch };
   registeredLayouts = [...registeredLayouts.filter((item) => item.id !== id), entry];
   emitChange();
   return () => {
@@ -97,6 +108,15 @@ export function useThreadLayout(context: ThreadLayoutContext): ThreadLayoutRende
     getRegistrySnapshot,
     getRegistrySnapshot,
   );
+  const { layouts } = snapshot;
+  const { target, projectId } = context;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- registered watchers hold subscriptions for the thread on screen until it changes
+  useEffect(() => {
+    const stops = layouts.flatMap((entry) => (entry.watch ? [entry.watch(target, projectId)] : []));
+    return () => {
+      for (const stop of stops) stop();
+    };
+  }, [layouts, target, projectId]);
   return resolveThreadLayoutFromSnapshot(snapshot, context);
 }
 

@@ -31,7 +31,9 @@ import * as Result from "effect/Result";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
+import { ProjectId, ThreadId } from "@t3tools/contracts";
 import * as ServerExtensions from "@t3tools/shared/serverExtensions";
+import { layer as annotationServiceLayer } from "./AnnotationService.ts";
 import * as ManuscriptEvents from "./ManuscriptEvents.ts";
 import {
   buildPdfRouteUrl,
@@ -633,7 +635,7 @@ describe("ManuscriptService build pipeline", () => {
           };
         },
         progressCoalesceMs: 0,
-      }).pipe(Layer.provide(baseDeps));
+      }).pipe(Layer.provideMerge(annotationServiceLayer), Layer.provide(baseDeps));
 
       return Effect.gen(function* () {
         const manuscripts = yield* ManuscriptService;
@@ -1177,7 +1179,10 @@ describe("ManuscriptService build pipeline", () => {
           const layer = makeManuscriptLayer({
             compileRunner: async (opts) => makeMockCompiled(opts),
             progressCoalesceMs: 0,
-          }).pipe(Layer.provideMerge(Layer.mergeAll(baseDeps, pausedEventsLayer)));
+          }).pipe(
+            Layer.provideMerge(annotationServiceLayer),
+            Layer.provideMerge(Layer.mergeAll(baseDeps, pausedEventsLayer)),
+          );
 
           const serviceScope = yield* Scope.make();
           const ctx = yield* Layer.buildWithScope(layer, serviceScope);
@@ -1615,7 +1620,7 @@ describe("ManuscriptService build pipeline", () => {
               return Promise.resolve({ buffer, truncated: false });
             },
             progressCoalesceMs: 0,
-          }).pipe(Layer.provideMerge(serviceDeps));
+          }).pipe(Layer.provideMerge(annotationServiceLayer), Layer.provideMerge(serviceDeps));
 
           return yield* Effect.gen(function* () {
             const manuscripts = yield* ManuscriptService;
@@ -1909,6 +1914,102 @@ describe("ManuscriptService build pipeline", () => {
         const rebuiltProblems = yield* manuscripts.getProblems({ projectId: project.projectId });
         expect(rebuiltProblems.problems).not.toContainEqual(repeated);
       }).pipe(Effect.provide(testLayer), Effect.ensuring(Effect.sync(() => workspace.cleanup())));
+    },
+  );
+
+  it.live(
+    "builds a worktree thread's own checkout, in its own directory, beside the project root",
+    () => {
+      const workspace = createTestWorkspace("papilot-worktree-");
+      const doc = (words: string) =>
+        `\\documentclass{article}\n\\begin{document}\n${words}\n\\end{document}\n`;
+      // The worktree's branch renamed the paper, so its root document isn't the project's.
+      const rootDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "root"), {
+        "main.tex": doc("From the root."),
+      });
+      const worktreeDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "worktree"), {
+        "draft.tex": doc("From the worktree."),
+      });
+      const project = workspace.addProject("proj-worktree", rootDir, "Worktree Paper");
+      const projectId = project.projectId;
+      const threadId = ThreadId.make("thread-worktree");
+      const strayThread = ThreadId.make("thread-elsewhere");
+      workspace.threads.set(threadId, { projectId, worktreePath: worktreeDir });
+      workspace.threads.set(strayThread, {
+        projectId: ProjectId.make("proj-other"),
+        worktreePath: null,
+      });
+      // A project whose paper exists only in a worktree, compiled by naming its document.
+      const onlyInWorktree = workspace.addProject(
+        "proj-branch-only",
+        writeDisposablePaper(NodePath.join(workspace.stateDir, "bare"), { "README.md": "Notes\n" }),
+        "Branch Paper",
+      ).projectId;
+      const branchThread = ThreadId.make("thread-branch-only");
+      workspace.threads.set(branchThread, { projectId: onlyInWorktree, worktreePath: worktreeDir });
+      const runs: Array<{
+        readonly cwd: string;
+        readonly outDir: string;
+        readonly latexmkrc: string | null | undefined;
+      }> = [];
+      const compileRunner = async (opts: CompileOptions): Promise<CompileResult> => {
+        runs.push({
+          cwd: NodeFS.realpathSync(opts.cwd),
+          outDir: opts.outDir,
+          latexmkrc: opts.latexmkrc,
+        });
+        const text = NodeFS.readFileSync(NodePath.join(opts.cwd, opts.mainFile), "utf8");
+        return stubCompileResult(opts.outDir, opts.mainFile, text);
+      };
+
+      return Effect.gen(function* () {
+        const manuscripts = yield* ManuscriptService;
+        expect((yield* manuscripts.getSnapshot({ projectId, threadId })).paper?.main).toBe(
+          "draft.tex",
+        );
+        const fromWorktree = yield* manuscripts.compile({ projectId, threadId });
+        expect((yield* manuscripts.getPaper(projectId))?.main).toBe("main.tex");
+        const fromRoot = yield* manuscripts.compile({ projectId });
+        expect(fromRoot.status).toBe("ready");
+        expect(runs.map((run) => run.cwd)).toEqual([
+          NodeFS.realpathSync(worktreeDir),
+          NodeFS.realpathSync(rootDir),
+        ]);
+        expect(runs[0]!.outDir).not.toBe(runs[1]!.outDir);
+        expect(fromWorktree.key).not.toBe(fromRoot.key);
+
+        const named = yield* manuscripts.compile({
+          projectId: onlyInWorktree,
+          threadId: branchThread,
+          document: "draft.tex",
+        });
+        expect(named.status).toBe("ready");
+
+        // Each checkout keeps its own latest build, and serves its own PDF.
+        expect((yield* manuscripts.getSnapshot({ projectId })).build.key).toBe(fromRoot.key);
+        expect((yield* manuscripts.getSnapshot({ projectId, threadId })).build.key).toBe(
+          fromWorktree.key,
+        );
+        const artifact = yield* manuscripts.resolveBuildArtifact(projectId, fromWorktree.key!);
+        expect(NodeFS.readFileSync(artifact!.pdfPath, "utf8")).toContain("From the worktree.");
+
+        const refused = yield* manuscripts
+          .compile({ projectId, threadId: strayThread })
+          .pipe(Effect.flip);
+        expect(refused.code).toBe("not_found");
+
+        // Only the root document differs per checkout: a latexmkrc the project disabled stays off.
+        NodeFS.writeFileSync(NodePath.join(worktreeDir, "latexmkrc"), "$pdf_mode = 1;\n");
+        yield* manuscripts.configurePaper({ projectId, latexmkrc: null });
+        yield* manuscripts.compile({ projectId, threadId, force: true });
+        expect(runs.at(-1)).toMatchObject({
+          cwd: NodeFS.realpathSync(worktreeDir),
+          latexmkrc: null,
+        });
+      }).pipe(
+        Effect.provide(makePapilotTestLayer(workspace, { compileRunner, progressCoalesceMs: 0 })),
+        Effect.ensuring(Effect.sync(() => workspace.cleanup())),
+      );
     },
   );
 });

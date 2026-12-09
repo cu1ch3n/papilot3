@@ -945,6 +945,7 @@ const layerServerExtensionHost = Layer.effect(
     const config = yield* ServerConfig.ServerConfig;
     const projectService = yield* ProjectService.ProjectService;
     const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+    const projections = yield* ProjectionStoreV2.ProjectionStoreV2;
 
     return ServerExtensions.ServerExtensionHost.of({
       stateDir: config.stateDir,
@@ -979,6 +980,19 @@ const layerServerExtensionHost = Layer.effect(
               cause,
             }),
         ),
+      ),
+      getThreadWorkspace: Effect.fn("ServerExtensions.ServerExtensionHost.getThreadWorkspace")(
+        function* (threadId) {
+          const shell = yield* projections
+            .getThreadShell(threadId)
+            .pipe(Effect.orElseSucceed(() => null));
+          return Option.fromNullishOr(shell).pipe(
+            Option.map((thread) => ({
+              projectId: thread.projectId,
+              worktreePath: thread.worktreePath,
+            })),
+          );
+        },
       ),
       authenticateHttpRequest: Effect.fn(
         "ServerExtensions.ServerExtensionHost.authenticateHttpRequest",
@@ -1019,7 +1033,7 @@ const layerServerExtensionHost = Layer.effect(
       ),
     });
   }),
-);
+).pipe(Layer.provide(ProjectionStoreV2.layer));
 
 const layerServerExtensionRuntime: Layer.Layer<
   never,

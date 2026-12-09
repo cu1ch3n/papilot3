@@ -2987,6 +2987,9 @@ importers:
       '@papilot/contracts':
         specifier: workspace:*
         version: link:../contracts
+      diff:
+        specifier: 8.0.3
+        version: 8.0.3
     devDependencies:
       '@types/node':
         specifier: 24.12.4
@@ -3049,6 +3052,9 @@ importers:
       '@papilot/branding':
         specifier: workspace:*
         version: link:../branding
+      '@papilot/contracts':
+        specifier: workspace:*
+        version: link:../packages/contracts
       '@t3tools/client-runtime':
         specifier: workspace:*
         version: link:../../packages/client-runtime

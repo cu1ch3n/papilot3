@@ -15,8 +15,18 @@ export interface ManuscriptAnnotation {
   readonly group?: AnnotationColorGroup | undefined;
   readonly stamp?: string | undefined;
   readonly buildKey?: string | undefined;
+  /** The LaTeX lines SyncTeX mapped the note to, when known. */
+  readonly source?: ManuscriptSourceRange | undefined;
+  /** The note's text could not be found in the latest build, so it has no place on its pages. */
+  readonly detached?: boolean | undefined;
   readonly createdAt: string;
   readonly updatedAt: string;
+}
+
+export interface ManuscriptSourceRange {
+  readonly file: string;
+  readonly lines: readonly [number, number];
+  readonly excerpt?: string | undefined;
 }
 
 export interface CreateAnnotationInput {
@@ -107,7 +117,11 @@ export interface ManuscriptClient {
     projectId: string | null,
     annotation: ManuscriptAnnotation,
   ): Promise<ManuscriptAnnotation>;
-  getOutline(projectId: string | null): Promise<ReadonlyArray<OutlineItem>>;
+  /** Headings placed on the pages of `buildKey`, or of the latest build. */
+  getOutline(
+    projectId: string | null,
+    buildKey?: string | null,
+  ): Promise<ReadonlyArray<OutlineItem>>;
 }
 
 let activeClient: ManuscriptClient | null = null;

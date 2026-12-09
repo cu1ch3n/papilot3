@@ -177,6 +177,7 @@ describe("manuscriptRoutes authenticated PDF & SyncTeX serving", () => {
             Effect.succeed({
               projectId,
               buildKey: buildKey === "latest" && resolves++ > 0 ? "new" : "old",
+              root: workspace.stateDir,
               document: "main.tex",
               pdfPath: buildKey === "latest" && resolves > 1 ? currentPdf : prunedPdf,
               synctexPath: null,
