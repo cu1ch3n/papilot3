@@ -2402,8 +2402,127 @@ describe("PaperWorkspaceLayout", () => {
       screen.container.querySelector('[role="dialog"][aria-label="New annotation"]'),
     ).toBeNull();
 
+    // Release capture via a tool switch during a held mouse drag, then reuse the same mouse
+    // pointerId (1) for a second drag and deliver lostpointercapture during that second drag:
+    // no stale release marker may swallow lostpointercapture or leave the Region draft visible.
+    const capturedPointers = new Set<number>();
+    const setCapSpy = vi.spyOn(scrollHost, "setPointerCapture").mockImplementation((id) => {
+      capturedPointers.add(id);
+    });
+    const hasCapSpy = vi
+      .spyOn(scrollHost, "hasPointerCapture")
+      .mockImplementation((id) => capturedPointers.has(id));
+    const releaseCapSpy = vi.spyOn(scrollHost, "releasePointerCapture").mockImplementation((id) => {
+      if (capturedPointers.delete(id)) {
+        scrollHost.dispatchEvent(
+          new PointerEvent("lostpointercapture", {
+            pointerId: id,
+            pointerType: "mouse",
+            bubbles: true,
+          }),
+        );
+      }
+    });
+    try {
+      overlay.dispatchEvent(
+        new PointerEvent("pointerdown", {
+          pointerId: 1,
+          pointerType: "mouse",
+          button: 0,
+          clientX: box.left + box.width * 0.2,
+          clientY: box.top + box.height * 0.2,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      overlay.dispatchEvent(
+        new PointerEvent("pointermove", {
+          pointerId: 1,
+          pointerType: "mouse",
+          button: 0,
+          clientX: box.left + box.width * 0.55,
+          clientY: box.top + box.height * 0.35,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      await expect
+        .poll(() => screen.container.querySelector('[data-pdf-page="1"] .border-dashed'))
+        .not.toBeNull();
+      expect(scrollHost.hasPointerCapture(1)).toBe(true);
+
+      // Switching tools via keyboard/programmatic click while the pointer stays held releases
+      // capture after effectiveTool has left "region", so a stale release marker would outlive
+      // this gesture and survive into the next drag with reused mouse pointerId 1.
+      (screen.getByRole("button", { name: "Select" }).element() as HTMLButtonElement).click();
+      await expect
+        .poll(() => screen.container.querySelector('[data-pdf-tool-active="select"]'))
+        .not.toBeNull();
+      expect(releaseCapSpy).toHaveBeenCalledWith(1);
+      expect(scrollHost.hasPointerCapture(1)).toBe(false);
+
+      // Return to Region and reuse mouse pointerId 1 for a second drag.
+      (screen.getByRole("button", { name: "Region" }).element() as HTMLButtonElement).click();
+      await expect
+        .poll(() =>
+          screen.container.querySelector('[data-pdf-page="1"] [data-pdf-capture-overlay]'),
+        )
+        .not.toBeNull();
+      const overlayAfterReset = screen.container.querySelector(
+        '[data-pdf-page="1"] [data-pdf-capture-overlay]',
+      ) as HTMLElement;
+      overlayAfterReset.dispatchEvent(
+        new PointerEvent("pointerdown", {
+          pointerId: 1,
+          pointerType: "mouse",
+          button: 0,
+          clientX: box.left + box.width * 0.25,
+          clientY: box.top + box.height * 0.25,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      overlayAfterReset.dispatchEvent(
+        new PointerEvent("pointermove", {
+          pointerId: 1,
+          pointerType: "mouse",
+          button: 0,
+          clientX: box.left + box.width * 0.6,
+          clientY: box.top + box.height * 0.45,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      await expect
+        .poll(() => screen.container.querySelector('[data-pdf-page="1"] .border-dashed'))
+        .not.toBeNull();
+
+      // Deliver lostpointercapture during the second drag (capture lost externally, no pointerup).
+      capturedPointers.delete(1);
+      scrollHost.dispatchEvent(
+        new PointerEvent("lostpointercapture", {
+          pointerId: 1,
+          pointerType: "mouse",
+          bubbles: true,
+        }),
+      );
+      await expect
+        .poll(() => screen.container.querySelector('[data-pdf-page="1"] .border-dashed'))
+        .toBeNull();
+      expect(
+        screen.container.querySelector('[role="dialog"][aria-label="New annotation"]'),
+      ).toBeNull();
+    } finally {
+      releaseCapSpy.mockRestore();
+      hasCapSpy.mockRestore();
+      setCapSpy.mockRestore();
+    }
+
     // A subsequent single-touch drag must NOT treat the stale mouse pointer as a pinch-zoom.
-    overlay.dispatchEvent(
+    const activeOverlay = screen.container.querySelector(
+      '[data-pdf-page="1"] [data-pdf-capture-overlay]',
+    ) as HTMLElement;
+    activeOverlay.dispatchEvent(
       new PointerEvent("pointerdown", {
         pointerId: 30,
         pointerType: "touch",
@@ -2414,7 +2533,7 @@ describe("PaperWorkspaceLayout", () => {
         cancelable: true,
       }),
     );
-    overlay.dispatchEvent(
+    activeOverlay.dispatchEvent(
       new PointerEvent("pointermove", {
         pointerId: 30,
         pointerType: "touch",
@@ -2425,7 +2544,7 @@ describe("PaperWorkspaceLayout", () => {
         cancelable: true,
       }),
     );
-    overlay.dispatchEvent(
+    activeOverlay.dispatchEvent(
       new PointerEvent("pointerup", {
         pointerId: 30,
         pointerType: "touch",
@@ -3778,6 +3897,103 @@ describe("PaperWorkspaceLayout", () => {
         scrollHost.removeEventListener("scroll", countScroll, { capture: true });
         Reflect.deleteProperty(scrollHost, "scrollTop");
       }
+    }
+    await new Promise((resolve) => origRaf(resolve));
+  });
+
+  it("cancels destination scroll retry on wheel before pending settle animation frames flush", async () => {
+    await page.viewport(1280, 800);
+    const storageKey = "papilot:test:panels:destination-wheel-cancel";
+    window.localStorage.removeItem(storageKey);
+    const client = createFixtureManuscriptClient({ compileDelayMs: 0 });
+    const container = document.createElement("div");
+    container.style.width = "1280px";
+    container.style.height = "800px";
+
+    await using screen = await render(
+      <PaperWorkspaceLayout
+        chat={<div data-testid="docked-chat">Chat</div>}
+        target={makeTarget()}
+        chatInstanceKey="thread-paper-1"
+        projectId={ProjectId.make("project-dest-wheel-cancel")}
+        threadTitle="Destination wheel cancel"
+        client={client}
+        storageKey={storageKey}
+        initialMode="changes"
+      />,
+      { container },
+    );
+
+    const queuedRafs = new Map<number, FrameRequestCallback>();
+    let nextFakeRafId = 2_000_000;
+    const origRaf = window.requestAnimationFrame.bind(window);
+    const origCancelRaf = window.cancelAnimationFrame.bind(window);
+    const rafSpy = vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      const host = screen.container.querySelector("[data-pdf-scroll-host]") as HTMLElement | null;
+      if (host && host.scrollTop > 200) {
+        const id = nextFakeRafId++;
+        queuedRafs.set(id, cb);
+        return id;
+      }
+      return origRaf(cb);
+    });
+    const cancelSpy = vi.spyOn(window, "cancelAnimationFrame").mockImplementation((id) => {
+      if (queuedRafs.delete(id)) return;
+      origCancelRaf(id);
+    });
+
+    try {
+      await userEvent.click(screen.getByRole("button", { name: "Contents" }));
+      await userEvent.click(
+        page.getByRole("menuitem", { name: /2 A note has a precise address/i }),
+      );
+
+      await expect
+        .poll(
+          () => {
+            const host = screen.container.querySelector(
+              "[data-pdf-scroll-host]",
+            ) as HTMLElement | null;
+            return host?.scrollTop ?? 0;
+          },
+          { timeout: 10_000 },
+        )
+        .toBeGreaterThan(200);
+
+      const scrollHost = screen.container.querySelector("[data-pdf-scroll-host]") as HTMLElement;
+      const targetTop = scrollHost.scrollTop;
+      const userTop = Math.max(50, Math.round(targetTop - 70));
+
+      // Dispatch ONLY a wheel event (zero scroll events) before flushing the queued settle rAFs
+      // so removing the wheel listener causes the queued retry to snap scrollTop back by 70px.
+      let scrollEvents = 0;
+      const countScroll = () => {
+        scrollEvents += 1;
+      };
+      scrollHost.addEventListener("scroll", countScroll, { capture: true });
+      try {
+        scrollHost.dispatchEvent(
+          new WheelEvent("wheel", { deltaY: -120, bubbles: true, cancelable: true }),
+        );
+        scrollHost.scrollTop = userTop;
+
+        for (const [id, cb] of Array.from(queuedRafs.entries())) {
+          queuedRafs.delete(id);
+          cb(0);
+        }
+        for (const [id, cb] of Array.from(queuedRafs.entries())) {
+          queuedRafs.delete(id);
+          cb(0);
+        }
+
+        expect(scrollEvents).toBe(0);
+        expect(Math.abs(scrollHost.scrollTop - userTop)).toBeLessThanOrEqual(2);
+      } finally {
+        scrollHost.removeEventListener("scroll", countScroll, { capture: true });
+      }
+    } finally {
+      cancelSpy.mockRestore();
+      rafSpy.mockRestore();
     }
     await new Promise((resolve) => origRaf(resolve));
   });
