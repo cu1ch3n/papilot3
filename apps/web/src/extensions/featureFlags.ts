@@ -68,6 +68,23 @@ export function useFeatureFlag(id: string): boolean {
   );
 }
 
+function hiddenSettingIdsSnapshot(): string {
+  return getRegisteredFeatureFlags()
+    .filter((flag) => flag.settingIds !== undefined && !isFeatureFlagEnabled(flag.id))
+    .flatMap((flag) => flag.settingIds ?? [])
+    .join("\n");
+}
+
+/** Setting ids owned by a registered flag that is off; their rows and search results hide. */
+export function useFeatureFlagHiddenSettingIds(): ReadonlySet<string> {
+  const snapshot = useSyncExternalStore(
+    subscribeFeatureFlags,
+    hiddenSettingIdsSnapshot,
+    hiddenSettingIdsSnapshot,
+  );
+  return new Set(snapshot === "" ? [] : snapshot.split("\n"));
+}
+
 export function useRegisteredFeatureFlags(
   placement?: FeatureFlagSettingsPlacement,
 ): ReadonlyArray<FeatureFlagDefinition> {

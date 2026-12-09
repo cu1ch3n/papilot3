@@ -6,8 +6,10 @@ import {
   PULL_REQUESTS_AND_ISSUES_FLAG_ID,
   registerFeatureFlag,
 } from "@t3tools/client-runtime/feature-flags";
+import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
 import { msg } from "gt-i18n";
 import { createElement, lazy, Suspense, type ComponentType } from "react";
+import { sourceControlHostSettingsSearchId } from "~/components/settings/settingsSearch";
 import { registerSettingsSection } from "~/extensions/settingsSections";
 import {
   notifyThreadLayoutsChanged,
@@ -30,6 +32,20 @@ export const PAPILOT_PULL_REQUESTS_AND_ISSUES_FLAG = {
   ),
   settingsPlacement: "general",
   searchTerms: ["pull requests", "pr", "issues", "github", "gitlab", "linear", "jira"],
+  settingIds: [
+    "keep-threads-with-pull-requests",
+    "pull-request-links-open-in-app",
+    "pull-request-merge-method",
+    "issue-trackers",
+    "follow-change-request-templates",
+    "review-guides",
+    "review-guide-model",
+    "review-guide-instructions",
+    "pull-request-routing",
+    ...sourceControlClients.definitions.map((definition) =>
+      sourceControlHostSettingsSearchId(definition.kind),
+    ),
+  ],
 } as const;
 
 export const PAPILOT_PAPER_WORKSPACE_FLAG = {
