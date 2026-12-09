@@ -9,6 +9,7 @@ import * as Layer from "effect/Layer";
 import { HttpServerRequest, HttpServerResponse } from "effect/http";
 
 import { PapilotSqlite } from "../persistence/PapilotSqlite.ts";
+import { ManuscriptService } from "../services/ManuscriptService.ts";
 import { createTestWorkspace, makePapilotTestLayer } from "../testHelpers.ts";
 import { handleManuscriptArtifactRequest } from "./manuscriptRoutes.ts";
 
@@ -156,4 +157,52 @@ describe("manuscriptRoutes authenticated PDF & SyncTeX serving", () => {
       }).pipe(Effect.provide(testLayer), Effect.ensuring(Effect.sync(() => workspace.cleanup())));
     },
   );
+
+  it.effect("serves `latest` across a build switch that prunes the key it first resolved", () => {
+    const workspace = createTestWorkspace("papilot-http-switch-");
+    const project = workspace.addProject("proj-switch", workspace.stateDir);
+    const prunedPdf = NodePath.join(workspace.stateDir, "old", "main.pdf");
+    const currentPdf = NodePath.join(workspace.stateDir, "new", "main.pdf");
+    NodeFS.mkdirSync(NodePath.dirname(currentPdf), { recursive: true });
+    NodeFS.writeFileSync(currentPdf, "%PDF-1.4\nnew\n%%EOF\n");
+    let resolves = 0;
+    // The first resolve returns the key a concurrent build has just pruned.
+    const switchingLayer = Layer.effect(
+      ManuscriptService,
+      Effect.gen(function* () {
+        const real = yield* ManuscriptService;
+        return ManuscriptService.of({
+          ...real,
+          resolveBuildArtifact: (projectId, buildKey) =>
+            Effect.succeed({
+              projectId,
+              buildKey: buildKey === "latest" && resolves++ > 0 ? "new" : "old",
+              document: "main.tex",
+              pdfPath: buildKey === "latest" && resolves > 1 ? currentPdf : prunedPdf,
+              synctexPath: null,
+              logPath: null,
+              pages: [],
+            }),
+        });
+      }),
+    ).pipe(Layer.provideMerge(makePapilotTestLayer(workspace)));
+    const invoke = (url: string) =>
+      handleManuscriptArtifactRequest().pipe(
+        Effect.provide(Layer.succeed(HttpServerRequest.HttpServerRequest, makeRequest(url))),
+      );
+
+    return Effect.gen(function* () {
+      workspace.authScopes.current = [AuthOrchestrationReadScope];
+      const latest = yield* invoke(`/api/papilot/projects/${project.projectId}/builds/latest/pdf`);
+      expect(latest.status).toBe(200);
+      expect(latest.headers["x-papilot-build-key"]).toBe("new");
+      expect(yield* Effect.promise(() => HttpServerResponse.toWeb(latest).text())).toContain("new");
+      // An explicit key that was pruned stays gone.
+      const stale = yield* invoke(`/api/papilot/projects/${project.projectId}/builds/old/pdf`);
+      expect(stale.status).toBe(404);
+    }).pipe(
+      Effect.provide(switchingLayer),
+      Effect.ensuring(Effect.sync(() => workspace.cleanup())),
+    );
+  });
 });

@@ -93,6 +93,8 @@ export interface ManuscriptServiceOptions {
   readonly compileRunner?: (options: CompileOptions) => Promise<CompileResult>;
   readonly progressCoalesceMs?: number;
   readonly removeDir?: (targetDir: string) => Promise<void>;
+  /** Copies a built artifact into its published directory; replaceable in tests. */
+  readonly copyFile?: (from: string, to: string, mode?: number) => Promise<void>;
   readonly readFile?: (
     filePath: string,
     maxBytes?: number,
@@ -417,6 +419,7 @@ async function stageArtifacts(
   dirs: { readonly published: string; readonly logs: string },
   document: string,
   compiled: CompileResult,
+  copyFile: (from: string, to: string, mode?: number) => Promise<void>,
 ): Promise<{ key: string; pdfPath: string; synctexPath: string | null; logPath: string | null }> {
   const [pdfSha, synctexSha] = await Promise.all([
     sha256FileAsync(compiled.pdfPath),
@@ -437,7 +440,7 @@ async function stageArtifacts(
     try {
       for (const file of [compiled.pdfPath, compiled.synctexPath]) {
         if (!file) continue;
-        await NodeFS.promises.copyFile(
+        await copyFile(
           file,
           NodePath.join(staging, NodePath.basename(file)),
           NodeFS.constants.COPYFILE_FICLONE,
@@ -452,11 +455,24 @@ async function stageArtifacts(
   }
   await NodeFS.promises.mkdir(dirs.logs, { recursive: true });
   const logPath = NodePath.join(dirs.logs, `${nextId()}.log`);
-  const logCopied = await NodeFS.promises.copyFile(compiled.logPath, logPath).then(
+  const logCopied = await copyFile(compiled.logPath, logPath).then(
     () => true,
     () => false,
   );
   return { key, pdfPath, synctexPath, logPath: logCopied ? logPath : null };
+}
+
+/** Removes what an abandoned run staged, keeping a key directory the committed row still uses. */
+async function discardStagedArtifacts(
+  staged: { readonly key: string; readonly pdfPath: string; readonly logPath: string | null },
+  committedKey: string | null,
+): Promise<void> {
+  await Promise.all([
+    staged.key === committedKey
+      ? Promise.resolve()
+      : NodeFS.promises.rm(NodePath.dirname(staged.pdfPath), { recursive: true, force: true }),
+    staged.logPath ? NodeFS.promises.rm(staged.logPath, { force: true }) : Promise.resolve(),
+  ]).catch(() => undefined);
 }
 
 /** Removes every published key directory and log the committed row no longer references. */
@@ -580,6 +596,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
     options.removeDir ??
     ((targetDir: string) => NodeFS.promises.rm(targetDir, { recursive: true, force: true }));
   const readFileImpl = options.readFile ?? readBoundedFile;
+  const copyFileImpl = options.copyFile ?? NodeFS.promises.copyFile;
   const inspectPaperImpl = options.inspectPaper ?? inspectPaper;
 
   const sql = yield* PapilotSqlite;
@@ -1860,7 +1877,8 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
               );
               // Staged into a fresh per-key directory; nothing serves it until the row commits.
               const staged = yield* Effect.tryPromise({
-                try: () => stageArtifacts(activeRun.dirs, activeRun.paper.main, compiled),
+                try: () =>
+                  stageArtifacts(activeRun.dirs, activeRun.paper.main, compiled, copyFileImpl),
                 catch: (error) =>
                   new PapilotRpcError({
                     code: "internal_error",
@@ -1908,6 +1926,12 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
 
           // Check cancel/delete/shutdown under the actor BEFORE publishing.
           if (closed || deleting || activeRun.cancelled) {
+            if (Result.isSuccess(cmd.outcome)) {
+              const staged = cmd.outcome.success;
+              yield* Effect.promise(() =>
+                discardStagedArtifacts(staged, activeRun.existingRow?.build_key ?? null),
+              );
+            }
             yield* cleanupAbandonedRun(activeRun, makeConflictError());
             return;
           }

@@ -3,6 +3,8 @@ import type { ProjectId } from "@t3tools/contracts";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
+import packageJson from "../package.json" with { type: "json" };
+
 import {
   countProblems,
   ManuscriptBuild,
@@ -58,5 +60,15 @@ describe("@papilot/contracts schemas", () => {
     const rpcErr = new PapilotRpcError({ code: "invalid_input", message: "bad input" });
     expect(rpcErr._tag).toBe("PapilotRpcError");
     expect(rpcErr.code).toBe("invalid_input");
+  });
+
+  it("resolves every package export", async () => {
+    const unresolved: string[] = [];
+    for (const [name, target] of Object.entries(packageJson.exports)) {
+      await import(/* @vite-ignore */ `../${target.import.replace(/^\.\//, "")}`).catch(() =>
+        unresolved.push(name),
+      );
+    }
+    expect(unresolved).toEqual([]);
   });
 });
