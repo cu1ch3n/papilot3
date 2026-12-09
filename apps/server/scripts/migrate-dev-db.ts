@@ -813,7 +813,7 @@ export const migrateDevDbCommand = Command.make(
 );
 
 if (import.meta.main) {
-  await import("@papilot/server");
+  await import("@papilot/server/branding");
   Command.run(migrateDevDbCommand, { version: "0.0.0" }).pipe(
     Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layerDigest)),
     NodeRuntime.runMain,

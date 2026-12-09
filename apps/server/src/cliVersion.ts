@@ -1,4 +1,4 @@
-import "@papilot/server";
+import "@papilot/server/branding";
 import { getAppBranding } from "@t3tools/shared/branding";
 // A static JSON import: rolldown drops the manifest's named exports from the shared chunk when
 // binMain reads `.default` off a dynamic `import("../package.json")`, breaking the whole bundle.

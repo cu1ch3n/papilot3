@@ -283,7 +283,7 @@ const t3SqliteStateCommand = Command.make(
 );
 
 if (import.meta.main) {
-  await import("@papilot/server");
+  await import("@papilot/server/branding");
   Command.run(t3SqliteStateCommand, { version: "0.0.0" }).pipe(
     Effect.provide(NodeServices.layer),
     NodeRuntime.runMain,

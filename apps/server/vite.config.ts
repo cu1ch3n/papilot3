@@ -2,7 +2,7 @@ import "vite-plus/test/config";
 // @effect-diagnostics nodeBuiltinImport:off -- tsdown needs the asset path and fs copy when it reads this config.
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
-import "@papilot/server";
+import "@papilot/server/branding";
 import "@papilot/server/assets";
 import { getAppBranding } from "@t3tools/shared/branding";
 import { getServerRuntimeAssets } from "@t3tools/shared/serverExtensions";
