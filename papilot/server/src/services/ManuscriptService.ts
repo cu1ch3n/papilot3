@@ -54,11 +54,9 @@ import {
   BuildCancelledError,
   BuildError,
   compileLatex,
-  getTexDistributionInfo,
-  isDriveRelativeWindowsPath,
-  joinRawPath,
   MAX_LOG_BYTES,
   readBoundedFile,
+  safeJobName,
   type CompileOptions,
   type CompileResult,
 } from "@papilot/latex/compiler";
@@ -104,12 +102,10 @@ import { AnnotationService } from "./AnnotationService.ts";
 import { ManuscriptEvents } from "./ManuscriptEvents.ts";
 import { PapilotSettingsService } from "./PapilotSettingsService.ts";
 
-export const MAX_RETAINED_BUILD_DIRS_PER_PROJECT = 2;
 const PROGRESS_COALESCE_MS = 100;
 
 export interface ManuscriptServiceOptions {
   readonly compileRunner?: (options: CompileOptions) => Promise<CompileResult>;
-  readonly maxRetainedBuildDirs?: number;
   readonly progressCoalesceMs?: number;
   readonly removeDir?: (targetDir: string) => Promise<void>;
   readonly readFile?: (
@@ -137,9 +133,6 @@ interface ManuscriptBuildRow {
   readonly document: string;
   readonly build_key: string;
   readonly status: string;
-  readonly tree_hash: string | null;
-  readonly config_hash: string | null;
-  readonly deps_json: string | null;
   readonly pdf_path: string | null;
   readonly synctex_path: string | null;
   readonly log_path: string | null;
@@ -150,32 +143,6 @@ interface ManuscriptBuildRow {
   readonly built_at: number | null;
   readonly updated_at: number;
 }
-
-const DEPENDENCY_MANIFEST_VERSION = 4 as const;
-const DEPENDENCY_STAT_BATCH_SIZE = 32;
-const PRUNE_STAT_BATCH_SIZE = 16;
-
-const DependencyDigestSchema = Schema.Struct({
-  rawPath: Schema.NonEmptyString,
-  realPath: Schema.NonEmptyString,
-  relative: Schema.NonEmptyString,
-  targetStamp: Schema.NonEmptyString,
-  lookupStamp: Schema.NonEmptyString,
-});
-
-const DependencyManifestV4Schema = Schema.Struct({
-  version: Schema.Literal(DEPENDENCY_MANIFEST_VERSION),
-  cwd: Schema.NonEmptyString,
-  entries: Schema.NonEmptyArray(DependencyDigestSchema),
-});
-
-const decodeDependencyManifest = Schema.decodeUnknownOption(
-  Schema.fromJsonString(DependencyManifestV4Schema),
-  { onExcessProperty: "error" },
-);
-
-type DependencyDigest = typeof DependencyDigestSchema.Type;
-type DependencyManifest = typeof DependencyManifestV4Schema.Type;
 
 export interface ResolvedBuildArtifact {
   readonly projectId: ProjectId;
@@ -267,7 +234,6 @@ function rowToManuscriptBuild(
     artifactPresence !== undefined
       ? artifactPresence.hasSynctex
       : Boolean(row.synctex_path && NodeFS.existsSync(row.synctex_path));
-  const staleBuild = row.deps_json === "[]";
   return {
     status,
     key: row.build_key,
@@ -275,8 +241,7 @@ function rowToManuscriptBuild(
     ...(row.built_at !== null ? { builtAt: row.built_at } : {}),
     ...(row.error !== null ? { error: row.error } : {}),
     ...(row.failure_id !== null ? { failureId: row.failure_id } : {}),
-    current: status === "ready" && hasPdf && !staleBuild,
-    ...(row.tree_hash !== null ? { tree: row.tree_hash } : {}),
+    current: status === "ready" && hasPdf,
     problems: countProblems(problems),
     ...(activeProgress ? { progress: activeProgress } : {}),
     document: row.document,
@@ -296,31 +261,6 @@ function rpcError(
   return new PapilotRpcError({ code, message });
 }
 
-function formatStatStamp(stat: NodeFS.BigIntStats): string {
-  return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.isSymbolicLink() ? "L" : "F"}`;
-}
-
-function stampModifiedAfterMs(stamp: string, thresholdMs: bigint): boolean {
-  const parts = stamp.split(":");
-  if (parts.length < 5) return true;
-  try {
-    return (
-      BigInt(parts[3]!) / 1_000_000n > thresholdMs || BigInt(parts[4]!) / 1_000_000n > thresholdMs
-    );
-  } catch {
-    return true;
-  }
-}
-
-async function statFileStampAsync(realPath: string): Promise<string | null> {
-  try {
-    const stat = await NodeFS.promises.stat(realPath, { bigint: true });
-    return stat.isFile() ? formatStatStamp(stat) : null;
-  } catch {
-    return null;
-  }
-}
-
 function isStrictlyInsideRealRoot(realRoot: string, candidateRealPath: string): boolean {
   const rel = NodePath.relative(realRoot, candidateRealPath);
   return (
@@ -329,19 +269,6 @@ function isStrictlyInsideRealRoot(realRoot: string, candidateRealPath: string): 
     rel !== ".." &&
     !rel.startsWith(`..${NodePath.sep}`)
   );
-}
-
-function isDirectAbsoluteExternalPath(rawPath: string, canonicalRoot: string): boolean {
-  const isWinAbs = rawPath.startsWith("\\\\") || /^[A-Za-z]:[\\/]/u.test(rawPath);
-  if (
-    isDriveRelativeWindowsPath(rawPath) ||
-    rawPath.split(/[\\/]+/).includes("..") ||
-    (!rawPath.startsWith("/") && !isWinAbs)
-  ) {
-    return false;
-  }
-  const normalized = isWinAbs ? NodePath.win32.resolve(rawPath) : NodePath.resolve(rawPath);
-  return normalized !== canonicalRoot && !isStrictlyInsideRealRoot(canonicalRoot, normalized);
 }
 
 async function resolveCanonicalFileInsideAsync(
@@ -356,7 +283,7 @@ async function resolveCanonicalFileInsideAsync(
   }
   if (!clean) return null;
   const realPath = await NodeFS.promises
-    .realpath(joinRawPath(canonicalRoot, clean))
+    .realpath(NodePath.join(canonicalRoot, clean))
     .catch(() => null);
   if (!realPath || !isStrictlyInsideRealRoot(canonicalRoot, realPath)) return null;
   const stat = await NodeFS.promises.stat(realPath).catch(() => null);
@@ -367,63 +294,6 @@ async function resolveCanonicalFileInsideAsync(
   };
 }
 
-async function computeCompilerConfigHashAsync(
-  paper: PaperProject,
-  canonicalRoot: string,
-  allowShellEscape: boolean,
-): Promise<string> {
-  const [rcStamp, texInfo] = await Promise.all([
-    paper.latexmkrc
-      ? resolveCanonicalFileInsideAsync(canonicalRoot, paper.latexmkrc).then((resolved) =>
-          resolved ? statFileStampAsync(resolved.realPath).then((s) => s ?? "invalid") : "invalid",
-        )
-      : Promise.resolve(null),
-    getTexDistributionInfo(),
-  ]);
-  return NodeCrypto.createHash("sha256")
-    .update(
-      toJsonString([
-        paper.main,
-        paper.engine,
-        paper.compiler,
-        paper.sourceDir,
-        paper.haltOnError,
-        paper.latexmkrc,
-        rcStamp,
-        allowShellEscape,
-        texInfo.identity,
-      ]),
-    )
-    .digest("hex")
-    .slice(0, 24);
-}
-
-interface DependencyManifestBuild {
-  readonly manifest: {
-    readonly version: typeof DEPENDENCY_MANIFEST_VERSION;
-    readonly cwd: string;
-    readonly entries: DependencyDigest[];
-  };
-  readonly missingOrUnreadable: string[];
-}
-
-function toCwdRawPath(
-  canonicalRoot: string,
-  canonicalCwd: string,
-  workspaceRelative: string,
-): string {
-  const clean = cleanRelativePath(workspaceRelative);
-  if (canonicalRoot === canonicalCwd) return clean;
-  const cwdRel = NodePath.relative(canonicalRoot, canonicalCwd).split(NodePath.sep).join("/");
-  return NodePath.posix.relative(cwdRel || ".", clean);
-}
-
-function parseDependencyManifest(raw: string | null): DependencyManifest | null {
-  if (!raw) return null;
-  const decoded = decodeDependencyManifest(raw);
-  return Option.isSome(decoded) ? decoded.value : null;
-}
-
 function fileExistsAsync(filePath: string | null | undefined): Promise<boolean> {
   return filePath
     ? NodeFS.promises.access(filePath).then(
@@ -431,122 +301,6 @@ function fileExistsAsync(filePath: string | null | undefined): Promise<boolean> 
         () => false,
       )
     : Promise.resolve(false);
-}
-
-async function resolveTrackedInputAsync(
-  canonicalRoot: string,
-  canonicalCwd: string,
-  rawPath: string,
-): Promise<DependencyDigest | null> {
-  if (isDriveRelativeWindowsPath(rawPath)) return null;
-  const lookupPath = joinRawPath(canonicalCwd, rawPath);
-  const [realPath, lookupStat] = await Promise.all([
-    NodeFS.promises.realpath(lookupPath).catch(() => null),
-    NodeFS.promises.lstat(lookupPath, { bigint: true }).catch(() => null),
-  ]);
-  if (!realPath || !lookupStat) return null;
-  const inWorkspace = isStrictlyInsideRealRoot(canonicalRoot, realPath);
-  if (!inWorkspace && !isDirectAbsoluteExternalPath(rawPath, canonicalRoot)) return null;
-  const targetStamp = await statFileStampAsync(realPath);
-  if (!targetStamp) return null;
-  const relative = inWorkspace
-    ? NodePath.relative(canonicalRoot, realPath).split(NodePath.sep).join("/")
-    : realPath;
-  return {
-    rawPath,
-    realPath,
-    relative,
-    targetStamp,
-    lookupStamp: formatStatStamp(lookupStat),
-  };
-}
-
-async function buildDependencyManifestAsync(
-  canonicalRoot: string,
-  cwd: string,
-  rawPaths: ReadonlyArray<string>,
-): Promise<DependencyManifestBuild> {
-  const uniqueRaw = [...new Set(rawPaths.map((value) => value.trim()).filter(Boolean))].sort();
-  const canonicalCwd = await NodeFS.promises.realpath(cwd).catch(() => cwd);
-  const entries: DependencyDigest[] = [];
-  const missingOrUnreadable: string[] = [];
-  for (let i = 0; i < uniqueRaw.length; i += DEPENDENCY_STAT_BATCH_SIZE) {
-    const batch = uniqueRaw.slice(i, i + DEPENDENCY_STAT_BATCH_SIZE);
-    const resolved = await Promise.all(
-      batch.map((rawPath) => resolveTrackedInputAsync(canonicalRoot, canonicalCwd, rawPath)),
-    );
-    for (let j = 0; j < batch.length; j++) {
-      const entry = resolved[j];
-      if (entry) entries.push(entry);
-      else missingOrUnreadable.push(batch[j]!);
-    }
-  }
-  return {
-    manifest: { version: DEPENDENCY_MANIFEST_VERSION, cwd: canonicalCwd, entries },
-    missingOrUnreadable,
-  };
-}
-
-function hashDependencyManifest(manifest: {
-  readonly version: number;
-  readonly cwd: string;
-  readonly entries: ReadonlyArray<DependencyDigest>;
-}): string {
-  const hash = NodeCrypto.createHash("sha256");
-  hash.update(`v${manifest.version}\0${manifest.cwd}\0`);
-  for (const entry of manifest.entries) {
-    hash.update(
-      `${entry.rawPath}\0${entry.realPath}\0${entry.targetStamp}\0${entry.lookupStamp}\0`,
-    );
-  }
-  return hash.digest("hex").slice(0, 16);
-}
-
-async function isDependencyManifestFreshAsync(
-  canonicalRoot: string,
-  rawDepsJson: string | null,
-  requiredWorkspaceFiles: ReadonlyArray<string>,
-): Promise<boolean> {
-  const manifest = parseDependencyManifest(rawDepsJson);
-  if (!manifest) return false;
-  const recordedRealPaths = new Set(manifest.entries.map((entry) => entry.realPath));
-  const recordedRelatives = new Set(manifest.entries.map((entry) => entry.relative));
-  for (const required of requiredWorkspaceFiles) {
-    const resolved = await resolveCanonicalFileInsideAsync(canonicalRoot, required);
-    if (
-      !resolved ||
-      (!recordedRealPaths.has(resolved.realPath) && !recordedRelatives.has(resolved.relative))
-    ) {
-      return false;
-    }
-  }
-  for (let i = 0; i < manifest.entries.length; i += DEPENDENCY_STAT_BATCH_SIZE) {
-    const batch = manifest.entries.slice(i, i + DEPENDENCY_STAT_BATCH_SIZE);
-    const checks = await Promise.all(
-      batch.map(async (expected) => {
-        const actual = await resolveTrackedInputAsync(
-          canonicalRoot,
-          manifest.cwd,
-          expected.rawPath,
-        );
-        return (
-          actual !== null &&
-          actual.realPath === expected.realPath &&
-          actual.targetStamp === expected.targetStamp &&
-          actual.lookupStamp === expected.lookupStamp
-        );
-      }),
-    );
-    if (checks.some((ok) => !ok)) return false;
-  }
-  return true;
-}
-
-function computeFreshBuildKey(paper: PaperProject, configHash: string, treeHash: string): string {
-  return NodeCrypto.createHash("sha256")
-    .update(toJsonString([paper.main, configHash, treeHash, nextId()]))
-    .digest("hex")
-    .slice(0, 16);
 }
 
 function clamp01(value: number): number {
@@ -630,15 +384,6 @@ function readOutlineForWorkspace(workspaceRoot: string, main: string): OutlineRe
   };
 }
 
-function outlineSourceFiles(outline: OutlineResult, main: string): string[] {
-  const files = new Set<string>([main]);
-  for (const node of outline.nodes) {
-    files.add(node.file);
-    for (const file of node.files) files.add(file);
-  }
-  return [...files].sort();
-}
-
 function makePageGeometryLookup(pages: ReadonlyArray<PageDimensions>) {
   return (pageIndex: number): PageGeometry | null => {
     const dims = pages[pageIndex];
@@ -650,6 +395,8 @@ function makePageGeometryLookup(pages: ReadonlyArray<PageDimensions>) {
 interface CompileFailureInfo {
   readonly cancelled: boolean;
   readonly defect?: boolean;
+  /** latexmk was killed (timeout), so the build directory may hold half-written files. */
+  readonly killed?: boolean;
   readonly message: string;
   readonly details: ReadonlyArray<string>;
   readonly log: string;
@@ -662,6 +409,7 @@ function classifyCompileError(error: unknown): CompileFailureInfo {
   if (error instanceof BuildError) {
     return {
       cancelled: false,
+      killed: error.killed,
       message: error.message,
       details: error.details,
       log: error.log ?? "",
@@ -673,6 +421,67 @@ function classifyCompileError(error: unknown): CompileFailureInfo {
     details: [],
     log: "",
   };
+}
+
+async function sha256FileAsync(filePath: string): Promise<string> {
+  const hash = NodeCrypto.createHash("sha256");
+  for await (const chunk of NodeFS.createReadStream(filePath)) hash.update(chunk as Buffer);
+  return hash.digest("hex");
+}
+
+/** Copies through a temp file and renames, so a reader never sees a half-written artifact. */
+async function publishFileAtomically(from: string, to: string): Promise<void> {
+  const temp = `${to}.tmp-${nextId()}`;
+  try {
+    await NodeFS.promises.copyFile(from, temp, NodeFS.constants.COPYFILE_FICLONE);
+    await NodeFS.promises.rename(temp, to);
+  } catch (error) {
+    await NodeFS.promises.rm(temp, { force: true });
+    throw error;
+  }
+}
+
+async function writeFileAtomically(to: string, content: string): Promise<void> {
+  const temp = `${to}.tmp-${nextId()}`;
+  try {
+    await NodeFS.promises.writeFile(temp, content, "latin1");
+    await NodeFS.promises.rename(temp, to);
+  } catch (error) {
+    await NodeFS.promises.rm(temp, { force: true });
+    throw error;
+  }
+}
+
+/** Atomically installs the PDF, SyncTeX and log next to each other, as SyncTeX expects. */
+async function publishArtifacts(
+  dirs: { readonly published: string },
+  compiled: CompileResult,
+  options: { readonly pdfUnchanged: boolean },
+): Promise<{ pdfPath: string; synctexPath: string | null; logPath: string | null }> {
+  await NodeFS.promises.mkdir(dirs.published, { recursive: true });
+  const target = (source: string) => NodePath.join(dirs.published, NodePath.basename(source));
+  const pdfPath = target(compiled.pdfPath);
+  const synctexPath = compiled.synctexPath ? target(compiled.synctexPath) : null;
+  if (!options.pdfUnchanged || !(await fileExistsAsync(pdfPath))) {
+    await publishFileAtomically(compiled.pdfPath, pdfPath);
+    if (compiled.synctexPath && synctexPath) {
+      await publishFileAtomically(compiled.synctexPath, synctexPath);
+    }
+  }
+  if (!synctexPath) {
+    const stem = pdfPath.replace(/\.pdf$/u, "");
+    await Promise.all(
+      [`${stem}.synctex.gz`, `${stem}.synctex`].map((path) =>
+        NodeFS.promises.rm(path, { force: true }),
+      ),
+    );
+  }
+  const logPath = target(compiled.logPath);
+  const logPublished = await publishFileAtomically(compiled.logPath, logPath).then(
+    () => true,
+    () => false,
+  );
+  return { pdfPath, synctexPath, logPath: logPublished ? logPath : null };
 }
 
 function fallbackDiagnosticProblems(details: ReadonlyArray<string>): BuildProblem[] {
@@ -754,10 +563,6 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
   options: ManuscriptServiceOptions = {},
 ) {
   const compileRunner = options.compileRunner ?? compileLatex;
-  const maxRetainedBuildDirs = Math.max(
-    1,
-    options.maxRetainedBuildDirs ?? MAX_RETAINED_BUILD_DIRS_PER_PROJECT,
-  );
   const progressCoalesceMs = Math.max(0, options.progressCoalesceMs ?? PROGRESS_COALESCE_MS);
   const removeDirImpl =
     options.removeDir ??
@@ -795,7 +600,8 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
     readonly compiled: CompileResult;
     readonly pages: ReadonlyArray<PageDimensions>;
     readonly sortedProblems: ReadonlyArray<BuildProblem>;
-    readonly postBuild: DependencyManifestBuild;
+    /** Content key of the PDF; unchanged when latexmk had nothing to do. */
+    readonly key: string;
   }
 
   type ProjectActorCommand =
@@ -813,15 +619,15 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
         readonly reply: OwnedReply<PaperProject>;
       }
     | { readonly _tag: "delete_project"; readonly done: OwnedReply<string | null> }
-    | { readonly _tag: "runner_progress"; readonly jobId: number; readonly progress: BuildProgress }
+    | { readonly _tag: "runner_progress"; readonly runId: number; readonly progress: BuildProgress }
     | {
         readonly _tag: "runner_exited";
-        readonly jobId: number;
+        readonly runId: number;
         readonly outcome: Result.Result<CompileResult, CompileFailureInfo>;
       }
     | {
         readonly _tag: "runner_postprocessed";
-        readonly jobId: number;
+        readonly runId: number;
         readonly outcome: Result.Result<PostProcessResult, PapilotRpcError>;
       }
     | { readonly _tag: "shutdown" };
@@ -834,16 +640,28 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
   }
 
   const projectActors = new Map<ProjectId, ProjectCompileActor>();
-  const projectLifecycleGen = new Map<ProjectId, number>();
-  const inFlightBuildKeys = new Set<string>();
   const pendingReplySettlers = new Map<ProjectId, Set<ShutdownSettler>>();
   const globalReplySettlers = new Set<ShutdownSettler>();
   let nextJobId = 0;
+  let nextRunId = 0;
   let serviceClosed = false;
 
-  const bumpProjectLifecycleGen = (projectId: ProjectId) => {
-    projectLifecycleGen.set(projectId, (projectLifecycleGen.get(projectId) ?? 0) + 1);
+  /** latexmk's persistent `-outdir`, the published artifacts, and a marker present while it runs. */
+  const documentDirs = (projectId: ProjectId, document: string) => {
+    const root = NodePath.join(
+      host.stateDir,
+      "papilot",
+      "builds",
+      safeSegment(projectId),
+      safeSegment(document),
+    );
+    return {
+      build: NodePath.join(root, "build"),
+      published: NodePath.join(root, "published"),
+      marker: NodePath.join(root, "compiling"),
+    };
   };
+  type DocumentDirs = ReturnType<typeof documentDirs>;
 
   const registerOwnedReply = <A>(
     projectId: ProjectId,
@@ -955,8 +773,6 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
         yield* settle(shutdownError);
       }
       projectActors.clear();
-      projectLifecycleGen.clear();
-      inFlightBuildKeys.clear();
     }),
   );
 
@@ -1010,7 +826,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
     const targetDocument = document ?? (yield* getPaper(projectId))?.main;
     if (targetDocument === undefined) return undefined;
     const rows = yield* sql<ManuscriptBuildRow>`
-      SELECT project_id, document, build_key, status, tree_hash, config_hash, deps_json,
+      SELECT project_id, document, build_key, status,
              pdf_path, synctex_path, log_path, pages_json, problems_json, error, failure_id, built_at, updated_at
       FROM manuscript_builds WHERE project_id = ${projectId} AND document = ${targetDocument}
     `.pipe(Effect.mapError(mapSqlError("load manuscript build")));
@@ -1023,81 +839,12 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
   ) {
     if (!buildKey || buildKey === "latest") return yield* readBuildRow(projectId);
     const rows = yield* sql<ManuscriptBuildRow>`
-      SELECT project_id, document, build_key, status, tree_hash, config_hash, deps_json,
+      SELECT project_id, document, build_key, status,
              pdf_path, synctex_path, log_path, pages_json, problems_json, error, failure_id, built_at, updated_at
       FROM manuscript_builds WHERE project_id = ${projectId} AND build_key = ${buildKey} LIMIT 1
     `.pipe(Effect.mapError(mapSqlError("load manuscript build by key")));
     return rows[0];
   });
-
-  const pruneSupersededBuildDirs = Effect.fn("ManuscriptService.pruneSupersededBuildDirs")(
-    function* (projectId: ProjectId) {
-      const buildRoot = NodePath.join(host.stateDir, "papilot", "builds", safeSegment(projectId));
-      const referencedRows = yield* sql<{
-        readonly build_key: string;
-        readonly pdf_path: string | null;
-        readonly log_path: string | null;
-      }>`
-          SELECT build_key, pdf_path, log_path
-          FROM manuscript_builds
-          WHERE project_id = ${projectId}
-        `.pipe(Effect.mapError(mapSqlError("list referenced build keys")));
-
-      const keepNames = new Set<string>();
-      for (const row of referencedRows) {
-        keepNames.add(row.build_key);
-        for (const artifactPath of [row.pdf_path, row.log_path]) {
-          if (!artifactPath) continue;
-          const rel = NodePath.relative(buildRoot, artifactPath);
-          const firstSeg = rel.split(NodePath.sep)[0];
-          if (firstSeg && firstSeg !== ".." && !NodePath.isAbsolute(rel)) {
-            keepNames.add(firstSeg);
-          }
-        }
-      }
-      for (const activeKey of inFlightBuildKeys) {
-        keepNames.add(activeKey);
-      }
-
-      const staleDirs = yield* Effect.promise(async () => {
-        let entries: NodeFS.Dirent[];
-        try {
-          entries = await NodeFS.promises.readdir(buildRoot, { withFileTypes: true });
-        } catch {
-          return [] as string[];
-        }
-        const candidates = entries.filter(
-          (entry) => entry.isDirectory() && !keepNames.has(entry.name),
-        );
-        const superseded: Array<{ readonly name: string; readonly mtimeMs: number }> = [];
-        for (let i = 0; i < candidates.length; i += PRUNE_STAT_BATCH_SIZE) {
-          const batch = candidates.slice(i, i + PRUNE_STAT_BATCH_SIZE);
-          const stats = await Promise.all(
-            batch.map((entry) =>
-              NodeFS.promises
-                .stat(NodePath.join(buildRoot, entry.name))
-                .then((stat) => ({ name: entry.name, mtimeMs: stat.mtimeMs }))
-                .catch(() => null),
-            ),
-          );
-          for (const item of stats) {
-            if (item !== null) superseded.push(item);
-          }
-        }
-        const allowedSuperseded = Math.max(0, maxRetainedBuildDirs - keepNames.size);
-        superseded.sort((a, b) => b.mtimeMs - a.mtimeMs);
-        return superseded
-          .slice(allowedSuperseded)
-          .map((item) => NodePath.join(buildRoot, item.name));
-      });
-
-      yield* Effect.forEach(
-        staleDirs,
-        (staleDir) => removeDirectoryWithRetry(staleDir).pipe(Effect.ignore),
-        { concurrency: 4, discard: true },
-      );
-    },
-  );
 
   const readCurrentBuildState = Effect.fn("ManuscriptService.readCurrentBuildState")(function* (
     projectId: ProjectId,
@@ -1190,17 +937,16 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
     ) {
       yield* sql`
         INSERT INTO manuscript_builds (
-          project_id, document, build_key, status, tree_hash, config_hash, deps_json,
+          project_id, document, build_key, status,
           pdf_path, synctex_path, log_path, pages_json, problems_json, error, failure_id, built_at, updated_at
         )
         VALUES (
-          ${row.project_id}, ${row.document}, ${row.build_key}, ${row.status}, ${row.tree_hash},
-          ${row.config_hash}, ${row.deps_json}, ${row.pdf_path}, ${row.synctex_path}, ${row.log_path},
+          ${row.project_id}, ${row.document}, ${row.build_key}, ${row.status},
+          ${row.pdf_path}, ${row.synctex_path}, ${row.log_path},
           ${row.pages_json}, ${row.problems_json}, ${row.error}, ${row.failure_id}, ${row.built_at}, ${row.updated_at}
         )
         ON CONFLICT(project_id, document) DO UPDATE SET
-          build_key = excluded.build_key, status = excluded.status, tree_hash = excluded.tree_hash,
-          config_hash = excluded.config_hash, deps_json = excluded.deps_json, pdf_path = excluded.pdf_path,
+          build_key = excluded.build_key, status = excluded.status, pdf_path = excluded.pdf_path,
           synctex_path = excluded.synctex_path, log_path = excluded.log_path, pages_json = excluded.pages_json,
           problems_json = excluded.problems_json, error = excluded.error, failure_id = excluded.failure_id,
           built_at = excluded.built_at, updated_at = excluded.updated_at
@@ -1225,58 +971,45 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
 
     const actorPerformEnsurePaper = Effect.fn("ManuscriptService.actor.performEnsurePaper")(
       function* (project: ServerExtensions.ServerExtensionProject) {
-        for (let attempt = 0; attempt < 2; attempt++) {
-          const liveProject = yield* host.getProject(project.projectId);
-          if (Option.isNone(liveProject)) return { inserted: false, paper: null };
-          const existingBefore = yield* getPaper(project.projectId);
-          if (existingBefore) return { inserted: false, paper: existingBefore };
-          const inspectedGen = projectLifecycleGen.get(project.projectId) ?? 0;
-          const inspectedRoot = liveProject.value.workspaceRoot;
-          const inspected = yield* Effect.sync(() => inspectPaperImpl(inspectedRoot));
-          if (!inspected.main) return { inserted: false, paper: null };
-          const compiler = yield* settings.getCompiler();
-          const now = yield* Clock.currentTimeMillis;
-          const outcome = yield* sql
-            .withTransaction(
-              Effect.gen(function* () {
-                const liveInTx = yield* host.getProject(project.projectId);
-                if (Option.isNone(liveInTx)) {
-                  return { kind: "done" as const, inserted: false, paper: null };
-                }
-                if (
-                  liveInTx.value.workspaceRoot !== inspectedRoot ||
-                  liveInTx.value.title !== liveProject.value.title ||
-                  (projectLifecycleGen.get(project.projectId) ?? 0) !== inspectedGen ||
-                  resolveCanonicalFileInside(inspectedRoot, inspected.main!) === null
-                ) {
-                  return { kind: "retry" as const };
-                }
-                const existingInTx = yield* getPaper(project.projectId);
-                if (existingInTx) {
-                  return { kind: "done" as const, inserted: false, paper: existingInTx };
-                }
-                const candidate: PaperProject = {
-                  projectId: project.projectId,
-                  main: inspected.main!,
-                  engine: inspected.engine,
-                  compiler,
-                  sourceDir: inspected.sourceDir,
-                  haltOnError: false,
-                  latexmkrc: inspected.latexmkrc,
-                  createdAt: now,
-                  updatedAt: now,
-                };
-                yield* actorInsertPaperIfMissing(candidate);
-                const persisted = yield* getPaper(project.projectId);
-                return { kind: "done" as const, inserted: true, paper: persisted ?? candidate };
-              }),
-            )
-            .pipe(Effect.mapError(mapSqlError("ensure paper project")));
-          if (outcome.kind === "done") {
-            return { inserted: outcome.inserted, paper: outcome.paper };
-          }
-        }
-        return { inserted: false, paper: null };
+        const liveProject = yield* host.getProject(project.projectId);
+        if (Option.isNone(liveProject)) return { inserted: false, paper: null };
+        const existingBefore = yield* getPaper(project.projectId);
+        if (existingBefore) return { inserted: false, paper: existingBefore };
+        const inspectedRoot = liveProject.value.workspaceRoot;
+        const inspected = yield* Effect.sync(() => inspectPaperImpl(inspectedRoot));
+        if (!inspected.main) return { inserted: false, paper: null };
+        const compiler = yield* settings.getCompiler();
+        const now = yield* Clock.currentTimeMillis;
+        return yield* sql
+          .withTransaction(
+            Effect.gen(function* () {
+              const liveInTx = yield* host.getProject(project.projectId);
+              if (
+                Option.isNone(liveInTx) ||
+                liveInTx.value.workspaceRoot !== inspectedRoot ||
+                resolveCanonicalFileInside(inspectedRoot, inspected.main!) === null
+              ) {
+                return { inserted: false, paper: null };
+              }
+              const existingInTx = yield* getPaper(project.projectId);
+              if (existingInTx) return { inserted: false, paper: existingInTx };
+              const candidate: PaperProject = {
+                projectId: project.projectId,
+                main: inspected.main!,
+                engine: inspected.engine,
+                compiler,
+                sourceDir: inspected.sourceDir,
+                haltOnError: false,
+                latexmkrc: inspected.latexmkrc,
+                createdAt: now,
+                updatedAt: now,
+              };
+              yield* actorInsertPaperIfMissing(candidate);
+              const persisted = yield* getPaper(project.projectId);
+              return { inserted: true, paper: persisted ?? candidate };
+            }),
+          )
+          .pipe(Effect.mapError(mapSqlError("ensure paper project")));
       },
     );
 
@@ -1393,22 +1126,15 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
       null;
 
     interface RunningCompileState {
-      readonly job: CompileJob;
+      readonly runId: number;
+      /** Callers waiting on this compile. An interrupted caller leaves; the compile continues. */
+      readonly jobs: CompileJob[];
       readonly paper: PaperProject;
       readonly controller: AbortController;
-      readonly buildKey: string;
-      readonly outDir: string;
-      readonly canonicalWorkspaceRoot: string;
+      readonly dirs: DocumentDirs;
       readonly cwd: string;
-      readonly mainFile: string;
-      readonly configHash: string;
-      readonly initialTreeHash: string;
       readonly outline: OutlineResult;
-      readonly baseInputFiles: ReadonlyArray<string>;
       readonly existingRow: ManuscriptBuildRow | undefined;
-      readonly preBuildByRawPath: ReadonlyMap<string, DependencyDigest>;
-      readonly preBuildByRelative: ReadonlyMap<string, DependencyDigest>;
-      readonly buildStartWallMs: number;
       phase: "compiling" | "postprocessing";
       cancelled: boolean;
       progress: BuildProgress;
@@ -1419,7 +1145,8 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
     }
 
     let running: RunningCompileState | null = null;
-    let pending: CompileJob | null = null;
+    // Requests that arrive during a compile coalesce into one follow-up compile after it.
+    let pending: CompileJob[] = [];
     let buildingPublished = false;
     let deleting = false;
     let deleteCommitted = false;
@@ -1498,7 +1225,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
 
     const flushTerminalIfIdle = Effect.fn("ManuscriptService.actor.flushTerminalIfIdle")(
       function* () {
-        if (closed || deleting || !buildingPublished || running !== null || pending !== null) {
+        if (closed || deleting || !buildingPublished || running !== null || pending.length > 0) {
           return;
         }
         buildingPublished = false;
@@ -1506,6 +1233,14 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
         yield* publishBestEffort(projectId, { type: "build_updated", build: terminalBuild });
       },
     );
+
+    const failPending = Effect.fn("ManuscriptService.actor.failPending")(function* (
+      error: PapilotRpcError,
+    ) {
+      const jobs = pending;
+      pending = [];
+      for (const job of jobs) yield* failJob(job, error);
+    });
 
     const handleControlCommand = Effect.fn("ManuscriptService.actor.handleControlCommand")(
       function* (cmd: ProjectActorCommand) {
@@ -1515,48 +1250,39 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
               yield* failJob(cmd.job, makeConflictError("Compilation was cancelled."));
               return;
             }
-            if (pending !== null) {
-              const superseded = pending;
-              pending = null;
-              yield* failJob(superseded, makeConflictError());
-            }
-            pending = cmd.job;
-            if (running !== null) {
-              running.cancelled = true;
-              running.controller.abort();
-            }
+            pending.push(cmd.job);
             return;
           }
           case "cancel": {
             let cancelled = false;
-            if (pending !== null) {
-              const superseded = pending;
-              pending = null;
+            if (pending.length > 0) {
               cancelled = true;
-              yield* failJob(superseded, makeConflictError());
+              yield* failPending(makeConflictError());
             }
             if (running !== null && !running.cancelled) {
               running.cancelled = true;
               running.controller.abort();
               cancelled = true;
             }
-            if (running === null && pending === null) {
+            if (running === null) {
               yield* flushTerminalIfIdle();
             }
             yield* cmd.reply.succeed({ cancelled });
             return;
           }
           case "interrupt_job": {
-            if (pending !== null && pending.id === cmd.jobId) {
-              const interrupted = pending;
-              pending = null;
-              yield* interrupted.settled.succeed(undefined);
-              if (running === null) {
-                yield* flushTerminalIfIdle();
-              }
-            } else if (running !== null && running.job.id === cmd.jobId) {
-              running.cancelled = true;
-              running.controller.abort();
+            const interrupted = makeConflictError("Compilation request was interrupted.");
+            const queued = pending.find((job) => job.id === cmd.jobId);
+            if (queued) {
+              pending = pending.filter((job) => job !== queued);
+              yield* failJob(queued, interrupted);
+              if (running === null) yield* flushTerminalIfIdle();
+              return;
+            }
+            const index = running ? running.jobs.findIndex((job) => job.id === cmd.jobId) : -1;
+            if (running && index >= 0) {
+              const [detached] = running.jobs.splice(index, 1);
+              yield* failJob(detached!, interrupted);
             }
             return;
           }
@@ -1594,11 +1320,9 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
               yield* publishBestEffort(projectId, { type: "paper_updated", paper });
             }
             if (previousMain !== null && previousMain !== paper.main) {
-              if (pending !== null && pending.paper.main !== paper.main) {
-                const superseded = pending;
-                pending = null;
-                yield* failJob(superseded, makeConflictError());
-              }
+              const stale = pending.filter((job) => job.paper.main !== paper.main);
+              pending = pending.filter((job) => job.paper.main === paper.main);
+              for (const job of stale) yield* failJob(job, makeConflictError());
               if (running !== null && running.paper.main !== paper.main) {
                 running.cancelled = true;
                 running.controller.abort();
@@ -1616,11 +1340,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
           case "delete_project": {
             deleting = true;
             pendingDeletes.push(cmd.done);
-            if (pending !== null) {
-              const superseded = pending;
-              pending = null;
-              yield* failJob(superseded, makeConflictError("Compilation was cancelled."));
-            }
+            yield* failPending(makeConflictError("Compilation was cancelled."));
             buildingPublished = false;
             if (running !== null) {
               running.cancelled = true;
@@ -1641,32 +1361,39 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
       },
     );
 
-    const canStartPending = () => !closed && !deleting && running === null && pending !== null;
+    const canStartPending = () => !closed && !deleting && running === null && pending.length > 0;
     const isActorOpen = () => !closed;
 
     const tryStartPending = Effect.fn("ManuscriptService.actor.tryStartPending")(function* () {
       while (canStartPending()) {
-        const job = pending!;
-        pending = null;
+        const requested = pending;
+        pending = [];
 
-        const latestPaper = (yield* getPaper(projectId)) ?? job.paper;
-        if (latestPaper.main !== job.paper.main) {
+        const paper = (yield* getPaper(projectId)) ?? requested[0]!.paper;
+        const jobs: CompileJob[] = [];
+        for (const job of requested) {
+          if (job.paper.main === paper.main) jobs.push(job);
+          else yield* failJob(job, makeConflictError());
+        }
+        const rejectAll = Effect.fn("ManuscriptService.actor.rejectAll")(function* (
+          error: PapilotRpcError,
+        ) {
           yield* flushTerminalIfIdle();
-          yield* failJob(job, makeConflictError());
+          for (const job of jobs) yield* failJob(job, error);
+        });
+        if (jobs.length === 0) {
+          yield* flushTerminalIfIdle();
           continue;
         }
-        const paper = latestPaper;
-        const { project } = job;
+        const { project } = jobs.at(-1)!;
 
         // Canonicalize workspaceRoot once so symlinked roots (e.g. macOS /var -> /private/var)
-        // never diverge from TeX's recorded PWD or canonical dependency realpaths.
+        // never diverge from TeX's recorded paths and SyncTeX inputs.
         const canonicalWorkspaceRoot = yield* Effect.promise(() =>
           NodeFS.promises.realpath(project.workspaceRoot).catch(() => null),
         );
         if (!canonicalWorkspaceRoot) {
-          yield* flushTerminalIfIdle();
-          yield* failJob(
-            job,
+          yield* rejectAll(
             rpcError(
               "invalid_input",
               `Workspace directory for project '${projectId}' does not exist.`,
@@ -1679,9 +1406,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
           resolveCanonicalFileInsideAsync(canonicalWorkspaceRoot, paper.main),
         );
         if (!validatedMain || !/\.tex$/i.test(validatedMain.relative)) {
-          yield* flushTerminalIfIdle();
-          yield* failJob(
-            job,
+          yield* rejectAll(
             rpcError(
               "invalid_input",
               `Root document '${paper.main}' is missing, not a regular .tex file, or outside the workspace.`,
@@ -1696,9 +1421,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
             resolveCanonicalFileInsideAsync(canonicalWorkspaceRoot, paper.latexmkrc!),
           );
           if (!resolvedRc) {
-            yield* flushTerminalIfIdle();
-            yield* failJob(
-              job,
+            yield* rejectAll(
               rpcError(
                 "invalid_input",
                 `Configured latexmkrc '${paper.latexmkrc}' is missing or resolves outside the project workspace.`,
@@ -1709,89 +1432,20 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
           validatedRcRelative = resolvedRc.relative;
         }
 
-        const allowShellEscape = false;
-        const configHash = yield* Effect.promise(() =>
-          computeCompilerConfigHashAsync(paper, canonicalWorkspaceRoot, allowShellEscape),
-        );
         const existingRow = yield* readBuildRow(projectId, paper.main);
-
-        const [existingPdfAvailable, existingSynctexAvailable] = yield* Effect.promise(() =>
-          Promise.all([
-            fileExistsAsync(existingRow?.pdf_path),
-            fileExistsAsync(existingRow?.synctex_path),
-          ]),
-        );
-        const requiredCacheFiles = [
-          validatedMain.relative,
-          ...(validatedRcRelative ? [validatedRcRelative] : []),
-        ];
-        const cacheFresh =
-          !job.force &&
-          existingRow !== undefined &&
-          existingRow.status === "ready" &&
-          existingRow.config_hash === configHash &&
-          existingPdfAvailable &&
-          (yield* Effect.promise(() =>
-            isDependencyManifestFreshAsync(
-              canonicalWorkspaceRoot,
-              existingRow.deps_json,
-              requiredCacheFiles,
-            ),
-          ));
-
-        if (cacheFresh && existingRow) {
-          const cachedBuild = rowToManuscriptBuild(existingRow, undefined, undefined, {
-            hasPdf: existingPdfAvailable,
-            hasSynctex: existingSynctexAvailable,
-          });
-          if (buildingPublished && !closed && !deleting) {
-            buildingPublished = false;
-            const currentBuild = yield* readCurrentBuildState(projectId);
-            yield* publishBestEffort(projectId, { type: "build_updated", build: currentBuild });
-          }
-          yield* succeedJob(job, cachedBuild);
-          continue;
-        }
-
         const outline = yield* Effect.sync(() =>
           readOutlineForWorkspace(canonicalWorkspaceRoot, validatedMain.relative),
         );
-        const baseInputFiles = [
-          ...outlineSourceFiles(outline, validatedMain.relative),
-          ...(validatedRcRelative ? [validatedRcRelative] : []),
-        ];
-
         const docRelDir = NodePath.posix.dirname(validatedMain.relative);
         const cwd =
           docRelDir === "."
             ? canonicalWorkspaceRoot
             : NodePath.join(canonicalWorkspaceRoot, docRelDir);
         const mainFile = NodePath.posix.basename(validatedMain.relative);
-
-        // Snapshot known inputs BEFORE TeX starts so mid-build edits or symlink retargets are detected.
-        const priorManifest = parseDependencyManifest(existingRow?.deps_json ?? null);
-        const priorRawPaths =
-          priorManifest && priorManifest.cwd === cwd
-            ? priorManifest.entries.map((entry) => entry.rawPath)
-            : [];
-        const baseRawPaths = baseInputFiles.map((rel) =>
-          toCwdRawPath(canonicalWorkspaceRoot, cwd, rel),
-        );
-        const preBuild = yield* Effect.promise(() =>
-          buildDependencyManifestAsync(canonicalWorkspaceRoot, cwd, [
-            ...baseRawPaths,
-            ...priorRawPaths,
-          ]),
-        );
-        const preBuildByRawPath = new Map(
-          preBuild.manifest.entries.map((entry) => [entry.rawPath, entry] as const),
-        );
-        const preBuildByRelative = new Map(
-          preBuild.manifest.entries.map((entry) => [entry.relative, entry] as const),
-        );
-        const buildStartWallMs = clock.currentTimeMillisUnsafe();
-        const initialTreeHash = hashDependencyManifest(preBuild.manifest);
-        const buildKey = computeFreshBuildKey(paper, configHash, initialTreeHash);
+        const latexmkrcArg = validatedRcRelative
+          ? NodePath.posix.relative(docRelDir === "." ? "." : docRelDir, validatedRcRelative)
+          : null;
+        const dirs = documentDirs(projectId, paper.main);
 
         const startedAt = yield* Clock.currentTimeMillis;
         const initialProgress: BuildProgress = {
@@ -1801,35 +1455,16 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
           total: null,
           startedAt,
         };
-        const outDir = NodePath.join(
-          host.stateDir,
-          "papilot",
-          "builds",
-          safeSegment(projectId),
-          buildKey,
-        );
-        const latexmkrcArg = validatedRcRelative
-          ? NodePath.posix.relative(docRelDir === "." ? "." : docRelDir, validatedRcRelative)
-          : null;
         const controller = new AbortController();
-
         const nextRun: RunningCompileState = {
-          job,
+          runId: ++nextRunId,
+          jobs,
           paper,
           controller,
-          buildKey,
-          outDir,
-          canonicalWorkspaceRoot,
+          dirs,
           cwd,
-          mainFile,
-          configHash,
-          initialTreeHash,
           outline,
-          baseInputFiles,
           existingRow,
-          preBuildByRawPath,
-          preBuildByRelative,
-          buildStartWallMs,
           phase: "compiling",
           cancelled: false,
           progress: initialProgress,
@@ -1847,27 +1482,52 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
           build: rowToManuscriptBuild(existingRow, initialProgress, paper.main),
         });
 
-        // Drain any control commands that arrived during or before publishing `building`
-        // so a pre-spawn cancel/supersede/root-change prevents spawning TeX at all.
+        // Drain control commands that arrived before spawning so a cancel, delete or root change
+        // prevents starting latexmk at all.
         const queuedBeforeSpawn = yield* Queue.clear(mailbox);
         for (const queuedCmd of queuedBeforeSpawn) {
           yield* handleControlCommand(queuedCmd);
         }
 
-        if (closed || deleting || nextRun.cancelled || pending !== null) {
+        if (closed || deleting || nextRun.cancelled) {
           running = null;
           activeProgress = null;
-          yield* failJob(job, makeConflictError());
+          for (const job of nextRun.jobs.splice(0)) yield* failJob(job, makeConflictError());
           if (deleting) {
             yield* commitPendingDelete();
             return;
           }
-          if (pending === null) {
+          if (pending.length === 0) {
             yield* flushTerminalIfIdle();
           }
           continue;
         }
 
+        // A kill, timeout or crash can leave half-written aux files, so the marker left behind
+        // wipes the build directory; Clean rebuild (`force`) wipes it on request.
+        const cleanRebuild = jobs.some((job) => job.force);
+        const prepared = yield* Effect.tryPromise({
+          try: async () => {
+            if (cleanRebuild || (await fileExistsAsync(dirs.marker))) {
+              await NodeFS.promises.rm(dirs.build, { recursive: true, force: true });
+            }
+            await NodeFS.promises.mkdir(dirs.build, { recursive: true });
+            await NodeFS.promises.writeFile(dirs.marker, "");
+          },
+          catch: (error) =>
+            rpcError(
+              "internal_error",
+              `Failed to prepare the build directory: ${error instanceof Error ? error.message : String(error)}`,
+            ),
+        }).pipe(Effect.result);
+        if (Result.isFailure(prepared)) {
+          running = null;
+          activeProgress = null;
+          yield* rejectAll(prepared.failure);
+          continue;
+        }
+
+        const runId = nextRun.runId;
         const launchCompileRunner = () => {
           let runnerPromise: Promise<CompileResult>;
           try {
@@ -1875,25 +1535,21 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
               cwd,
               workspaceRoot: canonicalWorkspaceRoot,
               mainFile,
-              outDir,
+              outDir: dirs.build,
               engine: paper.engine,
               compiler: paper.compiler,
               haltOnError: paper.haltOnError,
-              allowShellEscape,
+              allowShellEscape: false,
               latexmkrc: latexmkrcArg,
               signal: controller.signal,
               onProgress: (progress) => {
-                Queue.offerUnsafe(mailbox, {
-                  _tag: "runner_progress",
-                  jobId: job.id,
-                  progress,
-                });
+                Queue.offerUnsafe(mailbox, { _tag: "runner_progress", runId, progress });
               },
             });
           } catch (error) {
             Queue.offerUnsafe(mailbox, {
               _tag: "runner_exited",
-              jobId: job.id,
+              runId,
               outcome: Result.fail({
                 cancelled: false,
                 defect: true,
@@ -1908,21 +1564,20 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
             (result) => {
               Queue.offerUnsafe(mailbox, {
                 _tag: "runner_exited",
-                jobId: job.id,
+                runId,
                 outcome: Result.succeed(result),
               });
             },
             (error) => {
               Queue.offerUnsafe(mailbox, {
                 _tag: "runner_exited",
-                jobId: job.id,
+                runId,
                 outcome: Result.fail(classifyCompileError(error)),
               });
             },
           );
         };
 
-        inFlightBuildKeys.add(buildKey);
         yield* Effect.sync(launchCompileRunner);
         return;
       }
@@ -1932,21 +1587,54 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
       activeRun: RunningCompileState,
       error: PapilotRpcError,
     ) {
-      inFlightBuildKeys.delete(activeRun.buildKey);
       running = null;
       activeProgress = null;
-      yield* removeDirectoryWithRetry(activeRun.outDir).pipe(Effect.ignore);
-      yield* pruneSupersededBuildDirs(projectId).pipe(Effect.ignore);
+      const jobs = activeRun.jobs.splice(0);
       if (deleting) {
-        yield* failJob(activeRun.job, error);
+        for (const job of jobs) yield* failJob(job, error);
         yield* commitPendingDelete();
         return;
       }
-      if (pending === null) {
+      if (pending.length === 0) {
         yield* flushTerminalIfIdle();
       }
-      yield* failJob(activeRun.job, error);
-      if (pending !== null) {
+      for (const job of jobs) yield* failJob(job, error);
+      if (pending.length > 0) {
+        yield* tryStartPending();
+      }
+    });
+
+    const finishRun = Effect.fn("ManuscriptService.actor.finishRun")(function* (
+      activeRun: RunningCompileState,
+      row: ManuscriptBuildRow,
+      problems: ReadonlyArray<BuildProblem>,
+    ) {
+      running = null;
+      activeProgress = null;
+      buildingPublished = false;
+      const currentPaper = yield* getPaper(projectId).pipe(Effect.orElseSucceed(() => null));
+      const currentBuild = yield* readCurrentBuildState(projectId);
+      if (!closed && !deleting) {
+        yield* publishBestEffort(projectId, { type: "build_updated", build: currentBuild });
+        if (currentPaper?.main === activeRun.paper.main) {
+          yield* publishBestEffort(projectId, {
+            type: "problems_updated",
+            problems: countProblems(problems),
+          });
+          if (row.status === "ready") {
+            yield* publishBestEffort(projectId, {
+              type: "outline_updated",
+              outline: activeRun.outline,
+            });
+          }
+        }
+      }
+      const [hasPdf, hasSynctex] = yield* Effect.promise(() =>
+        Promise.all([fileExistsAsync(row.pdf_path), fileExistsAsync(row.synctex_path)]),
+      );
+      const build = rowToManuscriptBuild(row, undefined, undefined, { hasPdf, hasSynctex });
+      for (const job of activeRun.jobs.splice(0)) yield* succeedJob(job, build);
+      if (pending.length > 0) {
         yield* tryStartPending();
       }
     });
@@ -1963,7 +1651,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
         case "delete_project":
         case "shutdown": {
           yield* handleControlCommand(cmd);
-          if (!closed && !deleting && running === null && pending !== null) {
+          if (!closed && !deleting && running === null && pending.length > 0) {
             yield* tryStartPending();
           }
           return;
@@ -1974,7 +1662,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
             closed ||
             deleting ||
             running === null ||
-            running.job.id !== cmd.jobId ||
+            running.runId !== cmd.runId ||
             running.phase !== "compiling" ||
             running.cancelled
           ) {
@@ -2000,16 +1688,17 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
         }
 
         case "runner_exited": {
-          if (running === null || running.job.id !== cmd.jobId) {
+          if (running === null || running.runId !== cmd.runId) {
             return;
           }
           const activeRun = running;
+          const outcome = cmd.outcome;
 
           if (
             !closed &&
             !deleting &&
             !activeRun.cancelled &&
-            Result.isSuccess(cmd.outcome) &&
+            Result.isSuccess(outcome) &&
             (activeRun.progress.step !== activeRun.lastPublishedStep ||
               activeRun.progress.pass !== activeRun.lastPublishedPass ||
               activeRun.progress.pages !== activeRun.lastPublishedPages)
@@ -2023,13 +1712,24 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
             });
           }
 
-          if (closed || deleting || activeRun.cancelled || pending !== null) {
+          // latexmk finished on its own (with or without TeX errors): its build directory is
+          // consistent. After a kill the marker stays and the next compile starts from scratch.
+          const exitedNormally =
+            Result.isSuccess(outcome) ||
+            (!outcome.failure.cancelled && !outcome.failure.defect && !outcome.failure.killed);
+          if (exitedNormally) {
+            yield* Effect.promise(() =>
+              NodeFS.promises.rm(activeRun.dirs.marker, { force: true }).catch(() => undefined),
+            );
+          }
+
+          if (closed || deleting || activeRun.cancelled) {
             yield* cleanupAbandonedRun(activeRun, makeConflictError());
             return;
           }
 
-          if (Result.isFailure(cmd.outcome)) {
-            const err = cmd.outcome.failure;
+          if (Result.isFailure(outcome)) {
+            const err = outcome.failure;
             if (err.cancelled) {
               yield* cleanupAbandonedRun(
                 activeRun,
@@ -2045,82 +1745,63 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
               return;
             }
 
-            const failureId = nextId();
-            const details = err.details;
+            // Keep serving the last good PDF; publish this run's log and problems.
             const logText = err.log;
             const logPath = NodePath.join(
-              activeRun.outDir,
-              `${NodePath.posix.basename(activeRun.mainFile, ".tex")}.log`,
+              activeRun.dirs.published,
+              `${safeJobName(activeRun.paper.main)}.log`,
             );
-            if (logText && !NodeFS.existsSync(logPath)) {
-              yield* Effect.promise(() =>
-                NodeFS.promises
-                  .mkdir(activeRun.outDir, { recursive: true })
-                  .then(() => NodeFS.promises.writeFile(logPath, logText, "utf8"))
-                  .catch(() => undefined),
-              );
-            }
+            const logWritten = logText
+              ? yield* Effect.promise(() =>
+                  NodeFS.promises
+                    .mkdir(activeRun.dirs.published, { recursive: true })
+                    .then(() => writeFileAtomically(logPath, logText))
+                    .then(
+                      () => true,
+                      () => false,
+                    ),
+                )
+              : false;
             const collected = logText
               ? collectProblems(logText, {
                   cwd: activeRun.cwd,
-                  root: activeRun.job.project.workspaceRoot,
+                  root: activeRun.jobs[0]?.project.workspaceRoot ?? activeRun.cwd,
                   sourceDir: activeRun.paper.sourceDir,
-                  outDir: activeRun.outDir,
+                  outDir: activeRun.dirs.build,
                 })
               : [];
             const rawProblems: BuildProblem[] = sortProblems(
               collected.length > 0
                 ? collected.map(({ source: _source, occurrence: _occ, ...problem }) => problem)
-                : fallbackDiagnosticProblems(details.length > 0 ? details : [err.message]),
+                : fallbackDiagnosticProblems(err.details.length > 0 ? err.details : [err.message]),
             );
+            const existing = activeRun.existingRow;
             const failedAt = yield* Clock.currentTimeMillis;
             const failedRow: ManuscriptBuildRow = {
               project_id: projectId,
               document: activeRun.paper.main,
-              build_key: activeRun.buildKey,
+              build_key: existing?.build_key ?? nextId(),
               status: "failed",
-              tree_hash: activeRun.initialTreeHash,
-              config_hash: activeRun.configHash,
-              deps_json: null,
-              pdf_path: activeRun.existingRow?.pdf_path ?? null,
-              synctex_path: activeRun.existingRow?.synctex_path ?? null,
-              log_path: NodeFS.existsSync(logPath) ? logPath : null,
-              pages_json: activeRun.existingRow?.pages_json ?? null,
+              pdf_path: existing?.pdf_path ?? null,
+              synctex_path: existing?.synctex_path ?? null,
+              log_path: logWritten ? logPath : null,
+              pages_json: existing?.pages_json ?? null,
               problems_json: toJsonString(rawProblems),
               error: err.message,
-              failure_id: failureId,
-              built_at: activeRun.existingRow?.built_at ?? null,
+              failure_id: nextId(),
+              built_at: existing?.built_at ?? null,
               updated_at: failedAt,
             };
             yield* actorSaveBuildRow(failedRow);
-            inFlightBuildKeys.delete(activeRun.buildKey);
-            running = null;
-            activeProgress = null;
-            buildingPublished = false;
-
-            const currentPaper = yield* getPaper(projectId).pipe(Effect.orElseSucceed(() => null));
-            const currentBuild = yield* readCurrentBuildState(projectId);
-            if (!closed && !deleting) {
-              yield* publishBestEffort(projectId, { type: "build_updated", build: currentBuild });
-              if (currentPaper?.main === activeRun.paper.main) {
-                yield* publishBestEffort(projectId, {
-                  type: "problems_updated",
-                  problems: countProblems(rawProblems),
-                });
-              }
-            }
-            yield* pruneSupersededBuildDirs(projectId).pipe(Effect.ignore);
-            yield* succeedJob(activeRun.job, rowToManuscriptBuild(failedRow));
-            if (pending !== null) {
-              yield* tryStartPending();
-            }
+            yield* finishRun(activeRun, failedRow, rawProblems);
             return;
           }
 
-          // Run post-processing off the actor loop so cancel/supersede/root-change can arrive
-          // before SQLite commit and abort committing `ready`.
+          // Post-process off the actor loop so cancel, delete or a root change can still arrive
+          // before the commit.
           activeRun.phase = "postprocessing";
-          const compiled = cmd.outcome.success;
+          const compiled = outcome.success;
+          const workspaceRoot = activeRun.jobs[0]?.project.workspaceRoot ?? activeRun.cwd;
           yield* Effect.forkIn(
             Effect.gen(function* () {
               const pages = yield* Effect.sync(() => readPdfPageSizes(compiled.pdfPath));
@@ -2135,9 +1816,9 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
               const logText = logBuf.toString("latin1");
               const parsedProblems = collectProblems(logText, {
                 cwd: activeRun.cwd,
-                root: activeRun.job.project.workspaceRoot,
+                root: workspaceRoot,
                 sourceDir: activeRun.paper.sourceDir,
-                outDir: activeRun.outDir,
+                outDir: compiled.outDir,
               });
               const locatedProblems: BuildProblem[] =
                 compiled.synctexPath && pages.length > 0 && parsedProblems.length > 0
@@ -2147,38 +1828,28 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
                         compiled.pdfPath,
                         makePageGeometryLookup(pages),
                         undefined,
-                        { root: activeRun.job.project.workspaceRoot, cwd: activeRun.cwd },
+                        { root: workspaceRoot, cwd: activeRun.cwd },
                       ),
                     )
                   : parsedProblems.map(
                       ({ source: _source, occurrence: _occ, ...problem }) => problem,
                     );
-              const sortedProblems = sortProblems(locatedProblems);
-              const manifestCwd = yield* Effect.promise(() =>
-                NodeFS.promises
-                  .realpath(compiled.dependencyCwd ?? activeRun.cwd)
-                  .catch(() => activeRun.cwd),
-              );
-              const baseRawPaths = activeRun.baseInputFiles.map((rel) =>
-                toCwdRawPath(activeRun.canonicalWorkspaceRoot, manifestCwd, rel),
-              );
-              const compiledRawPaths =
-                compiled.recordedInputs !== undefined
-                  ? compiled.recordedInputs.map((entry) => entry.rawPath)
-                  : compiled.dependencies.map((rel) =>
-                      toCwdRawPath(activeRun.canonicalWorkspaceRoot, manifestCwd, rel),
-                    );
-              const postBuild = yield* Effect.promise(() =>
-                buildDependencyManifestAsync(activeRun.canonicalWorkspaceRoot, manifestCwd, [
-                  ...baseRawPaths,
-                  ...compiledRawPaths,
-                ]),
-              );
+              const pdfSha = yield* Effect.tryPromise({
+                try: () => sha256FileAsync(compiled.pdfPath),
+                catch: (error) =>
+                  new PapilotRpcError({
+                    code: "internal_error",
+                    message: `Failed to read the built PDF: ${error instanceof Error ? error.message : String(error)}`,
+                  }),
+              });
               return {
                 compiled,
                 pages,
-                sortedProblems,
-                postBuild,
+                sortedProblems: sortProblems(locatedProblems),
+                key: NodeCrypto.createHash("sha256")
+                  .update(`${activeRun.paper.main}\0${pdfSha}`)
+                  .digest("hex")
+                  .slice(0, 16),
               } satisfies PostProcessResult;
             }).pipe(
               Effect.catchCause((cause) => {
@@ -2197,7 +1868,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
                 Effect.sync(() => {
                   Queue.offerUnsafe(mailbox, {
                     _tag: "runner_postprocessed",
-                    jobId: activeRun.job.id,
+                    runId: activeRun.runId,
                     outcome: postOutcome,
                   });
                 }),
@@ -2209,92 +1880,50 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
         }
 
         case "runner_postprocessed": {
-          if (running === null || running.job.id !== cmd.jobId) {
+          if (running === null || running.runId !== cmd.runId) {
             return;
           }
           const activeRun = running;
 
-          // Check cancel/supersede/delete/shutdown under the actor BEFORE committing `ready`.
-          if (closed || deleting || activeRun.cancelled || pending !== null) {
+          // Check cancel/delete/shutdown under the actor BEFORE publishing.
+          if (closed || deleting || activeRun.cancelled) {
             yield* cleanupAbandonedRun(activeRun, makeConflictError());
             return;
           }
-
           if (Result.isFailure(cmd.outcome)) {
             yield* cleanupAbandonedRun(activeRun, cmd.outcome.failure);
             return;
           }
 
-          const { compiled, pages, sortedProblems, postBuild } = cmd.outcome.success;
-          const postBuildManifest = postBuild.manifest;
-
-          // Detect edits, deletions, symlink retargets, escapes, missing recorder, or unreadable deps.
-          const hasUnresolvableRecordedDeps =
-            compiled.dependenciesCacheable === false ||
-            (compiled.unresolvableDependencies?.length ?? 0) > 0;
-          let modifiedDuringBuild =
-            hasUnresolvableRecordedDeps ||
-            postBuild.missingOrUnreadable.length > 0 ||
-            postBuildManifest.entries.length === 0;
-          if (!modifiedDuringBuild) {
-            const postBuildRelatives = new Set(
-              postBuildManifest.entries.map((entry) => entry.relative),
-            );
-            for (const baseFile of activeRun.baseInputFiles) {
-              if (activeRun.preBuildByRelative.has(baseFile) && !postBuildRelatives.has(baseFile)) {
-                modifiedDuringBuild = true;
-                break;
-              }
-            }
-          }
-          if (!modifiedDuringBuild) {
-            const buildStartMsBig = BigInt(activeRun.buildStartWallMs);
-            for (const entry of postBuildManifest.entries) {
-              const preEntry = activeRun.preBuildByRawPath.get(entry.rawPath);
-              if (preEntry !== undefined) {
-                if (
-                  entry.realPath !== preEntry.realPath ||
-                  entry.targetStamp !== preEntry.targetStamp ||
-                  entry.lookupStamp !== preEntry.lookupStamp
-                ) {
-                  modifiedDuringBuild = true;
-                  break;
-                }
-                continue;
-              }
-              const preByRel = activeRun.preBuildByRelative.get(entry.relative);
-              if (preByRel !== undefined) {
-                if (entry.targetStamp !== preByRel.targetStamp) {
-                  modifiedDuringBuild = true;
-                  break;
-                }
-                continue;
-              }
-              if (
-                activeRun.buildStartWallMs > 0 &&
-                (stampModifiedAfterMs(entry.targetStamp, buildStartMsBig) ||
-                  stampModifiedAfterMs(entry.lookupStamp, buildStartMsBig))
-              ) {
-                modifiedDuringBuild = true;
-                break;
-              }
-            }
+          const { compiled, pages, sortedProblems, key } = cmd.outcome.success;
+          const published = yield* Effect.tryPromise({
+            try: () =>
+              publishArtifacts(activeRun.dirs, compiled, {
+                pdfUnchanged:
+                  key === activeRun.existingRow?.build_key &&
+                  activeRun.existingRow.pdf_path ===
+                    NodePath.join(activeRun.dirs.published, NodePath.basename(compiled.pdfPath)),
+              }),
+            catch: (error) =>
+              rpcError(
+                "internal_error",
+                `Failed to publish the built PDF: ${error instanceof Error ? error.message : String(error)}`,
+              ),
+          }).pipe(Effect.result);
+          if (Result.isFailure(published)) {
+            yield* cleanupAbandonedRun(activeRun, published.failure);
+            return;
           }
 
-          const treeHash = modifiedDuringBuild ? null : hashDependencyManifest(postBuildManifest);
-          const depsJson = modifiedDuringBuild ? "[]" : toJsonString(postBuildManifest);
           const builtAt = yield* Clock.currentTimeMillis;
           const readyRow: ManuscriptBuildRow = {
             project_id: projectId,
             document: activeRun.paper.main,
-            build_key: activeRun.buildKey,
+            build_key: key,
             status: "ready",
-            tree_hash: treeHash,
-            config_hash: activeRun.configHash,
-            deps_json: depsJson,
-            pdf_path: compiled.pdfPath,
-            synctex_path: compiled.synctexPath,
-            log_path: compiled.logPath,
+            pdf_path: published.success.pdfPath,
+            synctex_path: published.success.synctexPath,
+            log_path: published.success.logPath,
             pages_json: toJsonString(pages),
             problems_json: toJsonString(sortedProblems),
             error: null,
@@ -2303,43 +1932,7 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
             updated_at: builtAt,
           };
           yield* actorSaveBuildRow(readyRow);
-          inFlightBuildKeys.delete(activeRun.buildKey);
-          running = null;
-          activeProgress = null;
-          buildingPublished = false;
-
-          const currentPaper = yield* getPaper(projectId).pipe(Effect.orElseSucceed(() => null));
-          const currentBuild = yield* readCurrentBuildState(projectId);
-          if (!closed && !deleting) {
-            yield* publishBestEffort(projectId, { type: "build_updated", build: currentBuild });
-            if (currentPaper?.main === activeRun.paper.main) {
-              yield* publishBestEffort(projectId, {
-                type: "problems_updated",
-                problems: countProblems(sortedProblems),
-              });
-              yield* publishBestEffort(projectId, {
-                type: "outline_updated",
-                outline: activeRun.outline,
-              });
-            }
-          }
-          yield* pruneSupersededBuildDirs(projectId).pipe(Effect.ignore);
-          const [readyHasPdf, readyHasSynctex] = yield* Effect.promise(() =>
-            Promise.all([
-              fileExistsAsync(readyRow.pdf_path),
-              fileExistsAsync(readyRow.synctex_path),
-            ]),
-          );
-          yield* succeedJob(
-            activeRun.job,
-            rowToManuscriptBuild(readyRow, undefined, undefined, {
-              hasPdf: readyHasPdf,
-              hasSynctex: readyHasSynctex,
-            }),
-          );
-          if (pending !== null) {
-            yield* tryStartPending();
-          }
+          yield* finishRun(activeRun, readyRow, sortedProblems);
           return;
         }
       }
@@ -2367,10 +1960,9 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
               if (running !== null) {
                 const activeRun = running;
                 activeRun.controller.abort();
-                inFlightBuildKeys.delete(activeRun.buildKey);
                 running = null;
                 activeProgress = null;
-                yield* failJob(activeRun.job, err);
+                for (const job of activeRun.jobs.splice(0)) yield* failJob(job, err);
               }
               yield* flushTerminalIfIdle();
             });
@@ -2390,14 +1982,9 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
             running = null;
             activeProgress = null;
             activeRun.controller.abort();
-            inFlightBuildKeys.delete(activeRun.buildKey);
-            yield* failJob(activeRun.job, exitError);
+            for (const job of activeRun.jobs.splice(0)) yield* failJob(job, exitError);
           }
-          if (pending !== null) {
-            const superseded = pending;
-            pending = null;
-            yield* failJob(superseded, exitError);
-          }
+          yield* failPending(exitError);
           const drained = yield* Queue.clear(mailbox).pipe(
             Effect.catchCause(() => Effect.succeed([] as ProjectActorCommand[])),
           );
@@ -2571,7 +2158,6 @@ const makeManuscriptServiceWith = Effect.fn("ManuscriptService.make")(function* 
   const deletePaperForProject = Effect.fn("ManuscriptService.deletePaperForProject")(function* (
     projectId: ProjectId,
   ) {
-    bumpProjectLifecycleGen(projectId);
     const trashDir = yield* deleteProjectStateViaActor(projectId);
     const buildsParent = NodePath.join(host.stateDir, "papilot", "builds");
     const trashPrefix = `.trash-${safeSegment(projectId)}-`;

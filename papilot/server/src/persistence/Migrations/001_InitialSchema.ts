@@ -24,7 +24,6 @@ export default Effect.gen(function* () {
       document TEXT NOT NULL,
       build_key TEXT NOT NULL,
       status TEXT NOT NULL,
-      tree_hash TEXT,
       pdf_path TEXT,
       synctex_path TEXT,
       log_path TEXT,

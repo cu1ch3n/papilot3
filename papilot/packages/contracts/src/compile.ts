@@ -91,7 +91,6 @@ export const ManuscriptBuild = Schema.Struct({
   error: Schema.optionalKey(Schema.String),
   failureId: Schema.optionalKey(Schema.String),
   current: Schema.Boolean,
-  tree: Schema.optionalKey(Schema.String),
   problems: Schema.optionalKey(BuildProblemCounts),
   progress: Schema.optionalKey(BuildProgress),
   document: Schema.optionalKey(Schema.String),

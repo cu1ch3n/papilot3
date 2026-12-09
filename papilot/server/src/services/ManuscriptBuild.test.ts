@@ -1,23 +1,21 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Disposable LaTeX fixtures for build service tests.
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
-import * as NodeModule from "node:module";
 import * as NodePath from "node:path";
 import * as NodeUtil from "node:util";
 
-import { describe, expect, it, vi } from "@effect/vitest";
+import { describe, expect, it } from "@effect/vitest";
 import {
   countProblems,
   type BuildProblem,
   type ManuscriptBuild,
   type PageDimensions,
+  type PapilotRpcError,
 } from "@papilot/contracts";
 import {
   BuildCancelledError,
   BuildError,
-  collectBuildDependencies,
   compileLatex,
-  getTexDistributionRoots,
   readBoundedFile,
   type CompileOptions,
   type CompileResult,
@@ -29,7 +27,6 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
@@ -55,41 +52,64 @@ import {
 const hasLatexmk = Boolean(whichExecutable("latexmk") && whichExecutable("pdflatex"));
 const hasBibtex = Boolean(hasLatexmk && whichExecutable("bibtex"));
 
-function minimalFdb(inputs: ReadonlyArray<string>): string {
-  return [
-    "# Fdb version 4",
-    `["pdflatex"] 1 "./main.tex" "out/main.pdf" "main" 1 0`,
-    ...inputs.map((entry) => `  "${entry}" 1700000000.25 10 abc ""`),
-    "  (generated)",
-    '  "out/main.pdf"',
-    "  (rewritten before read)",
-    "",
-  ].join("\n");
+function stubCompileResult(outDir: string, mainFile = "main.tex", body = "stub"): CompileResult {
+  NodeFS.mkdirSync(outDir, { recursive: true });
+  const jobName = NodePath.posix.basename(mainFile, ".tex");
+  const pdfPath = NodePath.join(outDir, `${jobName}.pdf`);
+  const logPath = NodePath.join(outDir, `${jobName}.log`);
+  NodeFS.writeFileSync(pdfPath, `%PDF-1.4\n% ${body}\n%%EOF\n`);
+  NodeFS.writeFileSync(logPath, `(./${mainFile})\n`);
+  return {
+    pdfPath,
+    synctexPath: null,
+    logPath,
+    outDir,
+    jobName,
+    warnings: [],
+    errors: [],
+    transcript: "",
+    seconds: 0.01,
+  };
 }
 
 describe("ManuscriptService build pipeline", () => {
   it.live.skipIf(!hasLatexmk)(
-    "compiles a disposable LaTeX paper, validates dependency & config cache, reports nested-root problems without doubled prefix, and streams build updates",
+    "runs latexmk in place: no TeX pass when unchanged, an edited section shows in the PDF, and a TeX error keeps the last good PDF with parsed errors",
     () => {
       const workspace = createTestWorkspace("papilot-build-service-");
-      const paperDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "paper"), {
-        "paper/macros.tex": "\\newcommand{\\greeting}{Hello world}\n",
-        "paper/main.tex": [
+      const mainTex = (body: string) =>
+        [
+          "\\pdfcompresslevel=0 \\pdfobjcompresslevel=0",
           "\\documentclass{article}",
-          "\\input{macros}",
+          "\\input{section}",
           "\\begin{document}",
           "\\section{Introduction}",
-          "\\greeting. See Section~\\ref{sec:missing} for details.",
+          body,
           "\\end{document}",
           "",
-        ].join("\n"),
+        ].join("\n");
+      const paperDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "paper"), {
+        "paper/section.tex": "\\newcommand{\\sectiontext}{Version 4242}\n",
+        "paper/main.tex": mainTex("\\sectiontext. See Section~\\ref{sec:missing}."),
       });
       const project = workspace.addProject("proj-build", paperDir, "Build Paper");
+      const segment = (value: string) =>
+        NodeCrypto.createHash("sha256").update(value).digest("hex").slice(0, 24);
+      const buildDir = NodePath.join(
+        workspace.stateDir,
+        "papilot",
+        "builds",
+        segment(project.projectId),
+        segment("paper/main.tex"),
+        "build",
+      );
+      const statNs = (path: string) => NodeFS.statSync(path, { bigint: true }).mtimeNs;
 
       return Effect.gen(function* () {
         const manuscripts = yield* ManuscriptService;
+        const projectId = project.projectId;
 
-        const streamFiber = yield* manuscripts.subscribe({ projectId: project.projectId }).pipe(
+        const streamFiber = yield* manuscripts.subscribe({ projectId }).pipe(
           Stream.takeUntil(
             (event) => event.type === "build_updated" && event.build.status === "ready",
           ),
@@ -98,70 +118,69 @@ describe("ManuscriptService build pipeline", () => {
         );
         yield* Effect.yieldNow;
 
-        const built = yield* manuscripts.compile({ projectId: project.projectId });
+        const built = yield* manuscripts.compile({ projectId });
         expect(built.status).toBe("ready");
         expect(built.current).toBe(true);
-        expect(built.key).toBeDefined();
         expect(built.pages?.length).toBe(1);
-        expect(built.pdfUrl).toContain(`/api/papilot/projects/${project.projectId}/builds/`);
+        expect(built.pdfUrl).toContain(`/api/papilot/projects/${projectId}/builds/`);
         expect(built.synctexUrl).toContain("/synctex");
         expect(built.problems?.warnings ?? 0).toBeGreaterThanOrEqual(1);
-
-        const events = yield* Fiber.join(streamFiber);
-        const types = [...events].map((event) => event.type);
+        const types = [...(yield* Fiber.join(streamFiber))].map((event) => event.type);
         expect(types[0]).toBe("snapshot");
         expect(types).toContain("build_updated");
 
-        // Item 16: Nested root paper/main.tex problem paths must NOT double-prefix ("paper/paper/main.tex").
-        const problems = yield* manuscripts.getProblems({ projectId: project.projectId });
-        expect(problems.status).toBe("ready");
-        expect(problems.log).toBe(true);
+        // Nested root problem paths are not double-prefixed ("paper/paper/main.tex").
+        const problems = yield* manuscripts.getProblems({ projectId });
         const missingRef = problems.problems.find(
           (p) => p.kind === "reference" && p.key === "sec:missing",
         );
-        expect(missingRef).toBeDefined();
         expect(missingRef?.file).toBe("paper/main.tex");
 
-        // Item 9: Unchanged inputs hit cache (same key), while editing a non-outline dependency invalidates cache.
-        const cached = yield* manuscripts.compile({ projectId: project.projectId });
-        expect(cached.key).toBe(built.key);
+        // Unchanged: latexmk's own "nothing to do" — no TeX pass rewrites the PDF or the log.
+        const pdfBefore = statNs(NodePath.join(buildDir, "main.pdf"));
+        const logBefore = statNs(NodePath.join(buildDir, "main.log"));
+        const unchanged = yield* manuscripts.compile({ projectId });
+        expect(unchanged.key).toBe(built.key);
+        expect(statNs(NodePath.join(buildDir, "main.pdf"))).toBe(pdfBefore);
+        expect(statNs(NodePath.join(buildDir, "main.log"))).toBe(logBefore);
 
+        // An edited section rebuilds and the published PDF shows the new text.
         NodeFS.writeFileSync(
-          NodePath.join(paperDir, "paper/macros.tex"),
-          "\\newcommand{\\greeting}{Updated macro text}\n",
+          NodePath.join(paperDir, "paper/section.tex"),
+          "\\newcommand{\\sectiontext}{Version 7373}\n",
         );
-        const rebuiltAfterDepEdit = yield* manuscripts.compile({ projectId: project.projectId });
-        expect(rebuiltAfterDepEdit.status).toBe("ready");
-        expect(rebuiltAfterDepEdit.key).not.toBe(built.key);
-
-        // Changing effective compiler configuration (haltOnError) also invalidates cache.
-        yield* manuscripts.configurePaper({
-          projectId: project.projectId,
-          haltOnError: true,
-        });
-        const rebuiltAfterConfig = yield* manuscripts.compile({ projectId: project.projectId });
-        expect(rebuiltAfterConfig.status).toBe("ready");
-        expect(rebuiltAfterConfig.key).not.toBe(rebuiltAfterDepEdit.key);
-
-        const logResult = yield* manuscripts.getLog({ projectId: project.projectId });
+        const edited = yield* manuscripts.compile({ projectId });
+        expect(edited.status).toBe("ready");
+        expect(edited.key).not.toBe(built.key);
+        const editedArtifact = yield* manuscripts.resolveBuildArtifact(projectId, "latest");
+        const editedPdf = NodeFS.readFileSync(editedArtifact!.pdfPath, "latin1");
+        expect(editedPdf).toContain("7373");
+        expect(editedPdf).not.toContain("4242");
+        const logResult = yield* manuscripts.getLog({ projectId });
         expect(logResult.log).toContain("sec:missing");
 
-        const artifact = yield* manuscripts.resolveBuildArtifact(project.projectId, "latest");
-        expect(artifact).not.toBeNull();
-        expect(NodeFS.existsSync(artifact!.pdfPath)).toBe(true);
-
-        // A broken LaTeX edit with haltOnError produces a failed build status & problem entry.
+        // A TeX error that yields no PDF keeps serving the last good PDF and reports the errors.
         NodeFS.writeFileSync(
           NodePath.join(paperDir, "paper/main.tex"),
-          "\\documentclass{article}\n\\begin{document}\n\\undefinedcommandhere\n\\end{document}\n",
+          mainTex("\\input{does-not-exist}"),
         );
-        const failed = yield* manuscripts.compile({
-          projectId: project.projectId,
-          force: true,
-        });
+        const failed = yield* manuscripts.compile({ projectId });
         expect(failed.status).toBe("failed");
+        expect(failed.current).toBe(false);
         expect(failed.failureId).toBeDefined();
         expect(failed.problems?.errors ?? 0).toBeGreaterThanOrEqual(1);
+        expect(failed.key).toBe(edited.key);
+        expect(failed.pdfUrl).toBeDefined();
+        const failedProblems = yield* manuscripts.getProblems({ projectId });
+        expect(failedProblems.problems.some((p) => p.severity === "error")).toBe(true);
+        const kept = yield* manuscripts.resolveBuildArtifact(projectId, "latest");
+        expect(NodeFS.readFileSync(kept!.pdfPath, "latin1")).toBe(editedPdf);
+
+        // latexmk recovers in the same build directory once the error is fixed.
+        NodeFS.writeFileSync(NodePath.join(paperDir, "paper/main.tex"), mainTex("\\sectiontext."));
+        const recovered = yield* manuscripts.compile({ projectId });
+        expect(recovered.status).toBe("ready");
+        expect(recovered.current).toBe(true);
       }).pipe(
         Effect.provide(makePapilotTestLayer(workspace)),
         Effect.ensuring(Effect.sync(() => workspace.cleanup())),
@@ -170,200 +189,235 @@ describe("ManuscriptService build pipeline", () => {
   );
 
   it.live(
-    "awaits child exit before releasing semaphore on fiber interruption, drops superseded waiters, streams live progress & cancellation terminal state, preserves snapshot/subscribe continuity, and prunes old build dirs",
+    "wipes the build directory after a kill, a timeout or a crash and for Clean rebuild, but not after a TeX error",
+    () => {
+      const workspace = createTestWorkspace("papilot-build-wipe-");
+      const paperDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "paper"));
+      const project = workspace.addProject("proj-wipe", paperDir, "Wipe Paper");
+
+      type Step = "ok" | "tex-error" | "hang" | "timeout";
+      const steps: Step[] = [];
+      const sawLeftover: boolean[] = [];
+      const started = { next: Promise.withResolvers<void>() };
+      let markerPath = "";
+
+      const compileRunner = async (opts: CompileOptions): Promise<CompileResult> => {
+        const leftover = NodePath.join(opts.outDir, "main.aux");
+        sawLeftover.push(NodeFS.existsSync(leftover));
+        NodeFS.writeFileSync(leftover, "\\relax\n");
+        markerPath = NodePath.join(NodePath.dirname(opts.outDir), "compiling");
+        const step = steps.shift() ?? "ok";
+        started.next.resolve();
+        if (step === "tex-error")
+          throw new BuildError(
+            "Undefined control sequence.",
+            [],
+            "! Undefined control sequence.\n",
+          );
+        if (step === "timeout")
+          throw new BuildError("LaTeX compilation timed out after 300s.", [], undefined, true);
+        if (step === "hang") {
+          await new Promise<void>((resolve) =>
+            opts.signal?.addEventListener("abort", () => resolve(), { once: true }),
+          );
+          throw new BuildCancelledError();
+        }
+        return stubCompileResult(opts.outDir);
+      };
+
+      return Effect.gen(function* () {
+        const manuscripts = yield* ManuscriptService;
+        const projectId = project.projectId;
+        const compileStep = (step: Step, input: { force?: boolean } = {}) => {
+          steps.push(step);
+          return manuscripts.compile({ projectId, ...input }).pipe(Effect.result);
+        };
+
+        yield* compileStep("ok"); // fresh directory
+        yield* compileStep("ok"); // latexmk keeps its aux files between compiles
+        yield* compileStep("tex-error");
+        yield* compileStep("ok"); // a TeX error doesn't wipe
+        expect(NodeFS.existsSync(markerPath)).toBe(false);
+
+        started.next = Promise.withResolvers<void>();
+        steps.push("hang");
+        const hung = yield* manuscripts.compile({ projectId }).pipe(Effect.forkChild);
+        yield* Effect.promise(() => started.next.promise);
+        expect((yield* manuscripts.cancelCompile(projectId)).cancelled).toBe(true);
+        expect(Result.isFailure(yield* Fiber.join(hung).pipe(Effect.result))).toBe(true);
+        expect(NodeFS.existsSync(markerPath)).toBe(true);
+        yield* compileStep("ok"); // after a kill
+
+        yield* compileStep("timeout");
+        yield* compileStep("ok"); // after a timeout
+
+        NodeFS.writeFileSync(markerPath, ""); // the server died mid-compile
+        yield* compileStep("ok"); // after a crash
+
+        const rebuilt = yield* compileStep("ok", { force: true }); // Clean rebuild
+        expect(Result.isSuccess(rebuilt) && rebuilt.success.status).toBe("ready");
+
+        expect(sawLeftover).toEqual([
+          false,
+          true,
+          true,
+          true,
+          true,
+          false,
+          true,
+          false,
+          false,
+          false,
+        ]);
+      }).pipe(
+        Effect.provide(makePapilotTestLayer(workspace, { compileRunner, progressCoalesceMs: 0 })),
+        Effect.ensuring(Effect.sync(() => workspace.cleanup())),
+      );
+    },
+  );
+
+  it.live("deleting a project cancels its compile and removes its build directory", () => {
+    const workspace = createTestWorkspace("papilot-build-delete-");
+    const paperDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "paper"));
+    const project = workspace.addProject("proj-delete", paperDir, "Delete Paper");
+    const projectBuilds = NodePath.join(
+      workspace.stateDir,
+      "papilot",
+      "builds",
+      NodeCrypto.createHash("sha256").update(project.projectId).digest("hex").slice(0, 24),
+    );
+    let calls = 0;
+    const hanging = Promise.withResolvers<void>();
+    let abortedWhileRunning = false;
+
+    const compileRunner = async (opts: CompileOptions): Promise<CompileResult> => {
+      if (++calls === 1) return stubCompileResult(opts.outDir);
+      hanging.resolve();
+      await new Promise<void>((resolve) =>
+        opts.signal?.addEventListener("abort", () => resolve(), { once: true }),
+      );
+      abortedWhileRunning = true;
+      throw new BuildCancelledError();
+    };
+
+    return Effect.gen(function* () {
+      const manuscripts = yield* ManuscriptService;
+      const projectId = project.projectId;
+      expect((yield* manuscripts.compile({ projectId })).status).toBe("ready");
+      expect(NodeFS.existsSync(projectBuilds)).toBe(true);
+
+      const running = yield* manuscripts.compile({ projectId }).pipe(Effect.forkChild);
+      yield* Effect.promise(() => hanging.promise);
+      workspace.projects.delete(projectId);
+      yield* manuscripts.deletePaperForProject(projectId);
+
+      expect(abortedWhileRunning).toBe(true);
+      expect(Result.isFailure(yield* Fiber.join(running).pipe(Effect.result))).toBe(true);
+      expect(NodeFS.existsSync(projectBuilds)).toBe(false);
+      expect(yield* manuscripts.getPaper(projectId)).toBeNull();
+      expect(yield* manuscripts.resolveBuildArtifact(projectId, "latest")).toBeNull();
+    }).pipe(
+      Effect.provide(makePapilotTestLayer(workspace, { compileRunner, progressCoalesceMs: 0 })),
+      Effect.ensuring(Effect.sync(() => workspace.cleanup())),
+    );
+  });
+
+  it.live(
+    "coalesces requests during a compile into one follow-up, lets interrupted callers detach without killing the compile, streams progress and the cancel terminal state, and buffers deltas before the snapshot",
     () => {
       const workspace = createTestWorkspace("papilot-build-concurrency-");
       const paperDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "paper"));
       const project = workspace.addProject("proj-conc", paperDir, "Concurrency Paper");
 
-      const timeline: string[] = [];
-      let callCount = 0;
-      let releaseFirstAbort: (() => void) | null = null;
-      let firstStarted: (() => void) | null = null;
-      const firstStartedPromise = new Promise<void>((resolve) => {
-        firstStarted = resolve;
-      });
-      let firstAbortObserved: (() => void) | null = null;
-      const firstAbortObservedPromise = new Promise<void>((resolve) => {
-        firstAbortObserved = resolve;
-      });
-
-      let mode: "interrupt" | "supersede" | "progress-cancel" | "retention" = "interrupt";
-      let supersedeStartResolve: (() => void) | null = null;
-      const supersedeStartedPromise = new Promise<void>((resolve) => {
-        supersedeStartResolve = resolve;
-      });
-      let supersedeAbortResolve: (() => void) | null = null;
-      const supersedeAbortedPromise = new Promise<void>((resolve) => {
-        supersedeAbortResolve = resolve;
-      });
-      let releaseSupersedeFirst: (() => void) | null = null;
-
-      let progressStartResolve: (() => void) | null = null;
-      const progressStartedPromise = new Promise<void>((resolve) => {
-        progressStartResolve = resolve;
-      });
-
-      const stubPdf = (outDir: string): CompileResult => {
-        NodeFS.mkdirSync(outDir, { recursive: true });
-        const pdfPath = NodePath.join(outDir, "main.pdf");
-        const logPath = NodePath.join(outDir, "main.log");
-        NodeFS.writeFileSync(pdfPath, "%PDF-1.4\n%%EOF\n");
-        NodeFS.writeFileSync(logPath, "(./main.tex)\n");
-        return {
-          pdfPath,
-          synctexPath: null,
-          logPath,
-          outDir,
-          jobName: "main",
-          warnings: [],
-          errors: [],
-          transcript: "",
-          dependencies: ["main.tex"],
-          seconds: 0.01,
-        };
-      };
+      let calls = 0;
+      let mode: "gated" | "progress-cancel" = "gated";
+      let gate = Promise.withResolvers<void>();
+      let gateStarted = Promise.withResolvers<void>();
+      const progressStarted = Promise.withResolvers<void>();
+      const abortedRuns: boolean[] = [];
 
       const compileRunner = async (opts: CompileOptions): Promise<CompileResult> => {
-        const id = ++callCount;
-        timeline.push(`start:${mode}:${id}`);
-
-        if (mode === "interrupt" && id === 1) {
-          firstStarted?.();
-          await new Promise<void>((resolve) => {
-            opts.signal?.addEventListener(
-              "abort",
-              () => {
-                timeline.push("abort:1");
-                firstAbortObserved?.();
-                releaseFirstAbort = () => {
-                  timeline.push("exit:1");
-                  resolve();
-                };
-              },
-              { once: true },
-            );
-          });
-          throw new BuildCancelledError();
-        }
-
-        if (mode === "supersede" && id === 3) {
-          supersedeStartResolve?.();
-          await new Promise<void>((resolve) => {
-            opts.signal?.addEventListener(
-              "abort",
-              () => {
-                releaseSupersedeFirst = resolve;
-                supersedeAbortResolve?.();
-              },
-              { once: true },
-            );
-          });
-          throw new BuildCancelledError();
-        }
-
+        const id = ++calls;
         if (mode === "progress-cancel") {
-          opts.onProgress?.({
-            step: "tex",
-            pass: 1,
-            pages: 1,
-            total: 4,
-            startedAt: 1_700_000_000_000,
-          });
-          opts.onProgress?.({
-            step: "bibliography",
-            pass: 1,
-            pages: 2,
-            total: 4,
-            startedAt: 1_700_000_000_000,
-          });
-          progressStartResolve?.();
+          opts.onProgress?.({ step: "tex", pass: 1, pages: 1, total: 4, startedAt: 1 });
+          opts.onProgress?.({ step: "bibliography", pass: 1, pages: 2, total: 4, startedAt: 1 });
+          progressStarted.resolve();
           await new Promise<void>((resolve) => {
-            if (opts.signal?.aborted) {
-              resolve();
-              return;
-            }
+            if (opts.signal?.aborted) return resolve();
             opts.signal?.addEventListener("abort", () => resolve(), { once: true });
           });
           throw new BuildCancelledError();
         }
-
-        return stubPdf(opts.outDir);
+        if (id === 1) {
+          gateStarted.resolve();
+          await gate.promise;
+        }
+        abortedRuns.push(Boolean(opts.signal?.aborted));
+        return stubCompileResult(opts.outDir, "main.tex", `run ${id}`);
       };
-
-      const testLayer = makePapilotTestLayer(workspace, {
-        compileRunner,
-        maxRetainedBuildDirs: 2,
-        progressCoalesceMs: 0,
+      const rearm = () => {
+        calls = 0;
+        gate = Promise.withResolvers<void>();
+        gateStarted = Promise.withResolvers<void>();
+      };
+      // Lets forked compile requests reach the project actor's mailbox.
+      const settle = Effect.gen(function* () {
+        for (let i = 0; i < 25; i++) yield* Effect.yieldNow;
       });
+
+      const testLayer = makePapilotTestLayer(workspace, { compileRunner, progressCoalesceMs: 0 });
 
       return Effect.gen(function* () {
         const manuscripts = yield* ManuscriptService;
         const annotations = yield* AnnotationService;
+        const projectId = project.projectId;
 
-        // Item 6: Interrupting compile RPC aborts child and awaits exit BEFORE releasing semaphore permit.
-        const interruptedFiber = yield* manuscripts
-          .compile({ projectId: project.projectId, force: true })
-          .pipe(Effect.forkChild);
-        yield* Effect.promise(() => firstStartedPromise);
+        // Three requests during a compile, plus one that is interrupted, coalesce into one
+        // follow-up compile; latexmk never runs concurrently and the first run isn't aborted.
+        const first = yield* manuscripts.compile({ projectId }).pipe(Effect.forkChild);
+        yield* Effect.promise(() => gateStarted.promise);
+        const followers: Array<Fiber.Fiber<ManuscriptBuild, PapilotRpcError>> = [];
+        for (let i = 0; i < 3; i++) {
+          followers.push(yield* manuscripts.compile({ projectId }).pipe(Effect.forkChild));
+        }
+        const detached = yield* manuscripts.compile({ projectId }).pipe(Effect.forkChild);
+        yield* settle;
+        expect(calls).toBe(1);
+        yield* Fiber.interrupt(detached);
+        gate.resolve();
 
-        const interruptTask = yield* Fiber.interrupt(interruptedFiber).pipe(Effect.forkChild);
-        yield* Effect.promise(() => firstAbortObservedPromise);
+        const firstResult = yield* Fiber.join(first);
+        expect(firstResult.status).toBe("ready");
+        const followerResults: ManuscriptBuild[] = [];
+        for (const follower of followers) followerResults.push(yield* Fiber.join(follower));
+        expect(calls).toBe(2);
+        expect(abortedRuns).toEqual([false, false]);
+        expect(new Set(followerResults.map((result) => result.key)).size).toBe(1);
+        expect(followerResults[0]!.key).not.toBe(firstResult.key);
 
-        // Start second compile while first compile's child is still shutting down.
-        const secondFiber = yield* manuscripts
-          .compile({ projectId: project.projectId, force: true })
-          .pipe(Effect.forkChild);
-        yield* Effect.yieldNow;
-        // Second compile MUST NOT have started yet because first child hasn't exited.
-        expect(timeline).toEqual(["start:interrupt:1", "abort:1"]);
+        // An interrupted caller detaches; its compile still finishes and isn't aborted.
+        rearm();
+        abortedRuns.length = 0;
+        const lone = yield* manuscripts.compile({ projectId }).pipe(Effect.forkChild);
+        yield* Effect.promise(() => gateStarted.promise);
+        yield* Fiber.interrupt(lone);
+        const joined = yield* manuscripts.compile({ projectId }).pipe(Effect.forkChild);
+        yield* settle;
+        gate.resolve();
+        const joinedResult = yield* Fiber.join(joined);
+        expect(joinedResult.status).toBe("ready");
+        expect(calls).toBe(2);
+        expect(abortedRuns).toEqual([false, false]);
 
-        releaseFirstAbort!();
-        yield* Fiber.join(interruptTask);
-        const secondResult = yield* Fiber.join(secondFiber);
-        expect(secondResult.status).toBe("ready");
-        expect(timeline).toEqual(["start:interrupt:1", "abort:1", "exit:1", "start:interrupt:2"]);
-
-        // Item 8: Supersede race — two replacements arriving while A stops drop middle B without running it.
-        mode = "supersede";
-        const buildA = yield* manuscripts
-          .compile({ projectId: project.projectId, force: true })
-          .pipe(Effect.forkChild);
-        yield* Effect.promise(() => supersedeStartedPromise);
-
-        const buildB = yield* manuscripts
-          .compile({ projectId: project.projectId, force: true })
-          .pipe(Effect.forkChild);
-        yield* Effect.promise(() => supersedeAbortedPromise);
-
-        const buildC = yield* manuscripts
-          .compile({ projectId: project.projectId, force: true })
-          .pipe(Effect.forkChild);
-        // Yield a couple turns so buildC registers its sequence before A releases the lock.
-        yield* Effect.yieldNow;
-        yield* Effect.yieldNow;
-
-        releaseSupersedeFirst!();
-        const resA = yield* Fiber.join(buildA).pipe(Effect.result);
-        const resB = yield* Fiber.join(buildB).pipe(Effect.result);
-        const resC = yield* Fiber.join(buildC);
-        expect(Result.isFailure(resA)).toBe(true);
-        expect(Result.isFailure(resB)).toBe(true);
-        expect(resC.status).toBe("ready");
-        // Runner was called for A (3) and C (4), NEVER for obsolete middle B!
-        expect(callCount).toBe(4);
-
-        // Item 15: Live progress arrives WHILE compiling, and cancelCompile emits terminal build_updated.
+        // Live progress arrives while compiling, and cancelCompile emits a terminal build_updated.
         mode = "progress-cancel";
         const subOpened = yield* Deferred.make<void>();
         const progressArrived = yield* Deferred.make<void>();
         let sawProgress = false;
-        const liveSub = yield* manuscripts.subscribe({ projectId: project.projectId }).pipe(
+        const liveSub = yield* manuscripts.subscribe({ projectId }).pipe(
           Stream.tap((event) =>
             Effect.gen(function* () {
-              if (event.type === "snapshot") {
-                yield* Deferred.succeed(subOpened, undefined);
-              }
+              if (event.type === "snapshot") yield* Deferred.succeed(subOpened, undefined);
               if (event.type === "build_progress") {
                 sawProgress = true;
                 yield* Deferred.succeed(progressArrived, undefined);
@@ -378,28 +432,24 @@ describe("ManuscriptService build pipeline", () => {
           Effect.forkChild,
         );
         yield* Deferred.await(subOpened);
-
-        const runningBuild = yield* manuscripts
-          .compile({ projectId: project.projectId, force: true })
-          .pipe(Effect.forkChild);
-        yield* Effect.promise(() => progressStartedPromise);
-        // Progress MUST arrive at the subscriber BEFORE cancelCompile is invoked!
+        const runningBuild = yield* manuscripts.compile({ projectId }).pipe(Effect.forkChild);
+        yield* Effect.promise(() => progressStarted.promise);
         yield* Deferred.await(progressArrived);
-
-        const cancelled = yield* manuscripts.cancelCompile(project.projectId);
+        const cancelled = yield* manuscripts.cancelCompile(projectId);
         expect(cancelled).toEqual({ cancelled: true });
-        yield* Fiber.join(runningBuild).pipe(Effect.result);
-
-        const collectedLive = yield* Fiber.join(liveSub);
-        const lastEvent = [...collectedLive].at(-1);
+        const cancelledResult = yield* Fiber.join(runningBuild).pipe(Effect.result);
+        expect(Result.isFailure(cancelledResult)).toBe(true);
+        const lastEvent = [...(yield* Fiber.join(liveSub))].at(-1);
         expect(lastEvent?.type).toBe("build_updated");
         if (lastEvent?.type === "build_updated") {
           expect(lastEvent.build.status).not.toBe("building");
+          // The last good PDF stays published after a cancel.
+          expect(lastEvent.build.key).toBe(joinedResult.key);
         }
 
-        // Item 11: Subscribe buffers deltas before snapshot so concurrent annotations are never lost.
+        // Subscribe buffers deltas before the snapshot so concurrent annotations are never lost.
         const snapSeen = yield* Deferred.make<void>();
-        const subWithRace = yield* manuscripts.subscribe({ projectId: project.projectId }).pipe(
+        const subWithRace = yield* manuscripts.subscribe({ projectId }).pipe(
           Stream.tap((event) =>
             event.type === "snapshot" ? Deferred.succeed(snapSeen, undefined) : Effect.void,
           ),
@@ -411,8 +461,8 @@ describe("ManuscriptService build pipeline", () => {
           Effect.forkChild,
         );
         const racedNote = yield* annotations.create({
-          projectId: project.projectId,
-          key: resC.key!,
+          projectId,
+          key: joinedResult.key!,
           kind: "text",
           page: 0,
           rect: [0.1, 0.1, 0.2, 0.2],
@@ -420,8 +470,8 @@ describe("ManuscriptService build pipeline", () => {
         });
         yield* Deferred.await(snapSeen);
         const sentinelNote = yield* annotations.create({
-          projectId: project.projectId,
-          key: resC.key!,
+          projectId,
+          key: joinedResult.key!,
           kind: "text",
           page: 0,
           rect: [0.2, 0.2, 0.3, 0.3],
@@ -439,199 +489,6 @@ describe("ManuscriptService build pipeline", () => {
         }
         expect(seenIds.has(racedNote.id)).toBe(true);
         expect(seenIds.has(sentinelNote.id)).toBe(true);
-
-        // Item 18: Artifact retention prunes superseded build directories after replacement commits.
-        mode = "retention";
-        const buildRoot = NodePath.join(
-          workspace.stateDir,
-          "papilot",
-          "builds",
-          NodeCrypto.createHash("sha256").update(project.projectId).digest("hex").slice(0, 24),
-        );
-        let latestKey = "";
-        for (let i = 0; i < 4; i++) {
-          const b = yield* manuscripts.compile({ projectId: project.projectId, force: true });
-          expect(b.status).toBe("ready");
-          latestKey = b.key!;
-        }
-        const remainingDirs = NodeFS.readdirSync(buildRoot, { withFileTypes: true })
-          .filter((entry) => entry.isDirectory())
-          .map((entry) => entry.name);
-        expect(remainingDirs.length).toBeLessThanOrEqual(2);
-        expect(remainingDirs).toContain(latestKey);
-      }).pipe(Effect.provide(testLayer), Effect.ensuring(Effect.sync(() => workspace.cleanup())));
-    },
-  );
-
-  it.live(
-    "detects mid-build source edits (never caching stale PDFs), emits terminal build_updated when a cached replacement supersedes a building run, prunes cancelled build dirs, and reports cancelled: false when idle",
-    () => {
-      const workspace = createTestWorkspace("papilot-build-regressions-");
-      const paperDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "paper"));
-      const project = workspace.addProject("proj-reg", paperDir, "Regression Paper");
-
-      let runnerCalls = 0;
-      let scenario: "mid-build-edit" | "cached-supersede" | "cancel-prune" = "mid-build-edit";
-      let cachedSupersedeStarted: (() => void) | null = null;
-      const cachedSupersedeStartedPromise = new Promise<void>((resolve) => {
-        cachedSupersedeStarted = resolve;
-      });
-      let releaseCachedSupersede: (() => void) | null = null;
-
-      let cancelPruneDir = "";
-      let cancelPruneStarted: (() => void) | null = null;
-      const cancelPruneStartedPromise = new Promise<void>((resolve) => {
-        cancelPruneStarted = resolve;
-      });
-
-      const writeStubArtifacts = (outDir: string): CompileResult => {
-        NodeFS.mkdirSync(outDir, { recursive: true });
-        const pdfPath = NodePath.join(outDir, "main.pdf");
-        const logPath = NodePath.join(outDir, "main.log");
-        NodeFS.writeFileSync(pdfPath, "%PDF-1.4\n%%EOF\n");
-        NodeFS.writeFileSync(logPath, "(./main.tex)\n");
-        return {
-          pdfPath,
-          synctexPath: null,
-          logPath,
-          outDir,
-          jobName: "main",
-          warnings: [],
-          errors: [],
-          transcript: "",
-          dependencies: ["main.tex"],
-          seconds: 0.01,
-        };
-      };
-
-      const compileRunner = async (opts: CompileOptions): Promise<CompileResult> => {
-        runnerCalls += 1;
-        if (scenario === "mid-build-edit") {
-          const result = writeStubArtifacts(opts.outDir);
-          if (runnerCalls === 1) {
-            // Simulate a source edit landing while TeX is running.
-            NodeFS.writeFileSync(
-              NodePath.join(paperDir, "main.tex"),
-              "\\documentclass{article}\n\\begin{document}\n\\section{Edited mid-build}\nUpdated.\n\\end{document}\n",
-            );
-          }
-          return result;
-        }
-
-        if (scenario === "cached-supersede") {
-          cachedSupersedeStarted?.();
-          await new Promise<void>((resolve) => {
-            releaseCachedSupersede = resolve;
-          });
-          throw new BuildCancelledError();
-        }
-
-        if (scenario === "cancel-prune") {
-          cancelPruneDir = opts.outDir;
-          NodeFS.mkdirSync(opts.outDir, { recursive: true });
-          NodeFS.writeFileSync(NodePath.join(opts.outDir, "partial.aux"), "partial\n");
-          cancelPruneStarted?.();
-          await new Promise<void>((resolve) => {
-            if (opts.signal?.aborted) {
-              resolve();
-              return;
-            }
-            opts.signal?.addEventListener("abort", () => resolve(), { once: true });
-          });
-          throw new BuildCancelledError();
-        }
-
-        return writeStubArtifacts(opts.outDir);
-      };
-
-      const testLayer = makePapilotTestLayer(workspace, {
-        compileRunner,
-        progressCoalesceMs: 0,
-      });
-
-      return Effect.gen(function* () {
-        const manuscripts = yield* ManuscriptService;
-
-        // Item L (idle before any build): cancelCompile reports { cancelled: false }.
-        const cancelBeforeBuild = yield* manuscripts.cancelCompile(project.projectId);
-        expect(cancelBeforeBuild).toEqual({ cancelled: false });
-
-        // Item C: mid-build edit marks build non-current and forces the next compile to rerun.
-        const staleBuild = yield* manuscripts.compile({ projectId: project.projectId });
-        expect(staleBuild.status).toBe("ready");
-        expect(staleBuild.current).toBe(false);
-        expect(runnerCalls).toBe(1);
-
-        const freshBuild = yield* manuscripts.compile({ projectId: project.projectId });
-        expect(freshBuild.status).toBe("ready");
-        expect(freshBuild.current).toBe(true);
-        expect(freshBuild.key).not.toBe(staleBuild.key);
-        expect(runnerCalls).toBe(2);
-
-        // Item L (idle after completed build): cancelCompile reports { cancelled: false }.
-        const cancelAfterBuild = yield* manuscripts.cancelCompile(project.projectId);
-        expect(cancelAfterBuild).toEqual({ cancelled: false });
-
-        // Item F: Build A publishes "building", is superseded by cached Build B; subscriber receives terminal ready event.
-        scenario = "cached-supersede";
-        const subFReady = yield* Deferred.make<void>();
-        let sawBuildingF = false;
-        const subF = yield* manuscripts.subscribe({ projectId: project.projectId }).pipe(
-          Stream.tap((event) =>
-            Effect.gen(function* () {
-              if (event.type === "snapshot") {
-                yield* Deferred.succeed(subFReady, undefined);
-              }
-              if (event.type === "build_updated" && event.build.status === "building") {
-                sawBuildingF = true;
-              }
-            }),
-          ),
-          Stream.takeUntil(
-            (event) =>
-              sawBuildingF && event.type === "build_updated" && event.build.status === "ready",
-          ),
-          Stream.runCollect,
-          Effect.forkChild,
-        );
-        yield* Deferred.await(subFReady);
-
-        const buildAFiber = yield* manuscripts
-          .compile({ projectId: project.projectId, force: true })
-          .pipe(Effect.forkChild);
-        yield* Effect.promise(() => cachedSupersedeStartedPromise);
-
-        const buildBFiber = yield* manuscripts
-          .compile({ projectId: project.projectId, force: false })
-          .pipe(Effect.forkChild);
-        yield* Effect.yieldNow;
-        releaseCachedSupersede!();
-
-        const resA = yield* Fiber.join(buildAFiber).pipe(Effect.result);
-        const resB = yield* Fiber.join(buildBFiber);
-        expect(Result.isFailure(resA)).toBe(true);
-        expect(resB.status).toBe("ready");
-        expect(resB.key).toBe(freshBuild.key);
-        const eventsF = [...(yield* Fiber.join(subF))];
-        const terminalF = eventsF.at(-1);
-        expect(terminalF?.type).toBe("build_updated");
-        if (terminalF?.type === "build_updated") {
-          expect(terminalF.build.status).toBe("ready");
-          expect(terminalF.build.key).toBe(freshBuild.key);
-        }
-
-        // Item H: cancelling a build removes its partial outDir from disk.
-        scenario = "cancel-prune";
-        const cancelPruneFiber = yield* manuscripts
-          .compile({ projectId: project.projectId, force: true })
-          .pipe(Effect.forkChild);
-        yield* Effect.promise(() => cancelPruneStartedPromise);
-        expect(NodeFS.existsSync(cancelPruneDir)).toBe(true);
-
-        const cancelRes = yield* manuscripts.cancelCompile(project.projectId);
-        expect(cancelRes).toEqual({ cancelled: true });
-        yield* Fiber.join(cancelPruneFiber).pipe(Effect.result);
-        expect(NodeFS.existsSync(cancelPruneDir)).toBe(false);
       }).pipe(Effect.provide(testLayer), Effect.ensuring(Effect.sync(() => workspace.cleanup())));
     },
   );
@@ -695,7 +552,6 @@ describe("ManuscriptService build pipeline", () => {
             warnings: [],
             errors: [],
             transcript: "",
-            dependencies: ["main.tex"],
             seconds: 0.01,
           };
         },
@@ -756,201 +612,6 @@ describe("ManuscriptService build pipeline", () => {
   );
 
   it.live(
-    "publishes terminal idle when a superseding build is interrupted while the prior runner is still shutting down",
-    () => {
-      const workspace = createTestWorkspace("papilot-build-supersede-int-");
-      const paperDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "paper"), {
-        "a.tex": "\\documentclass{article}\n\\begin{document}\nDoc A\n\\end{document}\n",
-      });
-      const project = workspace.addProject("proj-sup-int", paperDir, "Supersede Interrupt Paper");
-
-      let startedA: (() => void) | null = null;
-      const startedAPromise = new Promise<void>((resolve) => {
-        startedA = resolve;
-      });
-      let abortedA: (() => void) | null = null;
-      const abortedAPromise = new Promise<void>((resolve) => {
-        abortedA = resolve;
-      });
-      let releaseA: (() => void) | null = null;
-
-      const testLayer = makePapilotTestLayer(workspace, {
-        compileRunner: async (opts) => {
-          startedA?.();
-          await new Promise<void>((resolve) => {
-            opts.signal?.addEventListener(
-              "abort",
-              () => {
-                releaseA = resolve;
-                abortedA?.();
-              },
-              { once: true },
-            );
-          });
-          throw new BuildCancelledError();
-        },
-        progressCoalesceMs: 0,
-      });
-
-      return Effect.gen(function* () {
-        const manuscripts = yield* ManuscriptService;
-        yield* manuscripts.configurePaper({ projectId: project.projectId, main: "a.tex" });
-
-        const subFReady = yield* Deferred.make<void>();
-        let sawBuilding = false;
-        const subF = yield* manuscripts.subscribe({ projectId: project.projectId }).pipe(
-          Stream.tap((event) =>
-            Effect.gen(function* () {
-              if (event.type === "snapshot") {
-                yield* Deferred.succeed(subFReady, undefined);
-              }
-              if (event.type === "build_updated" && event.build.status === "building") {
-                sawBuilding = true;
-              }
-            }),
-          ),
-          Stream.takeUntil(
-            (event) =>
-              sawBuilding && event.type === "build_updated" && event.build.status !== "building",
-          ),
-          Stream.runCollect,
-          Effect.forkChild,
-        );
-        yield* Deferred.await(subFReady);
-
-        const buildAFiber = yield* manuscripts
-          .compile({ projectId: project.projectId, force: true })
-          .pipe(Effect.forkChild);
-        yield* Effect.promise(() => startedAPromise);
-
-        const buildBFiber = yield* manuscripts
-          .compile({ projectId: project.projectId, force: true })
-          .pipe(Effect.forkChild);
-        yield* Effect.promise(() => abortedAPromise);
-
-        // Interrupt B BEFORE A finishes shutting down; A (the last fiber to exit) must publish terminal idle.
-        yield* Fiber.interrupt(buildBFiber);
-        releaseA!();
-        const resA = yield* Fiber.join(buildAFiber).pipe(Effect.result);
-        expect(Result.isFailure(resA)).toBe(true);
-
-        const collected = yield* Fiber.join(subF).pipe(Effect.timeoutOption("1 second"));
-        expect(Option.isSome(collected)).toBe(true);
-        const terminalF = Option.isSome(collected) ? [...collected.value].at(-1) : undefined;
-        expect(terminalF?.type).toBe("build_updated");
-        const snapAfterInterrupt = yield* manuscripts.getSnapshot({ projectId: project.projectId });
-        expect(snapAfterInterrupt.build).toEqual({ status: "idle", current: false });
-        if (terminalF?.type === "build_updated") {
-          // Terminal event must match getSnapshot().build identically (no stray document field).
-          expect(terminalF.build).toEqual(snapAfterInterrupt.build);
-        }
-      }).pipe(Effect.provide(testLayer), Effect.ensuring(Effect.sync(() => workspace.cleanup())));
-    },
-  );
-
-  it.live(
-    "refuses to cache a stale PDF when a recorder-only dependency is deleted mid-build or before a cached compile",
-    () => {
-      const workspace = createTestWorkspace("papilot-build-dep-del-");
-      const paperDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "paper"), {
-        "a.tex": "\\documentclass{article}\n\\begin{document}\nDoc A\n\\end{document}\n",
-        "fig.png": "PNG-BYTES",
-      });
-      const project = workspace.addProject("proj-dep-del", paperDir, "Dep Delete Paper");
-
-      let runnerCalls = 0;
-      let includeFigInFls = true;
-      const testLayer = makePapilotTestLayer(workspace, {
-        compileRunner: async (opts) => {
-          runnerCalls += 1;
-          NodeFS.mkdirSync(opts.outDir, { recursive: true });
-          const jobName = NodePath.posix.basename(opts.mainFile, ".tex");
-          const pdfPath = NodePath.join(opts.outDir, `${jobName}.pdf`);
-          const logPath = NodePath.join(opts.outDir, `${jobName}.log`);
-          const flsPath = NodePath.join(opts.outDir, `${jobName}.fls`);
-          const fdbPath = NodePath.join(opts.outDir, `${jobName}.fdb_latexmk`);
-          NodeFS.writeFileSync(pdfPath, `%PDF-1.4\n% ${opts.mainFile}\n%%EOF\n`);
-          NodeFS.writeFileSync(logPath, `(./${opts.mainFile})\n`);
-          NodeFS.writeFileSync(
-            flsPath,
-            includeFigInFls
-              ? `PWD ${opts.cwd}\nINPUT ./${opts.mainFile}\nINPUT ./fig.png\n`
-              : `PWD ${opts.cwd}\nINPUT ./${opts.mainFile}\n`,
-          );
-          NodeFS.writeFileSync(
-            fdbPath,
-            minimalFdb(
-              includeFigInFls ? [`./${opts.mainFile}`, "./fig.png"] : [`./${opts.mainFile}`],
-            ),
-          );
-          if (runnerCalls === 2) {
-            // Forced build where TeX consumed fig.png and fig.png was deleted before TeX exited.
-            NodeFS.rmSync(NodePath.join(paperDir, "fig.png"), { force: true });
-          }
-          const collected = await collectBuildDependencies({
-            flsPath,
-            fdbPath,
-            cwd: opts.cwd,
-            workspaceRoot: opts.workspaceRoot ?? opts.cwd,
-            outDir: opts.outDir,
-          });
-          return {
-            pdfPath,
-            synctexPath: null,
-            logPath,
-            outDir: opts.outDir,
-            jobName,
-            warnings: [],
-            errors: [],
-            transcript: "",
-            dependencies: collected.dependencies,
-            recordedInputs: collected.recordedInputs,
-            unresolvableDependencies: collected.unresolvable,
-            dependencyCwd: collected.cwd,
-            dependenciesCacheable: collected.cacheable,
-            seconds: 0.01,
-          };
-        },
-        progressCoalesceMs: 0,
-      });
-
-      return Effect.gen(function* () {
-        const manuscripts = yield* ManuscriptService;
-        yield* manuscripts.configurePaper({ projectId: project.projectId, main: "a.tex" });
-
-        const firstGood = yield* manuscripts.compile({ projectId: project.projectId });
-        expect(firstGood.status).toBe("ready");
-        expect(firstGood.current).toBe(true);
-        expect(runnerCalls).toBe(1);
-
-        const staleAfterDelete = yield* manuscripts.compile({
-          projectId: project.projectId,
-          force: true,
-        });
-        expect(staleAfterDelete.status).toBe("ready");
-        expect(staleAfterDelete.current).toBe(false);
-        expect(runnerCalls).toBe(2);
-
-        NodeFS.writeFileSync(NodePath.join(paperDir, "fig.png"), "PNG-BYTES-V2");
-        const rebuiltAfterDelete = yield* manuscripts.compile({ projectId: project.projectId });
-        expect(rebuiltAfterDelete.status).toBe("ready");
-        expect(rebuiltAfterDelete.current).toBe(true);
-        expect(rebuiltAfterDelete.key).not.toBe(staleAfterDelete.key);
-        expect(runnerCalls).toBe(3);
-
-        // Deleting a previously recorded dependency before a non-forced compile is also a cache miss.
-        NodeFS.rmSync(NodePath.join(paperDir, "fig.png"), { force: true });
-        includeFigInFls = false;
-        const rebuiltAfterPreDelete = yield* manuscripts.compile({ projectId: project.projectId });
-        expect(rebuiltAfterPreDelete.status).toBe("ready");
-        expect(rebuiltAfterPreDelete.current).toBe(true);
-        expect(rebuiltAfterPreDelete.key).not.toBe(rebuiltAfterDelete.key);
-        expect(runnerCalls).toBe(4);
-      }).pipe(Effect.provide(testLayer), Effect.ensuring(Effect.sync(() => workspace.cleanup())));
-    },
-  );
-
-  it.live(
     "scopes latest build resolution strictly to the active document instead of falling back to another document",
     () => {
       const workspace = createTestWorkspace("papilot-build-active-doc-");
@@ -977,7 +638,6 @@ describe("ManuscriptService build pipeline", () => {
             warnings: [],
             errors: [],
             transcript: "",
-            dependencies: [opts.mainFile],
             seconds: 0.01,
           };
         },
@@ -1004,129 +664,6 @@ describe("ManuscriptService build pipeline", () => {
         expect(problemsB.status).toBe("idle");
         const explicitA = yield* manuscripts.resolveBuildArtifact(project.projectId, builtA.key!);
         expect(explicitA?.document).toBe("a.tex");
-      }).pipe(Effect.provide(testLayer), Effect.ensuring(Effect.sync(() => workspace.cleanup())));
-    },
-  );
-
-  it.live(
-    "refuses to cache stale builds when an in-workspace symlink target or a '..'-prefixed filename is removed mid-build or before cache lookup",
-    () => {
-      const workspace = createTestWorkspace("papilot-build-symlink-dotdot-");
-      const paperDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "paper"), {
-        "main.tex": "\\documentclass{article}\n\\begin{document}\nHi.\n\\end{document}\n",
-        "real-target.png": "IMG-V1",
-        "..fig.png": "DOTDOT-V1",
-      });
-      NodeFS.symlinkSync(
-        NodePath.join(paperDir, "real-target.png"),
-        NodePath.join(paperDir, "linked-fig.png"),
-      );
-      const project = workspace.addProject("proj-sym-dd", paperDir, "Symlink & DotDot Paper");
-
-      let runnerCalls = 0;
-      let deleteAction: "none" | "symlink-target" | "dotdot-file" = "none";
-      const testLayer = makePapilotTestLayer(workspace, {
-        compileRunner: async (opts) => {
-          runnerCalls += 1;
-          NodeFS.mkdirSync(opts.outDir, { recursive: true });
-          const pdfPath = NodePath.join(opts.outDir, "main.pdf");
-          const logPath = NodePath.join(opts.outDir, "main.log");
-          const flsPath = NodePath.join(opts.outDir, "main.fls");
-          const fdbPath = NodePath.join(opts.outDir, "main.fdb_latexmk");
-          NodeFS.writeFileSync(pdfPath, "%PDF-1.4\n%%EOF\n");
-          NodeFS.writeFileSync(logPath, "(./main.tex)\n");
-          NodeFS.writeFileSync(
-            flsPath,
-            `PWD ${opts.cwd}\nINPUT ./main.tex\nINPUT ./linked-fig.png\nINPUT ./..fig.png\n`,
-          );
-          NodeFS.writeFileSync(
-            fdbPath,
-            minimalFdb(["./main.tex", "./linked-fig.png", "./..fig.png"]),
-          );
-          if (deleteAction === "symlink-target") {
-            NodeFS.rmSync(NodePath.join(paperDir, "real-target.png"), { force: true });
-          } else if (deleteAction === "dotdot-file") {
-            NodeFS.rmSync(NodePath.join(paperDir, "..fig.png"), { force: true });
-          }
-          const collected = await collectBuildDependencies({
-            flsPath,
-            fdbPath,
-            cwd: opts.cwd,
-            workspaceRoot: opts.workspaceRoot ?? opts.cwd,
-            outDir: opts.outDir,
-          });
-          return {
-            pdfPath,
-            synctexPath: null,
-            logPath,
-            outDir: opts.outDir,
-            jobName: "main",
-            warnings: [],
-            errors: [],
-            transcript: "",
-            dependencies: collected.dependencies,
-            recordedInputs: collected.recordedInputs,
-            unresolvableDependencies: collected.unresolvable,
-            dependencyCwd: collected.cwd,
-            dependenciesCacheable: collected.cacheable,
-            seconds: 0.01,
-          };
-        },
-        progressCoalesceMs: 0,
-      });
-
-      return Effect.gen(function* () {
-        const manuscripts = yield* ManuscriptService;
-
-        // Baseline cached build with both linked-fig.png -> real-target.png and ..fig.png present.
-        const baseline = yield* manuscripts.compile({ projectId: project.projectId });
-        expect(baseline.status).toBe("ready");
-        expect(baseline.current).toBe(true);
-        expect(runnerCalls).toBe(1);
-
-        // Case 1a: In-workspace symlink target removed mid-build (leaving linked-fig.png dangling).
-        deleteAction = "symlink-target";
-        const staleSymlink = yield* manuscripts.compile({
-          projectId: project.projectId,
-          force: true,
-        });
-        expect(staleSymlink.status).toBe("ready");
-        expect(staleSymlink.current).toBe(false);
-        expect(runnerCalls).toBe(2);
-
-        // Restoring the target and compiling (non-forced) MUST miss cache and rerun.
-        deleteAction = "none";
-        NodeFS.writeFileSync(NodePath.join(paperDir, "real-target.png"), "IMG-V2");
-        const rebuiltSymlink = yield* manuscripts.compile({ projectId: project.projectId });
-        expect(rebuiltSymlink.status).toBe("ready");
-        expect(rebuiltSymlink.current).toBe(true);
-        expect(rebuiltSymlink.key).not.toBe(staleSymlink.key);
-        expect(runnerCalls).toBe(3);
-
-        // Case 1b: Valid workspace filename '..fig.png' removed mid-build.
-        deleteAction = "dotdot-file";
-        const staleDotDot = yield* manuscripts.compile({
-          projectId: project.projectId,
-          force: true,
-        });
-        expect(staleDotDot.status).toBe("ready");
-        expect(staleDotDot.current).toBe(false);
-        expect(runnerCalls).toBe(4);
-
-        deleteAction = "none";
-        NodeFS.writeFileSync(NodePath.join(paperDir, "..fig.png"), "DOTDOT-V2");
-        const rebuiltDotDot = yield* manuscripts.compile({ projectId: project.projectId });
-        expect(rebuiltDotDot.status).toBe("ready");
-        expect(rebuiltDotDot.current).toBe(true);
-        expect(rebuiltDotDot.key).not.toBe(staleDotDot.key);
-        expect(runnerCalls).toBe(5);
-
-        // Case 1c: Removing symlink target between non-forced builds is also a cache miss.
-        NodeFS.rmSync(NodePath.join(paperDir, "real-target.png"), { force: true });
-        const missAfterDangling = yield* manuscripts.compile({ projectId: project.projectId });
-        expect(missAfterDangling.status).toBe("ready");
-        expect(missAfterDangling.current).toBe(false);
-        expect(runnerCalls).toBe(6);
       }).pipe(Effect.provide(testLayer), Effect.ensuring(Effect.sync(() => workspace.cleanup())));
     },
   );
@@ -1164,7 +701,6 @@ describe("ManuscriptService build pipeline", () => {
             warnings: [],
             errors: [],
             transcript: "",
-            dependencies: ["main.tex"],
             seconds: 0.01,
           });
         },
@@ -1207,7 +743,6 @@ describe("ManuscriptService build pipeline", () => {
           expect(second.status).toBe("ready");
           const third = yield* manuscripts.compile({ projectId: project.projectId, force: true });
           expect(third.status).toBe("ready");
-          expect(third.key).not.toBe(second.key);
           expect(callCount).toBe(3);
         }).pipe(Effect.provide(defectLayer));
 
@@ -1253,91 +788,6 @@ describe("ManuscriptService build pipeline", () => {
   );
 
   it.effect(
-    "invalidates build cache when a live in-workspace symlink is retargeted to different bytes while the old target still exists",
-    () => {
-      const workspace = createTestWorkspace("papilot-build-retarget-sym-");
-      const paperDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "paper"), {
-        "main.tex": "\\documentclass{article}\n\\begin{document}\nSymlink.\n\\end{document}\n",
-        "target1.png": "IMAGE-VERSION-1",
-        "target2.png": "IMAGE-VERSION-2",
-      });
-      const linkPath = NodePath.join(paperDir, "linked-fig.png");
-      NodeFS.symlinkSync(NodePath.join(paperDir, "target1.png"), linkPath);
-      const project = workspace.addProject("proj-retarget", paperDir, "Retarget Symlink Paper");
-
-      let runnerCalls = 0;
-      const testLayer = makePapilotTestLayer(workspace, {
-        compileRunner: async (opts) => {
-          runnerCalls += 1;
-          NodeFS.mkdirSync(opts.outDir, { recursive: true });
-          const pdfPath = NodePath.join(opts.outDir, "main.pdf");
-          const logPath = NodePath.join(opts.outDir, "main.log");
-          const flsPath = NodePath.join(opts.outDir, "main.fls");
-          NodeFS.writeFileSync(pdfPath, `%PDF-1.4\n% build ${runnerCalls}\n%%EOF\n`);
-          NodeFS.writeFileSync(logPath, "(./main.tex)\n");
-          NodeFS.writeFileSync(
-            flsPath,
-            [`PWD ${opts.workspaceRoot}`, "INPUT ./main.tex", "INPUT ./linked-fig.png", ""].join(
-              "\n",
-            ),
-          );
-          NodeFS.writeFileSync(
-            NodePath.join(opts.outDir, "main.fdb_latexmk"),
-            minimalFdb(["./main.tex", "./linked-fig.png"]),
-          );
-          const collected = await collectBuildDependencies({
-            flsPath,
-            fdbPath: NodePath.join(opts.outDir, "main.fdb_latexmk"),
-            cwd: opts.cwd,
-            workspaceRoot: opts.workspaceRoot ?? opts.cwd,
-            outDir: opts.outDir,
-          });
-          const depList = Array.isArray(collected) ? collected : collected.dependencies;
-          return {
-            pdfPath,
-            synctexPath: null,
-            logPath,
-            outDir: opts.outDir,
-            jobName: "main",
-            warnings: [],
-            errors: [],
-            transcript: "",
-            dependencies: depList,
-            ...(Array.isArray(collected)
-              ? {}
-              : {
-                  recordedInputs: collected.recordedInputs,
-                  unresolvableDependencies: collected.unresolvable,
-                  dependencyCwd: collected.cwd,
-                  dependenciesCacheable: collected.cacheable,
-                }),
-            seconds: 0.01,
-          };
-        },
-        progressCoalesceMs: 0,
-      });
-
-      return Effect.gen(function* () {
-        const manuscripts = yield* ManuscriptService;
-        const first = yield* manuscripts.compile({ projectId: project.projectId });
-        expect(first.status).toBe("ready");
-        expect(first.current).toBe(true);
-        expect(runnerCalls).toBe(1);
-
-        // Retarget linked-fig.png to target2.png while keeping target1.png intact on disk.
-        NodeFS.unlinkSync(linkPath);
-        NodeFS.symlinkSync(NodePath.join(paperDir, "target2.png"), linkPath);
-
-        const second = yield* manuscripts.compile({ projectId: project.projectId });
-        expect(second.status).toBe("ready");
-        expect(second.current).toBe(true);
-        expect(second.key).not.toBe(first.key);
-        expect(runnerCalls).toBe(2);
-      }).pipe(Effect.provide(testLayer), Effect.ensuring(Effect.sync(() => workspace.cleanup())));
-    },
-  );
-
-  it.effect(
     "refuses to commit ready when cancelCompile is acknowledged during post-compile log reading",
     () => {
       const workspace = createTestWorkspace("papilot-build-post-cancel-");
@@ -1371,7 +821,6 @@ describe("ManuscriptService build pipeline", () => {
             warnings: [],
             errors: [],
             transcript: "",
-            dependencies: ["main.tex"],
             seconds: 0.01,
           };
         },
@@ -1594,17 +1043,12 @@ describe("ManuscriptService build pipeline", () => {
           warnings: [],
           errors: [],
           transcript: "",
-          dependencies: ["main.tex"],
           seconds: 0.01,
         };
       };
 
       const runShutdownAtPausePoint = (
-        point:
-          | "compile-publish-ready"
-          | "compile-postpublish-prune"
-          | "configure-precommit"
-          | "configure-publish",
+        point: "compile-publish-ready" | "configure-precommit" | "configure-publish",
       ) =>
         Effect.gen(function* () {
           const paused = yield* Deferred.make<void>();
@@ -1662,18 +1106,6 @@ describe("ManuscriptService build pipeline", () => {
 
           const layer = makeManuscriptLayer({
             compileRunner: async (opts) => makeMockCompiled(opts),
-            maxRetainedBuildDirs: 1,
-            removeDir: (dir) => {
-              if (point === "compile-postpublish-prune" && !pauseTriggered) {
-                pauseTriggered = true;
-                Deferred.doneUnsafe(paused, Exit.void);
-                return new Promise<void>(() => {
-                  // Deliberately paused until service scope closes.
-                });
-              }
-              NodeFS.rmSync(dir, { recursive: true, force: true });
-              return Promise.resolve();
-            },
             progressCoalesceMs: 0,
           }).pipe(
             Layer.provideMerge(
@@ -1692,18 +1124,7 @@ describe("ManuscriptService build pipeline", () => {
           const ctx = yield* Layer.buildWithScope(layer, serviceScope);
           const manuscripts = yield* ManuscriptService.pipe(Effect.provide(ctx));
 
-          if (point === "compile-postpublish-prune") {
-            const buildSeg = NodeCrypto.createHash("sha256")
-              .update(project.projectId)
-              .digest("hex")
-              .slice(0, 24);
-            NodeFS.mkdirSync(
-              NodePath.join(workspace.stateDir, "papilot", "builds", buildSeg, "stale-old-dir"),
-              { recursive: true },
-            );
-          }
-
-          if (point === "compile-publish-ready" || point === "compile-postpublish-prune") {
+          if (point === "compile-publish-ready") {
             yield* manuscripts.configurePaper({ projectId: project.projectId, main: "main.tex" });
           }
 
@@ -1727,95 +1148,9 @@ describe("ManuscriptService build pipeline", () => {
 
       return Effect.gen(function* () {
         yield* runShutdownAtPausePoint("compile-publish-ready");
-        yield* runShutdownAtPausePoint("compile-postpublish-prune");
         yield* runShutdownAtPausePoint("configure-precommit");
         yield* runShutdownAtPausePoint("configure-publish");
       }).pipe(Effect.ensuring(Effect.sync(() => workspace.cleanup())));
-    },
-  );
-
-  it.effect(
-    "invalidates build cache when an ancestor directory symlink is retargeted to another directory with different bytes",
-    () => {
-      const workspace = createTestWorkspace("papilot-build-dir-symlink-");
-      const paperDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "paper"), {
-        "main.tex": "\\documentclass{article}\n\\begin{document}\nDir Symlink.\n\\end{document}\n",
-        "figs-v1/fig.png": "FIGURE-VERSION-1",
-        "figs-v2/fig.png": "FIGURE-VERSION-2",
-      });
-      const figsLink = NodePath.join(paperDir, "figs");
-      NodeFS.symlinkSync(NodePath.join(paperDir, "figs-v1"), figsLink);
-      const project = workspace.addProject("proj-dir-symlink", paperDir, "Dir Symlink Paper");
-
-      let runnerCalls = 0;
-      const testLayer = makePapilotTestLayer(workspace, {
-        compileRunner: async (opts) => {
-          runnerCalls += 1;
-          NodeFS.mkdirSync(opts.outDir, { recursive: true });
-          const pdfPath = NodePath.join(opts.outDir, "main.pdf");
-          const logPath = NodePath.join(opts.outDir, "main.log");
-          const flsPath = NodePath.join(opts.outDir, "main.fls");
-          NodeFS.writeFileSync(pdfPath, `%PDF-1.4\n% build ${runnerCalls}\n%%EOF\n`);
-          NodeFS.writeFileSync(logPath, "(./main.tex)\n");
-          NodeFS.writeFileSync(
-            flsPath,
-            [`PWD ${opts.workspaceRoot}`, "INPUT ./main.tex", "INPUT ./figs/fig.png", ""].join(
-              "\n",
-            ),
-          );
-          NodeFS.writeFileSync(
-            NodePath.join(opts.outDir, "main.fdb_latexmk"),
-            minimalFdb(["./main.tex", "./figs/fig.png"]),
-          );
-          const collected = await collectBuildDependencies({
-            flsPath,
-            fdbPath: NodePath.join(opts.outDir, "main.fdb_latexmk"),
-            cwd: opts.cwd,
-            workspaceRoot: opts.workspaceRoot ?? opts.cwd,
-            outDir: opts.outDir,
-          });
-          const depList = Array.isArray(collected) ? collected : collected.dependencies;
-          return {
-            pdfPath,
-            synctexPath: null,
-            logPath,
-            outDir: opts.outDir,
-            jobName: "main",
-            warnings: [],
-            errors: [],
-            transcript: "",
-            dependencies: depList,
-            ...(Array.isArray(collected)
-              ? {}
-              : {
-                  recordedInputs: collected.recordedInputs,
-                  unresolvableDependencies: collected.unresolvable,
-                  dependencyCwd: collected.cwd,
-                  dependenciesCacheable: collected.cacheable,
-                }),
-            seconds: 0.01,
-          };
-        },
-        progressCoalesceMs: 0,
-      });
-
-      return Effect.gen(function* () {
-        const manuscripts = yield* ManuscriptService;
-        const first = yield* manuscripts.compile({ projectId: project.projectId });
-        expect(first.status).toBe("ready");
-        expect(first.current).toBe(true);
-        expect(runnerCalls).toBe(1);
-
-        // Retarget ancestor directory symlink `figs` to `figs-v2` while `figs-v1/fig.png` stays untouched.
-        NodeFS.unlinkSync(figsLink);
-        NodeFS.symlinkSync(NodePath.join(paperDir, "figs-v2"), figsLink);
-
-        const second = yield* manuscripts.compile({ projectId: project.projectId });
-        expect(second.status).toBe("ready");
-        expect(second.current).toBe(true);
-        expect(second.key).not.toBe(first.key);
-        expect(runnerCalls).toBe(2);
-      }).pipe(Effect.provide(testLayer), Effect.ensuring(Effect.sync(() => workspace.cleanup())));
     },
   );
 
@@ -1844,7 +1179,6 @@ describe("ManuscriptService build pipeline", () => {
             warnings: [],
             errors: [],
             transcript: "",
-            dependencies: ["main.tex"],
             seconds: 0.01,
           };
         },
@@ -1951,7 +1285,6 @@ describe("ManuscriptService build pipeline", () => {
           }
           let activeRunner: ActiveRunner | null = null;
           let runnerStartedWaiter: Deferred.Deferred<void> | null = null;
-          let runnerAbortedWaiter: Deferred.Deferred<void> | null = null;
           let postReadStartedWaiter: Deferred.Deferred<void> | null = null;
           let releasePostRead: (() => void) | null = null;
 
@@ -1992,8 +1325,6 @@ describe("ManuscriptService build pipeline", () => {
                               readonly document: string;
                               readonly build_key: string;
                               readonly status: string;
-                              readonly tree_hash: string | null;
-                              readonly deps_json: string | null;
                               readonly pdf_path: string | null;
                               readonly synctex_path: string | null;
                               readonly pages_json: string | null;
@@ -2002,7 +1333,7 @@ describe("ManuscriptService build pipeline", () => {
                               readonly failure_id: string | null;
                               readonly built_at: number | null;
                             }>`
-                              SELECT project_id, document, build_key, status, tree_hash, deps_json,
+                              SELECT project_id, document, build_key, status,
                                      pdf_path, synctex_path, pages_json, problems_json, error,
                                      failure_id, built_at
                               FROM manuscript_builds
@@ -2015,8 +1346,6 @@ describe("ManuscriptService build pipeline", () => {
                                     readonly document: string;
                                     readonly build_key: string;
                                     readonly status: string;
-                                    readonly tree_hash: string | null;
-                                    readonly deps_json: string | null;
                                     readonly pdf_path: string | null;
                                     readonly synctex_path: string | null;
                                     readonly pages_json: string | null;
@@ -2067,7 +1396,6 @@ describe("ManuscriptService build pipeline", () => {
                           const hasSynctex = Boolean(
                             dbRow.synctex_path && NodeFS.existsSync(dbRow.synctex_path),
                           );
-                          const staleBuild = dbRow.deps_json === "[]";
                           const dbStatus: ManuscriptBuild["status"] =
                             dbRow.status === "building" ||
                             dbRow.status === "ready" ||
@@ -2084,8 +1412,7 @@ describe("ManuscriptService build pipeline", () => {
                             ...(dbRow.built_at !== null ? { builtAt: dbRow.built_at } : {}),
                             ...(dbRow.error !== null ? { error: dbRow.error } : {}),
                             ...(dbRow.failure_id !== null ? { failureId: dbRow.failure_id } : {}),
-                            current: expectedStatus === "ready" && hasPdf && !staleBuild,
-                            ...(dbRow.tree_hash !== null ? { tree: dbRow.tree_hash } : {}),
+                            current: expectedStatus === "ready" && hasPdf,
                             problems: countProblems(parsedProblems),
                             ...(expectedProgress ? { progress: expectedProgress } : {}),
                             document: dbRow.document,
@@ -2179,14 +1506,7 @@ describe("ManuscriptService build pipeline", () => {
                 runnerStartedWaiter = null;
                 Deferred.doneUnsafe(w, Exit.void);
               }
-              const onAbort = () => {
-                if (runnerAbortedWaiter !== null) {
-                  const w = runnerAbortedWaiter;
-                  runnerAbortedWaiter = null;
-                  Deferred.doneUnsafe(w, Exit.void);
-                }
-                entry.finish("cancel");
-              };
+              const onAbort = () => entry.finish("cancel");
               if (opts.signal?.aborted) {
                 onAbort();
               } else {
@@ -2215,12 +1535,11 @@ describe("ManuscriptService build pipeline", () => {
                   warnings: [],
                   errors: [],
                   transcript: "",
-                  dependencies: [opts.mainFile],
                   seconds: 0.01,
                 };
               });
             },
-            // Synchronous file read & directory removal eliminate libuv threadpool jitter.
+            // A synchronous file read eliminates libuv threadpool jitter.
             readFile: (filePath) => {
               if (pauseNextPostRead && filePath.endsWith(".log")) {
                 pauseNextPostRead = false;
@@ -2243,10 +1562,6 @@ describe("ManuscriptService build pipeline", () => {
                 ? NodeFS.readFileSync(filePath)
                 : Buffer.alloc(0);
               return Promise.resolve({ buffer, truncated: false });
-            },
-            removeDir: (dir) => {
-              NodeFS.rmSync(dir, { recursive: true, force: true });
-              return Promise.resolve();
             },
             progressCoalesceMs: 0,
           }).pipe(Layer.provideMerge(serviceDeps));
@@ -2339,9 +1654,8 @@ describe("ManuscriptService build pipeline", () => {
                 const afterSnap = yield* manuscripts.getSnapshot({ projectId: project.projectId });
                 expect(afterSnap.build.key).toBe(beforeSnap.build.key);
               } else if (mode === 2) {
-                // Compile A -> supersede by B -> interrupt B while A exits.
+                // Compile A -> B coalesces behind it -> interrupt B -> A finishes, no follow-up.
                 runnerStartedWaiter = yield* Deferred.make<void>();
-                runnerAbortedWaiter = yield* Deferred.make<void>();
                 const fA = yield* manuscripts
                   .compile({ projectId: project.projectId, force: true })
                   .pipe(Effect.result, Effect.forkChild);
@@ -2349,9 +1663,11 @@ describe("ManuscriptService build pipeline", () => {
                 const fB = yield* manuscripts
                   .compile({ projectId: project.projectId, force: true })
                   .pipe(Effect.result, Effect.forkChild);
-                yield* Deferred.await(runnerAbortedWaiter);
                 yield* Fiber.interrupt(fB);
-                yield* Fiber.join(fA);
+                activeRunner!.finish("succeed");
+                const resA = yield* Fiber.join(fA);
+                expect(Result.isSuccess(resA)).toBe(true);
+                expect(activeRunner).toBeNull();
               } else if (mode === 3) {
                 // Compile -> switch root document mid-build -> runner fails.
                 const nextDoc = round % 2 === 0 ? "two.tex" : "main.tex";
@@ -2451,770 +1767,8 @@ describe("ManuscriptService build pipeline", () => {
     },
   );
 
-  it.live(
-    "fails closed on in-workspace external symlinks and invalidates cache on symlink/.. target edits or retargets",
-    () => {
-      const workspace = createTestWorkspace("papilot-build-ext-alias-");
-      const paperDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "paper"), {
-        "main.tex": "\\documentclass{article}\n\\begin{document}\nHi.\n\\end{document}\n",
-        "x.tex": "Root X\n",
-        "b/deep/keep": "ok\n",
-        "b/x.tex": "From B\n",
-        "c/deep/keep": "ok\n",
-        "c/x.tex": "From B\n",
-      });
-      const outsideFile = NodePath.join(workspace.stateDir, "outside.png");
-      NodeFS.writeFileSync(outsideFile, "EXTERNAL-PNG");
-      NodeFS.symlinkSync(outsideFile, NodePath.join(paperDir, "ext.png"));
-      const aliasPath = NodePath.join(paperDir, "alias");
-      NodeFS.symlinkSync(NodePath.join(paperDir, "b", "deep"), aliasPath);
-      const project = workspace.addProject("proj-ext-alias", paperDir, "Ext & Alias Paper");
-
-      let runnerCalls = 0;
-      let mode: "external" | "alias" = "external";
-
-      const testLayer = makePapilotTestLayer(workspace, {
-        compileRunner: async (opts) => {
-          runnerCalls += 1;
-          NodeFS.mkdirSync(opts.outDir, { recursive: true });
-          const pdfPath = NodePath.join(opts.outDir, "main.pdf");
-          const logPath = NodePath.join(opts.outDir, "main.log");
-          const flsPath = NodePath.join(opts.outDir, "main.fls");
-          NodeFS.writeFileSync(pdfPath, "%PDF-1.4\n%%EOF\n");
-          NodeFS.writeFileSync(logPath, "(./main.tex)\n");
-          NodeFS.writeFileSync(
-            flsPath,
-            mode === "external"
-              ? [`PWD ${opts.cwd}`, "INPUT ./main.tex", "INPUT ./ext.png", ""].join("\n")
-              : [`PWD ${opts.cwd}`, "INPUT ./main.tex", "INPUT ./alias/../x.tex", ""].join("\n"),
-          );
-          NodeFS.writeFileSync(
-            NodePath.join(opts.outDir, "main.fdb_latexmk"),
-            minimalFdb(
-              mode === "external"
-                ? ["./main.tex", "./ext.png"]
-                : ["./main.tex", "./alias/../x.tex"],
-            ),
-          );
-          const collected = await collectBuildDependencies({
-            flsPath,
-            fdbPath: NodePath.join(opts.outDir, "main.fdb_latexmk"),
-            cwd: opts.cwd,
-            workspaceRoot: opts.workspaceRoot ?? opts.cwd,
-            outDir: opts.outDir,
-          });
-          const depList = Array.isArray(collected) ? collected : collected.dependencies;
-          return {
-            pdfPath,
-            synctexPath: null,
-            logPath,
-            outDir: opts.outDir,
-            jobName: "main",
-            warnings: [],
-            errors: [],
-            transcript: "",
-            dependencies: depList,
-            ...(Array.isArray(collected)
-              ? {}
-              : {
-                  recordedInputs: collected.recordedInputs,
-                  unresolvableDependencies: collected.unresolvable,
-                  dependencyCwd: collected.cwd,
-                  dependenciesCacheable: collected.cacheable,
-                }),
-            seconds: 0.01,
-          };
-        },
-        progressCoalesceMs: 0,
-      });
-
-      return Effect.gen(function* () {
-        const manuscripts = yield* ManuscriptService;
-
-        // 1. In-workspace symlink pointing to an existing external file MUST fail closed (not cached).
-        const extFirst = yield* manuscripts.compile({ projectId: project.projectId });
-        expect(extFirst.status).toBe("ready");
-        expect(extFirst.current).toBe(false);
-        expect(runnerCalls).toBe(1);
-
-        const extSecond = yield* manuscripts.compile({ projectId: project.projectId });
-        expect(extSecond.status).toBe("ready");
-        expect(extSecond.current).toBe(false);
-        expect(runnerCalls).toBe(2);
-
-        // 2. symlink/.. (`./alias/../x.tex`) resolves via OS realpath to `b/x.tex`.
-        mode = "alias";
-        const aliasFirst = yield* manuscripts.compile({ projectId: project.projectId });
-        expect(aliasFirst.status).toBe("ready");
-        expect(aliasFirst.current).toBe(true);
-        expect(runnerCalls).toBe(3);
-
-        // Cache hit when nothing changed.
-        const aliasCached = yield* manuscripts.compile({ projectId: project.projectId });
-        expect(aliasCached.key).toBe(aliasFirst.key);
-        expect(runnerCalls).toBe(3);
-
-        // Editing root `x.tex` does NOT matter; retargeting `alias -> c/deep` (even with identical content) MUST miss cache.
-        NodeFS.unlinkSync(aliasPath);
-        NodeFS.symlinkSync(NodePath.join(paperDir, "c", "deep"), aliasPath);
-        const aliasRetargeted = yield* manuscripts.compile({ projectId: project.projectId });
-        expect(aliasRetargeted.status).toBe("ready");
-        expect(aliasRetargeted.current).toBe(true);
-        expect(aliasRetargeted.key).not.toBe(aliasFirst.key);
-        expect(runnerCalls).toBe(4);
-      }).pipe(Effect.provide(testLayer), Effect.ensuring(Effect.sync(() => workspace.cleanup())));
-    },
-  );
-
-  it.live(
-    "invalidates legacy unversioned dependency manifests after upgrade so retargeted links trigger a rebuild",
-    () => {
-      const workspace = createTestWorkspace("papilot-legacy-manifest-");
-      const paperDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "paper"), {
-        "main.tex": "\\documentclass{article}\n\\begin{document}\nHi.\n\\end{document}\n",
-        "figs-v1/fig.png": "IMG-V1-BYTES",
-        "figs-v2/fig.png": "IMG-V2-BYTES",
-      });
-      const figsLink = NodePath.join(paperDir, "figs");
-      NodeFS.symlinkSync(NodePath.join(paperDir, "figs-v1"), figsLink);
-      const project = workspace.addProject("proj-legacy-deps", paperDir, "Legacy Manifest Paper");
-
-      let runnerCalls = 0;
-      const testLayer = makePapilotTestLayer(workspace, {
-        compileRunner: async (opts) => {
-          runnerCalls += 1;
-          NodeFS.mkdirSync(opts.outDir, { recursive: true });
-          const pdfPath = NodePath.join(opts.outDir, "main.pdf");
-          const logPath = NodePath.join(opts.outDir, "main.log");
-          const flsPath = NodePath.join(opts.outDir, "main.fls");
-          NodeFS.writeFileSync(pdfPath, "%PDF-1.4\n%%EOF\n");
-          NodeFS.writeFileSync(logPath, "(./main.tex)\n");
-          NodeFS.writeFileSync(
-            flsPath,
-            [`PWD ${opts.cwd}`, "INPUT ./main.tex", "INPUT ./figs/fig.png", ""].join("\n"),
-          );
-          NodeFS.writeFileSync(
-            NodePath.join(opts.outDir, "main.fdb_latexmk"),
-            minimalFdb(["./main.tex", "./figs/fig.png"]),
-          );
-          const collected = await collectBuildDependencies({
-            flsPath,
-            fdbPath: NodePath.join(opts.outDir, "main.fdb_latexmk"),
-            cwd: opts.cwd,
-            workspaceRoot: opts.workspaceRoot ?? opts.cwd,
-            outDir: opts.outDir,
-          });
-          const depList = Array.isArray(collected) ? collected : collected.dependencies;
-          return {
-            pdfPath,
-            synctexPath: null,
-            logPath,
-            outDir: opts.outDir,
-            jobName: "main",
-            warnings: [],
-            errors: [],
-            transcript: "",
-            dependencies: depList,
-            ...(Array.isArray(collected)
-              ? {}
-              : {
-                  recordedInputs: collected.recordedInputs,
-                  unresolvableDependencies: collected.unresolvable,
-                  dependencyCwd: collected.cwd,
-                  dependenciesCacheable: collected.cacheable,
-                }),
-            seconds: 0.01,
-          };
-        },
-        progressCoalesceMs: 0,
-      });
-
-      return Effect.gen(function* () {
-        const manuscripts = yield* ManuscriptService;
-        const sql = yield* PapilotSqlite.PapilotSqlite;
-
-        const first = yield* manuscripts.compile({ projectId: project.projectId });
-        expect(first.status).toBe("ready");
-        expect(runnerCalls).toBe(1);
-
-        // Overwrite stored deps_json with a pre-upgrade v1 bare-array manifest (recorded only canonical targets, no version).
-        const mainSha = NodeCrypto.createHash("sha256")
-          .update(NodeFS.readFileSync(NodePath.join(paperDir, "main.tex")))
-          .digest("hex");
-        const figSha = NodeCrypto.createHash("sha256")
-          .update(NodeFS.readFileSync(NodePath.join(paperDir, "figs-v1", "fig.png")))
-          .digest("hex");
-        const legacyDepsJson = JSON.stringify([
-          { path: "main.tex", sha256: mainSha },
-          { path: "figs-v1/fig.png", sha256: figSha },
-        ]);
-        yield* sql`
-          UPDATE manuscript_builds
-          SET deps_json = ${legacyDepsJson}
-          WHERE project_id = ${project.projectId}
-        `;
-
-        // Retarget figs -> figs-v2 while figs-v1 stays untouched; legacy v1 manifest MUST be rejected and rebuilt.
-        NodeFS.unlinkSync(figsLink);
-        NodeFS.symlinkSync(NodePath.join(paperDir, "figs-v2"), figsLink);
-
-        const rebuilt = yield* manuscripts.compile({ projectId: project.projectId });
-        expect(rebuilt.status).toBe("ready");
-        expect(rebuilt.current).toBe(true);
-        expect(rebuilt.key).not.toBe(first.key);
-        expect(runnerCalls).toBe(2);
-
-        const rows = yield* sql<{ readonly deps_json: string | null }>`
-          SELECT deps_json FROM manuscript_builds WHERE project_id = ${project.projectId}
-        `;
-        const parsed = JSON.parse(rows[0]!.deps_json!) as {
-          version: number;
-          cwd: string;
-          entries: Array<Record<string, unknown>>;
-        };
-        expect(parsed.version).toBe(4);
-        expect(
-          parsed.entries.every(
-            (e) =>
-              !("sha256" in e) &&
-              typeof e.targetStamp === "string" &&
-              typeof e.lookupStamp === "string",
-          ),
-        ).toBe(true);
-
-        // Strict schema validation also rejects a v1 object carrying v2/v3-shaped entries or extra fields.
-        const v1ObjManifest = JSON.stringify({ ...parsed, version: 1 });
-        yield* sql`
-          UPDATE manuscript_builds
-          SET deps_json = ${v1ObjManifest}
-          WHERE project_id = ${project.projectId}
-        `;
-        const rebuiltFromV1Obj = yield* manuscripts.compile({ projectId: project.projectId });
-        expect(rebuiltFromV1Obj.key).not.toBe(rebuilt.key);
-        expect(runnerCalls).toBe(3);
-
-        const extraFieldManifest = JSON.stringify({
-          ...parsed,
-          entries: parsed.entries.map((entry) => ({ ...entry, sha256: "extra" })),
-        });
-        yield* sql`
-          UPDATE manuscript_builds
-          SET deps_json = ${extraFieldManifest}
-          WHERE project_id = ${project.projectId}
-        `;
-        const rebuiltFromExtra = yield* manuscripts.compile({ projectId: project.projectId });
-        expect(rebuiltFromExtra.key).not.toBe(rebuiltFromV1Obj.key);
-        expect(runnerCalls).toBe(4);
-      }).pipe(Effect.provide(testLayer), Effect.ensuring(Effect.sync(() => workspace.cleanup())));
-    },
-  );
-
-  it.live(
-    "performs zero synchronous filesystem calls while pruning superseded build directories",
-    () => {
-      const workspace = createTestWorkspace("papilot-async-prune-");
-      const paperDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "paper"), {
-        "main.tex": "\\documentclass{article}\n\\begin{document}\nHi.\n\\end{document}\n",
-      });
-      const project = workspace.addProject("proj-async-prune", paperDir, "Async Prune Paper");
-
-      const removedDirs: string[] = [];
-      const syncCalls: string[] = [];
-      let syncSpies: Array<{ mockRestore: () => void }> = [];
-      let armStubOnNextReady = false;
-
-      const baseDeps = Layer.mergeAll(
-        makeTestHostLayer(workspace),
-        ServerExtensions.layerProjectLifecycleHooks,
-        PapilotSqlite.layerMemory,
-      );
-      const interceptingEventsLayer = Layer.effect(
-        ManuscriptEvents.ManuscriptEvents,
-        Effect.gen(function* () {
-          const realEvents = yield* ManuscriptEvents.ManuscriptEvents;
-          return ManuscriptEvents.ManuscriptEvents.of({
-            currentSequence: realEvents.currentSequence,
-            openSubscription: realEvents.openSubscription,
-            subscribe: realEvents.subscribe,
-            publish: (pid, payload) =>
-              Effect.gen(function* () {
-                const res = yield* realEvents.publish(pid, payload);
-                if (
-                  armStubOnNextReady &&
-                  payload.type === "build_updated" &&
-                  payload.build.status === "ready"
-                ) {
-                  armStubOnNextReady = false;
-                  const cjsFs = NodeModule.createRequire(import.meta.url)(
-                    "node:fs",
-                  ) as typeof NodeFS;
-                  syncSpies = [
-                    vi.spyOn(cjsFs, "readdirSync").mockImplementation(() => {
-                      syncCalls.push("readdirSync");
-                      throw new Error("readdirSync forbidden during pruneSupersededBuildDirs");
-                    }),
-                    vi.spyOn(cjsFs, "statSync").mockImplementation(() => {
-                      syncCalls.push("statSync");
-                      throw new Error("statSync forbidden during pruneSupersededBuildDirs");
-                    }),
-                    vi.spyOn(cjsFs, "lstatSync").mockImplementation(() => {
-                      syncCalls.push("lstatSync");
-                      throw new Error("lstatSync forbidden during pruneSupersededBuildDirs");
-                    }),
-                    vi.spyOn(cjsFs, "realpathSync").mockImplementation(() => {
-                      syncCalls.push("realpathSync");
-                      throw new Error("realpathSync forbidden during pruneSupersededBuildDirs");
-                    }),
-                    vi.spyOn(cjsFs, "readFileSync").mockImplementation(() => {
-                      syncCalls.push("readFileSync");
-                      throw new Error("readFileSync forbidden during pruneSupersededBuildDirs");
-                    }),
-                    vi.spyOn(cjsFs, "existsSync").mockImplementation(() => {
-                      syncCalls.push("existsSync");
-                      throw new Error("existsSync forbidden during pruneSupersededBuildDirs");
-                    }),
-                  ];
-                  NodeModule.syncBuiltinESMExports();
-                }
-                return res;
-              }),
-          });
-        }),
-      ).pipe(Layer.provide(ManuscriptEvents.layer));
-
-      const serviceDeps = Layer.mergeAll(
-        baseDeps,
-        interceptingEventsLayer,
-        papilotSettingsLayer.pipe(Layer.provide(baseDeps)),
-        annotationServiceLayer.pipe(
-          Layer.provide(Layer.mergeAll(baseDeps, interceptingEventsLayer)),
-        ),
-      );
-
-      const testLayer = makeManuscriptLayer({
-        maxRetainedBuildDirs: 1,
-        compileRunner: async (opts) => {
-          await NodeFS.promises.mkdir(opts.outDir, { recursive: true });
-          const pdfPath = NodePath.join(opts.outDir, "main.pdf");
-          const logPath = NodePath.join(opts.outDir, "main.log");
-          await NodeFS.promises.writeFile(pdfPath, "%PDF-1.4\n%%EOF\n");
-          await NodeFS.promises.writeFile(logPath, "(./main.tex)\n");
-          return {
-            pdfPath,
-            synctexPath: null,
-            logPath,
-            outDir: opts.outDir,
-            jobName: "main",
-            warnings: [],
-            errors: [],
-            transcript: "",
-            dependencies: ["main.tex"],
-            seconds: 0.01,
-          };
-        },
-        removeDir: async (targetDir) => {
-          removedDirs.push(targetDir);
-          await NodeFS.promises.rm(targetDir, { recursive: true, force: true });
-        },
-        progressCoalesceMs: 0,
-      }).pipe(Layer.provideMerge(serviceDeps));
-
-      return Effect.gen(function* () {
-        const manuscripts = yield* ManuscriptService;
-
-        const first = yield* manuscripts.compile({ projectId: project.projectId, force: true });
-        expect(first.status).toBe("ready");
-
-        // Arm the sync-FS bomb right before pruneSupersededBuildDirs runs on the second build.
-        armStubOnNextReady = true;
-        const secondResult = yield* manuscripts
-          .compile({ projectId: project.projectId, force: true })
-          .pipe(Effect.result);
-        for (const spy of syncSpies) spy.mockRestore();
-        syncSpies = [];
-        NodeModule.syncBuiltinESMExports();
-
-        expect(syncCalls).toEqual([]);
-        expect(Result.isSuccess(secondResult)).toBe(true);
-        if (Result.isSuccess(secondResult)) {
-          expect(secondResult.success.status).toBe("ready");
-          expect(secondResult.success.key).not.toBe(first.key);
-        }
-        expect(removedDirs.some((dir) => dir.endsWith(first.key!))).toBe(true);
-      }).pipe(
-        Effect.provide(testLayer),
-        Effect.ensuring(
-          Effect.sync(() => {
-            for (const spy of syncSpies) spy.mockRestore();
-            syncSpies = [];
-            NodeModule.syncBuiltinESMExports();
-            workspace.cleanup();
-          }),
-        ),
-      );
-    },
-  );
-
-  it.live("invalidates cache when an edited absolute external input changes", () => {
-    const workspace = createTestWorkspace("papilot-ext-abs-edit-");
-    const paperDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "paper"), {
-      "main.tex": "\\documentclass{article}\n\\begin{document}\nHi.\n\\end{document}\n",
-    });
-    const sharedTex = NodePath.join(workspace.stateDir, "shared.tex");
-    NodeFS.writeFileSync(sharedTex, "Shared content v1.\n");
-    const project = workspace.addProject("proj-ext-edit", paperDir, "External Edit Paper");
-
-    let runnerCalls = 0;
-    const testLayer = makePapilotTestLayer(workspace, {
-      compileRunner: async (opts) => {
-        runnerCalls += 1;
-        await NodeFS.promises.mkdir(opts.outDir, { recursive: true });
-        const pdfPath = NodePath.join(opts.outDir, "main.pdf");
-        const logPath = NodePath.join(opts.outDir, "main.log");
-        const flsPath = NodePath.join(opts.outDir, "main.fls");
-        await NodeFS.promises.writeFile(pdfPath, "%PDF-1.4\n%%EOF\n");
-        await NodeFS.promises.writeFile(logPath, "(./main.tex)\n");
-        await NodeFS.promises.writeFile(
-          flsPath,
-          [`PWD ${opts.cwd}`, "INPUT ./main.tex", `INPUT ${sharedTex}`, ""].join("\n"),
-        );
-        await NodeFS.promises.writeFile(
-          NodePath.join(opts.outDir, "main.fdb_latexmk"),
-          minimalFdb(["./main.tex", sharedTex]),
-        );
-        const collected = await collectBuildDependencies({
-          flsPath,
-          fdbPath: NodePath.join(opts.outDir, "main.fdb_latexmk"),
-          cwd: opts.cwd,
-          workspaceRoot: opts.workspaceRoot ?? opts.cwd,
-          outDir: opts.outDir,
-        });
-        return {
-          pdfPath,
-          synctexPath: null,
-          logPath,
-          outDir: opts.outDir,
-          jobName: "main",
-          warnings: [],
-          errors: [],
-          transcript: "",
-          dependencies: collected.dependencies,
-          recordedInputs: collected.recordedInputs,
-          unresolvableDependencies: collected.unresolvable,
-          dependencyCwd: collected.cwd,
-          dependenciesCacheable: collected.cacheable,
-          seconds: 0.01,
-        };
-      },
-      progressCoalesceMs: 0,
-    });
-
-    return Effect.gen(function* () {
-      const manuscripts = yield* ManuscriptService;
-
-      const first = yield* manuscripts.compile({ projectId: project.projectId });
-      expect(first.status).toBe("ready");
-      expect(first.current).toBe(true);
-      expect(runnerCalls).toBe(1);
-
-      const hit = yield* manuscripts.compile({ projectId: project.projectId });
-      expect(hit.key).toBe(first.key);
-      expect(runnerCalls).toBe(1);
-
-      // Editing the absolute external input MUST invalidate the cache and trigger a rebuild.
-      NodeFS.writeFileSync(sharedTex, "Shared content v2 (edited).\n");
-      const rebuilt = yield* manuscripts.compile({ projectId: project.projectId });
-      expect(rebuilt.status).toBe("ready");
-      expect(rebuilt.current).toBe(true);
-      expect(rebuilt.key).not.toBe(first.key);
-      expect(runnerCalls).toBe(2);
-    }).pipe(Effect.provide(testLayer), Effect.ensuring(Effect.sync(() => workspace.cleanup())));
-  });
-
-  it.live(
-    "hits cache cleanly when workspaceRoot is accessed through a symlinked parent directory",
-    () => {
-      const workspace = createTestWorkspace("papilot-sym-root-");
-      const realPaperDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "real-paper"), {
-        "main.tex": "\\documentclass{article}\n\\begin{document}\nSymlink root.\n\\end{document}\n",
-        "sub/ch1.tex": "\\section{One}\n",
-      });
-      const symlinkPaperDir = NodePath.join(workspace.stateDir, "link-paper");
-      NodeFS.symlinkSync(realPaperDir, symlinkPaperDir);
-      // Host passes the symlink path while TeX records the canonical realpath PWD (like macOS /var -> /private/var).
-      const project = workspace.addProject("proj-sym-root", symlinkPaperDir, "Symlink Root Paper");
-
-      let runnerCalls = 0;
-      const testLayer = makePapilotTestLayer(workspace, {
-        compileRunner: async (opts) => {
-          runnerCalls += 1;
-          await NodeFS.promises.mkdir(opts.outDir, { recursive: true });
-          const pdfPath = NodePath.join(opts.outDir, "main.pdf");
-          const logPath = NodePath.join(opts.outDir, "main.log");
-          const flsPath = NodePath.join(opts.outDir, "main.fls");
-          const canonicalPwd = await NodeFS.promises.realpath(realPaperDir);
-          await NodeFS.promises.writeFile(pdfPath, "%PDF-1.4\n%%EOF\n");
-          await NodeFS.promises.writeFile(logPath, "(./main.tex)\n");
-          await NodeFS.promises.writeFile(
-            flsPath,
-            [`PWD ${canonicalPwd}`, "INPUT ./main.tex", "INPUT ./sub/ch1.tex", ""].join("\n"),
-          );
-          await NodeFS.promises.writeFile(
-            NodePath.join(opts.outDir, "main.fdb_latexmk"),
-            minimalFdb(["./main.tex", "./sub/ch1.tex"]),
-          );
-          const collected = await collectBuildDependencies({
-            flsPath,
-            fdbPath: NodePath.join(opts.outDir, "main.fdb_latexmk"),
-            cwd: opts.cwd,
-            workspaceRoot: opts.workspaceRoot ?? opts.cwd,
-            outDir: opts.outDir,
-          });
-          return {
-            pdfPath,
-            synctexPath: null,
-            logPath,
-            outDir: opts.outDir,
-            jobName: "main",
-            warnings: [],
-            errors: [],
-            transcript: "",
-            dependencies: collected.dependencies,
-            recordedInputs: collected.recordedInputs,
-            unresolvableDependencies: collected.unresolvable,
-            dependencyCwd: collected.cwd,
-            dependenciesCacheable: collected.cacheable,
-            seconds: 0.01,
-          };
-        },
-        progressCoalesceMs: 0,
-      });
-
-      return Effect.gen(function* () {
-        const manuscripts = yield* ManuscriptService;
-
-        const first = yield* manuscripts.compile({ projectId: project.projectId });
-        expect(first.status).toBe("ready");
-        expect(first.current).toBe(true);
-        expect(runnerCalls).toBe(1);
-
-        const second = yield* manuscripts.compile({ projectId: project.projectId });
-        expect(second.status).toBe("ready");
-        expect(second.current).toBe(true);
-        expect(second.key).toBe(first.key);
-        expect(runnerCalls).toBe(1);
-      }).pipe(Effect.provide(testLayer), Effect.ensuring(Effect.sync(() => workspace.cleanup())));
-    },
-  );
-
-  it.live("never caches a build when recorder files (.fls and .fdb_latexmk) are missing", () => {
-    const workspace = createTestWorkspace("papilot-missing-fls-");
-    const paperDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "paper"), {
-      "main.tex": "\\documentclass{article}\n\\begin{document}\nNo recorder.\n\\end{document}\n",
-    });
-    const project = workspace.addProject("proj-no-fls", paperDir, "No Recorder Paper");
-
-    let runnerCalls = 0;
-    const testLayer = makePapilotTestLayer(workspace, {
-      compileRunner: async (opts) => {
-        runnerCalls += 1;
-        await NodeFS.promises.mkdir(opts.outDir, { recursive: true });
-        const pdfPath = NodePath.join(opts.outDir, "main.pdf");
-        const logPath = NodePath.join(opts.outDir, "main.log");
-        const flsPath = NodePath.join(opts.outDir, "main.fls");
-        const fdbPath = NodePath.join(opts.outDir, "main.fdb_latexmk");
-        await NodeFS.promises.writeFile(pdfPath, "%PDF-1.4\n%%EOF\n");
-        await NodeFS.promises.writeFile(logPath, "(./main.tex)\n");
-        // Both recorder files deleted/absent before collecting dependencies.
-        await NodeFS.promises.rm(flsPath, { force: true });
-        await NodeFS.promises.rm(fdbPath, { force: true });
-        const collected = await collectBuildDependencies({
-          flsPath,
-          fdbPath,
-          cwd: opts.cwd,
-          workspaceRoot: opts.workspaceRoot ?? opts.cwd,
-          outDir: opts.outDir,
-        });
-        return {
-          pdfPath,
-          synctexPath: null,
-          logPath,
-          outDir: opts.outDir,
-          jobName: "main",
-          warnings: [],
-          errors: [],
-          transcript: "",
-          dependencies: collected.dependencies,
-          recordedInputs: collected.recordedInputs,
-          unresolvableDependencies: collected.unresolvable,
-          dependencyCwd: collected.cwd,
-          dependenciesCacheable: collected.cacheable,
-          seconds: 0.01,
-        };
-      },
-      progressCoalesceMs: 0,
-    });
-
-    return Effect.gen(function* () {
-      const manuscripts = yield* ManuscriptService;
-
-      const first = yield* manuscripts.compile({ projectId: project.projectId });
-      expect(first.status).toBe("ready");
-      expect(first.current).toBe(false);
-      expect(runnerCalls).toBe(1);
-
-      const second = yield* manuscripts.compile({ projectId: project.projectId });
-      expect(second.status).toBe("ready");
-      expect(second.current).toBe(false);
-      expect(runnerCalls).toBe(2);
-    }).pipe(Effect.provide(testLayer), Effect.ensuring(Effect.sync(() => workspace.cleanup())));
-  });
-
-  it.live(
-    "checks cache freshness with zero sync FS and zero asset content reads, and detects same-size overwrites with restored mtime via ctimeNs",
-    () => {
-      const workspace = createTestWorkspace("papilot-stat-freshness-");
-      const paperDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "paper"), {
-        "main.tex": "\\documentclass{article}\n\\begin{document}\nStat cache.\n\\end{document}\n",
-        "asset.bin": "AAAA-1111",
-      });
-      const project = workspace.addProject("proj-stat-fresh", paperDir, "Stat Freshness Paper");
-
-      let runnerCalls = 0;
-      const testLayer = makePapilotTestLayer(workspace, {
-        compileRunner: async (opts) => {
-          runnerCalls += 1;
-          await NodeFS.promises.mkdir(opts.outDir, { recursive: true });
-          const pdfPath = NodePath.join(opts.outDir, "main.pdf");
-          const logPath = NodePath.join(opts.outDir, "main.log");
-          const flsPath = NodePath.join(opts.outDir, "main.fls");
-          await NodeFS.promises.writeFile(pdfPath, "%PDF-1.4\n%%EOF\n");
-          await NodeFS.promises.writeFile(logPath, "(./main.tex)\n");
-          await NodeFS.promises.writeFile(
-            flsPath,
-            [`PWD ${opts.cwd}`, "INPUT ./main.tex", "INPUT ./asset.bin", ""].join("\n"),
-          );
-          await NodeFS.promises.writeFile(
-            NodePath.join(opts.outDir, "main.fdb_latexmk"),
-            minimalFdb(["./main.tex", "./asset.bin"]),
-          );
-          const collected = await collectBuildDependencies({
-            flsPath,
-            fdbPath: NodePath.join(opts.outDir, "main.fdb_latexmk"),
-            cwd: opts.cwd,
-            workspaceRoot: opts.workspaceRoot ?? opts.cwd,
-            outDir: opts.outDir,
-          });
-          return {
-            pdfPath,
-            synctexPath: null,
-            logPath,
-            outDir: opts.outDir,
-            jobName: "main",
-            warnings: [],
-            errors: [],
-            transcript: "",
-            dependencies: collected.dependencies,
-            recordedInputs: collected.recordedInputs,
-            unresolvableDependencies: collected.unresolvable,
-            dependencyCwd: collected.cwd,
-            dependenciesCacheable: collected.cacheable,
-            seconds: 0.01,
-          };
-        },
-        progressCoalesceMs: 0,
-      });
-
-      return Effect.gen(function* () {
-        const manuscripts = yield* ManuscriptService;
-        // Pin asset.bin mtime to an exact whole second so restoring mtime after a same-size
-        // overwrite leaves (dev, ino, size, mtimeNs) bit-for-bit identical and only ctimeNs changes.
-        const assetPath = NodePath.join(paperDir, "asset.bin");
-        const fixedTimeSec = 1_700_000_000;
-        NodeFS.utimesSync(assetPath, fixedTimeSec, fixedTimeSec);
-
-        const first = yield* manuscripts.compile({ projectId: project.projectId });
-        expect(first.status).toBe("ready");
-        expect(first.current).toBe(true);
-        expect(runnerCalls).toBe(1);
-
-        // Cache hit MUST perform zero sync FS calls and zero content readFile calls on asset.bin.
-        const cjsFs = NodeModule.createRequire(import.meta.url)("node:fs") as typeof NodeFS;
-        const syncCalls: string[] = [];
-        const assetReads: string[] = [];
-        const origReadFile = cjsFs.promises.readFile.bind(cjsFs.promises);
-        const spies = [
-          vi.spyOn(cjsFs, "statSync").mockImplementation(() => {
-            syncCalls.push("statSync");
-            throw new Error("statSync forbidden during freshness check");
-          }),
-          vi.spyOn(cjsFs, "lstatSync").mockImplementation(() => {
-            syncCalls.push("lstatSync");
-            throw new Error("lstatSync forbidden during freshness check");
-          }),
-          vi.spyOn(cjsFs, "realpathSync").mockImplementation(() => {
-            syncCalls.push("realpathSync");
-            throw new Error("realpathSync forbidden during freshness check");
-          }),
-          vi.spyOn(cjsFs, "readdirSync").mockImplementation(() => {
-            syncCalls.push("readdirSync");
-            throw new Error("readdirSync forbidden during freshness check");
-          }),
-          vi.spyOn(cjsFs, "readFileSync").mockImplementation(() => {
-            syncCalls.push("readFileSync");
-            throw new Error("readFileSync forbidden during freshness check");
-          }),
-          vi.spyOn(cjsFs, "existsSync").mockImplementation(() => {
-            syncCalls.push("existsSync");
-            throw new Error("existsSync forbidden during freshness check");
-          }),
-          vi.spyOn(cjsFs.promises, "readFile").mockImplementation((async (
-            p: NodeFS.PathLike,
-            ...rest: unknown[]
-          ) => {
-            if (String(p).endsWith("asset.bin")) {
-              assetReads.push(String(p));
-            }
-            return (origReadFile as (...args: unknown[]) => Promise<unknown>)(p, ...rest);
-          }) as typeof cjsFs.promises.readFile),
-        ];
-        NodeModule.syncBuiltinESMExports();
-
-        const cachedResult = yield* manuscripts
-          .compile({ projectId: project.projectId })
-          .pipe(Effect.result);
-        for (const spy of spies) spy.mockRestore();
-        NodeModule.syncBuiltinESMExports();
-
-        expect(syncCalls).toEqual([]);
-        expect(assetReads).toEqual([]);
-        expect(Result.isSuccess(cachedResult)).toBe(true);
-        if (Result.isSuccess(cachedResult)) {
-          expect(cachedResult.success.key).toBe(first.key);
-        }
-        expect(runnerCalls).toBe(1);
-
-        // Overwrite asset.bin with SAME byte length and restore exact mtimeNs: ONLY ctimeNs changes.
-        const beforeBig = NodeFS.statSync(assetPath, { bigint: true });
-        NodeFS.writeFileSync(assetPath, "BBBB-2222");
-        NodeFS.utimesSync(assetPath, fixedTimeSec, fixedTimeSec);
-        const afterBig = NodeFS.statSync(assetPath, { bigint: true });
-        expect(afterBig.mtimeNs).toBe(beforeBig.mtimeNs);
-        expect(afterBig.size).toBe(beforeBig.size);
-        expect(afterBig.ino).toBe(beforeBig.ino);
-        expect(afterBig.ctimeNs).not.toBe(beforeBig.ctimeNs);
-
-        const rebuilt = yield* manuscripts.compile({ projectId: project.projectId });
-        expect(rebuilt.status).toBe("ready");
-        expect(rebuilt.current).toBe(true);
-        expect(rebuilt.key).not.toBe(first.key);
-        expect(runnerCalls).toBe(2);
-      }).pipe(Effect.provide(testLayer), Effect.ensuring(Effect.sync(() => workspace.cleanup())));
-    },
-  );
-
   it.live.skipIf(!hasBibtex)(
-    "rebuilds in a real latexmk + bibtex run when a cited .bib entry is edited",
+    "rebuilds through latexmk's bibtex rule when a cited .bib entry is edited",
     () => {
       const workspace = createTestWorkspace("papilot-real-bibtex-");
       const paperDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "paper"), {
@@ -3247,11 +1801,12 @@ describe("ManuscriptService build pipeline", () => {
         expect(first.current).toBe(true);
         expect(runnerCalls).toBe(1);
 
-        const cached = yield* manuscripts.compile({ projectId: project.projectId });
-        expect(cached.key).toBe(first.key);
-        expect(runnerCalls).toBe(1);
+        // Every compile runs latexmk; with nothing to do the PDF and its key don't change.
+        const unchanged = yield* manuscripts.compile({ projectId: project.projectId });
+        expect(unchanged.key).toBe(first.key);
+        expect(runnerCalls).toBe(2);
 
-        // Edit the cited .bib entry (recorded only in .fdb_latexmk with fractional timestamp).
+        // latexmk tracks the .bib through its bibtex rule.
         NodeFS.writeFileSync(
           NodePath.join(paperDir, "refs.bib"),
           "@article{alpha, title={Second Revised Edition}, author={Ada}, year={2026}}\n",
@@ -3261,277 +1816,7 @@ describe("ManuscriptService build pipeline", () => {
         expect(rebuilt.status).toBe("ready");
         expect(rebuilt.current).toBe(true);
         expect(rebuilt.key).not.toBe(first.key);
-        expect(runnerCalls).toBe(2);
-      }).pipe(Effect.provide(testLayer), Effect.ensuring(Effect.sync(() => workspace.cleanup())));
-    },
-  );
-
-  it.live.skipIf(!hasLatexmk)(
-    "rebuilds in a real latexmk run when a TEXMFHOME symlink into TEXMFDIST is replaced with a local .sty or a TEXMFHOME package is edited",
-    () => {
-      const workspace = createTestWorkspace("papilot-real-texmfhome-");
-      const texmfHome = NodePath.join(workspace.stateDir, "texmf-home");
-      const pkgDir = NodePath.join(texmfHome, "tex", "latex");
-      NodeFS.mkdirSync(pkgDir, { recursive: true });
-
-      const paperDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "paper"), {
-        "main.tex": [
-          "\\documentclass{article}",
-          "\\usepackage{papilotdistlink}",
-          "\\usepackage{papilotlocal}",
-          "\\begin{document}",
-          "Package tag: \\papilotLocalTag.",
-          "\\end{document}",
-          "",
-        ].join("\n"),
-      });
-      const project = workspace.addProject("proj-real-texmfhome", paperDir, "Real TEXMFHOME Paper");
-
-      let runnerCalls = 0;
-      let resolvedDistRoot = "";
-      const testLayer = makePapilotTestLayer(workspace, {
-        compileRunner: async (opts) => {
-          runnerCalls += 1;
-          return compileLatex({
-            ...opts,
-            env: {
-              ...opts.env,
-              TEXMFHOME: texmfHome,
-              ...(resolvedDistRoot ? { TEXMFDIST: resolvedDistRoot } : {}),
-            },
-          });
-        },
-        progressCoalesceMs: 0,
-      });
-
-      return Effect.gen(function* () {
-        const distRoots = yield* Effect.promise(() => getTexDistributionRoots());
-        const distRoot = distRoots[0];
-        if (!distRoot) return;
-        resolvedDistRoot = distRoot;
-        const distAlltt = NodePath.join(distRoot, "tex", "latex", "base", "alltt.sty");
-        if (!NodeFS.existsSync(distAlltt)) return;
-
-        const homeLink = NodePath.join(pkgDir, "papilotdistlink.sty");
-        const homeLocal = NodePath.join(pkgDir, "papilotlocal.sty");
-        NodeFS.symlinkSync(distAlltt, homeLink);
-        NodeFS.writeFileSync(
-          homeLocal,
-          "\\ProvidesPackage{papilotlocal}\n\\newcommand{\\papilotLocalTag}{VersionOne}\n\\endinput\n",
-        );
-
-        const manuscripts = yield* ManuscriptService;
-
-        const first = yield* manuscripts.compile({ projectId: project.projectId });
-        expect(first.status).toBe("ready");
-        expect(first.current).toBe(true);
-        expect(runnerCalls).toBe(1);
-
-        const cached = yield* manuscripts.compile({ projectId: project.projectId });
-        expect(cached.key).toBe(first.key);
-        expect(runnerCalls).toBe(1);
-
-        // 1. Replacing the TEXMFHOME symlink into TEXMFDIST with a local .sty MUST trigger a rebuild.
-        NodeFS.unlinkSync(homeLink);
-        NodeFS.writeFileSync(
-          homeLink,
-          "\\ProvidesPackage{papilotdistlink}\n% Local override\n\\endinput\n",
-        );
-        const afterLinkReplace = yield* manuscripts.compile({ projectId: project.projectId });
-        expect(afterLinkReplace.status).toBe("ready");
-        expect(afterLinkReplace.current).toBe(true);
-        expect(afterLinkReplace.key).not.toBe(first.key);
-        expect(runnerCalls).toBe(2);
-
-        // 2. Editing a regular TEXMFHOME package MUST also trigger a rebuild (TEXMFHOME is never exempt).
-        NodeFS.writeFileSync(
-          homeLocal,
-          "\\ProvidesPackage{papilotlocal}\n\\newcommand{\\papilotLocalTag}{VersionTwoEdited}\n\\endinput\n",
-        );
-        const afterHomeEdit = yield* manuscripts.compile({ projectId: project.projectId });
-        expect(afterHomeEdit.status).toBe("ready");
-        expect(afterHomeEdit.current).toBe(true);
-        expect(afterHomeEdit.key).not.toBe(afterLinkReplace.key);
         expect(runnerCalls).toBe(3);
-      }).pipe(Effect.provide(testLayer), Effect.ensuring(Effect.sync(() => workspace.cleanup())));
-    },
-  );
-
-  // oxlint-disable-next-line t3code/no-global-process-runtime -- POSIX shell shim for TeX upgrade cache invalidation.
-  it.live.skipIf(process.platform === "win32")(
-    "invalidates persisted build cache hits when the TeX installation behind PATH is upgraded",
-    () => {
-      const workspace = createTestWorkspace("papilot-tex-upgrade-");
-      const binDir = NodePath.join(workspace.stateDir, "fake-tex-bin");
-      const distV1 = NodePath.join(workspace.stateDir, "dist-v1");
-      const distV2 = NodePath.join(workspace.stateDir, "dist-v2");
-      NodeFS.mkdirSync(binDir, { recursive: true });
-      NodeFS.mkdirSync(distV1, { recursive: true });
-      NodeFS.mkdirSync(distV2, { recursive: true });
-      const shimPath = NodePath.join(binDir, "kpsewhich");
-      NodeFS.writeFileSync(shimPath, `#!/bin/sh\necho "${distV1}"\n`, { mode: 0o755 });
-
-      const paperDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "paper"), {
-        "main.tex": "\\documentclass{article}\n\\begin{document}\nUpgrade.\n\\end{document}\n",
-      });
-      const project = workspace.addProject("proj-tex-upgrade", paperDir, "TeX Upgrade Paper");
-
-      const prevPath = process.env.PATH;
-      process.env.PATH = `${binDir}${NodePath.delimiter}${prevPath ?? ""}`;
-      const restorePath = () => {
-        if (prevPath === undefined) delete process.env.PATH;
-        else process.env.PATH = prevPath;
-      };
-
-      let runnerCalls = 0;
-      const testLayer = makePapilotTestLayer(workspace, {
-        compileRunner: async (opts) => {
-          runnerCalls += 1;
-          await NodeFS.promises.mkdir(opts.outDir, { recursive: true });
-          const pdfPath = NodePath.join(opts.outDir, "main.pdf");
-          const logPath = NodePath.join(opts.outDir, "main.log");
-          const flsPath = NodePath.join(opts.outDir, "main.fls");
-          const fdbPath = NodePath.join(opts.outDir, "main.fdb_latexmk");
-          await NodeFS.promises.writeFile(pdfPath, "%PDF-1.4\n%%EOF\n");
-          await NodeFS.promises.writeFile(logPath, "(./main.tex)\n");
-          await NodeFS.promises.writeFile(
-            flsPath,
-            [`PWD ${opts.cwd}`, "INPUT ./main.tex", ""].join("\n"),
-          );
-          await NodeFS.promises.writeFile(fdbPath, minimalFdb(["./main.tex"]));
-          const collected = await collectBuildDependencies({
-            flsPath,
-            fdbPath,
-            cwd: opts.cwd,
-            workspaceRoot: opts.workspaceRoot ?? opts.cwd,
-            outDir: opts.outDir,
-          });
-          return {
-            pdfPath,
-            synctexPath: null,
-            logPath,
-            outDir: opts.outDir,
-            jobName: "main",
-            warnings: [],
-            errors: [],
-            transcript: "",
-            dependencies: collected.dependencies,
-            recordedInputs: collected.recordedInputs,
-            unresolvableDependencies: collected.unresolvable,
-            dependencyCwd: collected.cwd,
-            dependenciesCacheable: collected.cacheable,
-            seconds: 0.01,
-          };
-        },
-        progressCoalesceMs: 0,
-      });
-
-      return Effect.gen(function* () {
-        const manuscripts = yield* ManuscriptService;
-
-        const first = yield* manuscripts.compile({ projectId: project.projectId });
-        expect(first.status).toBe("ready");
-        expect(first.current).toBe(true);
-        expect(runnerCalls).toBe(1);
-
-        const cached = yield* manuscripts.compile({ projectId: project.projectId });
-        expect(cached.key).toBe(first.key);
-        expect(runnerCalls).toBe(1);
-
-        // Upgrade kpsewhich in place via atomic rename (new inode/mtime behind the exact same PATH).
-        const v2Tmp = NodePath.join(binDir, "kpsewhich.v2");
-        NodeFS.writeFileSync(v2Tmp, `#!/bin/sh\necho "${distV2}"\n`, { mode: 0o755 });
-        NodeFS.renameSync(v2Tmp, shimPath);
-
-        const rebuilt = yield* manuscripts.compile({ projectId: project.projectId });
-        expect(rebuilt.status).toBe("ready");
-        expect(rebuilt.current).toBe(true);
-        expect(rebuilt.key).not.toBe(first.key);
-        expect(runnerCalls).toBe(2);
-      }).pipe(
-        Effect.provide(testLayer),
-        Effect.ensuring(
-          Effect.sync(() => {
-            restorePath();
-            workspace.cleanup();
-          }),
-        ),
-      );
-    },
-  );
-
-  it.live(
-    "canonicalizes a non-canonical symlinked recorder PWD so relative outDir artifacts do not break caching",
-    () => {
-      const workspace = createTestWorkspace("papilot-noncanon-pwd-");
-      const realPaperDir = writeDisposablePaper(NodePath.join(workspace.stateDir, "real-paper"), {
-        "main.tex":
-          "\\documentclass{article}\n\\begin{document}\nNon-canonical PWD.\n\\end{document}\n",
-      });
-      const symlinkPaperDir = NodePath.join(workspace.stateDir, "link-paper");
-      NodeFS.symlinkSync(realPaperDir, symlinkPaperDir);
-      const project = workspace.addProject("proj-noncanon-pwd", realPaperDir, "Non-Canonical PWD");
-
-      let runnerCalls = 0;
-      let observedDepCwd = "";
-      const testLayer = makePapilotTestLayer(workspace, {
-        compileRunner: async (opts) => {
-          runnerCalls += 1;
-          const localOut = NodePath.join(realPaperDir, "out");
-          await NodeFS.promises.mkdir(opts.outDir, { recursive: true });
-          await NodeFS.promises.mkdir(localOut, { recursive: true });
-          const pdfPath = NodePath.join(opts.outDir, "main.pdf");
-          const logPath = NodePath.join(opts.outDir, "main.log");
-          const flsPath = NodePath.join(localOut, "main.fls");
-          const fdbPath = NodePath.join(localOut, "main.fdb_latexmk");
-          await NodeFS.promises.writeFile(pdfPath, "%PDF-1.4\n%%EOF\n");
-          await NodeFS.promises.writeFile(logPath, "(./main.tex)\n");
-          // Supply NON-canonical symlinked PWD plus a missing relative outDir artifact (`out/main.bbl`).
-          await NodeFS.promises.writeFile(
-            flsPath,
-            [`PWD ${symlinkPaperDir}`, "INPUT ./main.tex", "INPUT ./out/main.bbl", ""].join("\n"),
-          );
-          await NodeFS.promises.writeFile(fdbPath, minimalFdb(["./main.tex", "out/main.bbl"]));
-          const collected = await collectBuildDependencies({
-            flsPath,
-            fdbPath,
-            cwd: opts.cwd,
-            workspaceRoot: opts.workspaceRoot ?? opts.cwd,
-            outDir: localOut,
-          });
-          observedDepCwd = collected.cwd;
-          return {
-            pdfPath,
-            synctexPath: null,
-            logPath,
-            outDir: opts.outDir,
-            jobName: "main",
-            warnings: [],
-            errors: [],
-            transcript: "",
-            dependencies: collected.dependencies,
-            recordedInputs: collected.recordedInputs,
-            unresolvableDependencies: collected.unresolvable,
-            dependencyCwd: collected.cwd,
-            dependenciesCacheable: collected.cacheable,
-            seconds: 0.01,
-          };
-        },
-        progressCoalesceMs: 0,
-      });
-
-      return Effect.gen(function* () {
-        const manuscripts = yield* ManuscriptService;
-
-        const first = yield* manuscripts.compile({ projectId: project.projectId });
-        expect(first.status).toBe("ready");
-        expect(first.current).toBe(true);
-        expect(observedDepCwd).toBe(NodeFS.realpathSync(realPaperDir));
-        expect(runnerCalls).toBe(1);
-
-        const cached = yield* manuscripts.compile({ projectId: project.projectId });
-        expect(cached.key).toBe(first.key);
-        expect(runnerCalls).toBe(1);
       }).pipe(Effect.provide(testLayer), Effect.ensuring(Effect.sync(() => workspace.cleanup())));
     },
   );
