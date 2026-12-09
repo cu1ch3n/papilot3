@@ -12,7 +12,12 @@ import {
   type LicenseException,
 } from "./check-licenses.ts";
 
-const installPath = (id: string) => `/repo/node_modules/.pnpm/${id}`;
+const installPath = (id: string) => `/repo/node_modules/.pnpm/${id}/node_modules/pkg`;
+
+// Stands in for reading `<path>/package.json`; an unlisted path has nothing installed.
+const manifestsAt =
+  (manifests: Record<string, { name: string; version: string }>) => (path: string) =>
+    manifests[path];
 
 const pnpmOutput = (byLicense: Record<string, ReadonlyArray<[string, ...string[]]>>) =>
   JSON.stringify(
@@ -34,8 +39,16 @@ const violationsFor = (
   exceptions: ReadonlyArray<LicenseException> = [],
   notInstalled: ReadonlyArray<string> = [],
 ) => {
-  const missingPaths = new Set(notInstalled.map(installPath));
-  const packages = parsePnpmLicenses(pnpmOutput(byLicense), (path) => !missingPaths.has(path));
+  const installed = Object.values(byLicense)
+    .flat()
+    .flatMap(([name, ...versions]) => versions.map((version) => ({ name, version })))
+    .filter(({ name, version }) => !notInstalled.includes(`${name}@${version}`));
+  const packages = parsePnpmLicenses(
+    pnpmOutput(byLicense),
+    manifestsAt(
+      Object.fromEntries(installed.map((pkg) => [installPath(`${pkg.name}@${pkg.version}`), pkg])),
+    ),
+  );
   return findLicenseViolations(packages, exceptions).map(
     (violation) => `${violation.name}@${violation.version}:${violation.problem}`,
   );
@@ -141,6 +154,34 @@ describe("check-licenses", () => {
         ["left-pad@1.3.0", "@cursor/sdk-win32-x64@1.5.5"],
       ),
     ).toEqual(["left-pad@1.3.0:not installed", "@cursor/sdk-win32-x64@1.5.5:not installed"]);
+  });
+
+  it("does not pair pnpm's separately deduped versions and paths by index", () => {
+    // pnpm 12 output: pkg@1.0.0 has two peer-variant paths and pkg@2.0.0 was not installed.
+    const listing = JSON.stringify({
+      MIT: [
+        {
+          name: "pkg",
+          versions: ["1.0.0", "2.0.0"],
+          paths: [
+            installPath("pkg@1.0.0_react@18.3.1"),
+            installPath("pkg@1.0.0_react@19.2.0"),
+            installPath("pkg@2.0.0"),
+          ],
+          license: "MIT",
+        },
+      ],
+    });
+    const packages = parsePnpmLicenses(
+      listing,
+      manifestsAt({
+        [installPath("pkg@1.0.0_react@18.3.1")]: { name: "pkg", version: "1.0.0" },
+        [installPath("pkg@1.0.0_react@19.2.0")]: { name: "pkg", version: "1.0.0" },
+      }),
+    );
+    expect(
+      findLicenseViolations(packages, []).map((v) => `${v.name}@${v.version}:${v.problem}`),
+    ).toEqual(["pkg@2.0.0:not installed"]);
   });
 
   it("keeps the checked-in exceptions file well formed and pinned to exact versions", () => {

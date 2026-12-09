@@ -106,14 +106,28 @@ export function classifyLicense(expression: string): LicenseClass {
   }
 }
 
+export interface InstalledManifest {
+  readonly name?: unknown;
+  readonly version?: unknown;
+}
+
+function readInstalledManifest(path: string): InstalledManifest | undefined {
+  try {
+    return JSON.parse(NodeFS.readFileSync(NodePath.join(path, "package.json"), "utf8"));
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Flattens `pnpm licenses list --json` output, skipping first-party packages. pnpm also lists a
- * package it skipped installing (as `Unknown`, at a path that does not exist), so each version
- * records whether its path exists.
+ * package it skipped installing (as `Unknown`, at a path that does not exist), and it dedupes
+ * `versions` and `paths` separately, so they do not pair by index. A version counts as installed
+ * only if one of the entry's paths holds that exact name and version.
  */
 export function parsePnpmLicenses(
   json: string,
-  exists: (path: string) => boolean = NodeFS.existsSync,
+  readManifest: (path: string) => InstalledManifest | undefined = readInstalledManifest,
 ): ProductionPackage[] {
   const byLicense = JSON.parse(json) as Record<
     string,
@@ -126,12 +140,20 @@ export function parsePnpmLicenses(
   return Object.entries(byLicense).flatMap(([license, entries]) =>
     entries
       .filter((entry) => !FIRST_PARTY_PREFIXES.some((prefix) => entry.name.startsWith(prefix)))
-      .flatMap((entry) =>
-        entry.versions.map((version, index) => {
-          const path = entry.paths?.[index];
-          return { name: entry.name, version, license, installed: !!path && exists(path) };
-        }),
-      ),
+      .flatMap((entry) => {
+        const installedVersions = new Set(
+          (entry.paths ?? [])
+            .map(readManifest)
+            .filter((manifest) => manifest?.name === entry.name)
+            .map((manifest) => manifest?.version),
+        );
+        return entry.versions.map((version) => ({
+          name: entry.name,
+          version,
+          license,
+          installed: installedVersions.has(version),
+        }));
+      }),
   );
 }
 
