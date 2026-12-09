@@ -3,19 +3,19 @@ import * as NodeModule from "node:module";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 
-import type { Replacer } from "./replace.ts";
+import type { hashContent as HashContent } from "gt-i18n/internal";
 
-type HashContent = (source: unknown, options: { readonly $format: "MESSAGE_TREE" }) => string;
+import type { Replacer } from "./replace.ts";
 
 // The copy of gt-i18n the clients bundle; its hash is the one GT computes at runtime.
 const gtI18nInternal = NodeModule.createRequire(import.meta.url).resolve("gt-i18n/internal");
 const { hashContent } = (await import(
   NodeURL.pathToFileURL(gtI18nInternal.replace(/\.cjs$/u, ".mjs")).href
-)) as { hashContent: HashContent };
+)) as { hashContent: typeof HashContent };
 
 /** The key `m(msg(source))` looks up at runtime for a plain message. */
 export function runtimeMessageKey(source: unknown): string {
-  return hashContent(source, { $format: "MESSAGE_TREE" });
+  return hashContent(source as Parameters<typeof HashContent>[0], { $format: "MESSAGE_TREE" });
 }
 
 export const CATALOG_PATH_PATTERN = /[\\/]src[\\/]i18n[\\/]translations[\\/][^\\/]+\.json$/u;

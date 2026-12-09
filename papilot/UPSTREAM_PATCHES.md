@@ -396,10 +396,11 @@ against the merge base with `upstream/main`.
 
 Papilot builds (`PAPILOT_BRAND=1`) brand upstream modules as the bundler emits them, with the exact table in `papilot/branding/rewrite/table.json`. Outside Papilot builds the plugins are empty.
 
-| File                          | Seam                                                | Why                                                                                     |
-| ----------------------------- | --------------------------------------------------- | --------------------------------------------------------------------------------------- |
-| `apps/web/vite.config.ts`     | `...papilotBrandWeb()` in `plugins`                 | Replace upstream tokens in web modules, re-key catalogs, emit Papilot `.well-known`     |
-| `apps/server/vite.config.ts`  | `...papilotBrandPack()` in `pack.plugins`           | Replace upstream tokens in the server and CLI bundles, re-key catalogs                  |
-| `apps/desktop/vite.config.ts` | `withPapilotBrand([...])` around the `pack` entries | Same for every desktop entry: main, workers, boot, preloads                             |
-| `apps/server/scripts/cli.ts`  | `import "@papilot/server"` first                    | Register branding before `brand-assets.ts` picks the CLI's web icon set at import time  |
-| `apps/mobile/metro.config.js` | `withPapilotBrandMetro(...)` around the config      | Brand `packages/` modules after Expo's Babel transform, so GT keys stay upstream hashes |
+| File                                                 | Seam                                                | Why                                                                                         |
+| ---------------------------------------------------- | --------------------------------------------------- | ------------------------------------------------------------------------------------------- |
+| `apps/web/vite.config.ts`                            | `...papilotBrandWeb()` in `plugins`                 | Replace upstream tokens in web modules, re-key catalogs, emit Papilot `.well-known`         |
+| `apps/server/vite.config.ts`                         | `...papilotBrandPack()` in `pack.plugins`           | Replace upstream tokens in the server and CLI bundles, re-key catalogs                      |
+| `apps/desktop/vite.config.ts`                        | `withPapilotBrand([...])` around the `pack` entries | Same for every desktop entry: main, workers, boot, preloads                                 |
+| `apps/server/scripts/cli.ts`                         | `import "@papilot/server"` first                    | Register branding before `brand-assets.ts` picks the CLI's web icon set at import time      |
+| `apps/mobile/metro.config.js`                        | `withPapilotBrandMetro(...)` around the config      | Brand `packages/` modules after Expo's Babel transform, so GT keys stay upstream hashes     |
+| `oxlint-plugin-t3code/rules/no-untranslated-copy.ts` | `"Papilot"` in `PROPER_NOUNS`                       | Codemod-branded mobile, Nitro and marketing copy names Papilot until build time brands them |
