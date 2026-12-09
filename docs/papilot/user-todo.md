@@ -95,9 +95,9 @@ Tasks only the maintainer can do. Agents append to this list; the integrator kee
 
 - [x] Make the repository public as `cu1ch3n/papilot3`, enable GitHub Actions and disable the 29
       upstream workflows that target T3's runners and infrastructure (done 2026-12-08).
-- [ ] Add the `PAPILOT_SYNC_TOKEN` repository secret (fine-grained token with contents, pull
-      requests and workflows write) so the weekly upstream sync can push workflow changes and
-      trigger CI on its PR.
+- [ ] Delete the `PAPILOT_SYNC_TOKEN` repository secret if it was added. The weekly sync workflow
+      that pushed `sync/upstream-*` branches is gone; the daily
+      `papilot-upstream-sync-check.yml` only reads, so it needs no token (2026-12-09).
 
 ## Decisions with proposed defaults
 

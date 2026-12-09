@@ -13,6 +13,8 @@ export interface FeatureFlagDefinition {
   readonly description?: string | Msg;
   readonly settingsPlacement: FeatureFlagSettingsPlacement;
   readonly searchTerms?: ReadonlyArray<string>;
+  /** Settings search ids whose rows and search results exist only while this flag is on. */
+  readonly settingIds?: ReadonlyArray<string>;
 }
 
 const registeredFlags = new Map<string, FeatureFlagDefinition>();

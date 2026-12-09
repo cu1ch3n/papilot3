@@ -10,7 +10,6 @@ import { useNavigate } from "@tanstack/react-router";
 import { T, useGT, useMessages } from "gt-react";
 
 import { useClientSettings } from "../../hooks/useSettings";
-import { PULL_REQUESTS_AND_ISSUES_FLAG_ID, useFeatureFlag } from "../../extensions/featureFlags";
 import {
   defaultModelSelectionsAreMixed,
   getCustomModelOptionsByInstance,
@@ -51,7 +50,6 @@ function isWorktreeSubmodules(value: string | null): value is WorktreeSubmodules
 }
 
 export function ProjectDefaultsSettings({ category }: { category: ProjectSettingsCategory }) {
-  const showPullRequestsAndIssues = useFeatureFlag(PULL_REQUESTS_AND_ISSUES_FLAG_ID);
   const searchableSetting = useSearchableSetting();
   const gt = useGT();
   const m = useMessages();
@@ -496,64 +494,60 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
               />
             }
           />
-          {showPullRequestsAndIssues ? (
-            <SettingsRow
-              serverScoped
-              settingKeys={["pullRequestMergeMethod"]}
-              mixed={mixedMergeMethod}
-              {...searchableSetting("pull-request-merge-method")}
-              description={
-                isProjectScope
-                  ? gt`Pull requests in this project start with this method.`
-                  : gt`Pull requests start with this method. Last selected reuses whatever you chose most recently on this device.`
-              }
-              resetAction={
-                settings.pullRequestMergeMethod !== null ? (
-                  <SettingResetButton
-                    ariaLabel={gt`Reset default merge method to default`}
-                    tooltip={gt`Reset to last selected`}
-                    onClick={() => updateSettings({ pullRequestMergeMethod: null })}
-                  />
-                ) : null
-              }
-              control={
-                <Select
-                  value={mixedMergeMethod ? null : (settings.pullRequestMergeMethod ?? "last")}
-                  onValueChange={(value) => {
-                    if (value === "last") updateSettings({ pullRequestMergeMethod: null });
-                    else if (value === "merge" || value === "squash" || value === "rebase")
-                      updateSettings({ pullRequestMergeMethod: value });
-                  }}
-                >
-                  <SelectTrigger size="sm" aria-label={gt`Default pull request merge method`}>
-                    <SelectValue>
-                      {(value: string | null) =>
-                        value === "merge" || value === "squash" || value === "rebase"
-                          ? m(PULL_REQUEST_MERGE_METHOD_LABELS[value])
-                          : value === "last"
-                            ? gt`Last selected`
-                            : gt({ context: "values differ across targets" })`Mixed`
-                      }
-                    </SelectValue>
-                  </SelectTrigger>
-                  <SelectPopup align="end" alignItemWithTrigger={false}>
-                    <SelectItem value="last">
-                      <T>Last selected</T>
-                    </SelectItem>
-                    <SelectItem value="merge">
-                      {m(PULL_REQUEST_MERGE_METHOD_LABELS.merge)}
-                    </SelectItem>
-                    <SelectItem value="squash">
-                      {m(PULL_REQUEST_MERGE_METHOD_LABELS.squash)}
-                    </SelectItem>
-                    <SelectItem value="rebase">
-                      {m(PULL_REQUEST_MERGE_METHOD_LABELS.rebase)}
-                    </SelectItem>
-                  </SelectPopup>
-                </Select>
-              }
-            />
-          ) : null}
+          <SettingsRow
+            serverScoped
+            settingKeys={["pullRequestMergeMethod"]}
+            mixed={mixedMergeMethod}
+            {...searchableSetting("pull-request-merge-method")}
+            description={
+              isProjectScope
+                ? gt`Pull requests in this project start with this method.`
+                : gt`Pull requests start with this method. Last selected reuses whatever you chose most recently on this device.`
+            }
+            resetAction={
+              settings.pullRequestMergeMethod !== null ? (
+                <SettingResetButton
+                  ariaLabel={gt`Reset default merge method to default`}
+                  tooltip={gt`Reset to last selected`}
+                  onClick={() => updateSettings({ pullRequestMergeMethod: null })}
+                />
+              ) : null
+            }
+            control={
+              <Select
+                value={mixedMergeMethod ? null : (settings.pullRequestMergeMethod ?? "last")}
+                onValueChange={(value) => {
+                  if (value === "last") updateSettings({ pullRequestMergeMethod: null });
+                  else if (value === "merge" || value === "squash" || value === "rebase")
+                    updateSettings({ pullRequestMergeMethod: value });
+                }}
+              >
+                <SelectTrigger size="sm" aria-label={gt`Default pull request merge method`}>
+                  <SelectValue>
+                    {(value: string | null) =>
+                      value === "merge" || value === "squash" || value === "rebase"
+                        ? m(PULL_REQUEST_MERGE_METHOD_LABELS[value])
+                        : value === "last"
+                          ? gt`Last selected`
+                          : gt({ context: "values differ across targets" })`Mixed`
+                    }
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectPopup align="end" alignItemWithTrigger={false}>
+                  <SelectItem value="last">
+                    <T>Last selected</T>
+                  </SelectItem>
+                  <SelectItem value="merge">{m(PULL_REQUEST_MERGE_METHOD_LABELS.merge)}</SelectItem>
+                  <SelectItem value="squash">
+                    {m(PULL_REQUEST_MERGE_METHOD_LABELS.squash)}
+                  </SelectItem>
+                  <SelectItem value="rebase">
+                    {m(PULL_REQUEST_MERGE_METHOD_LABELS.rebase)}
+                  </SelectItem>
+                </SelectPopup>
+              </Select>
+            }
+          />
         </>
       )}
     </SettingsSection>

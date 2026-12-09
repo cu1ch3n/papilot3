@@ -54,7 +54,9 @@ The T3 core is a dependency we update often, not code we own. Every rule below e
 4. **Separate contracts.** Papilot RPC methods and schemas live in `@papilot/contracts` and are
    merged into the server and client through a seam, not added to `packages/contracts`.
 5. **Hide, never delete.** Unwanted upstream features are hidden through the feature-flag seam
-   (pull requests and issues are off by default and can be turned back on in Settings).
+   (pull requests and issues are off by default and can be turned back on in Settings). To hide
+   an upstream settings row, add its search id to the flag's `settingIds` instead of wrapping the
+   row; the row and its search result disappear while the flag is off.
 6. **Every upstream change is recorded.** `papilot/UPSTREAM_PATCHES.md` lists each modified
    upstream file with the seam it adds and why. `papilot/scripts/check-upstream-diff` compares the
    branch with its merge base on `upstream/main` and fails when an upstream file changed that is not
@@ -62,8 +64,9 @@ The T3 core is a dependency we update often, not code we own. Every rule below e
 7. **Internal identifiers stay.** Do not rename `@t3tools/*` packages, the `t3` package, `T3CODE_*`
    variables, file names or contract names; only user-visible branding changes, through
    `papilot/branding`.
-8. **Regular sync.** Upstream is merged (not rebased) on a regular cadence through a
-   `sync/upstream-YYYYMMDD` branch that must pass all checks, including the guard.
+8. **Regular sync.** Upstream is merged (not rebased) through a sync branch that must pass all
+   checks, including the guard. A daily workflow trial-merges upstream and reports conflicts
+   ([upstream-sync.md](upstream-sync.md)).
 
 ## Cutover gate
 
