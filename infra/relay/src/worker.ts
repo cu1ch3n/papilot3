@@ -46,6 +46,7 @@ import * as EnvironmentCredentials from "./environments/EnvironmentCredentials.t
 import * as EnvironmentLinks from "./environments/EnvironmentLinks.ts";
 import * as ManagedEndpointAllocations from "./environments/ManagedEndpointAllocations.ts";
 import * as LiveActivities from "./agentActivity/LiveActivities.ts";
+import { relayWorkerPlacementRegionConfig } from "./dbConfig.ts";
 import * as RelayDb from "./db.ts";
 import {
   RelayApnsDeliveryDeadLetterQueue,
@@ -123,8 +124,10 @@ const ApnsDeliveryJobSigningSecret = Alchemy.makeRandom("ApnsDeliveryJobSigningS
 export class Api extends Cloudflare.Worker<Api, {}>()("Api") {}
 
 export const layer = Api.make(
-  RelayDeploymentConfig.pipe(
-    Effect.map(({ relayPublicDomain }) => ({
+  Effect.gen(function* () {
+    const { relayPublicDomain } = yield* RelayDeploymentConfig;
+    const placementRegion = yield* relayWorkerPlacementRegionConfig;
+    return {
       main: import.meta.filename,
       compatibility: {
         date: "2026-05-22",
@@ -132,13 +135,12 @@ export const layer = Api.make(
       },
       // Requests run several Postgres queries in sequence. At the user's edge
       // each one paid the round trip to the database (~300 ms from JNB); next
-      // to PlanetScale `us-west` the request pays that distance once.
-      placement: { region: "aws:us-west-2" },
+      // to PlanetScale the request pays that distance once.
+      placement: { region: placementRegion },
       domain: relayPublicDomain,
       observability: RELAY_WORKER_OBSERVABILITY,
-    })),
-    Effect.orDie,
-  ),
+    };
+  }).pipe(Effect.orDie),
   Effect.gen(function* () {
     const { relayPublicOrigin, stage, relayApiZoneName } = yield* RelayDeploymentConfig;
     const apnsDeliveryQueue = yield* RelayApnsDeliveryQueue;
@@ -204,6 +206,9 @@ export const layer = Api.make(
     const managedEndpointDnsBinding = yield* Cloudflare.DNS.ReadWriteDns(managedEndpointZone);
     const managedEndpointZoneName = yield* managedEndpointZone.name;
     const managedEndpointCleanupMode = yield* RelayConfiguration.managedEndpointCleanupModeConfig;
+    const managedEndpointCleanupConcurrency = Option.getOrUndefined(
+      yield* RelayConfiguration.managedEndpointCleanupConcurrencyConfig,
+    );
     const legacyManagedEndpointCleanupMode =
       yield* RelayConfiguration.legacyManagedEndpointCleanupModeConfig;
     const legacyTunnelGraceMinutes = Option.getOrUndefined(
@@ -293,6 +298,9 @@ export const layer = Api.make(
         managedEndpointBaseDomain: yield* managedEndpointZoneName,
         managedEndpointNamespace: stage,
         managedEndpointCleanupMode,
+        ...(managedEndpointCleanupConcurrency === undefined
+          ? {}
+          : { managedEndpointCleanupConcurrency }),
         legacyManagedEndpointCleanupMode,
         ...(legacyTunnelGraceMinutes === undefined ? {} : { legacyTunnelGraceMinutes }),
         ...(t3ChatLinkSecret
@@ -495,6 +503,9 @@ export const layer = Api.make(
                   logs: { url: yield* mobileLogsUrl, dataset: yield* mobileLogsDataset },
                   metrics: { url: yield* mobileMetricsUrl, dataset: yield* mobileMetricsDataset },
                 },
+                ...(observability.sharedDatasetStage === undefined
+                  ? {}
+                  : { deploymentEnvironment: observability.sharedDatasetStage }),
               });
             }),
           ),
@@ -539,7 +550,10 @@ export const layer = Api.make(
       (stream) =>
         Effect.flatMap(ApnsDeliveries.ApnsDeliveries, (deliveries) =>
           deliveries.processBatch(stream),
-        ).pipe(Effect.provide(layerRuntime)),
+        ).pipe(
+          Observability.withDeploymentEnvironmentSpanAttribute(observability.sharedDatasetStage),
+          Effect.provide(layerRuntime),
+        ),
     );
 
     yield* Cloudflare.Queues.consumeQueueMessages<unknown>(
@@ -555,6 +569,7 @@ export const layer = Api.make(
         stream.pipe(
           Stream.withSpan("relay.fcm_delivery_queue.process_batch"),
           Stream.runForEach(FcmDeliveryQueueConsumer.processMessage),
+          Observability.withDeploymentEnvironmentSpanAttribute(observability.sharedDatasetStage),
           Effect.provide(layerRuntime),
         ),
     );
@@ -626,6 +641,7 @@ export const layer = Api.make(
       ).pipe(
         Effect.withSpan("relay.cron.prune_expired_state"),
         Observability.withSchemaErrorSpanAttributes,
+        Observability.withDeploymentEnvironmentSpanAttribute(observability.sharedDatasetStage),
         Effect.provide(layerRuntime),
       ),
     );
@@ -645,9 +661,11 @@ export const layer = Api.make(
       HttpRouter.toHttpEffect,
       Effect.provideService(HttpRouter.RouterConfig, RELAY_HTTP_ROUTER_CONFIG),
       withoutCapturedParentSpan,
+      Observability.withDeploymentEnvironmentSpanAttribute(observability.sharedDatasetStage),
       Effect.map((httpEffect) =>
         traceRelayHttpRequestWith(httpEffect, Layer.empty).pipe(
           Observability.withSchemaErrorSpanAttributes,
+          Observability.withDeploymentEnvironmentSpanAttribute(observability.sharedDatasetStage),
         ),
       ),
     );

@@ -31,19 +31,62 @@ Tasks only the maintainer can do. Agents append to this list; the integrator kee
 - [x] Identity provider: Clerk (decided 2026-12-08).
 - [x] Domains (decided 2026-12-08): relay API on `papilot.ai` (`relay.papilot.ai`, staging
       `relay-staging.papilot.ai`), environment tunnels on `papilot.app`. Both zones are on the
-      Papilot Cloudflare account (`cf --profile papilot`).
-- [ ] Cloudflare: the Papilot account has no paid subscription yet. Enable Workers Paid if the
-      staging deploy reports plan limits (Queues, Email Sending).
-- [ ] PlanetScale (unchanged upstream setup, decided 2026-12-08): create an organization and an API
-      token (ID + secret). Alchemy creates the database itself.
-- [ ] Clerk: create the instance, CLI OAuth application with device authorization grant, JWT
-      template `papilot-relay`, redirect schemes `papilot://` and `papilot-dev://`, and the
-      `user.deleted` webhook.
+      Papilot Cloudflare account (`4c6ec5924f0493e8bcd335d8e08b3828`, `cf --profile papilot`).
+- [x] PlanetScale sizing & region (decided 2026-12-08): single **`PS_5` single-node** (`replicas: 0`,
+      $5/mo) in **`ap-northeast`** (Tokyo, matched with Worker placement `aws:ap-northeast-1`),
+      built-in local PgBouncer (no dedicated PgBouncer), Hyperdrive `originConnectionLimit=10`,
+      reaper concurrency `2`, and no separate billed staging branch (`RELAY_PLANETSCALE_STAGE_BRANCH=false`
+      with logical database `relay_staging`, $0 extra).
+- [x] PlanetScale & Axiom orgs/tokens created and stored in 1Password vault `Agent` (`papilot`,
+      `papilot-zskz`).
+- [x] Clerk Backend API setup (done 2026-12-08 on dev instance `ins_3NBwmY0aRXZYvASWj65j51OMp9E`):
+      JWT template `papilot-relay`, CLI OAuth app `Papilot CLI` (`aJXB0SVP1IIK8VfH`) with device
+      authorization grant enabled (verified live), redirect URLs `papilot://app/` and
+      `papilot-dev://app/`, and `allowed_origins` `["papilot://app", "papilot-dev://app"]`.
+- [x] GitHub `relay-staging` and `relay-prod` environments on `cu1ch3n/papilot3`: all required vars
+      and secrets configured (`relay-prod`: 14 vars + 5 secrets; `relay-staging`: 16 vars + 5
+      secrets), including `PAPILOT_RELAY_CLOUDFLARE_API_TOKEN`.
+- [x] Cloudflare Dashboard (account `4c6ec5924f0493e8bcd335d8e08b3828`): R2 enabled, Workers Paid
+      ($5/mo) enabled, scoped token `papilot-relay-alchemy` created and stored in 1Password,
+      `papilot.workers.dev` registered, `alchemy-state-store` bootstrapped, and all `prod`
+      Cloudflare base resources created (zones adopted, `mail.papilot.ai`, R2 bucket, 4 queues, 2
+      runtime API tokens).
+- [x] PlanetScale `PS_5` single-node database provisioned & verified (done 2026-12-08): org
+      `papilot`, database `t3coderelay` (`otlq4ohxt49h`), branch `main` (`zn0h44igy2rw`,
+      `PS_5_AWS_X86`, `replicas: 0`, `ap-northeast`, `0` dedicated PgBouncers, PostgreSQL `18.7`,
+      `SHOW max_connections = 25`), all 13 relay tables migrated, runtime role `ywx1q47hoqri`, and
+      Cloudflare Hyperdrive `f913051bda984cec8f469504669abfee` (`origin_connection_limit: 10`,
+      port `6432`, caching disabled). Spend alerts ($20) enabled; Clerk Native API enabled.
+- [x] **Axiom Personal Access Token (org `papilot-zskz`) & Clerk `user.deleted` webhooks** (done
+      2026-12-08): Axiom PAT (`xapt-...`) updated in 1Password and GitHub environments; Clerk
+      `user.deleted` webhooks configured for both `prod` and `staging` with signing secrets in
+      1Password and GitHub environments.
+- [x] **`prod` relay deployed & verified (`https://relay.papilot.ai`)** (done 2026-12-08): Worker
+      `t3coderelay-api-prod-bq5etnddn4qhnz2l` live with Hyperdrive (`f913051bda984cec8f469504669abfee`),
+      4 Axiom ingest tokens + view, and queue consumers; verified `GET /health` (`200`),
+      authenticated `GET /v1/environments` with a Clerk `papilot-relay` JWT (`200`), and unsigned
+      `POST /v1/webhooks/clerk` (`401`). Logical database `relay_staging` created on the same `main`
+      branch and migrated (19 Drizzle migrations / 13 tables); all 12 non-Axiom `staging` resources
+      (runtime role `p2eq7z23l2yl`, Hyperdrive `fa4a2a00eea04f91aabcd6a4a975a472`, R2 bucket, 4
+      queues, 2 scoped API tokens) created with 0 extra PlanetScale clusters/branches.
+- [x] **`staging` relay deployed & verified (`https://relay-staging.papilot.ai`) + post-review hardening** (done
+      2026-12-08): added env-gated `RELAY_AXIOM_SHARE_PROD_DATASETS=true` on both `prod` and
+      `staging` (prod owns the 3 Axiom datasets and filters its own views/monitors/dashboards to
+      exclude staging; untaggable mobile payloads are dropped with `400`), enforced Postgres
+      `CONNECT` isolation (`PUBLIC` revoked on `postgres` and `relay_staging`; each stage role
+      limited to its own DB; verified rejected connect on `postgres`), wired schema-version-gated
+      branchless `relay_staging` migrations, tightened Hyperdrive budget (`prod 10 + staging 5 = 15`
+      of 22 usable slots), restored exact merge-base upstream defaults when seams are unset, and
+      added fail-closed workflow config + `alchemy plan` billed-resource guards.
+- [x] GitHub `relay-staging` and `relay-prod` environment protection (`cu1ch3n/papilot3` → Settings →
+      Environments, done 2026-12-09): **deployment branches** restricted to `main` only (custom
+      branch policy `main`) on **both** `relay-staging` and `relay-prod`, enforced by GitHub in
+      addition to the workflow's own `main`-ref checks. Required reviewers are intentionally **not**
+      enabled (no manual approval step). (Optional follow-up: set
+      `PAPILOT_RELAY_PLANETSCALE_CROSS_STAGE_RUNTIME_ROLES=pscale_api_p2eq7z23l2yl` on `relay-prod`
+      if explicit cross-stage revoke assertion on `postgres` is desired.)
 - [ ] APNs key from the Apple Developer account for `ai.papilot.app`, and a Firebase project with an
-      FCM service account for Android.
-- [ ] Axiom: create an org and an API token for relay traces and monitors.
-- [ ] Store all relay secrets in GitHub Actions secrets (or Alchemy's secret store) for `staging` and
-      `prod`.
+      FCM service account for Android (currently `APNS_ENABLED=false`, no FCM).
 
 ## CI
 

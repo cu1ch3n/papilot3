@@ -32,6 +32,8 @@
     "check:changed": "node scripts/check-changed.ts",
     "check:upstream-diff": "node papilot/scripts/check-upstream-diff.ts",
     "check:parity": "node papilot/scripts/check-parity.ts",
+    "relay:plan": "node papilot/scripts/relay-deploy.ts plan",
+    "relay:deploy": "node papilot/scripts/relay-deploy.ts deploy",
     "report:server": "node scripts/metrics/server/server-metrics.ts",
     "report:client": "node scripts/metrics/web/client-metrics.ts",
     "report:wire": "node scripts/metrics/wire/wire-metrics.ts",

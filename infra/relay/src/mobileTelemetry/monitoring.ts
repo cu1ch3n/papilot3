@@ -6,6 +6,7 @@ import * as Option from "effect/Option";
 
 import { relayResourceNameForStage } from "../deploymentConfig.ts";
 import { notifierConfig } from "../monitoring.ts";
+import { scopeAplQueryToStage } from "../observabilityConfig.ts";
 import { isPreviewStage } from "../previewStages.ts";
 
 const RUNBOOK_URL =
@@ -279,6 +280,7 @@ function layout(charts: ReadonlyArray<QueryChart>) {
 export const MobileMonitoring = Effect.fn("MobileMonitoring")(function* (
   logs: Axiom.Dataset,
   traces: Axiom.Dataset,
+  stageFilter?: string,
 ) {
   const { stage } = yield* Alchemy.Stack;
   const page = yield* notifierConfig("RELAY_ALERT_NOTIFIER_ID");
@@ -287,6 +289,12 @@ export const MobileMonitoring = Effect.fn("MobileMonitoring")(function* (
     logs,
     traces,
   }));
+  const scopeMobileQuery = (query: string, names: Datasets) =>
+    scopeAplQueryToStage(
+      scopeAplQueryToStage(query, names.logs, stageFilter),
+      names.traces,
+      stageFilter,
+    );
 
   if (Option.isSome(page)) {
     const notifiers: Record<Severity, Option.Option<string>> = {
@@ -298,7 +306,7 @@ export const MobileMonitoring = Effect.fn("MobileMonitoring")(function* (
         ...monitor.props,
         name: stage === "prod" ? monitor.name : `[${stage}] ${monitor.name}`,
         description: `${monitor.description} Runbook: ${RUNBOOK_URL}`,
-        aplQuery: Output.map(datasets, monitor.query),
+        aplQuery: Output.map(datasets, (names) => scopeMobileQuery(monitor.query(names), names)),
         triggerFromNRuns: monitor.props.triggerFromNRuns ?? 1,
         alertOnNoData: monitor.props.alertOnNoData ?? false,
         notifierIds: Option.toArray(notifiers[monitor.severity]),
@@ -308,7 +316,10 @@ export const MobileMonitoring = Effect.fn("MobileMonitoring")(function* (
 
   yield* Axiom.Dashboard("MobileHealthDashboard", {
     dashboard: Output.map(datasets, (names) => {
-      const charts = mobileDashboardCharts(names);
+      const charts = mobileDashboardCharts(names).map((item) => ({
+        ...item,
+        query: { apl: scopeMobileQuery(item.query.apl, names) },
+      }));
       return {
         name: relayResourceNameForStage("t3-code-mobile-health", stage),
         owner: "X-AXIOM-EVERYONE",
