@@ -299,11 +299,6 @@ main::-webkit-scrollbar-thumb {
   margin: 0 auto;
   text-decoration: none;
 }
-.hero-package > img {
-  display: block;
-  width: 100%;
-  height: auto;
-}
 .hero-package > .edition-download {
   display: flex;
   justify-content: center;

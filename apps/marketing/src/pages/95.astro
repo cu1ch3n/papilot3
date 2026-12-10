@@ -1,6 +1,5 @@
 ---
 import RetroIcon from "../components/RetroIcon.astro";
-import RetroBox from "../components/RetroBox.astro";
 import { GITHUB_REPOSITORY_URL, npxCommand } from "../lib/site";
 import "../styles/retro.css";
 
@@ -97,11 +96,9 @@ const runNote = npx === null ? "Modem optional." : "Node.js required. Modem opti
 
             <div class="edition-packages" aria-label="Choose Stable or Nightly">
               <a class="hero-package" href="/download" aria-label="Download Papilot stable">
-                <RetroBox image="t3-code-lime" alt="Papilot in a lime and teal software box." sizes="(max-width: 620px) 38vw, 170px" eager />
                 <span class="retro-button edition-download">Get Stable <span aria-hidden="true">↗</span></span>
               </a>
               <a class="hero-package nightly-package" id="nightly" href="/download?channel=nightly" aria-label="Download Papilot Nightly preview builds">
-                <RetroBox image="t3-code-nightly-clouds" alt="Papilot Nightly in a navy box with violet clouds." sizes="(max-width: 620px) 38vw, 170px" eager />
                 <span class="retro-button edition-download">Get Nightly <span aria-hidden="true">↗</span></span>
               </a>
             </div>
