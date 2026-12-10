@@ -74,5 +74,8 @@ export function useT3ChatLink() {
     setPending(null);
   };
 
-  return { linkState, pending, linkUrl, link, unlink };
+  // The relay builds the link on its configured plan service, so the page names that host.
+  const linkHost = linkUrl !== null && URL.canParse(linkUrl) ? new URL(linkUrl).host : linkUrl;
+
+  return { linkState, pending, linkUrl, linkHost, link, unlink };
 }

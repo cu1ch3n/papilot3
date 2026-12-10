@@ -4,8 +4,7 @@ export const de: Messages = {
   layout: {
     defaultTitle: "Papilot",
     defaultDescription: "Papilot. Die Open-Source-Steuerzentrale für Coding-Agenten.",
-    socialImageAlt:
-      "Papilot: die Open-Source-Steuerzentrale für Coding-Agenten, mit Claude Code, Codex, OpenCode, Grok Build, Muse Code und Antigravity.",
+    socialImageAlt: "Papilot: LaTeX-Paper mit Coding-Agenten schreiben, prüfen und kompilieren.",
     homeLabel: "Startseite von Papilot",
     docs: "Doku",
     download: "Download",
@@ -33,7 +32,7 @@ export const de: Messages = {
     sourceLink: "Klau unseren Code (legal)",
     alsoOnPhone: "Auch auf deinem Handy:",
     screenshotAlt:
-      "Papilot führt Subagenten von Claude, Codex, Muse und Gemini in einem Thread aus",
+      "Papilot zeigt ein kompiliertes LaTeX-Paper neben einem Chat mit einem Coding-Agenten",
     endorsementsTitle: "Toleriert von über {users} Devs",
     endorsementsSub: "Ein paar haben sogar Nettes getwittert.",
     endorsementsLabel: "Stimmen von Entwicklern",

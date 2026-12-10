@@ -168,13 +168,22 @@ export function newestCliReleaseVersion(
   return undefined;
 }
 
-const NpmReleaseMigrationManifest = Schema.Struct({
-  t3code: Schema.Struct({ databaseMigration: Schema.Int }),
-});
-const decodeNpmReleaseMigrationManifest = Schema.decodeUnknownOption(NpmReleaseMigrationManifest);
+/** The npm manifest field that carries release metadata; the launcher writes it, the server reads it. */
+export function npmReleaseMetadataKey(): string {
+  return getAppBranding().serviceName;
+}
+
+const decodeNpmReleaseManifest = Schema.decodeUnknownOption(
+  Schema.Record(Schema.String, Schema.Unknown),
+);
+const decodeNpmReleaseMetadata = Schema.decodeUnknownOption(
+  Schema.Struct({ databaseMigration: Schema.Int }),
+);
 
 /** Highest database migration a release's server knows, from its npm manifest. */
 export function npmReleaseDatabaseMigration(manifest: unknown): number | undefined {
-  return Option.getOrUndefined(decodeNpmReleaseMigrationManifest(manifest))?.t3code
-    .databaseMigration;
+  const metadata = Option.getOrUndefined(decodeNpmReleaseManifest(manifest))?.[
+    npmReleaseMetadataKey()
+  ];
+  return Option.getOrUndefined(decodeNpmReleaseMetadata(metadata))?.databaseMigration;
 }

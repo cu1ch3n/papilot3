@@ -23,6 +23,11 @@ const pinnedRuntimeEntryPattern = () => {
   return new RegExp(`^(.*)/runtime/versions/[^/]+/${cliCommand}$`);
 };
 
+const npmGlobalEntryPattern = (packageName: string, cliCommand: string) =>
+  new RegExp(
+    `^(.*)/lib/node_modules/${escapeRegExp(packageName)}/(?:dist/bin\\.mjs|bin/${escapeRegExp(cliCommand)}\\.mjs)$`,
+  );
+
 export type CliRunner = "npx" | "pnpm dlx" | "bunx";
 
 /** Detection is best-effort; callers must fail closed to a plain `t3` command. */
@@ -65,7 +70,7 @@ export const resolveEntryPath = Effect.gen(function* () {
       .pipe(Effect.flatMap(decodeInstallManifest), Effect.option);
     if (
       Option.isSome(manifest) &&
-      manifest.value.name === "t3" &&
+      manifest.value.name === getAppBranding().urls.npmPackageName &&
       manifest.value.version === packageJson.version
     ) {
       return npmLauncher;
@@ -107,8 +112,11 @@ export const resolveServerInstallation = Effect.gen(function* () {
       baseDir: linked[1] || "/",
     } satisfies ServerInstallation;
   }
-  const match = /^(.*)\/lib\/node_modules\/t3\/(?:dist\/bin\.mjs|bin\/t3\.mjs)$/.exec(entry);
-  if (!match) {
+  const { cliCommand, urls } = getAppBranding();
+  const npmPackageName = urls.npmPackageName;
+  const match =
+    npmPackageName === null ? null : npmGlobalEntryPattern(npmPackageName, cliCommand).exec(entry);
+  if (match === null || npmPackageName === null) {
     const runner = detectCliRunner(entry);
     return runner === null
       ? null
@@ -123,13 +131,12 @@ export const resolveServerInstallation = Effect.gen(function* () {
   )
     return null;
 
-  const packageRoot = path.join(prefix, "lib/node_modules/t3");
+  const packageRoot = path.join(prefix, "lib/node_modules", npmPackageName);
   const manifest = yield* fs
     .readFileString(path.join(packageRoot, "package.json"))
     .pipe(Effect.flatMap(decodeInstallManifest));
-  const cliCommand = getAppBranding().cliCommand;
-  const manifestBin = manifest.bin?.[cliCommand] ?? manifest.bin?.t3;
-  if (manifest.name !== "t3" || !manifestBin) return null;
+  const manifestBin = manifest.bin?.[cliCommand];
+  if (manifest.name !== npmPackageName || !manifestBin) return null;
   const bin = yield* fs.realPath(path.join(packageRoot, manifestBin));
   const globalBin = yield* fs.realPath(path.join(prefix, `bin/${cliCommand}`));
   if (globalBin !== bin || bin !== entry) return null;

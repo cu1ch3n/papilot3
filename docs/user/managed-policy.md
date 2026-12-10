@@ -5,10 +5,10 @@ A managed policy lets an administrator set defaults, lock settings, and restrict
 ## Roll out a policy
 
 1. Author a JSON policy (see [Write a policy](#write-a-policy)). Do **not** include secrets—all local users can read the policy.
-2. Validate it: `t3 policy check policy.json`.
+2. Validate it: `papilot policy check policy.json`.
 3. Deploy via MDM/GPO or a file to [one supported location](#where-the-policy-goes).
 4. Restart Papilot on the machine (policies load at startup only).
-5. Verify with `t3 policy show`.
+5. Verify with `papilot policy show`.
 
 ## Write a policy
 
@@ -41,19 +41,19 @@ Use **one** source per machine (having both a native policy and a policy file pr
 | **Windows** | GPO template or `Policy` (`REG_SZ`) under `HKLM\SOFTWARE\Policies\Papilot\Papilot` | `C:\Program Files\Papilot\policy.json`             |
 | **Linux**   | —                                                                                  | `/etc/papilot/policy.json`                         |
 
-- **macOS profile**: Generate `macos/papilot.mobileconfig` with `t3 policy templates <dir> --policy policy.json` (or `plutil -convert xml1 -o ai.papilot.desktop.plist policy.json`). Deploy as a single device profile (profiles cannot represent `null`; use a policy file if needed).
-- **Windows GPO**: Generate `windows/papilot.admx` and `windows/en-US/papilot.adml` with `t3 policy templates <dir>`, import into `PolicyDefinitions`/Intune under **Computer Configuration → Administrative Templates → Papilot**, set **Organization**, run `gpupdate /target:computer /force`, and restart Papilot.
+- **macOS profile**: Generate `macos/papilot.mobileconfig` with `papilot policy templates <dir> --policy policy.json` (or `plutil -convert xml1 -o ai.papilot.desktop.plist policy.json`). Deploy as a single device profile (profiles cannot represent `null`; use a policy file if needed).
+- **Windows GPO**: Generate `windows/papilot.admx` and `windows/en-US/papilot.adml` with `papilot policy templates <dir>`, import into `PolicyDefinitions`/Intune under **Computer Configuration → Administrative Templates → Papilot**, set **Organization**, run `gpupdate /target:computer /force`, and restart Papilot.
 - **Windows registry**: Set `Policy` (`REG_SZ`) to single-line JSON (do not mix with GPO template values).
 
 ## Check what the server loaded
 
-Run `t3 policy show` as the user running Papilot to inspect the installed policy, fingerprint, and whether the running server has loaded it. After any policy change or removal, restart the desktop app or run `t3 service restart`. Removing a policy restores the user's own saved settings.
+Run `papilot policy show` as the user running Papilot to inspect the installed policy, fingerprint, and whether the running server has loaded it. After any policy change or removal, restart the desktop app or run `papilot service restart`. Removing a policy restores the user's own saved settings.
 
-> Note: Papilot **refuses to start** if a policy is unreadable, invalid, uses unknown keys from a newer version, or conflicts with another policy source. Always validate with `t3 policy check` and upgrade Papilot before deploying newer keys.
+> Note: Papilot **refuses to start** if a policy is unreadable, invalid, uses unknown keys from a newer version, or conflicts with another policy source. Always validate with `papilot policy check` and upgrade Papilot before deploying newer keys.
 
 ## Settings
 
-Run `t3 policy settings` to list every manageable path from `settings.json` and its default.
+Run `papilot policy settings` to list every manageable path from `settings.json` and its default.
 
 - `"locked": false` sets a default (users can override).
 - `"locked": true` enforces the value across Settings and project overrides.
@@ -106,7 +106,7 @@ When `maxRuntimeMode` is set, users cannot modify provider launch settings (`bin
 
 `clients` allows any subset of `desktop`, `local-browser`, and `remote` (keep `desktop` on desktop machines).
 
-- Omitting `remote` restricts the server to loopback, revokes paired devices, disables LAN/Tailscale Serve/Papilot Connect, and refuses startup if a Tailscale Serve route still forwards to Papilot (or if a legacy service has LAN enabled—run `t3 up --no-lan`).
+- Omitting `remote` restricts the server to loopback, revokes paired devices, disables LAN/Tailscale Serve/Papilot Connect, and refuses startup if a Tailscale Serve route still forwards to Papilot (or if a legacy service has LAN enabled—run `papilot up --no-lan`).
 - Set `"connect": false` to disable Papilot Connect while allowing LAN/Tailscale remote access.
 
 ### Other capabilities

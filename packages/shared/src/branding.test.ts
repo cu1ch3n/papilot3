@@ -75,6 +75,7 @@ describe("app branding registry", () => {
       baseName: "Papilot",
       connectName: "Papilot Connect",
       accountName: "Papilot Account",
+      planName: "Papilot plan",
       cliCommand: "papilot",
       envPrefix: "PAPILOT_",
       serviceName: "papilot",
@@ -114,11 +115,11 @@ describe("app branding registry", () => {
       "https://t3.codes/schema/t3.json",
     );
 
-    // Attribution, external T3 Chat references, and internal identifiers stay intact.
+    // The plan follows the brand; the plan service's hostname, attribution, and internal identifiers stay intact.
     const attribution =
       "Papilot is an unofficial fork based on the T3 Code source code. It is not affiliated with T3 Tools, Inc.";
     expect(applyBrandProductNames(attribution)).toBe(attribution);
-    expect(applyBrandProductNames("Link T3 Chat on t3.chat")).toBe("Link T3 Chat on t3.chat");
+    expect(applyBrandProductNames("Link T3 Chat on t3.chat")).toBe("Link Papilot plan on t3.chat");
     expect(applyBrandProductNames("Run hermes mcp login t3code.")).toBe(
       "Run hermes mcp login t3code.",
     );
@@ -134,7 +135,7 @@ describe("app branding registry", () => {
       a: "Save",
       b: "Could not install t3",
       c: "This T3 home is unavailable",
-      d: "Link T3 Chat on t3.chat",
+      d: "Open t3.chat",
     };
     const filtered = filterBrandedTranslationCatalog(catalog);
     expect(Object.keys(filtered)).toEqual(["b", "c"]);

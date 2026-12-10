@@ -1,6 +1,6 @@
 import { defineConfig } from "astro/config";
 
-import { papilotBrandVite } from "../../papilot/branding/rewrite/plugin.ts";
+import { papilotBrandVite } from "@papilot/branding/build";
 import { LOCALES } from "./src/i18n/locales.ts";
 
 // Astro loads env with an empty prefix, and under `vp run` Vite+'s loadEnv then reports every

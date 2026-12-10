@@ -205,6 +205,8 @@ export interface AppBranding {
   readonly organizationName: string;
   readonly connectName: string;
   readonly accountName: string;
+  /** The paid plan that raises Connect limits, as account pages and upgrade copy name it. */
+  readonly planName: string;
   /** User-facing CLI binary name (for example `t3` or `papilot`). */
   readonly cliCommand: string;
   /** Environment variable prefix (for example `T3CODE_` or `PAPILOT_`). */
@@ -229,6 +231,7 @@ export interface AppBrandingPatch {
   readonly organizationName?: string;
   readonly connectName?: string;
   readonly accountName?: string;
+  readonly planName?: string;
   readonly cliCommand?: string;
   readonly envPrefix?: string;
   readonly serviceName?: string;
@@ -250,6 +253,7 @@ export const DEFAULT_APP_BRANDING: AppBranding = {
   organizationName: "T3 Tools, Inc.",
   connectName: "T3 Connect",
   accountName: "T3 Account",
+  planName: "T3 Chat",
   cliCommand: "t3",
   envPrefix: "T3CODE_",
   serviceName: "t3code",
@@ -364,6 +368,7 @@ function mergeBranding(base: AppBranding, patch: AppBrandingPatch): AppBranding 
     organizationName: patch.organizationName ?? base.organizationName,
     connectName: patch.connectName ?? base.connectName,
     accountName: patch.accountName ?? base.accountName,
+    planName: patch.planName ?? base.planName,
     cliCommand: patch.cliCommand ?? base.cliCommand,
     envPrefix: patch.envPrefix ?? base.envPrefix,
     serviceName: patch.serviceName ?? base.serviceName,
@@ -557,6 +562,7 @@ function hasTextBrandingChanges(branding: AppBranding): boolean {
     branding.baseName !== DEFAULT_APP_BRANDING.baseName ||
     branding.connectName !== DEFAULT_APP_BRANDING.connectName ||
     branding.accountName !== DEFAULT_APP_BRANDING.accountName ||
+    branding.planName !== DEFAULT_APP_BRANDING.planName ||
     branding.cliCommand !== DEFAULT_APP_BRANDING.cliCommand ||
     branding.envPrefix !== DEFAULT_APP_BRANDING.envPrefix ||
     branding.urls.npmPackageName !== DEFAULT_APP_BRANDING.urls.npmPackageName
@@ -626,6 +632,7 @@ export function applyBrandProductNames(
   output = output
     .replaceAll("T3 Connect", branding.connectName)
     .replaceAll("T3-Connect", branding.connectName.replaceAll(" ", "-"))
+    .replaceAll("T3 Chat", branding.planName)
     .replaceAll("T3 Account", branding.accountName)
     .replaceAll("T3 account", `${branding.baseName} account`)
     .replaceAll("T3 Code", branding.baseName)

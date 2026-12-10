@@ -4,8 +4,7 @@ export const zh: Messages = {
   layout: {
     defaultTitle: "Papilot",
     defaultDescription: "Papilot：面向编程智能体的开源控制中心。",
-    socialImageAlt:
-      "Papilot：面向编程智能体的开源控制中心，支持 Claude Code、Codex、OpenCode、Grok Build、Muse Code 和 Antigravity。",
+    socialImageAlt: "Papilot：与编程智能体一起撰写、审阅并编译 LaTeX 论文。",
     homeLabel: "Papilot 首页",
     docs: "文档",
     download: "下载",
@@ -32,7 +31,7 @@ export const zh: Messages = {
     downloadForAndroid: "下载 Android 版",
     sourceLink: "来偷我们的代码（合法地）",
     alsoOnPhone: "手机上也能用：",
-    screenshotAlt: "Papilot 在同一个线程中运行 Claude、Codex、Muse 和 Gemini 子智能体",
+    screenshotAlt: "Papilot 将编译好的 LaTeX 论文与编程智能体对话并排显示",
     endorsementsTitle: "超过 {users} 名开发者觉得还行",
     endorsementsSub: "有些人甚至发推夸了它。",
     endorsementsLabel: "开发者评价",

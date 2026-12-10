@@ -12752,7 +12752,7 @@
     " z Premier."
   ],
   "b585750ca136f35d": "Niepowiązane",
-  "9a17753b519411c1": "Powiązanie potwierdzisz na t3.chat.",
+  "008bf662f51a4093": "Powiązanie potwierdzisz w przeglądarce.",
   "1cfb37b6d2f91c9e": "Odwiązywanie…",
   "924e0352121dc0b3": "Odwiąż",
   "e544353b2d8a5979": "Otwieranie…",
@@ -12805,13 +12805,16 @@
   ],
   "c62b030942233a2e": "Nie udało się wczytać powiązania T3 Chat",
   "2b1386a3500f4e07": "Ten serwer T3 Connect nie obsługuje powiązania z T3 Chat.",
-  "ac298836b1483a1a": [
+  "d38f3f9ff65d8774": [
     "Potwierdź na",
     " ",
     {
       "t": "a",
       "i": 1,
-      "c": "t3.chat"
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
     },
     ", a potem wybierz Odśwież."
   ],

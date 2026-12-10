@@ -1061,6 +1061,8 @@ const IDENTITY_REWRITE_SKIP_PATHS = new Set<string>([
   "apps/mobile-nitro/src/navigation/appLinks.test.ts",
   "apps/mobile-nitro/src/cloud/config.test.ts",
   "scripts/build-desktop-artifact.test.ts",
+  // Points at the tracked upstream AUR template directories; it publishes Papilot package names.
+  "packaging/aur/scripts/release.sh",
   // Owned by the parallel `papilot/relay-staging` branch to avoid merge conflicts.
   "infra/relay/package.json",
   "infra/relay/alchemy.run.ts",

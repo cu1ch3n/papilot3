@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// GitHub archives avoid npm scanning delays; output <output-dir>/t3/ and publishable t3.tgz.
+// GitHub archives avoid npm scanning delays; output <output-dir>/<package>/ and publishable <package>.tgz.
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Effect from "effect/Effect";
@@ -13,12 +13,11 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { getAppBranding } from "@t3tools/shared/branding";
+import { npmReleaseMetadataKey } from "@t3tools/shared/cliRelease";
 import { fromJsonStringPretty } from "@t3tools/shared/schemaJson";
 import serverPackageJson from "../apps/server/package.json" with { type: "json" };
 
 import { windowsSystemTar } from "./lib/windows-tar.ts";
-
-export const NPM_LAUNCHER_PACKAGE_NAME = "t3";
 
 const encodePackageJson = Schema.encodeEffect(fromJsonStringPretty(Schema.Unknown));
 
@@ -40,7 +39,7 @@ export class NpmLauncherCommandFailedError extends Schema.TaggedError<NpmLaunche
   }
 }
 
-/** engines requires import.meta.dirname and fetch. `t3code` is read back by npmReleaseDatabaseMigration. */
+/** engines requires import.meta.dirname and fetch. The metadata field is read back by npmReleaseDatabaseMigration. */
 export function npmLauncherPackageManifest(version: string, databaseMigration: number) {
   const branding = getAppBranding();
   const packageName = branding.urls.npmPackageName ?? branding.cliCommand;
@@ -54,7 +53,7 @@ export function npmLauncherPackageManifest(version: string, databaseMigration: n
     bin: { [branding.cliCommand]: binScript },
     files: ["bin", "dist"],
     engines: { node: ">=20.11" },
-    t3code: { databaseMigration },
+    [npmReleaseMetadataKey()]: { databaseMigration },
     branding: {
       baseName: branding.baseName,
       cliCommand: branding.cliCommand,
@@ -62,6 +61,18 @@ export function npmLauncherPackageManifest(version: string, databaseMigration: n
       releaseRepository: branding.urls.desktopReleaseRepository,
     },
   };
+}
+
+export function npmLauncherReadme(): string {
+  const branding = getAppBranding();
+  return [
+    `# ${branding.baseName}`,
+    "",
+    `The ${branding.baseName} command-line launcher. On first run it downloads this version's self-contained executable from GitHub Releases, verifies its checksum, and caches it under \`~/${branding.defaultHomeDirName}\`.`,
+    "",
+    `Run \`${branding.cliCommand}\` after installing. Source and documentation: ${branding.urls.repository}`,
+    "",
+  ].join("\n");
 }
 
 /** Highest server migration id, from the `NNN_Name.ts` files the server registers. */
@@ -119,10 +130,7 @@ export const buildNpmLauncher = Effect.fn("buildNpmLauncher")(function* (input: 
     path.join(stageDir, "dist/bin.mjs"),
     legacyEntry.replace('"../bin/t3.mjs"', `"../bin/${binName}"`),
   );
-  const readme = yield* path.fromFileUrl(new URL("../apps/server/README.md", import.meta.url));
-  if (yield* fs.exists(readme)) {
-    yield* fs.copyFile(readme, path.join(stageDir, "README.md"));
-  }
+  yield* fs.writeFileString(path.join(stageDir, "README.md"), npmLauncherReadme());
 
   const packageDir = path.join(input.outputDir, packageName);
   const tarball = path.join(input.outputDir, `${packageName}.tgz`);
@@ -154,7 +162,7 @@ const command = Command.make(
     outputDir: Flag.String("output-dir").pipe(Flag.withDefault("npm-packages")),
   },
   buildNpmLauncher,
-).pipe(Command.withDescription("Build the t3 npm launcher package."));
+).pipe(Command.withDescription("Build the npm launcher package."));
 
 if (import.meta.main) {
   await import("@papilot/branding/register");

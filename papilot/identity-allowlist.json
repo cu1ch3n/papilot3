@@ -289,6 +289,12 @@
       "maxMatches": 1
     },
     {
+      "path": "packaging/aur/scripts/release.sh",
+      "token": "t3code",
+      "reason": "Tracked upstream AUR template directory names; the published package names are Papilot's",
+      "maxMatches": 2
+    },
+    {
       "path": "infra/relay/package.json",
       "token": "t3code",
       "reason": "Relay-staging boundary: file owned by parallel papilot/relay-staging branch",
@@ -301,38 +307,8 @@
       "maxMatches": 1
     },
     {
-      "path": "infra/relay/src/mobileTelemetry/monitoring.ts",
-      "token": "pingdotgg",
-      "reason": "Relay-staging boundary: file owned by parallel papilot/relay-staging branch",
-      "maxMatches": 1
-    },
-    {
-      "path": "infra/relay/src/mobileTelemetry/monitoring.ts",
-      "token": "T3 Code",
-      "reason": "Relay-staging boundary: file owned by parallel papilot/relay-staging branch",
-      "maxMatches": 6
-    },
-    {
-      "path": "infra/relay/src/mobileTelemetry/monitoring.ts",
-      "token": "t3code",
-      "reason": "Relay-staging boundary: file owned by parallel papilot/relay-staging branch",
-      "maxMatches": 1
-    },
-    {
-      "path": "infra/relay/src/monitoring.ts",
-      "token": "pingdotgg",
-      "reason": "Relay-staging boundary: file owned by parallel papilot/relay-staging branch",
-      "maxMatches": 1
-    },
-    {
       "path": "infra/relay/src/monitoring.ts",
       "token": "t3.codes",
-      "reason": "Relay-staging boundary: file owned by parallel papilot/relay-staging branch",
-      "maxMatches": 1
-    },
-    {
-      "path": "infra/relay/src/monitoring.ts",
-      "token": "t3code",
       "reason": "Relay-staging boundary: file owned by parallel papilot/relay-staging branch",
       "maxMatches": 1
     },
@@ -556,7 +532,7 @@
       "path": "papilot/UPSTREAM_PATCHES.md",
       "token": "t3code",
       "reason": "Patch ledger: documents upstream files and branding seams",
-      "maxMatches": 6
+      "maxMatches": 10
     },
     {
       "path": "papilot/UPSTREAM_PATCHES.md",

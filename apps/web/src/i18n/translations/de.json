@@ -11829,7 +11829,7 @@
     " mit Premier."
   ],
   "b585750ca136f35d": "Nicht verknüpft",
-  "9a17753b519411c1": "Du bestätigst die Verknüpfung auf t3.chat.",
+  "008bf662f51a4093": "Du bestätigst die Verknüpfung in deinem Browser.",
   "1cfb37b6d2f91c9e": "Verknüpfung wird gelöst…",
   "924e0352121dc0b3": "Verknüpfung lösen",
   "e544353b2d8a5979": "Wird geöffnet…",
@@ -11882,13 +11882,16 @@
   ],
   "c62b030942233a2e": "T3-Chat-Verknüpfung konnte nicht geladen werden",
   "2b1386a3500f4e07": "Dieser T3-Connect-Server unterstützt keine T3-Chat-Verknüpfung.",
-  "ac298836b1483a1a": [
+  "d38f3f9ff65d8774": [
     "Bestätige auf",
     " ",
     {
       "t": "a",
       "i": 1,
-      "c": "t3.chat"
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
     },
     " und wähle dann „Aktualisieren“."
   ],

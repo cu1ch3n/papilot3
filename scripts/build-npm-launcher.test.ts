@@ -371,10 +371,20 @@ fs.readFileSync = (file, ...rest) => {
         baseName: "Papilot",
         cliCommand: "papilot",
         envPrefix: "PAPILOT_",
+        serviceName: "papilot",
         urls: { ...DEFAULT_APP_BRANDING.urls, npmPackageName: "papilot" },
       });
       try {
         const { packageDir } = yield* buildNpmLauncher({ version: VERSION, outputDir });
+        const manifest = yield* decodeManifest(
+          yield* fs.readFileString(path.join(packageDir, "package.json")),
+        );
+        // The server reads the release's migration from the brand's metadata field.
+        assert.isAbove(npmReleaseDatabaseMigration(manifest) ?? 0, 0);
+        assert.notProperty(manifest, "t3code");
+        const readme = yield* fs.readFileString(path.join(packageDir, "README.md"));
+        assert.include(readme, "# Papilot");
+        assert.notInclude(readme, "T3 Code");
         const entry = yield* fs.readFileString(path.join(packageDir, "dist/bin.mjs"));
         const launcher = yield* fs.readFileString(path.join(packageDir, "bin/papilot.mjs"));
         assert.include(entry, 'import "../bin/papilot.mjs";');

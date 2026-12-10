@@ -1,4 +1,4 @@
-import { PAPILOT_BRANDING } from "../../../../papilot/branding/src/index.ts";
+import { PAPILOT_BRANDING } from "@papilot/branding";
 
 export const GITHUB_REPOSITORY_URL = "https://github.com/cu1ch3n/papilot3";
 

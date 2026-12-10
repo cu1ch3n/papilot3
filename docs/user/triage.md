@@ -11,10 +11,10 @@ Open the command palette (`Cmd/Ctrl+K`) and run **Triage an issue**. A no-projec
 If the app won't start or in-app triage fails, run:
 
 ```sh
-npx t3 triage
+papilot triage
 # Or choose a specific CLI agent and model:
-npx t3 triage --agent codex --model <model-id>
-npx t3 triage --agent antigravity
+papilot triage --agent codex --model <model-id>
+papilot triage --agent antigravity
 ```
 
-Supports Claude Code, Codex, and standalone Antigravity (`agy` on `PATH` with its own sign-in; T3's managed ACP runtime does not include the standalone terminal CLI).
+Supports Claude Code, Codex, and standalone Antigravity (`agy` on `PATH` with its own sign-in; Papilot's managed ACP runtime does not include the standalone terminal CLI).

@@ -157,7 +157,7 @@ function T3ConnectTunnelUsage() {
                 target="_blank"
                 rel="noopener noreferrer"
               >
-                t3.chat
+                <Var>{t3Chat.linkHost}</Var>
               </a>
               , then select Refresh.
             </T>

@@ -8,7 +8,7 @@ You need at least one installed, authenticated coding agent (provider) before st
 
 ## Command line
 
-Install the `t3` command to `~/.local/bin`:
+Install the `papilot` command to `~/.local/bin`:
 
 ```bash
 # macOS / Linux
@@ -20,23 +20,23 @@ curl -fsSL https://papilot.ai/install.sh | sh
 irm https://papilot.ai/install.ps1 | iex
 ```
 
-Set `PAPILOT_CHANNEL=nightly` for nightly builds or `PAPILOT_VERSION=<ver>` to pin a version. To try once without installing, run `npx t3@latest` (requires Node.js; always runs the latest stable release).
+Set `PAPILOT_CHANNEL=nightly` for nightly builds or `PAPILOT_VERSION=<ver>` to pin a version.
 
-| Task                          | Command                                                                 |
-| ----------------------------- | ----------------------------------------------------------------------- |
-| Start server and open web app | `t3` (or `t3 ./my-project`)                                             |
-| Start server without browser  | `t3 serve`                                                              |
-| Set up remote access          | `t3 up` ([Remote access](./remote-access.md))                           |
-| Run in the background         | `t3 service install` ([Background service](./background-service.md))    |
-| Update                        | `t3 update`                                                             |
-| Reclaim database space        | `t3 doctor` ([Details](./background-service.md#reclaim-database-space)) |
-| Uninstall                     | `t3 uninstall`                                                          |
+| Task                          | Command                                                                      |
+| ----------------------------- | ---------------------------------------------------------------------------- |
+| Start server and open web app | `papilot` (or `papilot ./my-project`)                                        |
+| Start server without browser  | `papilot serve`                                                              |
+| Set up remote access          | `papilot up` ([Remote access](./remote-access.md))                           |
+| Run in the background         | `papilot service install` ([Background service](./background-service.md))    |
+| Update                        | `papilot update`                                                             |
+| Reclaim database space        | `papilot doctor` ([Details](./background-service.md#reclaim-database-space)) |
+| Uninstall                     | `papilot uninstall`                                                          |
 
-If `t3` reports a server is already running, connect with `t3 pair` or pass a separate `--base-dir`. Run `t3 --help` for all commands.
+If `papilot` reports a server is already running, connect with `papilot pair` or pass a separate `--base-dir`. Run `papilot --help` for all commands.
 
 ### Intel Macs
 
-There is no standalone `t3` binary for Intel Macs—use the desktop app, or build a server from source with `vp` ([development runbook](https://github.com/cu1ch3n/papilot3/blob/main/docs/operations/00_development.md#first-checkout)):
+There is no standalone `papilot` binary for Intel Macs—use the desktop app, or build a server from source with `vp` ([development runbook](https://github.com/cu1ch3n/papilot3/blob/main/docs/operations/00_development.md#first-checkout)):
 
 ```bash
 git clone https://github.com/cu1ch3n/papilot3
@@ -102,7 +102,7 @@ Open **Settings → Providers** (web or desktop), select the environment, and en
 If a working CLI times out during Papilot's readiness check, increase its probe deadline (in milliseconds) in the server's environment (or systemd override / `service.env`) and restart:
 
 ```bash
-PAPILOT_CODEX_PROBE_TIMEOUT_MS=60000 PAPILOT_CLAUDE_PROBE_TIMEOUT_MS=60000 t3 serve
+PAPILOT_CODEX_PROBE_TIMEOUT_MS=60000 PAPILOT_CLAUDE_PROBE_TIMEOUT_MS=60000 papilot serve
 ```
 
 | Provider     | Environment variable                    |

@@ -8,10 +8,11 @@ import path from "node:path";
 
 const pkg = JSON.parse(fs.readFileSync(path.join(import.meta.dirname, "../package.json"), "utf8"));
 const version = pkg.version;
-const BRAND_NAME = pkg.branding?.baseName || "T3 Code";
-const CLI_COMMAND = pkg.branding?.cliCommand || "t3";
-const HOME_DIR_NAME = pkg.branding?.defaultHomeDirName || ".t3";
-const RELEASE_REPO = pkg.branding?.releaseRepository || "pingdotgg/t3code";
+// The stager writes `branding` into package.json from the build's registered brand.
+const BRAND_NAME = pkg.branding.baseName;
+const CLI_COMMAND = pkg.branding.cliCommand;
+const HOME_DIR_NAME = pkg.branding.defaultHomeDirName;
+const RELEASE_REPO = pkg.branding.releaseRepository;
 
 const SUPPORTED = ["darwin-arm64", "linux-arm64", "linux-x64", "win32-arm64", "win32-x64"];
 // Well inside launchd's 20 s ExitTimeOut, which SIGKILLs only the launcher and orphans the runtime.

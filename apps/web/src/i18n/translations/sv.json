@@ -11653,7 +11653,7 @@
     " med Premier."
   ],
   "b585750ca136f35d": "Inte länkat",
-  "9a17753b519411c1": "Du bekräftar länken på t3.chat.",
+  "008bf662f51a4093": "Du bekräftar länken i din webbläsare.",
   "1cfb37b6d2f91c9e": "Tar bort länk…",
   "924e0352121dc0b3": "Ta bort länk",
   "e544353b2d8a5979": "Öppnar…",
@@ -11706,13 +11706,16 @@
   ],
   "c62b030942233a2e": "Kunde inte läsa in T3 Chat-länken",
   "2b1386a3500f4e07": "Den här T3 Connect-servern stöder inte länkning till T3 Chat.",
-  "ac298836b1483a1a": [
+  "d38f3f9ff65d8774": [
     "Bekräfta på",
     " ",
     {
       "t": "a",
       "i": 1,
-      "c": "t3.chat"
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
     },
     " och välj sedan Uppdatera."
   ],

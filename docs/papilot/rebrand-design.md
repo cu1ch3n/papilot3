@@ -21,18 +21,19 @@ Branch `papilot/rebrand-v2`, based on `84e5240c28` (the previous head of `papilo
 
 **Implementation status (2026-12-10).** Revision 3 is implemented on this branch up to the release-output scan. Main `a2fc1fe89d` (the paper annotation loop) is merged in. The scan passes on the staged web client, the server, the desktop bundle and the macOS arm64 CLI archive. A packaged desktop bundle pairs with the live `dev:web` frontend. Mobile, Nitro and relay outputs were not built or scanned. Against main, `vp run check:changed` passes. The numbers below are measured from the real diff.
 
-- **Footprint.** Against upstream `db982ed7f4`, the upstream-diff guard counts 823 files outside Papilot-owned paths: 548 are in the ledger and 275 are codemod-only. Nitro, marketing and user-guide files are recorded one by one instead of by directory glob, so files whose diff is codemod output moved out of the ledger count. The marketing count includes the removed upstream endorsements, their avatars and the `/95` box art.
-  - The build-branded areas (web, server, desktop, packages and scripts) account for 296 changed paths. Most of them are seams that still read `packages/shared/src/branding.ts`.
-  - The codemod areas that steps 6–8 have not reached account for mobile 152, Nitro 106, relay 76, marketing 68 and the docs site 5.
+- **Footprint.** Against upstream `db982ed7f4`, the upstream-diff guard counts 827 files outside Papilot-owned paths: 575 are in the ledger and 252 are codemod-only. Nitro, marketing, user-guide, AUR, docs-site, devcontainer and issue-template files are recorded one by one instead of by directory glob, so files whose diff is codemod output moved out of the ledger count. The marketing count includes the removed upstream endorsements, their avatars and the `/95` box art, and the replaced homepage screenshot and social card.
+  - The build-branded areas (web, server, desktop, packages and scripts) account for 297 changed paths. Most of them are seams that still read `packages/shared/src/branding.ts`.
+  - The codemod areas that steps 6–8 have not reached account for mobile 152, Nitro 106, relay 76, marketing 71 and the docs site 5.
   - The §1.5 estimate of 16 files is not reached yet. It assumes step 4 deletes `branding.ts` and its consumers.
-- **Allowlist: 106 entries,** down from the 164 counted in §4.1. Counts are now exact: the check fails when an entry pins more hits than the scan finds, so the 69 entries for paths the scan never reads were dropped. By category:
+- **Allowlist: 102 entries,** down from the 164 counted in §4.1. Counts are now exact: the check fails when an entry pins more hits than the scan finds, so the 69 entries for paths the scan never reads were dropped. By category:
   - Papilot tooling: 38;
   - `docs/papilot`: 34;
   - Papilot workflows: 5;
   - `README.md` and `TRADEMARK.md`: 7;
-  - relay: 11, including the PlanetScale database name. Its rule is release-only, and no relay bundle is scanned yet, so that entry is not exercised;
+  - relay: 6, including the PlanetScale database name. Its rule is release-only, and no relay bundle is scanned yet, so that entry is not exercised;
   - mobile and Nitro tests: 9;
-  - the CI deps action: 2.
+  - the CI deps action: 2;
+  - the AUR release script's template directory names: 1.
 - **Deviations from §5.**
   - The Metro, Nitro and Astro hooks landed together with the web, server and desktop hooks. Mobile, Nitro and marketing sources stay codemod-branded until their steps.
   - The relay worker hook is deferred.

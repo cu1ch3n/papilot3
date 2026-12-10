@@ -5,7 +5,7 @@ export const ja: Messages = {
     defaultTitle: "Papilot",
     defaultDescription: "Papilot。オープンソースのコーディングエージェント制御プレーン。",
     socialImageAlt:
-      "Papilot：オープンソースのコーディングエージェント制御プレーン。Claude Code、Codex、OpenCode、Grok Build、Muse Code、Antigravity に対応。",
+      "Papilot：コーディングエージェントと一緒に LaTeX 論文を執筆・レビュー・コンパイル。",
     homeLabel: "Papilot ホーム",
     docs: "ドキュメント",
     download: "ダウンロード",
@@ -33,7 +33,7 @@ export const ja: Messages = {
     sourceLink: "コードを盗もう（合法的に）",
     alsoOnPhone: "スマホでも使えます：",
     screenshotAlt:
-      "ひとつのスレッドで Claude、Codex、Muse、Gemini のサブエージェントを動かす Papilot",
+      "コンパイル済みの LaTeX 論文とコーディングエージェントのチャットを並べて表示する Papilot",
     endorsementsTitle: "{users}人以上の開発者たちが「悪くない」と言っています",
     endorsementsSub: "温かいツイートまでいただいています。",
     endorsementsLabel: "開発者の声",

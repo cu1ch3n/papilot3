@@ -5,7 +5,7 @@ export const ru: Messages = {
     defaultTitle: "Papilot",
     defaultDescription: "Papilot. Открытый пульт управления ИИ-агентами для программирования.",
     socialImageAlt:
-      "Papilot: открытый пульт управления ИИ-агентами для программирования. Claude Code, Codex, OpenCode, Grok Build, Muse Code и Antigravity.",
+      "Papilot: пишите, рецензируйте и компилируйте статьи LaTeX с агентами для программирования.",
     homeLabel: "Главная страница Papilot",
     docs: "Документация",
     download: "Скачать",
@@ -32,7 +32,8 @@ export const ru: Messages = {
     downloadForAndroid: "Скачать для Android",
     sourceLink: "Украдите наш код (легально)",
     alsoOnPhone: "Есть и для телефона:",
-    screenshotAlt: "Papilot запускает субагентов Claude, Codex, Muse и Gemini в одном треде",
+    screenshotAlt:
+      "Papilot показывает скомпилированную статью LaTeX рядом с чатом агента для программирования",
     endorsementsTitle: "Более {users} разработчиков не против",
     endorsementsSub: "Некоторые даже написали об этом в X.",
     endorsementsLabel: "Отзывы разработчиков",

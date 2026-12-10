@@ -6,7 +6,7 @@ export const pl: Messages = {
     defaultTitle: "Papilot",
     defaultDescription: "Papilot. Open source'owa płaszczyzna sterowania dla agentów kodujących.",
     socialImageAlt:
-      "Papilot: open source'owa płaszczyzna sterowania dla agentów kodujących, z Claude Code, Codex, OpenCode, Grok Build, Muse Code i Antigravity.",
+      "Papilot: pisz, recenzuj i kompiluj artykuły LaTeX z agentami programistycznymi.",
     homeLabel: "Strona główna Papilot",
     docs: "Dokumentacja",
     download: "Pobierz",
@@ -33,7 +33,7 @@ export const pl: Messages = {
     downloadForAndroid: "Pobierz na Androida",
     sourceLink: "Ukradnij nasz kod (legalnie)",
     alsoOnPhone: "Dostępne też na telefonie:",
-    screenshotAlt: "Papilot uruchamiający subagenty Claude, Codex, Muse i Gemini w jednym wątku",
+    screenshotAlt: "Papilot ze skompilowanym artykułem LaTeX obok czatu z agentem programistycznym",
     endorsementsTitle: "Tolerowany przez ponad {users} programistów",
     endorsementsSub: "Niektórzy nawet tweetowali o tym.",
     endorsementsLabel: "Opinie programistów",

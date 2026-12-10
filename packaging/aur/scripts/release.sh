@@ -6,13 +6,15 @@ repo='cu1ch3n/papilot3'
 tag="${RELEASE_TAG:?RELEASE_TAG is required}"
 pkgrel="${PKGREL:-1}"
 
+# Templates keep upstream directory names; the published AUR package names are Papilot's.
+
 if [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   pkgname='papilot-bin'
-  pkgdir_name='papilot-bin'
+  pkgdir_name='t3code-bin'
   asset_prefix='Papilot'
 elif [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}\.[0-9]+$ ]]; then
   pkgname='papilot-nightly-bin'
-  pkgdir_name='papilot-nightly-bin'
+  pkgdir_name='t3code-nightly-bin'
   asset_prefix='Papilot-Nightly'
 else
   echo "Release $tag does not publish an AUR package."

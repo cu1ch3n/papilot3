@@ -5,7 +5,7 @@ export const fr: Messages = {
     defaultTitle: "Papilot",
     defaultDescription: "Papilot. Le poste de pilotage open source pour agents de codage.",
     socialImageAlt:
-      "Papilot : le poste de pilotage open source pour agents de codage, avec Claude Code, Codex, OpenCode, Grok Build, Muse Code et Antigravity.",
+      "Papilot : rédigez, relisez et compilez des articles LaTeX avec des agents de code.",
     homeLabel: "Accueil Papilot",
     docs: "Docs",
     download: "Télécharger",
@@ -33,7 +33,7 @@ export const fr: Messages = {
     sourceLink: "Volez notre code (légalement)",
     alsoOnPhone: "Aussi sur votre téléphone :",
     screenshotAlt:
-      "Papilot exécutant des sous-agents Claude, Codex, Muse et Gemini dans un même fil",
+      "Papilot affichant un article LaTeX compilé à côté d’une discussion avec un agent de code",
     endorsementsTitle: "Toléré par plus de {users} devs",
     endorsementsSub: "Certains en ont même dit du bien sur X.",
     endorsementsLabel: "Avis de développeurs",

@@ -4,7 +4,7 @@ import { msg, useMessages } from "gt-react";
 import { type ReactNode, useState } from "react";
 import { createPortal } from "react-dom";
 
-import { APP_CONNECT_NAME } from "../../branding";
+import { APP_CONNECT_NAME, APP_PLAN_NAME } from "../../branding";
 import { MobileClientsUserProfilePage } from "./MobileClientsUserProfilePage";
 import { T3ChatUserProfilePage } from "./T3ChatUserProfilePage";
 import { T3ConnectUserProfilePage } from "./T3ConnectUserProfilePage";
@@ -23,7 +23,7 @@ export const T3_CONNECT_ACCOUNT_PAGES = [
     content: <T3ConnectUserProfilePage />,
   },
   {
-    label: "T3 Chat",
+    label: APP_PLAN_NAME,
     url: "t3-chat",
     icon: <MessageSquareIcon className="size-4" />,
     content: <T3ChatUserProfilePage />,

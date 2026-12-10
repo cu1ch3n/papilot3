@@ -6,7 +6,7 @@ export const es: Messages = {
     defaultDescription:
       "Papilot. El panel de control de código abierto para agentes de programación.",
     socialImageAlt:
-      "Papilot: el panel de control de código abierto para agentes de programación, con Claude Code, Codex, OpenCode, Grok Build, Muse Code y Antigravity.",
+      "Papilot: escribe, revisa y compila artículos LaTeX con agentes de programación.",
     homeLabel: "Inicio de Papilot",
     docs: "Docs",
     download: "Descargar",
@@ -33,7 +33,8 @@ export const es: Messages = {
     downloadForAndroid: "Descargar para Android",
     sourceLink: "Roba nuestro código (legalmente)",
     alsoOnPhone: "También en tu teléfono:",
-    screenshotAlt: "Papilot ejecutando subagentes de Claude, Codex, Muse y Gemini en un mismo hilo",
+    screenshotAlt:
+      "Papilot mostrando un artículo LaTeX compilado junto a un chat con un agente de programación",
     endorsementsTitle: "Tolerado por más de {users} desarrolladores",
     endorsementsSub: "Algunos hasta tuitearon cosas buenas.",
     endorsementsLabel: "Opiniones de desarrolladores",

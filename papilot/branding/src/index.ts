@@ -68,6 +68,7 @@ export const PAPILOT_BRANDING = {
   organizationName: "Papilot",
   connectName: "Papilot Connect",
   accountName: "Papilot Account",
+  planName: "Papilot plan",
   cliCommand: "papilot",
   envPrefix: "PAPILOT_",
   serviceName: "papilot",
