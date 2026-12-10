@@ -307,12 +307,6 @@
       "maxMatches": 1
     },
     {
-      "path": "infra/relay/src/monitoring.ts",
-      "token": "t3.codes",
-      "reason": "Relay-staging boundary: file owned by parallel papilot/relay-staging branch",
-      "maxMatches": 1
-    },
-    {
       "path": "infra/relay/src/observability.ts",
       "token": "T3 Code",
       "reason": "Relay-staging boundary: file owned by parallel papilot/relay-staging branch",

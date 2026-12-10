@@ -42,6 +42,8 @@ export default defineConfig({
     actions: [{ href: "https://github.com/cu1ch3n/papilot3/releases", label: "Download" }],
   },
   feedback: false,
+  // Blume's default providers without T3 Chat.
+  ai: { openInChat: ["v0", "chatgpt", "claude", "scira", "cursor"] },
   // apps/marketing serves the site-wide robots.txt.
   seo: { robots: false },
   // Served from apps/marketing's output at papilot.ai/docs.
