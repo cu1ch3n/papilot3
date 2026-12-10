@@ -50,7 +50,7 @@ import * as ServerSecretStore from "./ServerSecretStore.ts";
 import * as SessionStore from "./SessionStore.ts";
 import { REUSABLE_DEV_SESSION_EXPIRES_AT, resolveReusableDevAuth } from "./ReusableDevAuth.ts";
 import { verifyRequestDpopProof } from "./dpop.ts";
-import { DESKTOP_RENDERER_ORIGINS } from "../httpCors.ts";
+import { getDesktopRendererOrigins } from "../httpCors.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ManagedLimits from "../policy/managedLimits.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
@@ -908,7 +908,7 @@ export const make = Effect.gen(function* () {
   // Cookies span ports; reject cookie-authenticated requests and sockets from other same-site origins.
   const trustedBrowserOrigins = new Set<string>([
     ...(config.devUrl ? [config.devUrl.origin] : []),
-    ...DESKTOP_RENDERER_ORIGINS,
+    ...getDesktopRendererOrigins(),
     ...config.devAllowedOrigins,
   ]);
 

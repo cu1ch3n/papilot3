@@ -1,6 +1,8 @@
+import { getAppBranding } from "@t3tools/shared/branding";
 import { msg } from "gt-react-native";
 
 import { m } from "../../i18n/messages";
+import { getAppUrlScheme } from "../../lib/appLinking";
 import type {
   EnvironmentProject,
   EnvironmentThreadShell,
@@ -45,6 +47,7 @@ export function buildShowcaseAgentActivity(
   threads: ReadonlyArray<EnvironmentThreadShell>,
   projects: ReadonlyArray<EnvironmentProject>,
   now: number,
+  appVariant?: unknown,
 ): AgentActivityProps | null {
   const rows: AgentActivityRowProps[] = [];
   for (const definition of SHOWCASE_AGENT_ACTIVITY_ROWS) {
@@ -70,7 +73,8 @@ export function buildShowcaseAgentActivity(
     });
   }
   return {
-    title: "T3 Code",
+    urlScheme: getAppUrlScheme(appVariant),
+    title: getAppBranding().baseName,
     subtitle: m(msg("Agent work in progress")),
     activeCount: rows.filter((row) => ACTIVE_PHASES.has(row.phase)).length,
     updatedAt: new Date(now).toISOString(),

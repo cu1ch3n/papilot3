@@ -1,5 +1,6 @@
 import { DESKTOP_UPDATE_RESTART_MARKER_FILE } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { applyBrandProductNames, getAppBranding } from "@t3tools/shared/branding";
 import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -13,6 +14,7 @@ import * as Path from "effect/Path";
 import * as Schedule from "effect/Schedule";
 import { CliError } from "effect/cli";
 import { HttpClient } from "effect/http";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as Schema from "effect/Schema";
 
 import { CLI_RELEASE_BASE_URL_ENV } from "@t3tools/shared/cliRelease";
@@ -43,9 +45,11 @@ import {
   decodeServiceUnit,
   disabledServiceTask,
   encodeServiceTask,
+  legacyServiceUnitBaseDirOf,
   serviceTaskIsDisabled,
   serviceUnitBaseDirOf as bootServiceBaseDirOf,
   serviceUnitEnvironmentValueOf,
+  serviceUnitProgramOf,
   parseServiceState,
   serviceStateActiveVersion,
   serviceStateHasPendingUpdate,
@@ -59,16 +63,22 @@ export {
 } from "./serviceProtocol.ts";
 
 const BOOT_SERVICE_NAME = "t3code";
-export const BOOT_SERVICE_UNIT_FILE = `${BOOT_SERVICE_NAME}.service`;
+const BOOT_SERVICE_UNIT_FILE = `${BOOT_SERVICE_NAME}.service`;
 // `.service` suffix keeps the label distinct from the desktop app's bundle id
 // (com.t3tools.t3code), so launchd and TCC records never collide.
 export const BOOT_SERVICE_LAUNCHD_LABEL = "com.t3tools.t3code.service";
-export const BOOT_SERVICE_PLIST_FILE = `${BOOT_SERVICE_LAUNCHD_LABEL}.plist`;
+const BOOT_SERVICE_PLIST_FILE = `${BOOT_SERVICE_LAUNCHD_LABEL}.plist`;
+const BOOT_SERVICE_TASK_FILE = `${BOOT_SERVICE_NAME}-task.xml`;
 export const BOOT_SERVICE_LOG_FILE = "boot-service.log";
 /** `schtasks /Query /HRESULT` exits with this when the task is not registered. */
 const WINDOWS_TASK_NOT_FOUND = 0x80070002;
+
+const getBootServiceName = (): string => getAppBranding().serviceName;
+export const getBootServiceUnitFile = (): string => `${getBootServiceName()}.service`;
+export const getBootServiceLaunchdLabel = (): string => `${getAppBranding().desktop.appId}.service`;
+export const getBootServicePlistFile = (): string => `${getBootServiceLaunchdLabel()}.plist`;
 /** Task Scheduler keeps its own copy; this one lets status and repair read the task back. */
-const BOOT_SERVICE_TASK_FILE = `${BOOT_SERVICE_NAME}-task.xml`;
+const getBootServiceTaskFile = (): string => `${getBootServiceName()}-task.xml`;
 
 /** systemd expands `%` specifiers, including in unquoted append-log paths. */
 function escapeSystemdSpecifiers(value: string): string {
@@ -108,7 +118,7 @@ export function renderBootServiceUnit(plan: BootServicePlan): string {
   // The user manager has no reliable network-online target; server networking retries itself.
   return [
     "[Unit]",
-    "Description=T3 Code server",
+    `Description=${getAppBranding().baseName} server`,
     "StartLimitIntervalSec=300",
     "StartLimitBurst=5",
     "",
@@ -119,7 +129,7 @@ export function renderBootServiceUnit(plan: BootServicePlan): string {
     ...(plan.installBinDir === undefined
       ? []
       : [`Environment=T3CODE_INSTALL_BIN_DIR=${quoteSystemdValue(plan.installBinDir)}`]),
-    `Environment=${SERVICE_UNIT_ENV}=${BOOT_SERVICE_UNIT_FILE}`,
+    `Environment=${SERVICE_UNIT_ENV}=${getBootServiceUnitFile()}`,
     `ExecStart=${plan.program.map(quoteSystemdValue).join(" ")}`,
     // Let the launcher mark an explicit stop before it signals the server.
     // systemd still SIGKILLs the whole cgroup if graceful shutdown times out.
@@ -164,7 +174,7 @@ export function renderBootServicePlist(
     `<plist version="1.0">`,
     `<dict>`,
     `  <key>Label</key>`,
-    `  <string>${BOOT_SERVICE_LAUNCHD_LABEL}</string>`,
+    `  <string>${getBootServiceLaunchdLabel()}</string>`,
     `  <key>ProgramArguments</key>`,
     `  <array>`,
     ...plan.program.map((argument) => `    <string>${escapeXmlText(argument)}</string>`),
@@ -182,7 +192,7 @@ export function renderBootServicePlist(
           `    <string>${escapeXmlText(plan.installBinDir)}</string>`,
         ]),
     `    <key>${SERVICE_UNIT_ENV}</key>`,
-    `    <string>${BOOT_SERVICE_PLIST_FILE}</string>`,
+    `    <string>${getBootServicePlistFile()}</string>`,
     `  </dict>`,
     `  <key>WorkingDirectory</key>`,
     `  <string>${escapeXmlText(options.homeDir)}</string>`,
@@ -222,7 +232,7 @@ export function renderBootServiceTask(
     "--log-file",
     plan.logPath,
     "--service-unit",
-    BOOT_SERVICE_TASK_FILE,
+    getBootServiceTaskFile(),
   ]
     .map(quoteWindowsArgument)
     .join(" ");
@@ -232,7 +242,7 @@ export function renderBootServiceTask(
   return [
     `<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">`,
     `  <RegistrationInfo>`,
-    `    <Description>T3 Code server</Description>`,
+    `    <Description>${escapeXmlText(getAppBranding().baseName)} server</Description>`,
     `  </RegistrationInfo>`,
     `  <Triggers>`,
     `    <LogonTrigger>`,
@@ -311,22 +321,23 @@ const defaultSystemdUnitDir = (path: Path.Path, homeDir: string, xdgConfigHome: 
   );
 
 const scheduledTaskPath = (path: Path.Path, localAppData: string) =>
-  path.join(localAppData, "t3code", BOOT_SERVICE_TASK_FILE);
+  path.join(localAppData, getBootServiceName(), getBootServiceTaskFile());
 
 const launchdPlistPath = (path: Path.Path, homeDir: string) =>
-  path.join(homeDir, "Library", "LaunchAgents", BOOT_SERVICE_PLIST_FILE);
+  path.join(homeDir, "Library", "LaunchAgents", getBootServicePlistFile());
 
 function systemdManager(input: {
   readonly path: Path.Path;
   readonly unitDir: string;
 }): BootServiceManager {
-  const unitPath = input.path.join(input.unitDir, BOOT_SERVICE_UNIT_FILE);
+  const unitFile = getBootServiceUnitFile();
+  const unitPath = input.path.join(input.unitDir, unitFile);
   // Once StartLimitBurst trips, systemd refuses every start until the failed state is cleared.
   const resetFailed = {
     step: "clearing the service's failed state",
     optional: true,
     command: "systemctl",
-    args: ["--user", "reset-failed", BOOT_SERVICE_UNIT_FILE],
+    args: ["--user", "reset-failed", unitFile],
   };
   const reload = [
     {
@@ -346,7 +357,7 @@ function systemdManager(input: {
     {
       step: "enabling the service",
       command: "systemctl",
-      args: ["--user", "enable", BOOT_SERVICE_UNIT_FILE],
+      args: ["--user", "enable", unitFile],
     },
     resetFailed,
   ];
@@ -358,7 +369,7 @@ function systemdManager(input: {
       {
         step: "stopping the installed service",
         command: "systemctl",
-        args: ["--user", "stop", BOOT_SERVICE_UNIT_FILE],
+        args: ["--user", "stop", unitFile],
         timeout: STOP_STEP_TIMEOUT,
       },
     ],
@@ -367,7 +378,7 @@ function systemdManager(input: {
       {
         step: "starting the service",
         command: "systemctl",
-        args: ["--user", "restart", BOOT_SERVICE_UNIT_FILE],
+        args: ["--user", "restart", unitFile],
       },
     ],
     restart: [
@@ -375,7 +386,7 @@ function systemdManager(input: {
       {
         step: "restarting the service after a failed update",
         command: "systemctl",
-        args: ["--user", "restart", BOOT_SERVICE_UNIT_FILE],
+        args: ["--user", "restart", unitFile],
       },
     ],
     handoff: {
@@ -384,7 +395,7 @@ function systemdManager(input: {
         {
           step: "restarting the service",
           command: "systemctl",
-          args: ["--user", "restart", "--no-block", BOOT_SERVICE_UNIT_FILE],
+          args: ["--user", "restart", "--no-block", unitFile],
         },
       ],
     },
@@ -392,7 +403,7 @@ function systemdManager(input: {
       {
         step: "stopping the service",
         command: "systemctl",
-        args: ["--user", "disable", "--now", BOOT_SERVICE_UNIT_FILE],
+        args: ["--user", "disable", "--now", unitFile],
         timeout: STOP_STEP_TIMEOUT,
       },
     ],
@@ -408,7 +419,7 @@ function launchdManager(input: {
 }): BootServiceManager {
   const unitPath = launchdPlistPath(input.path, input.homeDir);
   const domainTarget = `gui/${input.uid}`;
-  const serviceTarget = `${domainTarget}/${BOOT_SERVICE_LAUNCHD_LABEL}`;
+  const serviceTarget = `${domainTarget}/${getBootServiceLaunchdLabel()}`;
   // Unloaded jobs may reject bootout/enable. Bootstrap starts RunAtLoad/KeepAlive jobs; kickstart would restart them.
   return {
     kind: "launchd",
@@ -621,8 +632,185 @@ export const bootServiceUnitPath = Effect.fn("cloud.boot_service.unit_path")(fun
   const unitDir =
     (yield* readSystemdUnitDirectory(yield* ProcessRunner.ProcessRunner)) ??
     defaultSystemdUnitDir(path, homeDir, (yield* HostProcess.Environment).XDG_CONFIG_HOME ?? "");
-  return path.join(unitDir, BOOT_SERVICE_UNIT_FILE);
+  return path.join(unitDir, getBootServiceUnitFile());
 });
+
+export interface LegacyBootServiceUnit {
+  readonly kind: "systemd" | "launchd" | "schtasks";
+  readonly unitPath: string;
+  readonly removeHint: string;
+  readonly unreadable?: boolean;
+}
+
+const isBinaryPlist = (bytes: Uint8Array): boolean =>
+  bytes.length >= 6 &&
+  bytes[0] === 0x62 &&
+  bytes[1] === 0x70 &&
+  bytes[2] === 0x6c &&
+  bytes[3] === 0x69 &&
+  bytes[4] === 0x73 &&
+  bytes[5] === 0x74;
+
+const decodeLegacyServiceUnit = Effect.fn("cloud.boot_service.decode_legacy_unit")(function* (
+  candidate: LegacyBootServiceUnit,
+  bytes: Uint8Array,
+) {
+  if (candidate.kind === "launchd" && isBinaryPlist(bytes)) {
+    const spawner = yield* Effect.serviceOption(ChildProcessSpawner.ChildProcessSpawner);
+    if (Option.isNone(spawner)) {
+      return undefined;
+    }
+    return yield* spawner.value
+      .string(
+        ChildProcess.make("/usr/bin/plutil", ["-convert", "xml1", "-o", "-", candidate.unitPath]),
+      )
+      .pipe(Effect.orElseSucceed(() => undefined));
+  }
+  return decodeServiceUnit(bytes);
+});
+
+/**
+ * Finds pre-rename upstream background-service units targeting `baseDir` so
+ * uninstall refuses to delete the runtime directory out from under them.
+ */
+export const findLegacyBootServiceUnits = Effect.fn("cloud.boot_service.find_legacy_units")(
+  function* (input: { readonly baseDir: string; readonly currentUnitPath?: string | undefined }) {
+    const platform = yield* HostProcess.Platform;
+    const environment = yield* HostProcess.Environment;
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const fallbackHome = yield* HostProcess.HomeDirectory;
+    const homeDir =
+      (platform === "win32" ? environment.USERPROFILE : environment.HOME) || fallbackHome;
+
+    const candidates: Array<LegacyBootServiceUnit> = [];
+    const seen = new Set<string>();
+    const addCandidate = (candidate: LegacyBootServiceUnit) => {
+      if (candidate.unitPath === input.currentUnitPath) return;
+      const key = platform === "win32" ? candidate.unitPath.toLowerCase() : candidate.unitPath;
+      if (seen.has(key)) return;
+      seen.add(key);
+      candidates.push(candidate);
+    };
+
+    if (platform === "linux") {
+      if (getBootServiceUnitFile() !== BOOT_SERVICE_UNIT_FILE) {
+        const removeHint = `Run \`systemctl --user disable --now ${BOOT_SERVICE_UNIT_FILE}\` and remove the old unit file.`;
+        if (input.currentUnitPath) {
+          addCandidate({
+            kind: "systemd",
+            unitPath: path.join(path.dirname(input.currentUnitPath), BOOT_SERVICE_UNIT_FILE),
+            removeHint,
+          });
+        }
+        if (homeDir !== "") {
+          const unitDir = defaultSystemdUnitDir(path, homeDir, environment.XDG_CONFIG_HOME ?? "");
+          addCandidate({
+            kind: "systemd",
+            unitPath: path.join(unitDir, BOOT_SERVICE_UNIT_FILE),
+            removeHint,
+          });
+        }
+      }
+    } else if (platform === "darwin") {
+      if (getBootServicePlistFile() !== BOOT_SERVICE_PLIST_FILE) {
+        const removeHint = `Run \`launchctl bootout gui/$(id -u)/${BOOT_SERVICE_LAUNCHD_LABEL}\` and remove the old plist.`;
+        if (input.currentUnitPath) {
+          addCandidate({
+            kind: "launchd",
+            unitPath: path.join(path.dirname(input.currentUnitPath), BOOT_SERVICE_PLIST_FILE),
+            removeHint,
+          });
+        }
+        if (homeDir !== "") {
+          addCandidate({
+            kind: "launchd",
+            unitPath: path.join(homeDir, "Library", "LaunchAgents", BOOT_SERVICE_PLIST_FILE),
+            removeHint,
+          });
+        }
+      }
+    } else if (platform === "win32") {
+      if (
+        getBootServiceName() !== BOOT_SERVICE_NAME ||
+        getBootServiceTaskFile() !== BOOT_SERVICE_TASK_FILE
+      ) {
+        const removeHint = `Stop and delete the old "${BOOT_SERVICE_NAME}" scheduled task in Task Scheduler (or \`schtasks /Delete /F\`) and remove the old task XML.`;
+        const localAppData = environment.LOCALAPPDATA ?? "";
+        if (localAppData !== "") {
+          addCandidate({
+            kind: "schtasks",
+            unitPath: path.join(localAppData, BOOT_SERVICE_NAME, BOOT_SERVICE_TASK_FILE),
+            removeHint,
+          });
+        }
+        if (input.currentUnitPath) {
+          addCandidate({
+            kind: "schtasks",
+            unitPath: path.join(
+              path.dirname(path.dirname(input.currentUnitPath)),
+              BOOT_SERVICE_NAME,
+              BOOT_SERVICE_TASK_FILE,
+            ),
+            removeHint,
+          });
+        }
+      }
+    }
+
+    if (candidates.length === 0) return [] as ReadonlyArray<LegacyBootServiceUnit>;
+
+    const canonical = (dir: string) =>
+      fs.realPath(dir).pipe(Effect.orElseSucceed(() => path.resolve(dir)));
+    const normalizeForCompare = (dir: string) => (platform === "win32" ? dir.toLowerCase() : dir);
+    const targetHome = normalizeForCompare(yield* canonical(input.baseDir));
+    const targetVersionsDir = pinnedRuntimeVersionsDir(path, yield* canonical(input.baseDir));
+
+    const matching: Array<LegacyBootServiceUnit> = [];
+    for (const candidate of candidates) {
+      const rawResult = yield* Effect.result(fs.readFile(candidate.unitPath));
+      if (rawResult._tag === "Failure") {
+        if (rawResult.failure.reason._tag === "NotFound") continue;
+        // An unreadable legacy unit (for example chmod 000) may still target this home; refuse rather than stranding it.
+        matching.push({ ...candidate, unreadable: true });
+        continue;
+      }
+      const contents = yield* decodeLegacyServiceUnit(candidate, rawResult.success);
+      if (contents === undefined) {
+        // Binary plist or otherwise undecodable candidate whose target cannot be verified: refuse.
+        matching.push({ ...candidate, unreadable: true });
+        continue;
+      }
+      const unitBaseDir = legacyServiceUnitBaseDirOf(contents);
+      const program = serviceUnitProgramOf(contents);
+      if (unitBaseDir === undefined && program === undefined) {
+        // Existing legacy unit could not be parsed to any home or program: treat as unknown -> refuse.
+        matching.push({ ...candidate, unreadable: true });
+        continue;
+      }
+      if (unitBaseDir !== undefined) {
+        const canonicalUnitBaseDir = normalizeForCompare(yield* canonical(unitBaseDir));
+        if (canonicalUnitBaseDir === targetHome) {
+          matching.push(candidate);
+          continue;
+        }
+      }
+      if (program !== undefined) {
+        const canonicalProgram = yield* canonical(program);
+        if (
+          launcherOwnsVersionsDir(
+            path,
+            normalizeForCompare(targetVersionsDir),
+            normalizeForCompare(canonicalProgram),
+          )
+        ) {
+          matching.push(candidate);
+        }
+      }
+    }
+    return matching as ReadonlyArray<LegacyBootServiceUnit>;
+  },
+);
 
 export class BootServiceUnsupportedError extends Schema.TaggedError<BootServiceUnsupportedError>()(
   "BootServiceUnsupportedError",
@@ -655,7 +843,7 @@ export class BootServiceInstallError extends Schema.TaggedError<BootServiceInsta
   { cause: Schema.Defect() },
 ) {
   override get message(): string {
-    return "Could not set up the T3 Code background service.";
+    return `Could not set up the ${getAppBranding().baseName} background service.`;
   }
 }
 
@@ -672,21 +860,23 @@ type BootServiceProblem = typeof BootServiceProblem.Type;
 export function formatBootServiceProblem(
   problem: BootServiceProblem,
   commands: { readonly install: string; readonly restart: string } = {
-    install: "t3 service install",
-    restart: "t3 service restart",
+    install: `${getAppBranding().cliCommand} service install`,
+    restart: `${getAppBranding().cliCommand} service restart`,
   },
 ): string {
   switch (problem) {
     case "user-manager-unavailable":
-      return "Cannot reach the systemd user manager. Run `systemctl --user status` in a login session for the service user. Install your distribution's systemd user-session support if it is missing; do not run T3 with sudo.";
+      return applyBrandProductNames(
+        "Cannot reach the systemd user manager. Run `systemctl --user status` in a login session for the service user. Install your distribution's systemd user-session support if it is missing; do not run T3 with sudo.",
+      );
     case "linger-unavailable":
       return 'Cannot check whether this user can run services after logout. Run `loginctl show-user "$(id -un)" --property=Linger` and check that systemd-logind is available.';
     case "linger-disabled":
-      return 'Lingering is disabled. T3 Code will stop when your last login session ends and will not start at boot. Run `sudo loginctl enable-linger "$(id -un)"` on this machine, then retry the service command as your normal user.';
+      return `Lingering is disabled. ${getAppBranding().baseName} will stop when your last login session ends and will not start at boot. Run \`sudo loginctl enable-linger "$(id -un)"\` on this machine, then retry the service command as your normal user.`;
     case "service-disabled":
       return `The service is not enabled to start automatically. Run \`${commands.install}\` to repair it.`;
     case "service-stopped":
-      return `The service is not running. Check the service log (on Linux, also \`systemctl --user status t3code.service\`), then run \`${commands.install}\`.`;
+      return `The service is not running. Check the service log (on Linux, also \`systemctl --user status ${getBootServiceUnitFile()}\`), then run \`${commands.install}\`.`;
     case "restart-pending":
       return `A newer version is installed but the service is still running the previous one. Run \`${commands.restart}\` to switch.`;
   }
@@ -721,7 +911,8 @@ export class BootServiceDowngradeRefusedError extends Schema.TaggedError<BootSer
   },
 ) {
   override get message(): string {
-    return `Refusing to replace t3@${this.installedVersion} with older t3@${this.targetVersion}. Run the command again with --allow-downgrade to continue.`;
+    const cli = getAppBranding().cliCommand;
+    return `Refusing to replace ${cli}@${this.installedVersion} with older ${cli}@${this.targetVersion}. Run the command again with --allow-downgrade to continue.`;
   }
 }
 
@@ -736,7 +927,9 @@ export class BootServiceOtherBaseDirError extends Schema.TaggedError<BootService
   },
 ) {
   override get message(): string {
-    return `The T3 Code service on this machine serves ${this.installedBaseDir}, not ${this.baseDir}. Pass ${formatBootServiceBaseDirOption(this.installedBaseDir)} to manage it, or run \`t3 service uninstall ${formatBootServiceBaseDirOption(this.installedBaseDir)}\` first to move it; both data directories are kept.`;
+    const branding = getAppBranding();
+    const baseDirOption = formatBootServiceBaseDirOption(this.installedBaseDir);
+    return `The ${branding.baseName} service on this machine serves ${this.installedBaseDir}, not ${this.baseDir}. Pass ${baseDirOption} to manage it, or run \`${branding.cliCommand} service uninstall ${baseDirOption}\` first to move it; both data directories are kept.`;
   }
 
   // A refusal the user fixes by rerunning, so the CLI prints the message, not a stack trace.
@@ -750,7 +943,9 @@ export class BootServiceBaseDirUnsupportedError extends Schema.TaggedError<BootS
   { baseDir: Schema.String },
 ) {
   override get message(): string {
-    return `systemd cannot run T3 Code from ${JSON.stringify(this.baseDir)}: the path contains a quote, backslash or control character. Choose another T3 home with --base-dir.`;
+    const branding = getAppBranding();
+    const homeLabel = applyBrandProductNames("T3 home", branding);
+    return `systemd cannot run ${branding.baseName} from ${JSON.stringify(this.baseDir)}: the path contains a quote, backslash or control character. Choose another ${homeLabel} with --base-dir.`;
   }
 
   override get [CliError.userMessage]() {
@@ -838,7 +1033,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
   // Root under sudo must not reach or start a separate root service.
   const rootUnderSudo =
     uid === 0 && (yield* Config.String("SUDO_USER").pipe(Config.withDefault(""))) !== "";
-  const runningInsideService = [BOOT_SERVICE_UNIT_FILE, BOOT_SERVICE_TASK_FILE].includes(
+  const runningInsideService = [getBootServiceUnitFile(), getBootServiceTaskFile()].includes(
     yield* Config.String(SERVICE_UNIT_ENV).pipe(Config.withDefault("")),
   );
   const fs = yield* FileSystem.FileSystem;
@@ -1161,10 +1356,11 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     runner.run({ command, args, timeout: Duration.seconds(5) }).pipe(Effect.option);
   const succeeded = (result: Option.Option<ProcessRunner.ProcessRunOutput>) =>
     Option.isSome(result) && result.value.code === 0;
-  const launchdJobLoaded = probe("launchctl", [
-    "print",
-    `gui/${uid}/${BOOT_SERVICE_LAUNCHD_LABEL}`,
-  ]).pipe(Effect.map(succeeded));
+  const launchdLabel = getBootServiceLaunchdLabel();
+  const unitFile = getBootServiceUnitFile();
+  const launchdJobLoaded = probe("launchctl", ["print", `gui/${uid}/${launchdLabel}`]).pipe(
+    Effect.map(succeeded),
+  );
   const readLaunchdProblems = Effect.fn("cloud.boot_service.read_launchd_problems")(function* () {
     const [loaded, disabled] = yield* Effect.all(
       [launchdJobLoaded, probe("launchctl", ["print-disabled", `gui/${uid}`])],
@@ -1175,8 +1371,8 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       Option.isSome(disabled) &&
       disabled.value.code === 0 &&
       // Older macOS versions print `true` instead of `disabled`.
-      (disabled.value.stdout.includes(`"${BOOT_SERVICE_LAUNCHD_LABEL}" => disabled`) ||
-        disabled.value.stdout.includes(`"${BOOT_SERVICE_LAUNCHD_LABEL}" => true`))
+      (disabled.value.stdout.includes(`"${launchdLabel}" => disabled`) ||
+        disabled.value.stdout.includes(`"${launchdLabel}" => true`))
     ) {
       problems.push("service-disabled");
     }
@@ -1205,8 +1401,8 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     if (includeService && succeeded(manager)) {
       const [enabled, active] = yield* Effect.all(
         [
-          probe("systemctl", ["--user", "is-enabled", BOOT_SERVICE_UNIT_FILE]),
-          probe("systemctl", ["--user", "is-active", BOOT_SERVICE_UNIT_FILE]),
+          probe("systemctl", ["--user", "is-enabled", unitFile]),
+          probe("systemctl", ["--user", "is-active", unitFile]),
         ],
         { concurrency: "unbounded" },
       );
@@ -1370,7 +1566,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
             Effect.mapError(
               (cause) =>
                 new PinnedRuntimeInstallError({
-                  step: "verifying the pinned t3 runtime",
+                  step: `verifying the pinned ${getAppBranding().cliCommand} runtime`,
                   cause,
                 }),
             ),
@@ -1380,7 +1576,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
                 ? Effect.void
                 : Effect.fail(
                     new PinnedRuntimeInstallError({
-                      step: "verifying the pinned t3 runtime",
+                      step: `verifying the pinned ${getAppBranding().cliCommand} runtime`,
                       exitCode: Number(result.code),
                       stdoutLength: result.stdout.length,
                       stderrLength: result.stderr.length,
@@ -1596,8 +1792,8 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
         ? yield* Effect.map(
             Effect.all(
               [
-                probe("systemctl", ["--user", "is-enabled", BOOT_SERVICE_UNIT_FILE]),
-                probe("systemctl", ["--user", "is-active", BOOT_SERVICE_UNIT_FILE]),
+                probe("systemctl", ["--user", "is-enabled", unitFile]),
+                probe("systemctl", ["--user", "is-active", unitFile]),
               ],
               { concurrency: "unbounded" },
             ),

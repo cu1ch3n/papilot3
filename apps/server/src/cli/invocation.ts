@@ -5,6 +5,7 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
 import type { ServerInstallation } from "@t3tools/contracts";
+import { getAppBranding } from "@t3tools/shared/branding";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveCommandPath } from "@t3tools/shared/shell";
 
@@ -15,7 +16,17 @@ import {
   resolveLauncherPath,
 } from "../cloud/pinnedRuntime.ts";
 
-const PINNED_RUNTIME_ENTRY = /^(.*)\/runtime\/versions\/[^/]+\/t3$/;
+const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+
+const pinnedRuntimeEntryPattern = () => {
+  const cliCommand = escapeRegExp(getAppBranding().cliCommand);
+  return new RegExp(`^(.*)/runtime/versions/[^/]+/${cliCommand}$`);
+};
+
+const npmGlobalEntryPattern = (packageName: string, cliCommand: string) =>
+  new RegExp(
+    `^(.*)/lib/node_modules/${escapeRegExp(packageName)}/(?:dist/bin\\.mjs|bin/${escapeRegExp(cliCommand)}\\.mjs)$`,
+  );
 
 export type CliRunner = "npx" | "pnpm dlx" | "bunx";
 
@@ -41,7 +52,7 @@ export function detectCliRunner(entryPath: string): CliRunner | null {
 const InstallManifest = Schema.Struct({
   name: Schema.String,
   version: Schema.String,
-  bin: Schema.optionalKey(Schema.Struct({ t3: Schema.String })),
+  bin: Schema.optionalKey(Schema.Record(Schema.String, Schema.String)),
 });
 const decodeInstallManifest = Schema.decodeUnknownEffect(Schema.fromJsonString(InstallManifest));
 
@@ -59,7 +70,7 @@ export const resolveEntryPath = Effect.gen(function* () {
       .pipe(Effect.flatMap(decodeInstallManifest), Effect.option);
     if (
       Option.isSome(manifest) &&
-      manifest.value.name === "t3" &&
+      manifest.value.name === getAppBranding().urls.npmPackageName &&
       manifest.value.version === packageJson.version
     ) {
       return npmLauncher;
@@ -74,7 +85,8 @@ export const resolveServerInstallation = Effect.gen(function* () {
   const path = yield* Path.Path;
   const platform = yield* HostProcess.Platform;
   const entry = yield* fs.realPath(yield* resolveEntryPath);
-  const runtime = PINNED_RUNTIME_ENTRY.exec(entry);
+  const runtimeEntryPattern = pinnedRuntimeEntryPattern();
+  const runtime = runtimeEntryPattern.exec(entry);
   if (runtime) {
     const launchedAs = yield* resolveLauncherPath;
     if (launchedAs === undefined) return null;
@@ -92,7 +104,7 @@ export const resolveServerInstallation = Effect.gen(function* () {
       ? path.resolve(path.dirname(launcher), link.value)
       : yield* readPosixLauncherTarget(launcher);
     // Keep the home as the launcher spells it; `t3 update` only repoints launchers into that spelling.
-    const linked = target === undefined ? null : PINNED_RUNTIME_ENTRY.exec(target);
+    const linked = target === undefined ? null : runtimeEntryPattern.exec(target);
     if (!linked || (yield* fs.realPath(linked[1] || "/")) !== (runtime[1] || "/")) return null;
     return {
       kind: "t3-launcher",
@@ -100,8 +112,11 @@ export const resolveServerInstallation = Effect.gen(function* () {
       baseDir: linked[1] || "/",
     } satisfies ServerInstallation;
   }
-  const match = /^(.*)\/lib\/node_modules\/t3\/(?:dist\/bin\.mjs|bin\/t3\.mjs)$/.exec(entry);
-  if (!match) {
+  const { cliCommand, urls } = getAppBranding();
+  const npmPackageName = urls.npmPackageName;
+  const match =
+    npmPackageName === null ? null : npmGlobalEntryPattern(npmPackageName, cliCommand).exec(entry);
+  if (match === null || npmPackageName === null) {
     const runner = detectCliRunner(entry);
     return runner === null
       ? null
@@ -116,21 +131,22 @@ export const resolveServerInstallation = Effect.gen(function* () {
   )
     return null;
 
-  const packageRoot = path.join(prefix, "lib/node_modules/t3");
+  const packageRoot = path.join(prefix, "lib/node_modules", npmPackageName);
   const manifest = yield* fs
     .readFileString(path.join(packageRoot, "package.json"))
     .pipe(Effect.flatMap(decodeInstallManifest));
-  if (manifest.name !== "t3" || !manifest.bin) return null;
-  const bin = yield* fs.realPath(path.join(packageRoot, manifest.bin.t3));
-  const globalBin = yield* fs.realPath(path.join(prefix, "bin/t3"));
+  const manifestBin = manifest.bin?.[cliCommand];
+  if (manifest.name !== npmPackageName || !manifestBin) return null;
+  const bin = yield* fs.realPath(path.join(packageRoot, manifestBin));
+  const globalBin = yield* fs.realPath(path.join(prefix, `bin/${cliCommand}`));
   if (globalBin !== bin || bin !== entry) return null;
   return { kind: "npm-global", prefix } satisfies ServerInstallation;
 }).pipe(Effect.orElseSucceed(() => null));
 
 /** The original package spec is unavailable at startup; infer its channel from the version. */
-function suggestedPackageSpec(version: string): string {
+function suggestedPackageSpec(version: string, npmPackageName: string): string {
   const channel = /^[^-+]+-(nightly|preview)\./.exec(version)?.[1];
-  return channel === undefined ? "t3" : `t3@${channel}`;
+  return channel === undefined ? npmPackageName : `${npmPackageName}@${channel}`;
 }
 
 function formatCliCommand(input: {
@@ -138,11 +154,12 @@ function formatCliCommand(input: {
   readonly entryPath: string;
   readonly version: string;
 }): string {
+  const branding = getAppBranding();
   const runner = detectCliRunner(input.entryPath);
-  if (runner === null) {
-    return `t3 ${input.subcommand}`;
+  if (runner === null || branding.urls.npmPackageName === null) {
+    return `${branding.cliCommand} ${input.subcommand}`;
   }
-  return `${runner} ${suggestedPackageSpec(input.version)} ${input.subcommand}`;
+  return `${runner} ${suggestedPackageSpec(input.version, branding.urls.npmPackageName)} ${input.subcommand}`;
 }
 
 export const resolveCliCommand = (subcommand: string) =>
@@ -188,9 +205,11 @@ export const resolveHostCliCommand = Effect.fn("invocation.resolveHostCliCommand
   const withArgs = (prefix: string) =>
     // An empty subcommand names the root `t3` command.
     [prefix.trimEnd(), ...args.map((arg) => hostShellWord(platform, arg))].join(" ");
+  const cliCommand = getAppBranding().cliCommand;
   const command = yield* resolveCliCommand(subcommand);
-  if (command !== `t3 ${subcommand}`) return { command: withArgs(command), launcher: false };
-  const onPath = yield* resolveCommandPath("t3");
+  if (command !== `${cliCommand} ${subcommand}`)
+    return { command: withArgs(command), launcher: false };
+  const onPath = yield* resolveCommandPath(cliCommand);
   if (onPath !== null) {
     const shim = (yield* HostProcess.Environment).T3CODE_CLI_PATH?.trim();
     const fs = yield* FileSystem.FileSystem;

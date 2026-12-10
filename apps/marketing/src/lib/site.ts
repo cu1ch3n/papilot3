@@ -1,7 +1,15 @@
-export const GITHUB_REPOSITORY_URL = "https://github.com/pingdotgg/t3code";
+import { PAPILOT_BRANDING } from "@papilot/branding";
 
-export const IOS_APP_STORE_URL =
-  "https://apps.apple.com/us/app/t3-code-remote-claude-more/id6787819824";
+export const GITHUB_REPOSITORY_URL = "https://github.com/cu1ch3n/papilot3";
 
-export const ANDROID_PLAY_STORE_URL =
-  "https://play.google.com/store/apps/details?id=com.t3tools.t3code";
+export const IOS_APP_STORE_URL = "https://github.com/cu1ch3n/papilot3/releases";
+
+export const ANDROID_PLAY_STORE_URL = "https://github.com/cu1ch3n/papilot3/releases";
+
+export const NPM_PACKAGE_NAME: string | null = PAPILOT_BRANDING.urls.npmPackageName;
+
+/** Runs the published npm launcher; null while the brand names no npm package. */
+export function npxCommand(tag?: "latest" | "nightly"): string | null {
+  if (NPM_PACKAGE_NAME === null) return null;
+  return `npx ${NPM_PACKAGE_NAME}${tag === undefined ? "" : `@${tag}`}`;
+}

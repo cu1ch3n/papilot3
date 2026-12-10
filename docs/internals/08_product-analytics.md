@@ -11,7 +11,7 @@ count as product use.
   Codex or Claude sign-in files, so the ingest side counts installs by `installId`.
 - **Identity never comes from a provider.** Do not read a provider's sign-in files or derive an id
   or owner from a user's OpenAI, Claude, or other provider account, even hashed: users did not sign
-  in to those to be identified by T3 Code.
+  in to those to be identified by Papilot.
 - **Resolve owners at query time.** `install.owner_observed` links installs to owners (Connect
   account, client device). Two Connect accounts are never merged as one person.
 - **Hash everywhere with [one helper](../../packages/shared/src/telemetryId.ts).** Clients and
@@ -50,5 +50,5 @@ count as product use.
 - Dev-runner servers and servers on CI runners disable telemetry (and relay tracing) by default so
   they do not inflate install counts. CI detection is `isCiEnvironment` in
   [`otelEnvironment.ts`](../../packages/shared/src/otelEnvironment.ts). An explicit
-  `T3CODE_TELEMETRY_ENABLED=true` overrides both defaults; a managed policy that denies telemetry
+  `PAPILOT_TELEMETRY_ENABLED=true` overrides both defaults; a managed policy that denies telemetry
   overrides everything.

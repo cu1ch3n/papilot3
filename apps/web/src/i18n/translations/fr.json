@@ -11781,13 +11781,21 @@
     " avec Premier."
   ],
   "b585750ca136f35d": "Non associé",
-  "9a17753b519411c1": "Vous confirmez l’association sur t3.chat.",
+  "008bf662f51a4093": "Vous confirmez l’association dans votre navigateur.",
   "1cfb37b6d2f91c9e": "Dissociation…",
   "924e0352121dc0b3": "Dissocier",
   "e544353b2d8a5979": "Ouverture…",
   "7a4db055ee56bc24": "Associer T3 Chat",
   "047c980f665d118c": [
     "Premier · jusqu’à ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " tunnels"
+  ],
+  "5aa06d263412a584": [
+    "Pro · up to ",
     {
       "i": 1,
       "v": "v"
@@ -11826,13 +11834,16 @@
   ],
   "c62b030942233a2e": "Impossible de charger l’association T3 Chat",
   "2b1386a3500f4e07": "Ce serveur T3 Connect ne prend pas en charge l’association à T3 Chat.",
-  "ac298836b1483a1a": [
+  "d38f3f9ff65d8774": [
     "Confirmez sur",
     " ",
     {
       "t": "a",
       "i": 1,
-      "c": "t3.chat"
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
     },
     ", puis sélectionnez Actualiser."
   ],

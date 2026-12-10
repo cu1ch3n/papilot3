@@ -20,7 +20,7 @@ import { relayFailureReason } from "../../cloud/relayFailureReason";
 import { relayEnvironmentDiscovery } from "../../state/relay";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { T3ConnectHostRequests } from "../cloud/HostRequests";
-import { T3CHAT_SUBSCRIPTION_URL, TunnelUsageMeter, tunnelUpgradeCopy } from "../cloud/TunnelUsage";
+import { getSubscriptionUrl, TunnelUsageMeter, tunnelUpgradeCopy } from "../cloud/TunnelUsage";
 import { Button, InlineButton } from "../ui/button";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "../ui/empty";
@@ -141,11 +141,12 @@ function T3ConnectTunnelUsage() {
   const t3Chat = useT3ChatLink();
   const gt = useGT();
   const m = useMessages();
+  const subscriptionUrl = getSubscriptionUrl();
   if (usage.used === null || usage.limit === null) return null;
   return (
     <div className="border-t py-4">
       <TunnelUsageMeter used={usage.used} limit={usage.limit} />
-      {usage.upgrade ? (
+      {usage.upgrade && subscriptionUrl ? (
         <p className="mt-2 text-xs leading-4.5 text-muted-foreground">
           {usage.upgrade === "link" && t3Chat.linkUrl ? (
             <T>
@@ -156,7 +157,7 @@ function T3ConnectTunnelUsage() {
                 target="_blank"
                 rel="noopener noreferrer"
               >
-                t3.chat
+                <Var>{t3Chat.linkHost}</Var>
               </a>
               , then select Refresh.
             </T>
@@ -170,7 +171,7 @@ function T3ConnectTunnelUsage() {
               ) : (
                 <a
                   className="underline"
-                  href={T3CHAT_SUBSCRIPTION_URL}
+                  href={subscriptionUrl}
                   target="_blank"
                   rel="noopener noreferrer"
                 >

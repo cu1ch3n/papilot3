@@ -5,7 +5,7 @@ import iconStable from "../../assets/icon.webp";
 import iconNightly from "../../assets/icon-nightly.webp";
 import Layout from "../../layouts/Layout.astro";
 import { RELEASES_URL } from "../../lib/releases";
-import { ANDROID_PLAY_STORE_URL, IOS_APP_STORE_URL } from "../../lib/site";
+import { ANDROID_PLAY_STORE_URL, IOS_APP_STORE_URL, npxCommand } from "../../lib/site";
 import { breadcrumbJsonLd, softwareJsonLd } from "../../lib/seo";
 import { messagesFor } from "../../i18n";
 import { localeStaticPaths, localizedHref, templateParts } from "../../i18n/locales";
@@ -14,6 +14,8 @@ export const getStaticPaths = localeStaticPaths;
 
 const { locale } = Astro.props;
 const t = messagesFor(locale).download;
+const tryLatest = npxCommand("latest");
+const tryNightly = npxCommand("nightly");
 
 const imageProps = {
   alt: "",
@@ -30,7 +32,7 @@ const imageProps = {
   jsonLd={[
     softwareJsonLd(messagesFor(locale).layout.defaultDescription),
     breadcrumbJsonLd([
-      { name: "T3 Code", path: localizedHref(locale, "/") },
+      { name: "Papilot", path: localizedHref(locale, "/") },
       { name: t.breadcrumb, path: localizedHref(locale, "/download") },
     ]),
   ]}
@@ -172,13 +174,17 @@ const imageProps = {
           <svg class="platform-icon" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 7l5 5-5 5M12 17h7"/></svg>
           <h2 class="platform-name">{t.terminal}</h2>
         </div>
-        <code class="cli-line cli-line--stable">curl -fsSL https://t3.codes/install.sh | sh</code>
-        <code class="cli-line cli-line--stable">irm https://t3.codes/install.ps1 | iex</code>
-        <code class="cli-line cli-line--nightly">curl -fsSL https://t3.codes/install.sh | T3CODE_CHANNEL=nightly sh</code>
-        <code class="cli-line cli-line--nightly">$env:T3CODE_CHANNEL="nightly"; irm https://t3.codes/install.ps1 | iex</code>
-        <p class="cli-note">{t.tryOnce}</p>
-        <code class="cli-line cli-line--stable">npx t3@latest</code>
-        <code class="cli-line cli-line--nightly">npx t3@nightly</code>
+        <code class="cli-line cli-line--stable">curl -fsSL https://papilot.ai/install.sh | sh</code>
+        <code class="cli-line cli-line--stable">irm https://papilot.ai/install.ps1 | iex</code>
+        <code class="cli-line cli-line--nightly">curl -fsSL https://papilot.ai/install.sh | PAPILOT_CHANNEL=nightly sh</code>
+        <code class="cli-line cli-line--nightly">$env:PAPILOT_CHANNEL="nightly"; irm https://papilot.ai/install.ps1 | iex</code>
+        {tryLatest !== null && tryNightly !== null && (
+          <>
+            <p class="cli-note">{t.tryOnce}</p>
+            <code class="cli-line cli-line--stable">{tryLatest}</code>
+            <code class="cli-line cli-line--nightly">{tryNightly}</code>
+          </>
+        )}
       </section>
     </div>
 

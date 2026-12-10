@@ -62,7 +62,7 @@ describe("mobile DPoP", () => {
       secureStore.clear();
       Dpop.prewarmDpopProofKeyPair();
       const created = yield* loadOrCreateDpopProofKeyPair();
-      expect(secureStore.has("t3code.cloud.dpop-proof-key")).toBe(true);
+      expect(secureStore.has("papilot.cloud.dpop-proof-key")).toBe(true);
 
       Dpop.prewarmDpopProofKeyPair();
       yield* Effect.promise(() => Promise.resolve());
@@ -77,7 +77,7 @@ describe("mobile DPoP", () => {
     Effect.gen(function* () {
       secureStore.clear();
       const key = yield* loadOrCreateProofKey();
-      const url = "https://relay.t3.codes/v1/environments";
+      const url = "https://relay.papilot.ai/v1/environments";
       const proof = yield* DpopProof.createProof({
         method: "GET",
         url,

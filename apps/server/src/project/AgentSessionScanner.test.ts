@@ -666,7 +666,7 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
         yield* fileSystem.makeDirectory(submoduleGitDir, { recursive: true });
         yield* fileSystem.writeFileString(
           path.join(submoduleGitDir, "config"),
-          '[remote "origin"]\n\turl = ssh://gitlab.com/pingdotgg/libs/vendor.git\n',
+          '[remote "origin"]\n\turl = ssh://gitlab.com/cu1ch3n/libs/vendor.git\n',
         );
         yield* fileSystem.writeFileString(
           path.join(submodule, ".git"),
@@ -679,7 +679,7 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
         yield* fileSystem.makeDirectory(worktreeOnlyGitDir, { recursive: true });
         yield* fileSystem.writeFileString(
           path.join(worktreeOnly, ".git", "config"),
-          '[remote "origin"]\n\turl = git@github.com:pingdotgg/other.git\n',
+          '[remote "origin"]\n\turl = git@github.com:cu1ch3n/other.git\n',
         );
         yield* fileSystem.writeFileString(path.join(worktreeOnlyGitDir, "commondir"), "../..\n");
         yield* fileSystem.writeFileString(
@@ -740,14 +740,14 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
         ).toEqual([
           {
             path: worktreeOnly,
-            git: { remoteKey: "github.com/pingdotgg/other", repository: "pingdotgg/other" },
+            git: { remoteKey: "github.com/cu1ch3n/other", repository: "cu1ch3n/other" },
             threadCount: 1,
           },
           {
             path: submodule,
             git: {
-              remoteKey: "gitlab.com/pingdotgg/libs/vendor",
-              repository: "pingdotgg/libs/vendor",
+              remoteKey: "gitlab.com/cu1ch3n/libs/vendor",
+              repository: "cu1ch3n/libs/vendor",
             },
             threadCount: 1,
           },

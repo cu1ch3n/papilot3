@@ -1,3 +1,4 @@
+import { getAppBranding } from "@t3tools/shared/branding";
 import { readHostedPairingRequest } from "@t3tools/shared/remote";
 import { msg } from "gt-i18n";
 
@@ -56,13 +57,21 @@ export function parsePairingUrl(url: string): { host: string; code: string } {
   }
 }
 
-/** The pairing link in a scanned QR code: a `t3code:` deep link's `pairingUrl`, or the text. */
+/** The pairing link in a scanned QR code: a branded app deep link's `pairingUrl`, or the text. */
 export function extractPairingUrlFromQrPayload(payload: string): string {
   const trimmed = payload.trim();
   if (!trimmed) throw new Error(m(msg("Scanned QR code did not contain a pairing URL.")));
   try {
     const url = new URL(trimmed);
-    if (url.protocol === "t3code:") {
+    const scheme = url.protocol.replace(/:$/, "").toLowerCase();
+    const branding = getAppBranding();
+    if (
+      scheme === branding.mobile.scheme ||
+      scheme === branding.mobile.devScheme ||
+      scheme === branding.mobile.previewScheme ||
+      scheme === `${branding.mobile.scheme}-nitro` ||
+      scheme === `${branding.mobile.scheme}-nitro-dev`
+    ) {
       const pairingUrl = url.searchParams.get(MOBILE_PAIRING_URL_PARAM)?.trim() ?? "";
       if (pairingUrl.length > 0) return pairingUrl;
     }

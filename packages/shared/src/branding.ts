@@ -17,6 +17,20 @@ export interface AppBrandingUrls {
   readonly termsOfService: string | null;
   /** Security policy URL, or `null` when unpublished. */
   readonly securityPolicy: string | null;
+  /** Vulnerability reporting URL shown in security docs (e.g. GitHub private advisories). */
+  readonly securityReportUrl: string;
+  /** Privacy contact URL (or `mailto:` address) shown in account lifecycle emails. */
+  readonly privacyContactUrl: string;
+  /** Noreply email address used for automated git commits (e.g. stack rebase). */
+  readonly noreplyEmail: string;
+  /** Production relay base URL. */
+  readonly relayUrl: string;
+  /** Staging relay base URL. */
+  readonly stagingRelayUrl: string;
+  /** Public Clerk publishable key for client builds, or `null` when unconfigured. */
+  readonly clerkPublishableKey: string | null;
+  /** Clerk JWT template name used when minting relay tokens. */
+  readonly clerkRelayJwtTemplate: string;
   readonly issueTracker: string;
   readonly repository: string;
   /** GitHub `owner/repo` used for desktop release links and fallback update repository display. */
@@ -29,12 +43,20 @@ export interface AppBrandingUrls {
   readonly analyticsIngest: string;
   /** Default hosted web app URL when `T3CODE_HOSTED_APP_URL` is unset. Empty string disables default T3-hosted endpoint. */
   readonly defaultHostedAppUrl: string;
+  /** Origin used for hosted thread links (`<origin>/threads/<env>/<thread>`). */
+  readonly threadLinkOrigin: string;
   /** Default nightly hosted web app URL. Empty string disables default T3-hosted endpoint. */
   readonly nightlyHostedAppUrl: string;
   /** Default hosted app hostname for universal links / associated domains. Empty string omits default host. */
   readonly hostedAppHost: string;
   /** Default relying party hostname for passkeys / associated domains. Empty string omits default host. */
   readonly relyingPartyHost: string;
+  /** External subscription/billing URL for managed relay upgrades, or `null` when none exists. */
+  readonly subscriptionUrl: string | null;
+  /** POSIX shell installer URL (`curl -fsSL <installShUrl> | sh`). */
+  readonly installShUrl: string;
+  /** Windows PowerShell installer URL (`irm <installPs1Url> | iex`). */
+  readonly installPs1Url: string;
 }
 
 export interface AppBrandingDmgWindow {
@@ -62,6 +84,7 @@ export interface AppBrandingDesktop {
   readonly linuxDescription: string;
   readonly linuxMetainfoRelativePath: string;
   readonly linuxMetainfoId: string;
+  readonly gnomeExtensionUuid: string;
   readonly userDataDirName: string;
   readonly devUserDataDirName: string;
   readonly legacyUserDataDirName: string | null;
@@ -167,11 +190,29 @@ export interface AppBrandingVectorMark {
   readonly appIconUrl?: string;
 }
 
+export interface AppBrandingManagedPolicy {
+  readonly macosAppSupportDirName: string;
+  readonly windowsProgramFilesDirName: string;
+  readonly linuxEtcDirName: string;
+  readonly macosManagedPreferencesDomain: string;
+  readonly windowsRegistrySubkey: string;
+}
+
 export interface AppBranding {
   readonly baseName: string;
   readonly shortName: string;
+  /** Organization or project name displayed in email footers (no legal suffix unless owned). */
+  readonly organizationName: string;
   readonly connectName: string;
   readonly accountName: string;
+  /** The paid plan that raises Connect limits, as account pages and upgrade copy name it. */
+  readonly planName: string;
+  /** User-facing CLI binary name (for example `t3` or `papilot`). */
+  readonly cliCommand: string;
+  /** Environment variable prefix (for example `T3CODE_` or `PAPILOT_`). */
+  readonly envPrefix: string;
+  /** Background service identifier stem (for example `t3code` or `papilot`). */
+  readonly serviceName: string;
   readonly urlScheme: string;
   readonly devUrlScheme: string;
   readonly defaultHomeDirName: string;
@@ -180,14 +221,20 @@ export interface AppBranding {
   readonly urls: AppBrandingUrls;
   readonly desktop: AppBrandingDesktop;
   readonly mobile: AppBrandingMobile;
+  readonly managedPolicy: AppBrandingManagedPolicy;
   readonly assets?: AppBrandingAssets;
 }
 
 export interface AppBrandingPatch {
   readonly baseName?: string;
   readonly shortName?: string;
+  readonly organizationName?: string;
   readonly connectName?: string;
   readonly accountName?: string;
+  readonly planName?: string;
+  readonly cliCommand?: string;
+  readonly envPrefix?: string;
+  readonly serviceName?: string;
   readonly urlScheme?: string;
   readonly devUrlScheme?: string;
   readonly defaultHomeDirName?: string;
@@ -196,14 +243,20 @@ export interface AppBrandingPatch {
   readonly urls?: Partial<AppBrandingUrls>;
   readonly desktop?: Partial<AppBrandingDesktop>;
   readonly mobile?: Partial<AppBrandingMobile>;
+  readonly managedPolicy?: Partial<AppBrandingManagedPolicy>;
   readonly assets?: AppBrandingAssets;
 }
 
 export const DEFAULT_APP_BRANDING: AppBranding = {
   baseName: "T3 Code",
   shortName: "T3 Code",
+  organizationName: "T3 Tools, Inc.",
   connectName: "T3 Connect",
   accountName: "T3 Account",
+  planName: "T3 Chat",
+  cliCommand: "t3",
+  envPrefix: "T3CODE_",
+  serviceName: "t3code",
   urlScheme: "t3code",
   devUrlScheme: "t3code-dev",
   defaultHomeDirName: ".t3",
@@ -217,6 +270,13 @@ export const DEFAULT_APP_BRANDING: AppBranding = {
     legal: "https://t3.codes/legal",
     termsOfService: "https://t3.codes/terms-of-service",
     securityPolicy: "https://t3.codes/security-policy",
+    securityReportUrl: "https://t3.codes/security-policy",
+    privacyContactUrl: "mailto:privacy@t3.tools",
+    noreplyEmail: "noreply@t3.codes",
+    relayUrl: "https://relay.t3.codes",
+    stagingRelayUrl: "https://relay.t3.codes",
+    clerkPublishableKey: null,
+    clerkRelayJwtTemplate: "t3-relay",
     issueTracker: "https://github.com/pingdotgg/t3code/issues/new",
     repository: "https://github.com/pingdotgg/t3code",
     desktopReleaseRepository: "pingdotgg/t3code",
@@ -225,9 +285,13 @@ export const DEFAULT_APP_BRANDING: AppBranding = {
     npmPackageName: "t3",
     analyticsIngest: "https://ingest.t3.codes",
     defaultHostedAppUrl: "https://app.t3.codes",
+    threadLinkOrigin: "https://app.t3.codes",
     nightlyHostedAppUrl: "https://nightly.app.t3.codes",
     hostedAppHost: "app.t3.codes",
     relyingPartyHost: "clerk.t3.codes",
+    subscriptionUrl: "https://t3.chat/settings/subscription",
+    installShUrl: "https://t3.codes/install.sh",
+    installPs1Url: "https://t3.codes/install.ps1",
   },
   desktop: {
     appId: "com.t3tools.t3code",
@@ -245,6 +309,7 @@ export const DEFAULT_APP_BRANDING: AppBranding = {
       "T3 Code is an open-source desktop app for coding agents. Work with your existing agent subscriptions, review code changes, and run commands in your projects. Connect from desktop, web, or mobile to continue working remotely.",
     linuxMetainfoRelativePath: "apps/desktop/resources/linux/com.t3tools.t3code.metainfo.xml",
     linuxMetainfoId: "com.t3tools.t3code",
+    gnomeExtensionUuid: "snap-shot@t3.codes",
     userDataDirName: "t3code-v2",
     devUserDataDirName: "t3code-dev",
     legacyUserDataDirName: "T3 Code (Alpha)",
@@ -279,6 +344,13 @@ export const DEFAULT_APP_BRANDING: AppBranding = {
     updatesUrl: "https://u.expo.dev/d763fcb8-d37c-41ea-a773-b54a0ab4a454",
     defaultOtlpTracesUrl: "https://api.axiom.co/v1/traces",
   },
+  managedPolicy: {
+    macosAppSupportDirName: "T3Code",
+    windowsProgramFilesDirName: "T3Code",
+    linuxEtcDirName: "t3code",
+    macosManagedPreferencesDomain: "com.t3tools.t3code",
+    windowsRegistrySubkey: "SOFTWARE\\Policies\\T3Tools\\T3Code",
+  },
 };
 
 function mergeBranding(base: AppBranding, patch: AppBrandingPatch): AppBranding {
@@ -293,8 +365,13 @@ function mergeBranding(base: AppBranding, patch: AppBrandingPatch): AppBranding 
   return {
     baseName: patch.baseName ?? base.baseName,
     shortName: patch.shortName ?? base.shortName,
+    organizationName: patch.organizationName ?? base.organizationName,
     connectName: patch.connectName ?? base.connectName,
     accountName: patch.accountName ?? base.accountName,
+    planName: patch.planName ?? base.planName,
+    cliCommand: patch.cliCommand ?? base.cliCommand,
+    envPrefix: patch.envPrefix ?? base.envPrefix,
+    serviceName: patch.serviceName ?? base.serviceName,
     urlScheme: patch.urlScheme ?? base.urlScheme,
     devUrlScheme: patch.devUrlScheme ?? base.devUrlScheme,
     defaultHomeDirName: patch.defaultHomeDirName ?? base.defaultHomeDirName,
@@ -320,7 +397,119 @@ function mergeBranding(base: AppBranding, patch: AppBrandingPatch): AppBranding 
       ...base.mobile,
       ...patch.mobile,
     },
+    managedPolicy: {
+      ...base.managedPolicy,
+      ...patch.managedPolicy,
+    },
     ...(mergedAssets !== undefined ? { assets: mergedAssets } : {}),
+  };
+}
+
+export type MobileAppVariant = "development" | "preview" | "production";
+
+export function resolveMobileAppVariant(value: unknown): MobileAppVariant {
+  switch (value) {
+    case "development":
+    case "preview":
+    case "production":
+      return value;
+    default:
+      return "production";
+  }
+}
+
+export function resolveMobileAppScheme(
+  appVariant: unknown,
+  branding: AppBranding = getAppBranding(),
+): string {
+  switch (resolveMobileAppVariant(appVariant)) {
+    case "development":
+      return branding.mobile.devScheme;
+    case "preview":
+      return branding.mobile.previewScheme;
+    case "production":
+      return branding.mobile.scheme;
+  }
+}
+
+export function renderGnomeExtensionMetadata(
+  rawTemplate: string,
+  branding: AppBranding = getAppBranding(),
+): string {
+  const parsed = JSON.parse(rawTemplate) as Record<string, unknown>;
+  const branded = {
+    ...parsed,
+    uuid: branding.desktop.gnomeExtensionUuid,
+    name: `${branding.baseName} SnapShots`,
+    description: `Allows ${branding.baseName} to capture the focused window, identify it for optional accessibility text, and animate it into ${branding.baseName}. Disable this extension to revoke access.`,
+    url: branding.urls.repository,
+  };
+  return `${JSON.stringify(branded, null, 2)}\n`;
+}
+
+export function resolveGnomeCaptureClientNames(
+  branding: AppBranding = getAppBranding(),
+): readonly [string, string] {
+  const prodAppId = branding.desktop.linuxDesktopEntryName.replace(/\.desktop$/, "");
+  const devAppId = branding.desktop.linuxDevDesktopEntryName.replace(/\.desktop$/, "");
+  return [`${prodAppId}.SnapShot`, `${devAppId}.SnapShot`];
+}
+
+export function renderGnomeCaptureService(
+  rawSource: string,
+  branding: AppBranding = getAppBranding(),
+): string {
+  const [prodName, devName] = resolveGnomeCaptureClientNames(branding);
+  const clientNamesBlock = [
+    "export const CLIENT_NAMES = [",
+    `  ${JSON.stringify(prodName)},`,
+    `  ${JSON.stringify(devName)},`,
+    "];",
+  ].join("\n");
+  let output = rawSource.replace(
+    /export const CLIENT_NAMES = \[[\s\S]*?\];/,
+    () => clientNamesBlock,
+  );
+  output = output.replace(
+    /throw new Error\("Only [^"]+ may request a snapshot\."\);/,
+    () =>
+      `throw new Error(${JSON.stringify(`Only ${branding.baseName} may request a snapshot.`)});`,
+  );
+  return output;
+}
+
+export function renderGnomeCaptureFeedback(
+  rawSource: string,
+  branding: AppBranding = getAppBranding(),
+): string {
+  let output = rawSource.replace(
+    /throw new Error\("[^"]+'s window is not available for activation\."\);/,
+    () =>
+      `throw new Error(${JSON.stringify(`${branding.baseName}'s window is not available for activation.`)});`,
+  );
+  output = output.replace(
+    /console\.warn\(`[^`]+ capture effects unavailable: \$\{error\.message\}`\);/,
+    () => `console.warn(\`${branding.baseName} capture effects unavailable: \${error.message}\`);`,
+  );
+  return output;
+}
+
+export function resourceMonitorExecutableName(
+  platform: string = "linux",
+  branding: AppBranding = getAppBranding(),
+): string {
+  return platform === "win32" || platform === "win"
+    ? `${branding.cliCommand}-resource-monitor.exe`
+    : `${branding.cliCommand}-resource-monitor`;
+}
+
+export function readAloudLockScreenMetadata(branding: AppBranding = getAppBranding()): {
+  readonly title: string;
+  readonly artist: string;
+} {
+  return {
+    title: branding.baseName,
+    artist: "Read aloud",
   };
 }
 
@@ -368,30 +557,96 @@ export function resetAppBrandingForTests(): void {
   emitChange();
 }
 
+function hasTextBrandingChanges(branding: AppBranding): boolean {
+  return (
+    branding.baseName !== DEFAULT_APP_BRANDING.baseName ||
+    branding.connectName !== DEFAULT_APP_BRANDING.connectName ||
+    branding.accountName !== DEFAULT_APP_BRANDING.accountName ||
+    branding.planName !== DEFAULT_APP_BRANDING.planName ||
+    branding.cliCommand !== DEFAULT_APP_BRANDING.cliCommand ||
+    branding.envPrefix !== DEFAULT_APP_BRANDING.envPrefix ||
+    branding.urls.npmPackageName !== DEFAULT_APP_BRANDING.urls.npmPackageName
+  );
+}
+
 /**
- * Rewrites upstream product names (`T3 Connect`, `T3 Account`, `T3 Code`) in user-facing copy
- * when custom branding is registered. Returns the input unchanged under upstream defaults.
- * Preserves attribution text that intentionally mentions T3 Code or T3 Tools, Inc.
+ * Formats a user-facing CLI invocation (for example `triage` or `browser setup`).
+ * Never emits `npx <pkg>` when `branding.urls.npmPackageName` is `null`.
+ */
+export function formatCliInvocation(
+  subcommand: string,
+  options?: {
+    readonly preferNpx?: boolean;
+    readonly sudo?: boolean;
+    readonly branding?: AppBranding;
+  },
+): string {
+  const branding = options?.branding ?? currentBranding;
+  const base =
+    options?.preferNpx === true && branding.urls.npmPackageName !== null
+      ? `npx ${branding.urls.npmPackageName}`
+      : branding.cliCommand;
+  return [options?.sudo === true ? "sudo" : "", base, subcommand.trim()].filter(Boolean).join(" ");
+}
+
+const NPX_T3_PATTERN = /\bnpx\s+t3(@[A-Za-z0-9._-]+)?\b/g;
+const STANDALONE_T3_UPPER_PATTERN = /(?<![A-Za-z0-9_./\\-])T3\b(?![ -](?:Chat|Tools)\b)/g;
+const STANDALONE_T3_LOWER_PATTERN =
+  /(?<![A-Za-z0-9_./\\-])t3(?![A-Za-z0-9_-]|\.(?:chat|codes)\b| chat\b)/g;
+
+/**
+ * Rewrites upstream product names (`T3 Connect`, `T3 Account`, `T3 Code`, `T3 home`, standalone
+ * `T3`), CLI command mentions (`t3 ...`, `npx t3 ...`), and env-var prefixes (`T3CODE_*`) in
+ * user-facing copy when custom branding is registered. Returns the input unchanged under upstream
+ * defaults. Preserves attribution text mentioning T3 Code or T3 Tools, Inc.
  */
 export function applyBrandProductNames(
   text: string,
   branding: AppBranding = currentBranding,
 ): string {
-  if (
-    branding.baseName === DEFAULT_APP_BRANDING.baseName &&
-    branding.connectName === DEFAULT_APP_BRANDING.connectName &&
-    branding.accountName === DEFAULT_APP_BRANDING.accountName
-  ) {
+  if (!hasTextBrandingChanges(branding)) {
     return text;
   }
-  if (!text.includes("T3 ")) return text;
+  if (!/t3/i.test(text)) return text;
   if (text.includes("T3 Tools, Inc.") || text.includes("unofficial fork")) {
     return text;
   }
-  return text
+
+  let output = text;
+
+  if (branding.envPrefix !== DEFAULT_APP_BRANDING.envPrefix) {
+    output = output.replaceAll(DEFAULT_APP_BRANDING.envPrefix, branding.envPrefix);
+  }
+
+  if (
+    branding.cliCommand !== DEFAULT_APP_BRANDING.cliCommand ||
+    branding.urls.npmPackageName !== DEFAULT_APP_BRANDING.urls.npmPackageName
+  ) {
+    output = output.replace(NPX_T3_PATTERN, (_match, tag: string | undefined) =>
+      branding.urls.npmPackageName === null
+        ? branding.cliCommand
+        : `npx ${branding.urls.npmPackageName}${tag ?? ""}`,
+    );
+  }
+
+  output = output
     .replaceAll("T3 Connect", branding.connectName)
+    .replaceAll("T3-Connect", branding.connectName.replaceAll(" ", "-"))
+    .replaceAll("T3 Chat", branding.planName)
     .replaceAll("T3 Account", branding.accountName)
-    .replaceAll("T3 Code", branding.baseName);
+    .replaceAll("T3 account", `${branding.baseName} account`)
+    .replaceAll("T3 Code", branding.baseName)
+    .replaceAll("T3-Code", branding.baseName.replaceAll(" ", "-"));
+
+  if (branding.baseName !== DEFAULT_APP_BRANDING.baseName) {
+    output = output.replace(STANDALONE_T3_UPPER_PATTERN, branding.baseName);
+  }
+
+  if (branding.cliCommand !== DEFAULT_APP_BRANDING.cliCommand) {
+    output = output.replace(STANDALONE_T3_LOWER_PATTERN, branding.cliCommand);
+  }
+
+  return output;
 }
 
 function rewriteTranslationValue(value: unknown, branding: AppBranding): unknown {
@@ -424,12 +679,28 @@ export function applyBrandToTranslationCatalog(
   catalog: Readonly<Record<string, unknown>>,
   branding: AppBranding = currentBranding,
 ): Readonly<Record<string, unknown>> {
-  if (
-    branding.baseName === DEFAULT_APP_BRANDING.baseName &&
-    branding.connectName === DEFAULT_APP_BRANDING.connectName &&
-    branding.accountName === DEFAULT_APP_BRANDING.accountName
-  ) {
+  if (!hasTextBrandingChanges(branding)) {
     return catalog;
   }
   return rewriteTranslationValue(catalog, branding) as Readonly<Record<string, unknown>>;
+}
+
+/**
+ * Returns the subset of a source catalog whose values actually change under `branding`.
+ * Used by Vite to ship only the English entries that need runtime brand overrides.
+ */
+export function filterBrandedTranslationCatalog(
+  catalog: Readonly<Record<string, unknown>>,
+  branding: AppBranding = currentBranding,
+): Readonly<Record<string, unknown>> {
+  if (!hasTextBrandingChanges(branding)) {
+    return {};
+  }
+  const filtered: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(catalog)) {
+    if (rewriteTranslationValue(value, branding) !== value) {
+      filtered[key] = value;
+    }
+  }
+  return filtered;
 }

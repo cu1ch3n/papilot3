@@ -78,7 +78,7 @@ internal object AttachmentImporter {
     treatImagesOnlyAsImage: Boolean,
   ): PickedAttachment? {
     val mime = resolveMimeType(context, uri, displayName)
-    val cacheRoot = File(context.cacheDir, "t3code").apply { mkdirs() }
+    val cacheRoot = File(context.cacheDir, "papilot").apply { mkdirs() }
     val outDir = File(cacheRoot, ATTACHMENTS_REL_DIR).apply { mkdirs() }
 
     val isImage = mime.startsWith("image/")
@@ -421,7 +421,7 @@ internal object SvgRasterizer {
 internal object CacheFilePreviewer {
   fun show(activity: FragmentActivity, paths: Array<String>, names: Array<String>, startIndex: Int) {
     if (paths.isEmpty()) return
-    val base = File(activity.cacheDir, "t3code")
+    val base = File(activity.cacheDir, "papilot")
     val files = paths.map { rel -> File(base, rel.trimStart('/')) }
     var currentIndex = startIndex.coerceIn(0, files.lastIndex)
     val initialFile = files[currentIndex]
@@ -571,7 +571,7 @@ internal object CacheFilePreviewer {
 }
 
 internal object AndroidHitchMonitor {
-  private const val PREFS_NAME = "com.t3tools.nitrotrial.hitches"
+  private const val PREFS_NAME = "ai.papilot.mobile.nitro.hitches"
   private const val KEY_ENABLED = "hitch_recording_enabled"
   private const val HITCH_THRESHOLD_MS = 16.7
   private const val SEVERE_HITCH_MS = 50.0

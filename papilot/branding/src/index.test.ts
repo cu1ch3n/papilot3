@@ -3,10 +3,13 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 
-import { getAppBranding, resetAppBrandingForTests } from "@t3tools/shared/branding";
+import {
+  getAppBranding,
+  isCustomBrandingRegistered,
+  resetAppBrandingForTests,
+} from "@t3tools/shared/branding";
 
 import {
-  PAPILOT_ATTRIBUTION_TEXT,
   PAPILOT_BRAND_ASSETS,
   PAPILOT_BRANDING,
   PAPILOT_RELEASES_URL,
@@ -26,6 +29,9 @@ describe("@papilot/branding", () => {
 
     expect(branding.baseName).toBe("Papilot");
     expect(branding.connectName).toBe("Papilot Connect");
+    expect(branding.cliCommand).toBe("papilot");
+    expect(branding.envPrefix).toBe("PAPILOT_");
+    expect(branding.serviceName).toBe("papilot");
     expect(branding.urlScheme).toBe("papilot");
     expect(branding.devUrlScheme).toBe("papilot-dev");
     expect(branding.defaultHomeDirName).toBe(".papilot3");
@@ -41,7 +47,9 @@ describe("@papilot/branding", () => {
     expect(branding.urls.legal).toBeNull();
     expect(branding.urls.termsOfService).toBeNull();
     expect(branding.urls.securityPolicy).toBeNull();
-    expect(branding.urls.modelManifest).toBeNull();
+    expect(branding.urls.modelManifest).toBe(
+      "https://raw.githubusercontent.com/cu1ch3n/papilot3/main/apps/server/src/provider/model-manifest.json",
+    );
     expect(branding.urls.npmPackageName).toBeNull();
     expect(branding.urls.analyticsIngest).toBe("");
     expect(branding.urls.defaultHostedAppUrl).toBe("");
@@ -53,11 +61,9 @@ describe("@papilot/branding", () => {
     expect(branding.mobile.easProjectId).toBeNull();
     expect(branding.mobile.updatesUrl).toBeNull();
     expect(branding.mobile.defaultOtlpTracesUrl).toBeNull();
-    expect(PAPILOT_ATTRIBUTION_TEXT).toContain("unofficial fork");
-    expect(PAPILOT_ATTRIBUTION_TEXT).toContain("T3 Tools, Inc.");
 
     unregister();
-    expect(getAppBranding().baseName).toBe("T3 Code");
+    expect(isCustomBrandingRegistered()).toBe(false);
   });
 
   it("points to brand asset files that exist on disk", () => {

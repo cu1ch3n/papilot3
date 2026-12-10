@@ -40,19 +40,19 @@ export const DIRECT_TRACING_DISABLED_SENTINEL = "disabled";
 
 const relayClientConfigEnv = (config: RelayClientConfig & { readonly url: string }) =>
   ({
-    T3CODE_RELAY_URL: config.url,
-    T3CODE_MOBILE_OTLP_TRACES_URL: config.mobileTracingUrl ?? DIRECT_TRACING_DISABLED_SENTINEL,
-    T3CODE_MOBILE_OTLP_TRACES_DATASET:
+    PAPILOT_RELAY_URL: config.url,
+    PAPILOT_MOBILE_OTLP_TRACES_URL: config.mobileTracingUrl ?? DIRECT_TRACING_DISABLED_SENTINEL,
+    PAPILOT_MOBILE_OTLP_TRACES_DATASET:
       config.mobileTracingDataset ?? DIRECT_TRACING_DISABLED_SENTINEL,
-    T3CODE_MOBILE_OTLP_TRACES_TOKEN:
+    PAPILOT_MOBILE_OTLP_TRACES_TOKEN:
       config.mobileTracingToken === undefined
         ? DIRECT_TRACING_DISABLED_SENTINEL
         : Redacted.value(config.mobileTracingToken),
-    T3CODE_RELAY_CLIENT_OTLP_TRACES_URL:
+    PAPILOT_RELAY_CLIENT_OTLP_TRACES_URL:
       config.clientTracingUrl ?? DIRECT_TRACING_DISABLED_SENTINEL,
-    T3CODE_RELAY_CLIENT_OTLP_TRACES_DATASET:
+    PAPILOT_RELAY_CLIENT_OTLP_TRACES_DATASET:
       config.clientTracingDataset ?? DIRECT_TRACING_DISABLED_SENTINEL,
-    T3CODE_RELAY_CLIENT_OTLP_TRACES_TOKEN:
+    PAPILOT_RELAY_CLIENT_OTLP_TRACES_TOKEN:
       config.clientTracingToken === undefined
         ? DIRECT_TRACING_DISABLED_SENTINEL
         : Redacted.value(config.clientTracingToken),
@@ -116,7 +116,7 @@ export const PublishClientConfig = Alchemy.Action(
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const override = yield* Config.String("T3CODE_RELAY_CLIENT_CONFIG_ENV").pipe(Config.option);
+    const override = yield* Config.String("PAPILOT_RELAY_CLIENT_CONFIG_ENV").pipe(Config.option);
     const repoRootEnv = path.fromFileUrl(new URL("../../../.env", import.meta.url));
     const target = Option.isSome(override) ? override.value : yield* repoRootEnv;
     return Effect.fn(function* (input: RelayClientConfig) {

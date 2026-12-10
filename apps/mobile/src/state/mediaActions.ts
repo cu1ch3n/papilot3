@@ -1,3 +1,4 @@
+import { getAppBranding } from "@t3tools/shared/branding";
 import { settlePromise, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import * as Dialog from "../components/ui/Dialog";
@@ -197,7 +198,8 @@ export function useMediaActions(
       }
       // The menu or viewer stays as it was, so Android says where the file went.
       if (Platform.OS === "android") {
-        const folder = libraryKind === "video" ? "Movies/T3 Code" : "Pictures/T3 Code";
+        const appName = getAppBranding().baseName;
+        const folder = libraryKind === "video" ? `Movies/${appName}` : `Pictures/${appName}`;
         ToastAndroid.show(gt`Saved to ${{ folder }}`, ToastAndroid.SHORT);
       } else if (Platform.OS === "ios") {
         AccessibilityInfo.announceForAccessibility(m(msg("Saved to Photos")));

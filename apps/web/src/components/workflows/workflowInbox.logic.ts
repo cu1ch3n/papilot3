@@ -14,7 +14,13 @@ import {
   type WorkflowRunSubject,
   type WorkflowRunsSnapshot,
 } from "@t3tools/contracts";
+import { getAppBranding } from "@t3tools/shared/branding";
 import { parseUrl } from "@t3tools/shared/url";
+
+export function getWorkflowsGuideUrl(): string {
+  const repository = getAppBranding().urls.repository.replace(/\/+$/, "");
+  return `${repository}/blob/main/docs/user/workflows.md`;
+}
 
 /** A question open on a run: what a row is decided by. */
 export interface WorkflowInboxAsk {

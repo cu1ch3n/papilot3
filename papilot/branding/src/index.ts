@@ -3,20 +3,18 @@ import {
   type AppBrandingAssets,
   type AppBrandingPatch,
 } from "@t3tools/shared/branding";
-import { msg } from "gt-i18n";
 
 export const PAPILOT_RELEASES_URL = "https://github.com/cu1ch3n/papilot3/releases";
 export const PAPILOT_REPOSITORY_URL = "https://github.com/cu1ch3n/papilot3";
 export const PAPILOT_ISSUE_URL = "https://github.com/cu1ch3n/papilot3/issues/new";
-
-export const PAPILOT_ATTRIBUTION_TEXT =
-  "Papilot is an unofficial fork based on the T3 Code source code. It is not affiliated with, endorsed by, or maintained by T3 Tools, Inc.";
-
-export const PAPILOT_ATTRIBUTION_LABEL_MSG = msg("Attribution");
-
-export const PAPILOT_ATTRIBUTION_MSG = msg(
-  "Papilot is an unofficial fork based on the T3 Code source code. It is not affiliated with, endorsed by, or maintained by T3 Tools, Inc.",
-);
+export const PAPILOT_SECURITY_REPORT_URL =
+  "https://github.com/cu1ch3n/papilot3/security/advisories/new";
+export const PAPILOT_NOREPLY_EMAIL = "noreply@papilot.ai";
+export const PAPILOT_RELAY_URL = "https://relay.papilot.ai";
+export const PAPILOT_STAGING_RELAY_URL = "https://relay-staging.papilot.ai";
+export const PAPILOT_CLERK_PUBLISHABLE_KEY =
+  "pk_test_dXNhYmxlLXRvdWNhbi0xMjUyLmNsZXJrLmFjY291bnRzLmRldiQ";
+export const PAPILOT_CLERK_RELAY_JWT_TEMPLATE = "papilot-relay";
 
 export const PAPILOT_BRAND_ASSETS = {
   web: {
@@ -67,15 +65,16 @@ export const PAPILOT_VECTOR_MARK = {
 export const PAPILOT_BRANDING = {
   baseName: "Papilot",
   shortName: "Papilot",
+  organizationName: "Papilot",
   connectName: "Papilot Connect",
   accountName: "Papilot Account",
+  planName: "Papilot plan",
+  cliCommand: "papilot",
+  envPrefix: "PAPILOT_",
+  serviceName: "papilot",
   urlScheme: "papilot",
   devUrlScheme: "papilot-dev",
   defaultHomeDirName: ".papilot3",
-  attribution: {
-    label: PAPILOT_ATTRIBUTION_LABEL_MSG,
-    text: PAPILOT_ATTRIBUTION_MSG,
-  },
   vectorMark: PAPILOT_VECTOR_MARK,
   urls: {
     website: PAPILOT_RELEASES_URL,
@@ -87,16 +86,28 @@ export const PAPILOT_BRANDING = {
     legal: null,
     termsOfService: null,
     securityPolicy: null,
+    securityReportUrl: PAPILOT_SECURITY_REPORT_URL,
+    privacyContactUrl: PAPILOT_SECURITY_REPORT_URL,
+    noreplyEmail: PAPILOT_NOREPLY_EMAIL,
+    relayUrl: PAPILOT_RELAY_URL,
+    stagingRelayUrl: PAPILOT_STAGING_RELAY_URL,
+    clerkPublishableKey: PAPILOT_CLERK_PUBLISHABLE_KEY,
+    clerkRelayJwtTemplate: PAPILOT_CLERK_RELAY_JWT_TEMPLATE,
     issueTracker: PAPILOT_ISSUE_URL,
     repository: PAPILOT_REPOSITORY_URL,
     desktopReleaseRepository: "cu1ch3n/papilot3",
-    modelManifest: null,
+    modelManifest:
+      "https://raw.githubusercontent.com/cu1ch3n/papilot3/main/apps/server/src/provider/model-manifest.json",
     npmPackageName: null,
     analyticsIngest: "",
     defaultHostedAppUrl: "",
+    threadLinkOrigin: "https://app.papilot.ai",
     nightlyHostedAppUrl: "",
     hostedAppHost: "",
     relyingPartyHost: "",
+    subscriptionUrl: null,
+    installShUrl: "https://raw.githubusercontent.com/cu1ch3n/papilot3/main/scripts/install.sh",
+    installPs1Url: "https://raw.githubusercontent.com/cu1ch3n/papilot3/main/scripts/install.ps1",
   },
   desktop: {
     appId: "ai.papilot.desktop",
@@ -114,6 +125,7 @@ export const PAPILOT_BRANDING = {
       "Papilot is an AI workspace for writing, reviewing, and compiling LaTeX papers with your existing coding agent subscriptions.",
     linuxMetainfoRelativePath: "papilot/branding/assets/desktop/ai.papilot.desktop.metainfo.xml",
     linuxMetainfoId: "ai.papilot.desktop",
+    gnomeExtensionUuid: "snap-shot@papilot.ai",
     userDataDirName: "papilot3",
     devUserDataDirName: "papilot3-dev",
     legacyUserDataDirName: null,
@@ -150,6 +162,13 @@ export const PAPILOT_BRANDING = {
     easProjectId: null,
     updatesUrl: null,
     defaultOtlpTracesUrl: null,
+  },
+  managedPolicy: {
+    macosAppSupportDirName: "Papilot",
+    windowsProgramFilesDirName: "Papilot",
+    linuxEtcDirName: "papilot",
+    macosManagedPreferencesDomain: "ai.papilot.desktop",
+    windowsRegistrySubkey: "SOFTWARE\\Policies\\Papilot\\Papilot",
   },
   assets: PAPILOT_BRAND_ASSETS,
 } as const satisfies AppBrandingPatch;

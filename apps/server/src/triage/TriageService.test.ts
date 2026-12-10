@@ -1,8 +1,14 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { GitCommandError } from "@t3tools/contracts";
+import {
+  DEFAULT_APP_BRANDING,
+  registerAppBranding,
+  resetAppBrandingForTests,
+} from "@t3tools/shared/branding";
 import { assert, it } from "@effect/vitest";
 import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -50,6 +56,7 @@ const makeTriage = (
   Effect.gen(function* () {
     const git = yield* GitVcsDriver.GitVcsDriver;
     const commands: string[] = [];
+    const argLists: Array<ReadonlyArray<string>> = [];
     const triage = yield* Layer.build(TriageService.layer).pipe(
       Effect.map(Context.get(TriageService.TriageService)),
       Effect.provideService(GitVcsDriver.GitVcsDriver, {
@@ -57,6 +64,7 @@ const makeTriage = (
         execute: (input) => {
           const command = input.args[0] ?? "";
           commands.push(command);
+          argLists.push([...input.args]);
           return answer(command).pipe(
             Effect.map((stdout) => ({
               exitCode: ChildProcessSpawner.ExitCode(0),
@@ -69,7 +77,7 @@ const makeTriage = (
         },
       }),
     );
-    return { triage, commands };
+    return { triage, commands, argLists };
   });
 
 const readContext = Effect.gen(function* () {
@@ -114,4 +122,56 @@ it.effect("still starts triage when the source lookup fails", () =>
     assert.include(prompt, "triage-playbook.md");
     assert.include(yield* readContext, "Could not resolve host: github.com");
   }).pipe(Effect.provide(TestLayer)),
+);
+
+it.effect(
+  "uses branded repository URL for source lookup and clone without leaking app.t3.codes",
+  () =>
+    Effect.gen(function* () {
+      const unregister = registerAppBranding({
+        ...DEFAULT_APP_BRANDING,
+        baseName: "Papilot",
+        cliCommand: "papilot",
+        urls: {
+          ...DEFAULT_APP_BRANDING.urls,
+          repository: "https://github.com/cu1ch3n/papilot3",
+          desktopReleaseRepository: "cu1ch3n/papilot3",
+          hostedAppHost: "",
+        },
+      });
+      try {
+        const remoteAddSeen = yield* Deferred.make<void>();
+        const { triage, argLists } = yield* makeTriage((command) =>
+          Effect.gen(function* () {
+            if (command === "remote") {
+              yield* Deferred.succeed(remoteAddSeen, undefined);
+            }
+            return command === "ls-remote"
+              ? `${RELEASE_COMMIT}\trefs/tags/v${packageJson.version}\n`
+              : "";
+          }),
+        );
+        yield* triage.prepare({
+          client: { label: "Papilot Web", webDeployment: "hosted" },
+        });
+
+        const lsRemote = argLists.find((args) => args[0] === "ls-remote");
+        assert.isDefined(lsRemote);
+        assert.include(lsRemote, "https://github.com/cu1ch3n/papilot3");
+        assert.notInclude(lsRemote, "https://github.com/pingdotgg/t3code");
+
+        yield* Deferred.await(remoteAddSeen);
+        const remoteAdd = argLists.find((args) => args[0] === "remote" && args[1] === "add");
+        assert.isDefined(remoteAdd);
+        assert.include(remoteAdd, "https://github.com/cu1ch3n/papilot3");
+        assert.notInclude(remoteAdd, "https://github.com/pingdotgg/t3code");
+
+        const context = yield* readContext;
+        assert.include(context, "https://github.com/cu1ch3n/papilot3");
+        assert.notInclude(context, "app.t3.codes");
+      } finally {
+        unregister();
+        resetAppBrandingForTests();
+      }
+    }).pipe(Effect.provide(TestLayer)),
 );

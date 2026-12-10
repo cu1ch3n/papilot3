@@ -118,8 +118,8 @@ describe("@papilot/latex problems", () => {
 
     expect(
       scrubLog(
-        "Error in /Users/alice/.t3/cache/builds/0123456789abcdef0123456789abcdef/src/main.tex",
-        "/Users/alice/.t3/cache/builds/0123456789abcdef0123456789abcdef/src",
+        "Error in /Users/alice/.papilot3/cache/builds/0123456789abcdef0123456789abcdef/src/main.tex",
+        "/Users/alice/.papilot3/cache/builds/0123456789abcdef0123456789abcdef/src",
       ),
     ).toBe("Error in …/main.tex");
 

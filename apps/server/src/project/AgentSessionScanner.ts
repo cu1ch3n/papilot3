@@ -30,6 +30,7 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
+import { getAppBranding } from "@t3tools/shared/branding";
 import { isBareGitConfig, parseOriginUrlFromGitConfig } from "@t3tools/shared/git";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { normalizeProjectPathForComparison } from "@t3tools/shared/path";
@@ -905,8 +906,12 @@ function isT3ManagedWorktree(
   caseFold: boolean,
 ): boolean {
   const normalized = normalizeForWorktreeMatch(candidatePath, caseFold);
+  const brandedWorktreesSegment = `/${getAppBranding().defaultHomeDirName}/worktrees/`;
   return (
     normalized.startsWith(normalizeForWorktreeMatch(worktreesDir, caseFold)) ||
+    normalized.includes(
+      caseFold ? brandedWorktreesSegment.toLowerCase() : brandedWorktreesSegment,
+    ) ||
     normalized.includes("/.t3/worktrees/")
   );
 }

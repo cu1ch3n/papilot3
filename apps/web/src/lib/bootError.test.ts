@@ -21,6 +21,30 @@ describe("resolveTriageCommand", () => {
       resolveTriageCommand(desktopWith(async () => notOnPath("/home/me/.t3/bin/t3"))),
     ).resolves.toBe("/home/me/.t3/bin/t3 triage");
   });
+
+  it("uses build-stamped CLI and triage commands without npx when provided", async () => {
+    const previousDocument = globalThis.document;
+    const dataset: Record<string, string> = {
+      appCliCommand: "papilot",
+      appTriageCommand: "papilot triage",
+    };
+    Object.defineProperty(globalThis, "document", {
+      value: { documentElement: { dataset } },
+      configurable: true,
+    });
+    try {
+      const onPath = { ...notOnPath("/home/me/.papilot3/bin/papilot"), onPath: true };
+      await expect(resolveTriageCommand(desktopWith(async () => onPath))).resolves.toBe(
+        "papilot triage",
+      );
+      await expect(resolveTriageCommand(undefined)).resolves.toBe("papilot triage");
+    } finally {
+      Object.defineProperty(globalThis, "document", {
+        value: previousDocument,
+        configurable: true,
+      });
+    }
+  });
 });
 
 const environment: BootErrorEnvironment = {

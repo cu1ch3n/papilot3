@@ -4,7 +4,12 @@ import * as NodePath from "node:path";
 import * as NodeZlib from "node:zlib";
 
 import "@papilot/branding/register";
-import { getAppBranding, isCustomBrandingRegistered } from "@t3tools/shared/branding";
+import {
+  filterBrandedTranslationCatalog,
+  formatCliInvocation,
+  getAppBranding,
+  isCustomBrandingRegistered,
+} from "@t3tools/shared/branding";
 
 import { vite as gtCompiler } from "@generaltranslation/compiler";
 import react from "@vitejs/plugin-react";
@@ -24,6 +29,7 @@ import { cliTestFiles } from "../../scripts/lib/cli-test-files";
 import { loadRepoEnv } from "../../scripts/lib/public-config";
 import { resolveTaggedSourceVersion } from "../../scripts/lib/tagged-source-version";
 import { thirdPartyLicensesPlugin } from "../../scripts/lib/third-party-licenses";
+import { papilotBrandWeb } from "@papilot/branding/build";
 import { desktopFrontendPlugin } from "./vite/desktopFrontend";
 import { tailwindPlugins } from "./vite/tailwind";
 import { warmBundledDevPlugin } from "./vite/warmBundledDev";
@@ -46,7 +52,7 @@ const explicitHost = runnerHost && inheritedHost !== runnerHost ? undefined : in
 const host = runnerHost || explicitHost || "127.0.0.1";
 const configuredWsUrl = isSingleOriginDev ? undefined : process.env.VITE_WS_URL?.trim();
 const configuredHttpUrl = isSingleOriginDev ? undefined : process.env.VITE_HTTP_URL?.trim();
-const configuredRelayUrl = repoEnv.VITE_T3CODE_RELAY_URL?.trim() || "";
+const configuredRelayUrl = repoEnv.VITE_PAPILOT_RELAY_URL?.trim() || "";
 const configuredClerkPublishableKey = repoEnv.VITE_CLERK_PUBLISHABLE_KEY?.trim() || "";
 const configuredClerkJwtTemplate = repoEnv.VITE_CLERK_JWT_TEMPLATE?.trim() || "";
 const configuredClerkCliOAuthClientId = repoEnv.VITE_CLERK_CLI_OAUTH_CLIENT_ID?.trim() || "";
@@ -487,6 +493,8 @@ function bootstrapTitlePlugin(): Plugin {
         `data-app-name="${escapeAttribute(branding.baseName)}"`,
         `data-app-download-url="${escapeAttribute(branding.urls.desktopDownload)}"`,
         `data-app-issue-url="${escapeAttribute(branding.urls.issueTracker)}"`,
+        `data-app-cli-command="${escapeAttribute(branding.cliCommand)}"`,
+        `data-app-triage-command="${escapeAttribute(formatCliInvocation("triage", { preferNpx: true, branding }))}"`,
       ].join(" ");
       return html
         .replace(/<html\b/, `<html ${bootBranding}`)
@@ -516,13 +524,7 @@ function bootstrapTitlePlugin(): Plugin {
       const enCatalogPath = NodePath.resolve(import.meta.dirname, "src/i18n/translations/en.json");
       if (cleanId !== enCatalogPath) return null;
       const raw = JSON.parse(NodeFS.readFileSync(enCatalogPath, "utf8")) as Record<string, unknown>;
-      const filtered: Record<string, unknown> = {};
-      for (const [key, value] of Object.entries(raw)) {
-        if (JSON.stringify(value).includes("T3")) {
-          filtered[key] = value;
-        }
-      }
-      return JSON.stringify(filtered);
+      return JSON.stringify(filterBrandedTranslationCatalog(raw));
     },
   };
 }
@@ -572,6 +574,7 @@ export default defineConfig(({ command, mode }) => {
             ],
           }),
       tanstackRouter({ autoCodeSplitting: true }),
+      ...papilotBrandWeb(),
       // Hashes each <T> and message template before React Compiler reads the file. Builds only until generaltranslation/gt#3093: it doubles dev start, and the runtime computes the same hashes.
       { ...gtCompiler(), apply: "build" },
       react({ compiler: true }),

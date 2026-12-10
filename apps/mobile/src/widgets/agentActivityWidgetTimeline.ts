@@ -3,6 +3,7 @@ import { getAppBranding } from "@t3tools/shared/branding";
 import { msg, plural, part } from "gt-react-native";
 
 import { m, type MessageResolver } from "../i18n/messages";
+import { getAppUrlScheme } from "../lib/appLinking";
 
 import type { AgentActivityProps, AgentActivityText } from "./AgentActivity";
 
@@ -88,12 +89,15 @@ export function agentActivityWidgetTimeline(
   source: AgentActivityWidgetSource,
   now: number,
   resolve: MessageResolver = m,
+  appVariant?: unknown,
 ) {
   const updatedAt = new Date(now).toISOString();
+  const urlScheme = getAppUrlScheme(appVariant);
   if (source.kind !== "snapshot" || !source.aggregate) {
     const branding = getAppBranding();
     const props: AgentActivityProps = {
       text: agentActivityText(0, resolve),
+      urlScheme,
       title: branding.baseName,
       subtitle:
         source.kind === "signed-out"
@@ -113,6 +117,7 @@ export function agentActivityWidgetTimeline(
   const { aggregate } = source;
   const props: AgentActivityProps = {
     text: agentActivityText(Math.max(aggregate.activeCount, aggregate.activities.length), resolve),
+    urlScheme,
     title: aggregate.title,
     subtitle: aggregate.subtitle,
     activeCount: aggregate.activeCount,

@@ -5,6 +5,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { registerPapilotServer } from "@papilot/server";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { runSqliteState } from "./t3-sqlite-state.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -68,6 +69,37 @@ it.layer(NodeServices.layer)("t3-sqlite-state", (it) => {
           },
           { sharedHome: baseDir },
         ).pipe(Effect.flip);
+        assert.equal(aliasError._tag, "SqliteStateSharedHomeMutationError");
+      }),
+  );
+
+  it.effect.skipIf(!symlinksSupported)(
+    "protects the branded default shared home (~/.papilot3) and its symlink aliases",
+    () =>
+      Effect.gen(function* () {
+        const unregister = registerPapilotServer();
+        yield* Effect.addFinalizer(() => Effect.sync(unregister));
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const fakeHome = yield* fs.makeTempDirectoryScoped({ prefix: "papilot-sqlite-home-" });
+        const liveHome = path.join(fakeHome, ".papilot3");
+        yield* createFixtureDatabase(liveHome);
+
+        const directError = yield* runSqliteState({
+          operation: "exec",
+          baseDir: liveHome,
+          sql: "DELETE FROM fixtures",
+        }).pipe(Effect.provideService(HostProcess.HomeDirectory, fakeHome), Effect.flip);
+        assert.equal(directError._tag, "SqliteStateSharedHomeMutationError");
+        assert.include(directError.message, ".papilot3");
+
+        const aliasBaseDir = path.join(fakeHome, "papilot-alias");
+        yield* fs.symlink(liveHome, aliasBaseDir);
+        const aliasError = yield* runSqliteState({
+          operation: "exec",
+          baseDir: aliasBaseDir,
+          sql: "DELETE FROM fixtures",
+        }).pipe(Effect.provideService(HostProcess.HomeDirectory, fakeHome), Effect.flip);
         assert.equal(aliasError._tag, "SqliteStateSharedHomeMutationError");
       }),
   );

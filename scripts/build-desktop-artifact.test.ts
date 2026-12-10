@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off - Tests use Node's glob matcher to verify electron-builder exclusions.
 import * as NodeCrypto from "node:crypto";
 import * as NodePath from "node:path";
+import * as NodeURL from "node:url";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { createPackageWithOptions, extractFile } from "@electron/asar";
@@ -14,7 +15,11 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { registerPapilotBranding } from "@papilot/branding";
-import { resetAppBrandingForTests } from "@t3tools/shared/branding";
+import {
+  registerAppBranding,
+  resetAppBrandingForTests,
+  resolveGnomeCaptureClientNames,
+} from "@t3tools/shared/branding";
 import { fromYaml } from "@t3tools/shared/schemaYaml";
 
 import {
@@ -32,6 +37,8 @@ import {
   resolveMacWebAuthnEntitlements,
   resolveMacPasskeySigningConfiguration,
   resolveMergedStageDependencies,
+  resourceMonitorExecutableName,
+  stageGnomeExtension,
   stageWslRuntimeArchive,
   validateLinuxPackagedPayload,
   validateMacPackagedPayload,
@@ -42,6 +49,7 @@ import {
   WINDOWS_PACKAGED_PAYLOAD_FILE_LIMIT,
   WINDOWS_SERVER_ASAR_IGNORE_GLOBS,
   WINDOWS_SERVER_ASAR_RESOURCE,
+  windowsSidecarPackageName,
   WSL_RUNTIME_ARCHIVE_EXTRA_RESOURCE,
   WSL_RUNTIME_ARCHIVE_HASH_EXTRA_RESOURCE,
   WSL_RUNTIME_ARCHIVE_HASH_NAME,
@@ -893,9 +901,9 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
 
   it("derives macOS passkey signing configuration from the Clerk publishable key", () => {
     const configuration = resolveMacPasskeySigningConfiguration({
-      T3CODE_APPLE_TEAM_ID: "abc1234567",
-      T3CODE_MACOS_PROVISIONING_PROFILE: "/tmp/t3code.provisionprofile",
-      T3CODE_CLERK_PUBLISHABLE_KEY: `pk_test_${btoa("example.clerk.accounts.dev$")}`,
+      PAPILOT_APPLE_TEAM_ID: "abc1234567",
+      PAPILOT_MACOS_PROVISIONING_PROFILE: "/tmp/t3code.provisionprofile",
+      PAPILOT_CLERK_PUBLISHABLE_KEY: `pk_test_${btoa("example.clerk.accounts.dev$")}`,
     });
 
     assert.deepStrictEqual(configuration, {
@@ -908,9 +916,9 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
 
   it("normalizes explicit macOS passkey RP domains and renders required entitlements", () => {
     const configuration = resolveMacPasskeySigningConfiguration({
-      T3CODE_APPLE_TEAM_ID: "ABC1234567",
-      T3CODE_MACOS_PROVISIONING_PROFILE: "/tmp/t3code.provisionprofile",
-      T3CODE_CLERK_PASSKEY_RP_DOMAINS:
+      PAPILOT_APPLE_TEAM_ID: "ABC1234567",
+      PAPILOT_MACOS_PROVISIONING_PROFILE: "/tmp/t3code.provisionprofile",
+      PAPILOT_CLERK_PASSKEY_RP_DOMAINS:
         " Clerk.Example.com,example.clerk.accounts.dev,clerk.example.com ",
     });
     const entitlements = renderMacPasskeyEntitlements(configuration, {
@@ -1140,10 +1148,96 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
               entry.endsWith("=/usr/share/metainfo/ai.papilot.desktop.metainfo.xml"),
             ),
           );
+          assert.equal(windowsSidecarPackageName(), "papilot-server");
+          assert.equal(resourceMonitorExecutableName("linux"), "papilot-resource-monitor");
+          assert.equal(resourceMonitorExecutableName("win"), "papilot-resource-monitor.exe");
         } finally {
           unregister();
           resetAppBrandingForTests();
         }
       }),
+  );
+
+  it.effect("stages the GNOME capture extension with the active brand's D-Bus client names", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const repoRoot = path.resolve(import.meta.dirname, "..");
+      const tempRoot = yield* fs.makeTempDirectoryScoped({ prefix: "papilot-gnome-stage-" });
+
+      const unregisterPapilot = registerPapilotBranding();
+      try {
+        const papilotDir = path.join(tempRoot, "papilot-ext");
+        yield* stageGnomeExtension({ repoRoot, extensionDir: papilotDir });
+
+        const expectedNames = resolveGnomeCaptureClientNames();
+        assert.deepStrictEqual(expectedNames, [
+          "ai.papilot.desktop.SnapShot",
+          "ai.papilot.desktop.Development.SnapShot",
+        ]);
+
+        const papilotServiceMod = yield* Effect.promise(
+          () =>
+            import(
+              NodeURL.pathToFileURL(path.join(papilotDir, "captureService.js")).href
+            ) as Promise<{
+              CLIENT_NAMES: string[];
+              CaptureService: new (opts: Record<string, unknown>) => {
+                capture: (sender: string) => Promise<string>;
+              };
+            }>,
+        );
+        assert.deepStrictEqual(papilotServiceMod.CLIENT_NAMES, [...expectedNames]);
+
+        const service = new papilotServiceMod.CaptureService({
+          getNameOwner: async (name: string) =>
+            name === "ai.papilot.desktop.SnapShot"
+              ? ":1.papilot"
+              : name === "com.t3tools.T3Code.SnapShot"
+                ? ":1.upstream"
+                : null,
+          isAvailable: () => true,
+          takeSnapshot: async () => "pixels",
+        });
+        assert.equal(yield* Effect.promise(() => service.capture(":1.papilot")), "pixels");
+        const upstreamRejected = yield* Effect.tryPromise({
+          try: () => service.capture(":1.upstream"),
+          catch: (cause) => String(cause),
+        }).pipe(Effect.flip);
+        assert.include(upstreamRejected, "Only Papilot may request a snapshot.");
+
+        const feedbackSource = yield* fs.readFileString(
+          path.join(papilotDir, "captureFeedback.js"),
+        );
+        assert.include(feedbackSource, "Papilot's window is not available for activation.");
+        assert.notInclude(feedbackSource, "T3 Code");
+      } finally {
+        unregisterPapilot();
+        resetAppBrandingForTests();
+      }
+
+      const unregisterFake = registerAppBranding({
+        baseName: "Quasar",
+        desktop: {
+          linuxDesktopEntryName: "com.example.Quasar.desktop",
+          linuxDevDesktopEntryName: "com.example.Quasar.Development.desktop",
+          gnomeExtensionUuid: "snap-shot@quasar.example",
+        },
+        urls: { repository: "https://example.com/quasar" },
+      });
+      try {
+        const fakeDir = path.join(tempRoot, "quasar-ext");
+        yield* stageGnomeExtension({ repoRoot, extensionDir: fakeDir });
+        const serviceSource = yield* fs.readFileString(path.join(fakeDir, "captureService.js"));
+        assert.include(serviceSource, '"com.example.Quasar.SnapShot"');
+        assert.include(serviceSource, '"com.example.Quasar.Development.SnapShot"');
+        assert.include(serviceSource, "Only Quasar may request a snapshot.");
+        assert.notInclude(serviceSource, "com.t3tools.T3Code");
+        assert.notInclude(serviceSource, "ai.papilot.desktop");
+      } finally {
+        unregisterFake();
+        resetAppBrandingForTests();
+      }
+    }),
   );
 });

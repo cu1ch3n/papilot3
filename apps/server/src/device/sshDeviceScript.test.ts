@@ -2,6 +2,8 @@
 import * as Effect from "effect/Effect";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { expect, it } from "@effect/vitest";
+import { registerPapilotServer } from "@papilot/server";
+import { getAppBranding } from "@t3tools/shared/branding";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
@@ -132,10 +134,12 @@ it.effect("starts the hub requiring a session token and reports the one it print
           encoding: "utf8",
         });
       try {
-        const state = NodePath.join(home, ".t3/device/hosts/owner");
+        const homeDirName = getAppBranding().defaultHomeDirName;
+        const state = NodePath.join(home, homeDirName, "device/hosts/owner");
         const install = NodePath.join(
           home,
-          ".t3/device/tools",
+          homeDirName,
+          "device/tools",
           `expo-device-hub@${DEVICE_HUB_VERSION}`,
         );
         const entry = NodePath.join(install, "node_modules/expo-device-hub/dist/server/cli.mjs");
@@ -171,3 +175,15 @@ http.createServer((_request, response) => response.end("ok")).listen(Number(args
     });
   }),
 );
+
+it("uses the branded home directory name (.papilot3/device) instead of .papilot3/device", () => {
+  const unregister = registerPapilotServer();
+  try {
+    const script = remoteDeviceScript("host-1", "probe");
+    expect(script).toContain('const homeDirName = ".papilot3"');
+    expect(script).toContain("path.join(os.homedir(), homeDirName, 'device')");
+    expect(script).not.toContain("'.t3'");
+  } finally {
+    unregister();
+  }
+});

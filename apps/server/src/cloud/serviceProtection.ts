@@ -1,3 +1,4 @@
+import { getAppBranding } from "@t3tools/shared/branding";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
@@ -7,10 +8,10 @@ import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as ProcessRunner from "../processRunner.ts";
-import { BOOT_SERVICE_UNIT_FILE } from "./bootService.ts";
+import { getBootServiceUnitFile } from "./bootService.ts";
 import { RESTORE_OOMD_WATCH_SCRIPT } from "./userManagerOom.ts";
 
-const PROTECT_DROP_IN = "90-t3code-protect.conf";
+const getProtectDropIn = () => `90-${getAppBranding().serviceName}-protect.conf`;
 const SYSTEM_UNIT_DIR = "/etc/systemd/system";
 export const REMOTE_ACCESS_UNITS = ["tailscaled.service", "ssh.service", "sshd.service"];
 
@@ -49,7 +50,7 @@ const dropIn = (
   shared = false,
 ): DropIn => ({
   unit,
-  path: `${directory}/${unit}.d/${PROTECT_DROP_IN}`,
+  path: `${directory}/${unit}.d/${getProtectDropIn()}`,
   contents: [`[${section}]`, ...properties, ""].join("\n"),
   ...(shared ? { shared } : {}),
 });
@@ -84,13 +85,13 @@ export function protectionPlan(input: {
     ],
     managerDefaults: {
       unit: "user.conf",
-      path: `${input.userUnitDir.replace(/\/user$/, "")}/user.conf.d/${PROTECT_DROP_IN}`,
+      path: `${input.userUnitDir.replace(/\/user$/, "")}/user.conf.d/${getProtectDropIn()}`,
       contents: "[Manager]\nDefaultOOMScoreAdjust=200\n",
     },
     user: [
       user("app.slice", "Slice", ["MemoryLow=1536M"]),
       user("init.scope", "Scope", ["MemoryLow=256M"]),
-      user(BOOT_SERVICE_UNIT_FILE, "Service", [PROTECTED_OOM_SCORE]),
+      user(getBootServiceUnitFile(), "Service", [PROTECTED_OOM_SCORE]),
     ],
     oomUnits: [manager, ...remote],
   };
@@ -120,7 +121,7 @@ export function renderPrivilegedScript(plan: ProtectionPlan, mode: "apply" | "un
     }
   } else {
     remove(plan.system.filter((dropIn) => dropIn.shared !== true));
-    const otherUsers = `${quoteShell(plan.systemUnitDir)}/user@*.service.d/${PROTECT_DROP_IN}`;
+    const otherUsers = `${quoteShell(plan.systemUnitDir)}/user@*.service.d/${getProtectDropIn()}`;
     lines.push(`set -- ${otherUsers}`, 'if [ ! -e "$1" ]; then');
     remove(
       plan.system.filter((dropIn) => dropIn.shared === true),
@@ -329,10 +330,11 @@ export interface ServiceProtectionState {
 export const readProtection = Effect.fn("ServiceProtection.read")(function* (userUnitDir: string) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const unitFile = getBootServiceUnitFile();
   const shown = yield* run("read the service's cgroup", "systemctl", [
     "--user",
     "show",
-    BOOT_SERVICE_UNIT_FILE,
+    unitFile,
     "--property=ControlGroup,MainPID",
   ]).pipe(Effect.option);
   if (Option.isNone(shown)) return undefined;
@@ -361,7 +363,7 @@ export const readProtection = Effect.fn("ServiceProtection.read")(function* (use
     unprotected,
     oomScoreAdj: score === "" ? undefined : Number(score),
     setByProtect: yield* fs
-      .exists(path.join(userUnitDir, `${BOOT_SERVICE_UNIT_FILE}.d`, PROTECT_DROP_IN))
+      .exists(path.join(userUnitDir, `${unitFile}.d`, getProtectDropIn()))
       .pipe(Effect.orElseSucceed(() => false)),
   } satisfies ServiceProtectionState;
 });

@@ -5,6 +5,8 @@ import type { DesktopBridge } from "@t3tools/contracts";
 import { defaultInclude, defineConfig } from "vite-plus";
 import { Rolldown } from "vite-plus/pack";
 
+import { withPapilotBrand } from "@papilot/branding/build";
+
 import { isDesktopRuntimeExternalDependency } from "../../scripts/lib/desktop-external-packages.ts";
 import { loadRepoEnv } from "../../scripts/lib/public-config.ts";
 
@@ -22,9 +24,9 @@ const devElectronCommand =
   NodeOS.platform() === "win32"
     ? "node scripts/dev-electron.mjs"
     : "exec node scripts/dev-electron.mjs";
-const clerkPublishableKey = repoEnv.T3CODE_CLERK_PUBLISHABLE_KEY?.trim();
-const clerkJwtTemplate = repoEnv.T3CODE_CLERK_JWT_TEMPLATE?.trim();
-const relayUrl = repoEnv.T3CODE_RELAY_URL?.trim();
+const clerkPublishableKey = repoEnv.PAPILOT_CLERK_PUBLISHABLE_KEY?.trim();
+const clerkJwtTemplate = repoEnv.PAPILOT_CLERK_JWT_TEMPLATE?.trim();
+const relayUrl = repoEnv.PAPILOT_RELAY_URL?.trim();
 const connectConfig: DesktopBridge["connectConfig"] =
   clerkPublishableKey && clerkJwtTemplate && relayUrl
     ? { clerkPublishableKey, clerkJwtTemplate, relayUrl }
@@ -94,7 +96,7 @@ export default defineConfig({
       },
     },
   },
-  pack: [
+  pack: withPapilotBrand([
     {
       format: "cjs",
       outDir: "dist-electron",
@@ -200,7 +202,7 @@ export default defineConfig({
       outExtensions: () => ({ js: ".cjs" }),
       entry: ["src/mac-permission-preload.ts"],
     },
-  ],
+  ]),
   test: {
     // The Windows lane runs workspace suites concurrently; filesystem-heavy
     // desktop integration tests can exceed Vitest's 5 second default there.

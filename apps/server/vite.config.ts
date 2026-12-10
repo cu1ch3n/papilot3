@@ -2,11 +2,14 @@ import "vite-plus/test/config";
 // @effect-diagnostics nodeBuiltinImport:off -- tsdown needs the asset path and fs copy when it reads this config.
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
+import "@papilot/server/branding";
 import "@papilot/server/assets";
+import { getAppBranding } from "@t3tools/shared/branding";
 import { getServerRuntimeAssets } from "@t3tools/shared/serverExtensions";
 import { defineConfig, mergeConfig } from "vite-plus";
 
 import baseConfig from "../../vite.config.ts";
+import { papilotBrandPack } from "@papilot/server/brand-build";
 import { loadRepoEnv } from "../../scripts/lib/public-config.ts";
 import { resolveTaggedSourceVersion } from "../../scripts/lib/tagged-source-version.ts";
 import rootPackageJson from "../../package.json" with { type: "json" };
@@ -109,6 +112,7 @@ export default mergeConfig(
             };
           },
         },
+        ...papilotBrandPack(),
         ...(!packBootstrap
           ? [
               {
@@ -147,7 +151,7 @@ export default mergeConfig(
       ...(packBootstrap
         ? {
             exe: {
-              fileName: "t3",
+              fileName: getAppBranding().cliCommand,
               outDir: "dist-exe",
               ...(packExecutableTargets ? { targets: packExecutableTargets } : {}),
               // Node SEA useCodeCache breaks import(), which the server needs.
@@ -175,21 +179,21 @@ export default mergeConfig(
       define: {
         __T3CODE_BUILD_CHANNEL__: JSON.stringify(cliBuildChannel),
         __T3CODE_TELEMETRY_CHANNEL__: JSON.stringify(telemetryChannel),
-        __T3CODE_BUILD_RELAY_URL__: JSON.stringify(repoEnv.T3CODE_RELAY_URL?.trim() ?? ""),
+        __T3CODE_BUILD_RELAY_URL__: JSON.stringify(repoEnv.PAPILOT_RELAY_URL?.trim() ?? ""),
         __T3CODE_BUILD_CLERK_PUBLISHABLE_KEY__: JSON.stringify(
-          repoEnv.T3CODE_CLERK_PUBLISHABLE_KEY?.trim() ?? "",
+          repoEnv.PAPILOT_CLERK_PUBLISHABLE_KEY?.trim() ?? "",
         ),
         __T3CODE_BUILD_CLERK_CLI_OAUTH_CLIENT_ID__: JSON.stringify(
-          repoEnv.T3CODE_CLERK_CLI_OAUTH_CLIENT_ID?.trim() ?? "",
+          repoEnv.PAPILOT_CLERK_CLI_OAUTH_CLIENT_ID?.trim() ?? "",
         ),
         __T3CODE_BUILD_RELAY_CLIENT_OTLP_TRACES_URL__: JSON.stringify(
-          repoEnv.T3CODE_RELAY_CLIENT_OTLP_TRACES_URL?.trim() ?? "",
+          repoEnv.PAPILOT_RELAY_CLIENT_OTLP_TRACES_URL?.trim() ?? "",
         ),
         __T3CODE_BUILD_RELAY_CLIENT_OTLP_TRACES_DATASET__: JSON.stringify(
-          repoEnv.T3CODE_RELAY_CLIENT_OTLP_TRACES_DATASET?.trim() ?? "",
+          repoEnv.PAPILOT_RELAY_CLIENT_OTLP_TRACES_DATASET?.trim() ?? "",
         ),
         __T3CODE_BUILD_RELAY_CLIENT_OTLP_TRACES_TOKEN__: JSON.stringify(
-          repoEnv.T3CODE_RELAY_CLIENT_OTLP_TRACES_TOKEN?.trim() ?? "",
+          repoEnv.PAPILOT_RELAY_CLIENT_OTLP_TRACES_TOKEN?.trim() ?? "",
         ),
       },
     },

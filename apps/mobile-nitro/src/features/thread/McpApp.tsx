@@ -44,11 +44,12 @@ import { type PostToPage, WebView } from "../../ui/WebView.tsx";
 import { useScreenSize, useTimelineEmbedWidth } from "./embedWidth.ts";
 import { useHtmlRenderTheme } from "./htmlRenderTheme.ts";
 import { mcpAppRelayDocument } from "./mcpAppRelayDocument.ts";
+import { getAppBranding } from "@t3tools/shared/branding";
 import { openThreadLink } from "./MessageMarkdown.tsx";
 import { useSafeArea } from "../../ui/safeArea.ts";
 
 const ROW_BOTTOM_MARGIN = 8;
-const PRODUCT_NAME = "T3 Code";
+const PRODUCT_NAME = getAppBranding().baseName;
 const INLINE_MAX_HEIGHT = 420;
 const MAX_DOWNLOAD_BYTES = 25 * 1024 * 1024;
 

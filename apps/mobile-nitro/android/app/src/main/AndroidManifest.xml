@@ -28,14 +28,14 @@
         <action android:name="android.intent.action.VIEW" />
         <category android:name="android.intent.category.DEFAULT" />
         <category android:name="android.intent.category.BROWSABLE" />
-        <data android:scheme="t3nitro" />
-        <data android:scheme="t3nitro-dev" />
+        <data android:scheme="papilot-nitro" />
+        <data android:scheme="papilot-nitro-dev" />
       </intent-filter>
       <intent-filter android:autoVerify="true">
         <action android:name="android.intent.action.VIEW" />
         <category android:name="android.intent.category.DEFAULT" />
         <category android:name="android.intent.category.BROWSABLE" />
-        <data android:scheme="https" android:host="app.t3.codes" />
+        <data android:scheme="https" android:host="app.papilot.ai" />
       </intent-filter>
       <intent-filter>
         <action android:name="android.intent.action.SEND" />

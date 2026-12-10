@@ -2,6 +2,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import type { EnvironmentId } from "@t3tools/contracts";
+import { getAppBranding } from "@t3tools/shared/branding";
 import * as Option from "effect/Option";
 import { Atom } from "effect/reactivity";
 import { useEffect, useRef } from "react";
@@ -42,7 +43,7 @@ function makeSnapshotAtom(resolve: MessageResolver) {
   return Atom.make((get) =>
     buildSubscriptionUsageSnapshot(
       get(environmentPresentations.presentationsWithProvidersAtom),
-      "t3nitro://settings/usage?tab=limits",
+      `${getAppBranding().mobile.scheme}-nitro://settings/usage?tab=limits`,
       Platform.OS === "android" ? Infinity : 6,
       resolve,
     ),

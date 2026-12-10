@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// GitHub archives avoid npm scanning delays; output <output-dir>/t3/ and publishable t3.tgz.
+// GitHub archives avoid npm scanning delays; output <output-dir>/<package>/ and publishable <package>.tgz.
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Effect from "effect/Effect";
@@ -12,14 +12,23 @@ import { Command, Flag } from "effect/cli";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { getAppBranding } from "@t3tools/shared/branding";
+import { npmReleaseMetadataKey } from "@t3tools/shared/cliRelease";
 import { fromJsonStringPretty } from "@t3tools/shared/schemaJson";
 import serverPackageJson from "../apps/server/package.json" with { type: "json" };
 
 import { windowsSystemTar } from "./lib/windows-tar.ts";
 
-export const NPM_LAUNCHER_PACKAGE_NAME = "t3";
-
 const encodePackageJson = Schema.encodeEffect(fromJsonStringPretty(Schema.Unknown));
+
+export class NpmLauncherDisabledError extends Schema.TaggedError<NpmLauncherDisabledError>()(
+  "NpmLauncherDisabledError",
+  { productName: Schema.String },
+) {
+  override get message(): string {
+    return `npm launcher distribution is disabled for ${this.productName} (urls.npmPackageName is null).`;
+  }
+}
 
 export class NpmLauncherCommandFailedError extends Schema.TaggedError<NpmLauncherCommandFailedError>()(
   "NpmLauncherCommandFailedError",
@@ -30,20 +39,40 @@ export class NpmLauncherCommandFailedError extends Schema.TaggedError<NpmLaunche
   }
 }
 
-/** engines requires import.meta.dirname and fetch. `t3code` is read back by npmReleaseDatabaseMigration. */
+/** engines requires import.meta.dirname and fetch. The metadata field is read back by npmReleaseDatabaseMigration. */
 export function npmLauncherPackageManifest(version: string, databaseMigration: number) {
+  const branding = getAppBranding();
+  const packageName = branding.urls.npmPackageName ?? branding.cliCommand;
+  const binScript = `./bin/${branding.cliCommand}.mjs`;
   return {
-    name: NPM_LAUNCHER_PACKAGE_NAME,
+    name: packageName,
     version,
-    description:
-      "T3 Code CLI. Downloads the self-contained executable for this platform from the GitHub Release.",
+    description: `${branding.baseName} CLI. Downloads the self-contained executable for this platform from the GitHub Release.`,
     license: serverPackageJson.license,
-    repository: serverPackageJson.repository,
-    bin: { t3: "./bin/t3.mjs" },
+    repository: branding.urls.repository,
+    bin: { [branding.cliCommand]: binScript },
     files: ["bin", "dist"],
     engines: { node: ">=20.11" },
-    t3code: { databaseMigration },
+    [npmReleaseMetadataKey()]: { databaseMigration },
+    branding: {
+      baseName: branding.baseName,
+      cliCommand: branding.cliCommand,
+      defaultHomeDirName: branding.defaultHomeDirName,
+      releaseRepository: branding.urls.desktopReleaseRepository,
+    },
   };
+}
+
+export function npmLauncherReadme(): string {
+  const branding = getAppBranding();
+  return [
+    `# ${branding.baseName}`,
+    "",
+    `The ${branding.baseName} command-line launcher. On first run it downloads this version's self-contained executable from GitHub Releases, verifies its checksum, and caches it under \`~/${branding.defaultHomeDirName}\`.`,
+    "",
+    `Run \`${branding.cliCommand}\` after installing. Source and documentation: ${branding.urls.repository}`,
+    "",
+  ].join("\n");
 }
 
 /** Highest server migration id, from the `NNN_Name.ts` files the server registers. */
@@ -64,6 +93,10 @@ export const buildNpmLauncher = Effect.fn("buildNpmLauncher")(function* (input: 
   readonly version: string;
   readonly outputDir: string;
 }) {
+  const branding = getAppBranding();
+  if (branding.urls.npmPackageName === null) {
+    return yield* new NpmLauncherDisabledError({ productName: branding.baseName });
+  }
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
@@ -83,16 +116,24 @@ export const buildNpmLauncher = Effect.fn("buildNpmLauncher")(function* (input: 
       npmLauncherPackageManifest(input.version, yield* latestServerMigrationId()),
     )}\n`,
   );
-  yield* fs.copyFile(path.join(sourceDir, "t3.mjs"), path.join(stageDir, "bin/t3.mjs"));
-  yield* fs.chmod(path.join(stageDir, "bin/t3.mjs"), 0o755);
-  yield* fs.copyFile(path.join(sourceDir, "bin.mjs"), path.join(stageDir, "dist/bin.mjs"));
-  const readme = yield* path.fromFileUrl(new URL("../apps/server/README.md", import.meta.url));
-  if (yield* fs.exists(readme)) {
-    yield* fs.copyFile(readme, path.join(stageDir, "README.md"));
-  }
+  const binName = `${branding.cliCommand}.mjs`;
+  const packageName = branding.urls.npmPackageName;
+  // The sources carry upstream names; the staged copies use the brand's command and env prefix.
+  const launcher = yield* fs.readFileString(path.join(sourceDir, "t3.mjs"));
+  yield* fs.writeFileString(
+    path.join(stageDir, "bin", binName),
+    launcher.replaceAll("T3CODE_", branding.envPrefix),
+  );
+  yield* fs.chmod(path.join(stageDir, "bin", binName), 0o755);
+  const legacyEntry = yield* fs.readFileString(path.join(sourceDir, "bin.mjs"));
+  yield* fs.writeFileString(
+    path.join(stageDir, "dist/bin.mjs"),
+    legacyEntry.replace('"../bin/t3.mjs"', `"../bin/${binName}"`),
+  );
+  yield* fs.writeFileString(path.join(stageDir, "README.md"), npmLauncherReadme());
 
-  const packageDir = path.join(input.outputDir, NPM_LAUNCHER_PACKAGE_NAME);
-  const tarball = path.join(input.outputDir, `${NPM_LAUNCHER_PACKAGE_NAME}.tgz`);
+  const packageDir = path.join(input.outputDir, packageName);
+  const tarball = path.join(input.outputDir, `${packageName}.tgz`);
   yield* fs.remove(tarball, { force: true });
   const tar = (yield* HostProcess.Platform) === "win32" ? windowsSystemTar() : "tar";
   // npm tarballs root everything under `package/`.
@@ -121,9 +162,10 @@ const command = Command.make(
     outputDir: Flag.String("output-dir").pipe(Flag.withDefault("npm-packages")),
   },
   buildNpmLauncher,
-).pipe(Command.withDescription("Build the t3 npm launcher package."));
+).pipe(Command.withDescription("Build the npm launcher package."));
 
 if (import.meta.main) {
+  await import("@papilot/branding/register");
   Command.run(command, { version: "0.0.0" }).pipe(
     Effect.provide(Layer.mergeAll(Logger.layer([Logger.consolePretty()]), NodeServices.layer)),
     NodeRuntime.runMain,

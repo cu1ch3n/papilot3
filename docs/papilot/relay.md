@@ -33,10 +33,10 @@ enabled).
 The apps point at the relay through build-time public config:
 
 ```dotenv
-T3CODE_CLERK_PUBLISHABLE_KEY=<our Clerk publishable key>
-T3CODE_CLERK_JWT_TEMPLATE=papilot-relay
-T3CODE_CLERK_CLI_OAUTH_CLIENT_ID=aJXB0SVP1IIK8VfH
-T3CODE_RELAY_URL=https://relay-staging.papilot.ai # or https://relay.papilot.ai for prod
+PAPILOT_CLERK_PUBLISHABLE_KEY=<our Clerk publishable key>
+PAPILOT_CLERK_JWT_TEMPLATE=papilot-relay
+PAPILOT_CLERK_CLI_OAUTH_CLIENT_ID=aJXB0SVP1IIK8VfH
+PAPILOT_RELAY_URL=https://relay-staging.papilot.ai # or https://relay.papilot.ai for prod
 ```
 
 Relay-side configuration (Alchemy stages `prod` and `staging`, mapped from `PAPILOT_RELAY_*` in
@@ -133,7 +133,7 @@ visible to us in Axiom, so they stay unchanged.
   - Direct client/mobile ingest tokens (`RelayMobileAxiomIngestToken`, `RelayClientAxiomIngestToken`)
     are omitted on shared-dataset non-prod stages (`staging`), and `PublishClientConfig` (versioned
     via `formatVersion: 2` so upgrades rewrite existing files) writes an explicit `"disabled"`
-    sentinel for `T3CODE_MOBILE_OTLP_TRACES_*` and `T3CODE_RELAY_CLIENT_OTLP_TRACES_*`. Both the
+    sentinel for `PAPILOT_MOBILE_OTLP_TRACES_*` and `PAPILOT_RELAY_CLIENT_OTLP_TRACES_*`. Both the
     build env resolver (`scripts/lib/public-config.ts`, clearing any earlier
     `EXPO_PUBLIC_OTLP_TRACES_*` / `VITE_RELAY_OTLP_TRACES_*` values) and the server tracing resolver
     (`apps/server/src/cloud/publicConfig.ts`, overriding compiled-in prod fallback credentials)

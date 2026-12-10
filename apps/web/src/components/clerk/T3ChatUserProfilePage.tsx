@@ -3,8 +3,9 @@ import { MessageSquareIcon } from "lucide-react";
 import { T, useGT, Var } from "gt-react";
 import type { ReactNode } from "react";
 
+import { APP_PLAN_NAME } from "../../branding";
 import { useManagedTunnelUsage } from "../../cloud/managedRelayState";
-import { T3CHAT_SUBSCRIPTION_URL, TunnelUsageMeter } from "../cloud/TunnelUsage";
+import { getSubscriptionUrl, TunnelUsageMeter } from "../cloud/TunnelUsage";
 import { Button } from "../ui/button";
 import {
   ClerkUserProfilePage,
@@ -14,6 +15,7 @@ import {
 import { useT3ChatLink } from "./useT3ChatLink";
 
 function planLabel(link: RelayT3ChatLink): ReactNode {
+  const subscriptionUrl = getSubscriptionUrl();
   switch (link.plan) {
     case "premier":
       return (
@@ -22,29 +24,29 @@ function planLabel(link: RelayT3ChatLink): ReactNode {
         </T>
       );
     case "pro":
+      if (!subscriptionUrl) {
+        return (
+          <T>
+            Pro · up to <Var>{T3CHAT_PLAN_TUNNEL_LIMITS.pro}</Var> tunnels
+          </T>
+        );
+      }
       return (
         <T>
           Pro · up to <Var>{T3CHAT_PLAN_TUNNEL_LIMITS.pro}</Var> tunnels.{" "}
-          <a
-            className="underline"
-            href={T3CHAT_SUBSCRIPTION_URL}
-            target="_blank"
-            rel="noopener noreferrer"
-          >
+          <a className="underline" href={subscriptionUrl} target="_blank" rel="noopener noreferrer">
             Upgrade on T3 Chat
           </a>{" "}
           to Premier for <Var>{T3CHAT_PLAN_TUNNEL_LIMITS.premier}</Var>.
         </T>
       );
     case "free":
+      if (!subscriptionUrl) {
+        return null;
+      }
       return (
         <T>
-          <a
-            className="underline"
-            href={T3CHAT_SUBSCRIPTION_URL}
-            target="_blank"
-            rel="noopener noreferrer"
-          >
+          <a className="underline" href={subscriptionUrl} target="_blank" rel="noopener noreferrer">
             Upgrade on T3 Chat
           </a>{" "}
           for more tunnels
@@ -55,7 +57,14 @@ function planLabel(link: RelayT3ChatLink): ReactNode {
 
 /** Links a T3 Chat account so paid subscribers get more tunnels. */
 export function T3ChatUserProfilePage() {
-  const { linkState, pending, linkUrl, link: handleLink, unlink: handleUnlink } = useT3ChatLink();
+  const {
+    linkState,
+    pending,
+    linkUrl,
+    linkHost,
+    link: handleLink,
+    unlink: handleUnlink,
+  } = useT3ChatLink();
   const usage = useManagedTunnelUsage();
   const gt = useGT();
 
@@ -64,7 +73,7 @@ export function T3ChatUserProfilePage() {
 
   return (
     <ClerkUserProfilePage
-      title="T3 Chat"
+      title={APP_PLAN_NAME}
       description={gt`Link a paid T3 Chat account for more T3 Connect tunnels: up to ${{ pro: T3CHAT_PLAN_TUNNEL_LIMITS.pro }} with Pro, ${{ premier: T3CHAT_PLAN_TUNNEL_LIMITS.premier }} with Premier.`}
       action={
         <ClerkUserProfileRefreshButton
@@ -105,12 +114,12 @@ export function T3ChatUserProfilePage() {
                         target="_blank"
                         rel="noopener noreferrer"
                       >
-                        t3.chat
+                        <Var>{linkHost}</Var>
                       </a>
                       , then select Refresh.
                     </T>
                   ) : (
-                    gt`You confirm the link on t3.chat.`
+                    gt`You confirm the link in your browser.`
                   )}
                 </p>
               </div>

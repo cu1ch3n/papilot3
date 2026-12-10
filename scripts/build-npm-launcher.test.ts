@@ -14,6 +14,11 @@ import * as NodeEvents from "node:events";
 import * as NodeHttp from "node:http";
 
 import { npmReleaseDatabaseMigration } from "@t3tools/shared/cliRelease";
+import {
+  DEFAULT_APP_BRANDING,
+  registerAppBranding,
+  resetAppBrandingForTests,
+} from "@t3tools/shared/branding";
 
 import { buildNpmLauncher } from "./build-npm-launcher.ts";
 
@@ -354,5 +359,69 @@ fs.readFileSync = (file, ...rest) => {
           [],
         );
       }),
+  );
+
+  it.effect("stages the launcher under the brand's command and env prefix", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const outputDir = yield* fs.makeTempDirectoryScoped({ prefix: "papilot-npm-launcher-" });
+      const unregister = registerAppBranding({
+        ...DEFAULT_APP_BRANDING,
+        baseName: "Papilot",
+        cliCommand: "papilot",
+        envPrefix: "PAPILOT_",
+        serviceName: "papilot",
+        urls: { ...DEFAULT_APP_BRANDING.urls, npmPackageName: "papilot" },
+      });
+      try {
+        const { packageDir } = yield* buildNpmLauncher({ version: VERSION, outputDir });
+        const manifest = yield* decodeManifest(
+          yield* fs.readFileString(path.join(packageDir, "package.json")),
+        );
+        // The server reads the release's migration from the brand's metadata field.
+        assert.isAbove(npmReleaseDatabaseMigration(manifest) ?? 0, 0);
+        assert.notProperty(manifest, "t3code");
+        const readme = yield* fs.readFileString(path.join(packageDir, "README.md"));
+        assert.include(readme, "# Papilot");
+        assert.notInclude(readme, "T3 Code");
+        const entry = yield* fs.readFileString(path.join(packageDir, "dist/bin.mjs"));
+        const launcher = yield* fs.readFileString(path.join(packageDir, "bin/papilot.mjs"));
+        assert.include(entry, 'import "../bin/papilot.mjs";');
+        assert.include(launcher, "process.env.PAPILOT_HOME");
+        assert.include(launcher, "PAPILOT_NPM_LAUNCHER_PATH: import.meta.filename");
+        assert.notInclude(launcher, "T3CODE_");
+      } finally {
+        unregister();
+        resetAppBrandingForTests();
+      }
+    }),
+  );
+
+  it.effect("refuses to build an npm launcher when urls.npmPackageName is null (Papilot)", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const outputDir = yield* fs.makeTempDirectoryScoped({ prefix: "papilot-npm-disabled-" });
+
+      const unregister = registerAppBranding({
+        ...DEFAULT_APP_BRANDING,
+        baseName: "Papilot",
+        cliCommand: "papilot",
+        urls: {
+          ...DEFAULT_APP_BRANDING.urls,
+          npmPackageName: null,
+        },
+      });
+      try {
+        const error = yield* buildNpmLauncher({ version: VERSION, outputDir }).pipe(Effect.flip);
+        assert.equal(error._tag, "NpmLauncherDisabledError");
+        assert.include(error.message, "Papilot");
+        assert.isFalse(yield* fs.exists(path.join(outputDir, "t3.tgz")));
+      } finally {
+        unregister();
+        resetAppBrandingForTests();
+      }
+    }),
   );
 });

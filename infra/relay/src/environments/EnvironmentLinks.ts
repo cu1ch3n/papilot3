@@ -173,7 +173,7 @@ export class EnvironmentLinks extends Context.Service<
     /** Deletes links revoked before the retention period; returns how many were removed. */
     readonly pruneRevoked: Effect.Effect<number, EnvironmentLinkPrunePersistenceError>;
   }
->()("t3code-relay/environments/EnvironmentLinks") {}
+>()("papilot-relay/environments/EnvironmentLinks") {}
 
 export function agentAwarenessDeliveryUserKeyCondition(input: {
   readonly environmentId: string;

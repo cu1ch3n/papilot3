@@ -1,6 +1,7 @@
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { useAuth } from "@clerk/react";
 import { useAtomValue } from "@effect/atom-react";
+import { formatCliInvocation } from "@t3tools/shared/branding";
 import {
   managedCapabilityDenial,
   managedRuntimeModeDenial,
@@ -474,7 +475,7 @@ function GateScreen({
             <p className="text-sm text-muted-foreground">{turnOnHere.reason}</p>
           ) : (
             <div className="space-y-2 text-sm">
-              <CommandBlock command="t3 connect link" />
+              <CommandBlock command={formatCliInvocation("connect link")} />
               <p>
                 <T>
                   Restart T3 Code on <Var>{name}</Var>.

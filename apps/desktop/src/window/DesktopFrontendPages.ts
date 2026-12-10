@@ -1,3 +1,4 @@
+import { getAppBranding } from "@t3tools/shared/branding";
 import { getLocale, msg } from "gt-i18n";
 
 import type { CustomFrontendSource } from "../app/DesktopCustomFrontend.ts";
@@ -5,7 +6,11 @@ import { m } from "../i18n/messages.ts";
 
 export const PICKER_ORIGIN = "https://frontend-picker.invalid";
 export const GUIDE = "https://t3.codes/docs/custom-frontends";
-export const TERMS = "https://t3.codes/terms-of-service#liability";
+/** Null when the brand publishes no terms, so the warning links nowhere. */
+export function termsUrl(): string | null {
+  const terms = getAppBranding().urls.termsOfService;
+  return terms === null ? null : `${terms}#liability`;
+}
 
 const escapeHtml = (value: string) =>
   value.replace(
@@ -44,6 +49,7 @@ a:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outlin
 `;
 
 export function pickerHtml(source: string, error?: string) {
+  const terms = termsUrl();
   return `<!doctype html><html lang="${escapeHtml(getLocale())}"><head><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; form-action ${PICKER_ORIGIN}">
 <title>${escapeHtml(m(msg("Custom frontend")))}</title>
@@ -98,7 +104,7 @@ ${error ? `<p class="error" id="error" role="alert">${escapeHtml(error)}</p>` : 
 <div>
 <strong>${escapeHtml(m(msg("Only use code you trust.")))}</strong>
 <p>${escapeHtml(m(msg("This frontend and future edits can access your connected environments and run commands with your permissions.")))}</p>
-<p>${escapeHtml(m(msg("Use at your own risk. T3 Tools’ liability is limited.")))} <a href="${TERMS}">${escapeHtml(m(msg("Terms of Service")))}</a></p>
+<p>${escapeHtml(m(msg("Use at your own risk.")))}${terms === null ? "" : ` <a href="${terms}">${escapeHtml(m(msg("Terms of Service")))}</a>`}</p>
 </div>
 </aside>
 <footer>

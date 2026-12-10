@@ -5,6 +5,7 @@ import {
   type WorktreeSubmodules,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { getAppBranding } from "@t3tools/shared/branding";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { resolveProjectFileBackedSetting } from "@t3tools/shared/projectSettings";
 import { parseT3ProjectFile } from "@t3tools/shared/t3ProjectFile";
@@ -205,12 +206,15 @@ export class HandoffGit extends Context.Service<
   }
 >()("t3/peer/handoff/HandoffGit") {}
 
-const IDENTITY = {
-  GIT_AUTHOR_NAME: "T3 Code",
-  GIT_AUTHOR_EMAIL: "t3code@users.noreply.github.com",
-  GIT_COMMITTER_NAME: "T3 Code",
-  GIT_COMMITTER_EMAIL: "t3code@users.noreply.github.com",
-};
+function handoffGitIdentity() {
+  const branding = getAppBranding();
+  return {
+    GIT_AUTHOR_NAME: branding.baseName,
+    GIT_AUTHOR_EMAIL: branding.urls.noreplyEmail,
+    GIT_COMMITTER_NAME: branding.baseName,
+    GIT_COMMITTER_EMAIL: branding.urls.noreplyEmail,
+  };
+}
 
 interface SubmoduleDeclaration {
   readonly name: string;
@@ -1101,7 +1105,7 @@ const make = Effect.gen(function* () {
     const { topLevel, tip, indexPath } = input;
     const forceAddedPathsFile = `${indexPath}-force-added`;
     return yield* Effect.gen(function* () {
-      const env = { ...input.env, GIT_INDEX_FILE: indexPath, ...IDENTITY };
+      const env = { ...input.env, GIT_INDEX_FILE: indexPath, ...handoffGitIdentity() };
       const tipTree = yield* out(topLevel, ["rev-parse", `${tip}^{tree}`]);
       const userIndex = yield* outPath(topLevel, [
         "rev-parse",
@@ -1427,7 +1431,7 @@ const make = Effect.gen(function* () {
             "-m",
             `T3 Code handoff branches ${input.handoffId}`,
           ],
-          { env: { ...packNoHooksEnv, ...IDENTITY } },
+          { env: { ...packNoHooksEnv, ...handoffGitIdentity() } },
         );
         refs.push({ ref: handoffRef(input.handoffId, "branches"), commit: held.stdout.trim() });
       }

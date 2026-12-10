@@ -5,7 +5,7 @@ This document defines the target architecture for rewriting Papilot 0.15 (`~/pap
 It implements the working rules in [`docs/papilot/README.md`](./README.md) under two non-negotiable constraints:
 
 1. **Full rewrite into T3 Code's architecture.** Every Papilot 0.15 capability is rewritten as Effect services, Effect/Schema contracts, `orchestration-v2` thread/project state, Tailwind + `components/ui` primitives, and `gt-react` / `gt-react-native` translations. There is **no** sidecar running the old Fastify app or the old standalone review-engine HTTP server.
-2. **Strict separation from the T3 core.** All Papilot code, packages, persistence, contracts, UI surfaces, branding, and scripts live under top-level `papilot/`. Upstream files under `apps/*` and `packages/*` change **only** to introduce generic, Papilot-agnostic extension seams (empty defaults) plus one registration import per app, tracked in `papilot/UPSTREAM_PATCHES.md` and enforced in CI. Internal identifiers (`@t3tools/*`, `t3`, `T3CODE_*`, upstream file and contract names) stay unchanged.
+2. **Strict separation from the T3 core.** All Papilot code, packages, persistence, contracts, UI surfaces, branding, and scripts live under top-level `papilot/`. Upstream files under `apps/*` and `packages/*` change **only** to introduce generic, Papilot-agnostic extension seams (empty defaults) plus one registration import per app, tracked in `papilot/UPSTREAM_PATCHES.md` and enforced in CI — or via the deterministic `papilot/scripts/rebrand.ts` env-prefix codemod (`PAPILOT_*`). Internal identifiers (`@t3tools/*`, the `t3` workspace package name, `t3code:` storage keys, theme IDs, upstream file and internal protocol/contract names) stay unchanged.
 
 ---
 
@@ -218,7 +218,7 @@ Every upstream edit must be a **generic, empty-default extension seam** containi
 
 To keep `git merge upstream/main` conflict-free, Papilot **never** adds entries to `apps/server/src/persistence/Migrations.ts` (currently at `133_*`) and **never** alters tables in `statev2.sqlite`:
 
-- **Database file:** `<ServerConfig.stateDir>/papilot.sqlite` (respects `T3CODE_HOME` automatically, guaranteeing dev/test isolation).
+- **Database file:** `<ServerConfig.stateDir>/papilot.sqlite` (respects `PAPILOT_HOME` automatically, guaranteeing dev/test isolation).
 - **Driver & pragmas:** `PapilotSqlite` service (`Context.Service` tag `"papilot/persistence/PapilotSqlite"`) wraps `@t3tools/shared/nodeSqliteClient` with identical resilience settings to upstream (`readerWorker: true`, `writerWorker: true`, `WAL`, `busy_timeout = 5000`, `synchronous = NORMAL`, `foreign_keys = ON`).
 - **Migration runner:** `papilot/server/src/persistence/PapilotMigrations.ts` uses `effect/sql/Migrator` against its own `papilot_sql_migrations` table and its own `001_InitialSchema.ts`, `002_...` sequence.
 - **Cross-DB consistency:** Foreign references to `project_id` and `thread_id` are logical keys. `ProjectService`'s `onProjectDeleted` seam cleans up `papilot.sqlite` rows for deleted projects, and a lightweight startup reconciler prunes orphaned `paper_threads` whose `thread_id` no longer exists in T3's projection store.
@@ -516,7 +516,7 @@ All UI visibility toggles — both **hiding upstream T3 features** and **gating 
    - Explicit user override in `ClientSettings.featureFlags[id]` (persisted via T3's existing client settings store, synced across tabs, editable in **Settings → Features**).
    - Otherwise, server capability/policy gate (`serverConfig.environment.capabilities.extensions?.[id]` when `false`, disables the flag even if locally defaulted on).
    - Otherwise, registered default from `FeatureFlagRegistry`.
-   - For server-side environment/dev overrides (e.g., testing unfinished features in CI), `T3CODE_FEATURE_FLAGS` (`packages/shared/src/FeatureFlags.ts`) remains respected for server-boot flags.
+   - For server-side environment/dev overrides (e.g., testing unfinished features in CI), `PAPILOT_FEATURE_FLAGS` (`packages/shared/src/FeatureFlags.ts`) remains respected for server-boot flags.
 3. **Coordination with `papilot/hide-reviews` branch:**
    - The concurrent `papilot/hide-reviews` branch implements hiding Pull Requests and Issues by default with a Settings toggle. Its toggle should either back directly onto `ClientSettings.featureFlags` (`pullRequests`, `issues`) or be adapted during Phase 0 integration so there is **only one** feature-flag store and one Settings UI section for all visibility toggles.
 4. **Hide, Never Delete:**

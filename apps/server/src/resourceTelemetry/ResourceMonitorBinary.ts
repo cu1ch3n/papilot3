@@ -1,3 +1,4 @@
+import { resourceMonitorExecutableName } from "@t3tools/shared/branding";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -58,8 +59,12 @@ export class ResourceMonitorBinary extends Context.Service<
   }
 >()("t3/resourceTelemetry/ResourceMonitorBinary") {}
 
-function binaryName(platform: NodeJS.Platform): string {
-  return platform === "win32" ? "t3-resource-monitor.exe" : "t3-resource-monitor";
+const CARGO_RESOURCE_MONITOR_BINARY = "t3-resource-monitor";
+
+function cargoBinaryName(platform: NodeJS.Platform): string {
+  return platform === "win32"
+    ? `${CARGO_RESOURCE_MONITOR_BINARY}.exe`
+    : CARGO_RESOURCE_MONITOR_BINARY;
 }
 
 function resourceMonitorPlatformKey(
@@ -115,7 +120,12 @@ const make = Effect.fn("resourceTelemetry.resourceMonitorBinary.make")(function*
   const architecture = yield* HostProcess.Architecture;
   const environment = yield* HostProcess.Environment;
   const linuxLibc = platform === "linux" ? yield* HostProcess.LinuxLibc : undefined;
-  const executableName = binaryName(platform);
+  const executableName = resourceMonitorExecutableName(platform);
+  const cargoExecutableName = cargoBinaryName(platform);
+  const sourceExecutableNames =
+    executableName === cargoExecutableName
+      ? [executableName]
+      : [executableName, cargoExecutableName];
   const platformKey = resourceMonitorPlatformKey(platform, architecture);
   const rustTarget = resourceMonitorRustTarget(platform, architecture, linuxLibc);
   const overrideCandidates = [
@@ -134,7 +144,9 @@ const make = Effect.fn("resourceTelemetry.resourceMonitorBinary.make")(function*
     path.resolve(import.meta.dirname, "../../../../native/resource-monitor"),
     path.resolve(import.meta.dirname, "../../../native/resource-monitor"),
   ].flatMap((crateDirectory) =>
-    cargoOutputDirectories.map((directory) => path.join(crateDirectory, directory, executableName)),
+    cargoOutputDirectories.flatMap((directory) =>
+      sourceExecutableNames.map((name) => path.join(crateDirectory, directory, name)),
+    ),
   );
   const bundledCandidates =
     platformKey === undefined || rustTarget === undefined

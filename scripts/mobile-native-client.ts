@@ -1,6 +1,7 @@
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { getAppBranding } from "@t3tools/shared/branding";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { isCommandAvailable, resolveSpawnCommand } from "@t3tools/shared/shell";
 import * as Clock from "effect/Clock";
@@ -152,7 +153,7 @@ const clientApps = {
     name: "expo",
     directory: "apps/mobile",
     packageName: "@t3tools/mobile",
-    bundleId: { ios: "com.t3tools.t3code.dev", android: "com.t3tools.t3code.dev" },
+    bundleId: { ios: "ai.papilot.desktop.dev", android: "ai.papilot.desktop.dev" },
     artifactNames: { ios: "T3CodeDev.app", android: "app-debug.apk" },
     variant: "development",
     install: "vp run mobile:install",
@@ -257,7 +258,7 @@ const command = Effect.fn("nativeClient.command")(function* (
         ...(sdk ? { ANDROID_HOME: sdk } : {}),
         APP_VARIANT: "development",
         MOBILE_VERSION_POLICY: "appVersion",
-        T3CODE_IOS_PERSONAL_TEAM: "0",
+        PAPILOT_IOS_PERSONAL_TEAM: "0",
         CI: "1",
         EXPO_NO_GIT_STATUS: "1",
         // macOS tar otherwise adds AppleDouble entries that change the extracted bundle.
@@ -517,7 +518,7 @@ interface RemoteCache {
 const remoteCache = Effect.fn("nativeClient.remoteCache")(
   function* (home: string) {
     const environment = yield* HostProcess.Environment;
-    if (environment.T3_NATIVE_CLIENT_CACHE === "off") return null;
+    if (environment.PAPILOT_NATIVE_CLIENT_CACHE === "off") return null;
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const { endpoint } = yield* decodeEndpoint(
@@ -947,7 +948,7 @@ export type NativeBuildMode = "default" | "local" | "remote";
 
 /**
  * `remote` never builds on this machine: a cache miss goes to Blacksmith or fails. The marker
- * wins over `T3_NATIVE_CLIENT_BUILD=local`, so an agent cannot opt a constrained host back in.
+ * wins over `PAPILOT_NATIVE_CLIENT_BUILD=local`, so an agent cannot opt a constrained host back in.
  */
 export const nativeBuildMode = Effect.fn("nativeClient.buildMode")(function* (home: string) {
   const fs = yield* FileSystem.FileSystem;
@@ -960,9 +961,9 @@ export const nativeBuildMode = Effect.fn("nativeClient.buildMode")(function* (ho
       mode: "remote" as const,
       reason: marker ? `~/${remoteOnlyMarker} exists` : `could not check ~/${remoteOnlyMarker}`,
     };
-  const requested = (yield* HostProcess.Environment).T3_NATIVE_CLIENT_BUILD;
+  const requested = (yield* HostProcess.Environment).PAPILOT_NATIVE_CLIENT_BUILD;
   if (requested === "local" || requested === "remote")
-    return { mode: requested, reason: `T3_NATIVE_CLIENT_BUILD=${requested}` };
+    return { mode: requested, reason: `PAPILOT_NATIVE_CLIENT_BUILD=${requested}` };
   return { mode: "default" as const, reason: "" };
 });
 
@@ -1013,6 +1014,14 @@ const remoteBuildJoinMs = 30 * 60_000;
  * no permission to dispatch, HEAD not on GitHub, native edits that HEAD does not have (the
  * workflow rejects a fingerprint it does not compute), or a failed run.
  */
+export function resolveNativeClientRepository(
+  environment: Readonly<Record<string, string | undefined>>,
+): string {
+  return (
+    environment.PAPILOT_NATIVE_CLIENT_REPOSITORY ?? getAppBranding().urls.desktopReleaseRepository
+  );
+}
+
 const buildOnBlacksmith = Effect.fn("nativeClient.buildOnBlacksmith")(
   function* (
     remote: RemoteCache,
@@ -1030,7 +1039,7 @@ const buildOnBlacksmith = Effect.fn("nativeClient.buildOnBlacksmith")(
       yield* Console.error("gh is not installed, so Blacksmith cannot build this client.");
       return false;
     }
-    const repository = environment.T3_NATIVE_CLIENT_REPOSITORY ?? "pingdotgg/t3code";
+    const repository = resolveNativeClientRepository(environment);
     const { repo } = yield* roots;
     const sha = yield* command("git", ["rev-parse", "HEAD"], false, repo);
     const pushed = yield* command(
@@ -1151,7 +1160,7 @@ export const resolveArtifact = Effect.fn("nativeClient.resolveArtifact")(functio
   const path = yield* Path.Path;
   const app = yield* ClientApp;
   const key = clientKey(app, platform, abi, fingerprint);
-  const directory = path.join(home, ".cache/t3code/native-clients/artifacts", key);
+  const directory = path.join(home, ".cache/papilot/native-clients/artifacts", key);
   const artifact = { directory, file: path.join(directory, app.artifactNames[platform]) };
   if (yield* fs.exists(artifact.file)) {
     yield* Console.error(`Using cached client ${key}.`);
@@ -1193,7 +1202,7 @@ export const resolveArtifact = Effect.fn("nativeClient.resolveArtifact")(functio
         ...(remote
           ? []
           : [
-              "  - Log in with bash infra/task-cache/install.sh, and do not set T3_NATIVE_CLIENT_CACHE=off",
+              "  - Log in with bash infra/task-cache/install.sh, and do not set PAPILOT_NATIVE_CLIENT_CACHE=off",
             ]),
         "  - Push HEAD, including its native changes, to GitHub and run this again",
         `  - Check that gh is logged in and may run ${buildWorkflow} on GitHub`,
@@ -1208,9 +1217,9 @@ export const resolveArtifact = Effect.fn("nativeClient.resolveArtifact")(functio
   yield* build(platform, abi, directory, fingerprint);
   yield* writeBuildMs(directory, (yield* Clock.currentTimeMillis) - started);
   yield* prune(path.dirname(directory), fingerprint);
-  if (remote && (yield* HostProcess.Environment).T3_NATIVE_CLIENT_CACHE !== "read") {
+  if (remote && (yield* HostProcess.Environment).PAPILOT_NATIVE_CLIENT_CACHE !== "read") {
     // The Blacksmith workflow exists to share the client: there a failed upload fails the run.
-    const required = (yield* HostProcess.Environment).T3_NATIVE_CLIENT_SHARE === "required";
+    const required = (yield* HostProcess.Environment).PAPILOT_NATIVE_CLIENT_SHARE === "required";
     yield* upload(remote, platform, key, directory).pipe(
       Effect.catch((error) =>
         required
@@ -1279,7 +1288,7 @@ const reportTelemetry = Effect.fn("nativeClient.reportTelemetry")(
       Effect.orElseSucceed(() => ""),
     );
     const host =
-      environment.T3_TASK_CACHE_HOST ||
+      environment.PAPILOT_TASK_CACHE_HOST ||
       machine ||
       (environment.GITHUB_ACTIONS === "true"
         ? `${environment.RUNNER_ENVIRONMENT || "github"}/${environment.RUNNER_OS}/${environment.RUNNER_ARCH}`
@@ -1335,7 +1344,7 @@ const installIntoSession = Effect.fn("nativeClient.installIntoSession")(function
   // A session behind a gateway (a device pool) is reachable only with the config that opened it.
   const target = ["--session", session, ...(config ? ["--config", config] : [])];
   // Daemon variables in the shell (a device-pool login) override the config and authenticate
-  // as someone who does not hold this lease; T3 Code's own launcher drops them the same way.
+  // as someone who does not hold this lease; Papilot's own launcher drops them the same way.
   const agentDeviceEnvironment = config
     ? ["AGENT_DEVICE_DAEMON_BASE_URL", "AGENT_DEVICE_DAEMON_AUTH_TOKEN", "AGENT_DEVICE_CONFIG"]
     : [];
@@ -1397,7 +1406,7 @@ const installIntoSession = Effect.fn("nativeClient.installIntoSession")(function
         ...(app.name === "nitro"
           ? ["--relaunch", ...server.flatMap((argument) => ["--launch-args", argument])]
           : [
-              `t3code-dev://expo-development-client/?url=${url}&disableOnboarding=1&disableFab=1&disableAutoLaunch=1`,
+              `${getAppBranding().mobile.devScheme}://expo-development-client/?url=${url}&disableOnboarding=1&disableFab=1&disableAutoLaunch=1`,
             ]),
         ...target,
       ],
@@ -1449,7 +1458,7 @@ const main = Command.make(
     ),
     config: Flag.String("config").pipe(
       Flag.withDescription(
-        "With --session, the agent-device config the session was opened with (T3 Code's device_open returns it in targetArgs). Needed for a device pool behind a gateway.",
+        "With --session, the agent-device config the session was opened with (Papilot's device_open returns it in targetArgs). Needed for a device pool behind a gateway.",
       ),
       Flag.optional,
     ),
@@ -1539,7 +1548,7 @@ const main = Command.make(
       return yield* new NativeClientError({
         message: "HOME or USERPROFILE must be set to store native client records.",
       });
-    const cache = path.join(home, ".cache/t3code/native-clients");
+    const cache = path.join(home, ".cache/papilot/native-clients");
     const app = yield* ClientApp;
     const records = app.name === "expo" ? platform : `${app.name}-${platform}`;
     const recordPath = path.join(cache, records, `${yield* digest(device)}.json`);
@@ -1603,7 +1612,10 @@ const main = Command.make(
     const stamp = DateTime.formatIso(DateTime.makeUnsafe(started)).replaceAll(":", "-");
     const log = path.join(logs, `${stamp}-${platform}.log`);
     const result = yield* ensureClient(operations).pipe(
-      Effect.provideService(BuildLog, environment.T3_NATIVE_CLIENT_VERBOSE === "1" ? null : log),
+      Effect.provideService(
+        BuildLog,
+        environment.PAPILOT_NATIVE_CLIENT_VERBOSE === "1" ? null : log,
+      ),
       Effect.tapError(() => reportTelemetry(home, task, "failed", 0)),
     );
     if (result.installed && result.source)
@@ -1624,6 +1636,7 @@ const main = Command.make(
 ).pipe(Command.provideSync(ClientApp, ({ app }) => clientApps[app]));
 
 if (import.meta.main) {
+  await import("@papilot/branding/register");
   Command.run(main, { version: "0.0.0" }).pipe(
     // Expected failures carry their next step; a stack trace only buries it.
     Effect.catchTags({

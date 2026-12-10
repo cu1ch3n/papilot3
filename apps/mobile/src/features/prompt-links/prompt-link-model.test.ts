@@ -7,7 +7,7 @@ describe("promptLinkSearchFromParams", () => {
   it("round-trips decoded route params into the shared parser", () => {
     const search = promptLinkSearchFromParams({
       prompt: "Fix the bug & add tests = done?",
-      repo: ["pingdotgg/t3code", "ignored/second"],
+      repo: ["cu1ch3n/papilot3", "ignored/second"],
       provider: "codex",
       screen: "NewTask",
     });
@@ -19,8 +19,8 @@ describe("promptLinkSearchFromParams", () => {
         prompt: { text: "Fix the bug & add tests = done?", hiddenCharacters: 0 },
         repository: {
           host: "github.com",
-          path: "pingdotgg/t3code",
-          url: "https://github.com/pingdotgg/t3code",
+          path: "cu1ch3n/papilot3",
+          url: "https://github.com/cu1ch3n/papilot3",
         },
         provider: "codex",
         model: null,

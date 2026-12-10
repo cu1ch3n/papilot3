@@ -6,6 +6,7 @@ import remarkParse from "remark-parse";
 import { unified } from "unified";
 import type { M } from "gt-i18n";
 
+import { registerAppBranding } from "./branding.ts";
 import {
   formatThreadLink,
   guessThreadLinkRef,
@@ -342,5 +343,29 @@ describe("hosted thread links", () => {
     expect(threadLinkRefs("https://app.t3.codes/threads/local/task.foo?prompt=go", local)).toEqual(
       [],
     );
+  });
+
+  it("derives hosted thread link generation and parsing from registered Papilot branding", () => {
+    const unregister = registerAppBranding({
+      urls: {
+        defaultHostedAppUrl: "",
+        threadLinkOrigin: "https://app.papilot.ai",
+      },
+    });
+    try {
+      const target = ref("env-1", "chat-1");
+      const generated = hostedThreadLink(target);
+      expect(generated).toBe("https://app.papilot.ai/threads/env-1/chat-1");
+      expect(parseThreadLinkHref(generated)).toEqual({ ...target, hosted: true });
+      expect(parseThreadLinkHref("https://app.t3.codes/threads/env-1/chat-1")).toBeNull();
+
+      const title = titlesIn({ "env-1": { "chat-1": "Papilot Thread" } });
+      expect(relabelThreadLinks(`See ${generated}.`, local, title)).toBe(
+        "See [Papilot Thread](t3-thread://v2/env-1/chat-1).",
+      );
+      expect(threadLinkRefs(`Open ${generated}`, local)).toEqual([target]);
+    } finally {
+      unregister();
+    }
   });
 });

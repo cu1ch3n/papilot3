@@ -3,13 +3,13 @@
     "name": "@anthropic-ai/claude-agent-sdk",
     "version": "0.3.321",
     "license": "LicenseRef-Anthropic-Commercial-Terms",
-    "reason": "Proprietary SDK that upstream T3 Code ships for the Claude provider; package.json says SEE LICENSE IN README.md. Not copyleft."
+    "reason": "Proprietary SDK that upstream ships for the Claude provider; package.json says SEE LICENSE IN README.md. Not copyleft."
   },
   {
     "name": "@cursor/sdk",
     "version": "1.5.5",
     "license": "LicenseRef-Cursor-SDK",
-    "reason": "Proprietary SDK that upstream T3 Code ships for the Cursor provider (SEE LICENSE IN LICENSE.md). Not copyleft."
+    "reason": "Proprietary SDK that upstream ships for the Cursor provider (SEE LICENSE IN LICENSE.md). Not copyleft."
   },
   {
     "name": "@cursor/sdk-darwin-arm64",

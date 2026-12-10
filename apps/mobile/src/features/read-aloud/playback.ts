@@ -6,6 +6,7 @@ import {
   type SpokenWord,
 } from "@t3tools/client-runtime/read-aloud";
 import { speakSpeechMath } from "@t3tools/client-runtime/voice-input";
+import { readAloudLockScreenMetadata } from "@t3tools/shared/branding";
 import { markdownMathRanges } from "@t3tools/shared/markdownMath";
 import { spokenWordAt, type SpeakMath } from "@t3tools/shared/read-aloud";
 import { getLocale } from "gt-react-native";
@@ -224,7 +225,7 @@ export const readAloudController = createReadAloudController(
       play: async () => {
         if (pauseInBackground(settings)) return;
         if (settings.backgroundPlayback)
-          player.setActiveForLockScreen(true, { title: "T3 Code", artist: "Read aloud" });
+          player.setActiveForLockScreen(true, readAloudLockScreenMetadata());
         if (!(await session.play())) throw new Error("Finish recording before reading aloud.");
       },
       pause: () => session.pause(),

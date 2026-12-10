@@ -1,5 +1,22 @@
 import type { NavigationState, PartialState } from "@react-navigation/native";
-import { getAppBranding } from "@t3tools/shared/branding";
+import { getAppBranding, resolveMobileAppScheme } from "@t3tools/shared/branding";
+
+let registeredRuntimeAppVariant: unknown = undefined;
+
+export function setRuntimeAppVariant(appVariant: unknown): void {
+  registeredRuntimeAppVariant = appVariant;
+}
+
+export function getAppUrlScheme(appVariant?: unknown): string {
+  if (typeof appVariant === "boolean") {
+    return resolveMobileAppScheme(appVariant ? "development" : "production");
+  }
+  const variant =
+    appVariant ??
+    registeredRuntimeAppVariant ??
+    (typeof __DEV__ !== "undefined" && __DEV__ ? "development" : "production");
+  return resolveMobileAppScheme(variant);
+}
 
 function isBareAppSchemeUrl(url: string): boolean {
   const { scheme, devScheme, previewScheme } = getAppBranding().mobile;

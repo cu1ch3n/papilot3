@@ -11697,7 +11697,7 @@
     " con Premier."
   ],
   "b585750ca136f35d": "No vinculado",
-  "9a17753b519411c1": "Confirmas el vínculo en t3.chat.",
+  "008bf662f51a4093": "Confirmas el vínculo en tu navegador.",
   "1cfb37b6d2f91c9e": "Desvinculando…",
   "924e0352121dc0b3": "Desvincular",
   "e544353b2d8a5979": "Abriendo…",
@@ -11709,6 +11709,14 @@
       "v": "v"
     },
     " túneles"
+  ],
+  "5aa06d263412a584": [
+    "Pro · up to ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " tunnels"
   ],
   "4b8588ed7561704f": [
     "Pro · hasta ",
@@ -11742,13 +11750,16 @@
   ],
   "c62b030942233a2e": "No se pudo cargar el vínculo con T3 Chat",
   "2b1386a3500f4e07": "Este servidor de T3 Connect no permite vincular T3 Chat.",
-  "ac298836b1483a1a": [
+  "d38f3f9ff65d8774": [
     "Confirma en",
     " ",
     {
       "t": "a",
       "i": 1,
-      "c": "t3.chat"
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
     },
     " y selecciona Actualizar."
   ],

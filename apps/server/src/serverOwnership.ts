@@ -3,6 +3,7 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 
+import { applyBrandProductNames } from "@t3tools/shared/branding";
 import { SERVER_EXIT_CODE_STATE_DIR_OWNED } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -14,10 +15,10 @@ import * as Runtime from "effect/Runtime";
 import * as Schema from "effect/Schema";
 
 import {
-  BOOT_SERVICE_LAUNCHD_LABEL,
-  BOOT_SERVICE_PLIST_FILE,
-  BOOT_SERVICE_UNIT_FILE,
   bootServiceBaseDirOf,
+  getBootServiceLaunchdLabel,
+  getBootServicePlistFile,
+  getBootServiceUnitFile,
 } from "./cloud/bootService.ts";
 import { ServiceLauncherHostProcess } from "./cloud/serviceLauncherClient.ts";
 import {
@@ -48,7 +49,7 @@ export class ServerAlreadyRunningError extends Schema.TaggedError<ServerAlreadyR
   override readonly [Runtime.errorExitCode] = SERVER_EXIT_CODE_STATE_DIR_OWNED;
 
   override get message(): string {
-    return `A T3 Code server already owns ${this.stateDir}. Stop that server, or use a separate T3 home and pair with it, then retry. No server was stopped. server-owner.sqlite is the ownership lock; do not delete it while a server is running.`;
+    return `${applyBrandProductNames("A T3 Code server already owns")} ${this.stateDir}. ${applyBrandProductNames("Stop that server, or use a separate T3 home and pair with it, then retry. No server was stopped. server-owner.sqlite is the ownership lock; do not delete it while a server is running.")}`;
   }
 }
 
@@ -59,7 +60,7 @@ export class OlderBootServiceError extends Schema.TaggedError<OlderBootServiceEr
   override readonly [Runtime.errorExitCode] = SERVER_EXIT_CODE_STATE_DIR_OWNED;
 
   override get message(): string {
-    return `A T3 Code background service set up for ${this.baseDir} may still run a release without the ownership lock. On that machine, try \`t3 update\` and let it restart (or run \`t3 service restart\` if the update is already installed). If the older launcher cannot update, run \`t3 service uninstall\`, then reinstall with \`t3 service install\` from a current CLI. You can also leave the service uninstalled. Pass \`--base-dir ${this.baseDir}\` to each command, and use \`npx t3@latest\` if \`t3\` is not installed or is outdated. Then retry. No server was stopped.`;
+    return `${applyBrandProductNames("A T3 Code background service set up for")} ${this.baseDir} ${applyBrandProductNames("may still run a release without the ownership lock. On that machine, try `t3 update` and let it restart (or run `t3 service restart` if the update is already installed). If the older launcher cannot update, run `t3 service uninstall`, then reinstall with `t3 service install` from a current CLI. You can also leave the service uninstalled. Pass `--base-dir")} ${this.baseDir}${applyBrandProductNames("` to each command, and use `npx t3@latest` if `t3` is not installed or is outdated. Then retry. No server was stopped.")}`;
   }
 }
 
@@ -117,10 +118,13 @@ const olderBootServiceHome = Effect.fn("olderBootServiceHome")(
     const homeDir = yield* HostProcess.HomeDirectory;
     const fs = yield* FileSystem.FileSystem;
     const runner = yield* ProcessRunner.ProcessRunner;
+    const unitFile = getBootServiceUnitFile();
+    const plistFile = getBootServicePlistFile();
+    const launchdLabel = getBootServiceLaunchdLabel();
     const unitPath =
       platform === "darwin"
-        ? NodePath.join(homeDir, "Library", "LaunchAgents", BOOT_SERVICE_PLIST_FILE)
-        : NodePath.join(homeDir, ".config", "systemd", "user", BOOT_SERVICE_UNIT_FILE);
+        ? NodePath.join(homeDir, "Library", "LaunchAgents", plistFile)
+        : NodePath.join(homeDir, ".config", "systemd", "user", unitFile);
     const baseDir = bootServiceBaseDirOf(yield* fs.readFileString(unitPath));
     if (
       baseDir === undefined ||
@@ -137,24 +141,23 @@ const olderBootServiceHome = Effect.fn("olderBootServiceHome")(
       runner.run({ command, args, timeout: Duration.seconds(5), maxOutputBytes: 65_536 });
     let loaded: boolean;
     if (platform === "darwin") {
-      loaded =
-        (yield* run("launchctl", ["print", `gui/${uid}/${BOOT_SERVICE_LAUNCHD_LABEL}`])).code === 0;
+      loaded = (yield* run("launchctl", ["print", `gui/${uid}/${launchdLabel}`])).code === 0;
       if (!loaded) {
         const disabled = yield* run("launchctl", ["print-disabled", `gui/${uid}`]);
         // Older macOS versions print `true` instead of `disabled`.
         if (
           disabled.code !== 0 ||
-          disabled.stdout.includes(`"${BOOT_SERVICE_LAUNCHD_LABEL}" => disabled`) ||
-          disabled.stdout.includes(`"${BOOT_SERVICE_LAUNCHD_LABEL}" => true`)
+          disabled.stdout.includes(`"${launchdLabel}" => disabled`) ||
+          disabled.stdout.includes(`"${launchdLabel}" => true`)
         )
           return undefined;
       }
     } else {
-      const active = yield* run("systemctl", ["--user", "is-active", BOOT_SERVICE_UNIT_FILE]);
+      const active = yield* run("systemctl", ["--user", "is-active", unitFile]);
       // A unit waiting out its Restart= delay is activating, with exit code 3.
       loaded = active.code === 0 || (active.code === 3 && active.stdout.trim() === "activating");
       if (!loaded) {
-        const enabled = yield* run("systemctl", ["--user", "is-enabled", BOOT_SERVICE_UNIT_FILE]);
+        const enabled = yield* run("systemctl", ["--user", "is-enabled", unitFile]);
         if (enabled.code !== 0 || enabled.stdout.trim() !== "enabled") return undefined;
       }
     }

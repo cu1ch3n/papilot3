@@ -1,79 +1,79 @@
-# Install T3 Code
+# Install Papilot
 
-T3 Code runs coding agents on your computer (or server) and lets you control them from the desktop app, web app, or mobile app. Install T3 Code on the machine where your agents will run first.
+Papilot runs coding agents on your computer (or server) and lets you control them from the desktop app, web app, or mobile app. Install Papilot on the machine where your agents will run first.
 
 ## Requirements
 
-You need at least one installed, authenticated coding agent (provider) before starting a thread. You can launch T3 Code first and set up providers from the [Welcome page](./welcome-page.md) or **Settings → Providers**.
+You need at least one installed, authenticated coding agent (provider) before starting a thread. You can launch Papilot first and set up providers from the [Welcome page](./welcome-page.md) or **Settings → Providers**.
 
 ## Command line
 
-Install the `t3` command to `~/.local/bin`:
+Install the `papilot` command to `~/.local/bin`:
 
 ```bash
 # macOS / Linux
-curl -fsSL https://t3.codes/install.sh | sh
+curl -fsSL https://papilot.ai/install.sh | sh
 ```
 
 ```powershell
 # Windows (PowerShell)
-irm https://t3.codes/install.ps1 | iex
+irm https://papilot.ai/install.ps1 | iex
 ```
 
-Set `T3CODE_CHANNEL=nightly` for nightly builds or `T3CODE_VERSION=<ver>` to pin a version. To try once without installing, run `npx t3@latest` (requires Node.js; always runs the latest stable release).
+Set `PAPILOT_CHANNEL=nightly` for nightly builds or `PAPILOT_VERSION=<ver>` to pin a version.
 
-| Task                          | Command                                                                 |
-| ----------------------------- | ----------------------------------------------------------------------- |
-| Start server and open web app | `t3` (or `t3 ./my-project`)                                             |
-| Start server without browser  | `t3 serve`                                                              |
-| Set up remote access          | `t3 up` ([Remote access](./remote-access.md))                           |
-| Run in the background         | `t3 service install` ([Background service](./background-service.md))    |
-| Update                        | `t3 update`                                                             |
-| Reclaim database space        | `t3 doctor` ([Details](./background-service.md#reclaim-database-space)) |
-| Uninstall                     | `t3 uninstall`                                                          |
+| Task                          | Command                                                                      |
+| ----------------------------- | ---------------------------------------------------------------------------- |
+| Start server and open web app | `papilot` (or `papilot ./my-project`)                                        |
+| Start server without browser  | `papilot serve`                                                              |
+| Set up remote access          | `papilot up` ([Remote access](./remote-access.md))                           |
+| Run in the background         | `papilot service install` ([Background service](./background-service.md))    |
+| Update                        | `papilot update`                                                             |
+| Reclaim database space        | `papilot doctor` ([Details](./background-service.md#reclaim-database-space)) |
+| Uninstall                     | `papilot uninstall`                                                          |
 
-If `t3` reports a server is already running, connect with `t3 pair` or pass a separate `--base-dir`. Run `t3 --help` for all commands.
+If `papilot` reports a server is already running, connect with `papilot pair` or pass a separate `--base-dir`. Run `papilot --help` for all commands.
 
 ### Intel Macs
 
-There is no standalone `t3` binary for Intel Macs—use the desktop app, or build a server from source with `vp` ([development runbook](https://github.com/pingdotgg/t3code/blob/main/docs/operations/00_development.md#first-checkout)):
+There is no standalone `papilot` binary for Intel Macs—use the desktop app, or build a server from source with `vp` ([development runbook](https://github.com/cu1ch3n/papilot3/blob/main/docs/operations/00_development.md#first-checkout)):
 
 ```bash
-git clone https://github.com/pingdotgg/t3code
-cd t3code && vp i && vp run build:desktop
+git clone https://github.com/cu1ch3n/papilot3
+cd papilot && vp i && vp run build:desktop
 node apps/server/dist/bin.mjs
 ```
 
 ## Desktop app
 
-Download from [GitHub Releases](https://github.com/pingdotgg/t3code/releases) or install via a package manager:
+Download from [GitHub Releases](https://github.com/cu1ch3n/papilot3/releases) or install via a package manager:
 
-| Platform                | Command                                                          |
-| ----------------------- | ---------------------------------------------------------------- |
-| macOS                   | `brew install --cask t3-code`                                    |
-| Windows                 | `winget install T3Tools.T3Code` or `scoop install extras/t3code` |
-| Debian / Ubuntu         | `sudo apt install ./T3-Code-*.deb`                               |
-| Arch Linux              | `yay -S t3code-bin` (or `yay -S t3code-nightly-bin`)             |
-| Nix (flakes, Nix 2.30+) | `nix profile add github:NixOS/nixpkgs/nixos-unstable#t3code`     |
+| Platform                | Command                                                            |
+| ----------------------- | ------------------------------------------------------------------ |
+| macOS                   | `brew install --cask papilot`                                      |
+| Windows                 | `winget install Papilot.Papilot` or `scoop install extras/papilot` |
+| Debian / Ubuntu         | `sudo apt install ./Papilot-*.deb`                                 |
+| Arch Linux              | `yay -S papilot-bin` (or `yay -S papilot-nightly-bin`)             |
+| Nix (flakes, Nix 2.30+) | `nix profile add github:NixOS/nixpkgs/nixos-unstable#papilot`      |
 
-- **Linux AppImage**: `chmod +x ./T3-Code-*.AppImage && ./T3-Code-*.AppImage` (x86_64 and ARM64). `.deb` self-updates with a password prompt; update AUR packages via your AUR helper (`yay -Syu`).
-- **NixOS / Home Manager**: Add `pkgs.t3code` to `environment.systemPackages` or `home.packages` (`t3code-desktop` launches the app; `t3` is included). Update via Nix rather than the in-app updater.
+- **Linux AppImage**: `chmod +x ./Papilot-*.AppImage && ./Papilot-*.AppImage` (x86_64 and ARM64). `.deb` self-updates with a password prompt; update AUR packages via your AUR helper (`yay -Syu`).
+- **NixOS / Home Manager**: Add `pkgs.papilot` to `environment.systemPackages` or `home.packages` (`papilot-desktop` launches the app; `papilot` is included). Update via Nix rather than the in-app updater.
 
-### The `t3` command
+### The `papilot` command
 
-The desktop app bundles `t3` and sets it up on first launch (manage anytime under **Settings → About → t3 command**). Use **Add to PATH** if needed, then open a new terminal.
+The desktop app bundles `papilot` and sets it up on first launch (manage anytime under **Settings → About → papilot command**). Use **Add to PATH** if needed, then open a new terminal.
 
-- **Open a folder in the running desktop app**: Run `t3 app` (or `t3 app ../my-project`) from a terminal, or drag folders from your file manager onto the desktop sidebar.
+- **Open a folder in the running desktop app**: Run `papilot app` (or `papilot app ../my-project`) from a terminal, or drag folders from your file manager onto the desktop sidebar.
 
 ### Windows Subsystem for Linux
 
-Select a WSL distro in **Settings → Sharing & access** to run agents and projects inside WSL (install provider CLIs inside that distro). T3 Code manages its own server runtime inside WSL automatically.
+Select a WSL distro in **Settings → Sharing & access** to run agents and projects inside WSL (install provider CLIs inside that distro). Papilot manages its own server runtime inside WSL automatically.
 
 ## Mobile app
 
-Install from the [App Store](https://apps.apple.com/us/app/t3-code-remote-claude-more/id6787819824) or [Google Play](https://play.google.com/store/apps/details?id=com.t3tools.t3code) (QR codes are also in **Settings → About → Mobile app**). The mobile app connects to a server on another machine via [remote access](./remote-access.md).
+Install from the [App Store](https://github.com/cu1ch3n/papilot3/releases) or [Google Play](https://github.com/cu1ch3n/papilot3/releases) (QR codes are also in **Settings → About → Mobile app**). The mobile app connects to a server on another machine via [remote access](./remote-access.md).
 
-- Store builds work with both Stable and Nightly servers. Optional Android beta APKs are under [Android beta releases](https://github.com/pingdotgg/t3code/releases?q=android-beta-).
+- Store builds work with both Stable and Nightly servers. Optional Android beta APKs are under [Android beta releases](https://github.com/cu1ch3n/papilot3/releases?q=android-beta-).
 - If the mobile app crashes on launch, open **Settings → Diagnostics** on the next launch to copy recent startup crash reports.
 
 ## Providers
@@ -99,29 +99,29 @@ Open **Settings → Providers** (web or desktop), select the environment, and en
 
 ### Provider check timeouts
 
-If a working CLI times out during T3 Code's readiness check, increase its probe deadline (in milliseconds) in the server's environment (or systemd override / `service.env`) and restart:
+If a working CLI times out during Papilot's readiness check, increase its probe deadline (in milliseconds) in the server's environment (or systemd override / `service.env`) and restart:
 
 ```bash
-T3CODE_CODEX_PROBE_TIMEOUT_MS=60000 T3CODE_CLAUDE_PROBE_TIMEOUT_MS=60000 t3 serve
+PAPILOT_CODEX_PROBE_TIMEOUT_MS=60000 PAPILOT_CLAUDE_PROBE_TIMEOUT_MS=60000 papilot serve
 ```
 
-| Provider     | Environment variable                   |
-| ------------ | -------------------------------------- |
-| Codex        | `T3CODE_CODEX_PROBE_TIMEOUT_MS`        |
-| Claude       | `T3CODE_CLAUDE_PROBE_TIMEOUT_MS`       |
-| Grok Build   | `T3CODE_CURSOR_PROBE_TIMEOUT_MS`       |
-| Antigravity  | `T3CODE_ANTIGRAVITY_PROBE_TIMEOUT_MS`  |
-| Kiro         | `T3CODE_KIRO_PROBE_TIMEOUT_MS`         |
-| fx           | `T3CODE_FX_PROBE_TIMEOUT_MS`           |
-| Pi           | `T3CODE_PI_PROBE_TIMEOUT_MS`           |
-| Muse Code    | `T3CODE_MUSE_PROBE_TIMEOUT_MS`         |
-| OpenCode     | `T3CODE_OPENCODE_PROBE_TIMEOUT_MS`     |
-| ACP Registry | `T3CODE_ACP_REGISTRY_PROBE_TIMEOUT_MS` |
+| Provider     | Environment variable                    |
+| ------------ | --------------------------------------- |
+| Codex        | `PAPILOT_CODEX_PROBE_TIMEOUT_MS`        |
+| Claude       | `PAPILOT_CLAUDE_PROBE_TIMEOUT_MS`       |
+| Grok Build   | `PAPILOT_CURSOR_PROBE_TIMEOUT_MS`       |
+| Antigravity  | `PAPILOT_ANTIGRAVITY_PROBE_TIMEOUT_MS`  |
+| Kiro         | `PAPILOT_KIRO_PROBE_TIMEOUT_MS`         |
+| fx           | `PAPILOT_FX_PROBE_TIMEOUT_MS`           |
+| Pi           | `PAPILOT_PI_PROBE_TIMEOUT_MS`           |
+| Muse Code    | `PAPILOT_MUSE_PROBE_TIMEOUT_MS`         |
+| OpenCode     | `PAPILOT_OPENCODE_PROBE_TIMEOUT_MS`     |
+| ACP Registry | `PAPILOT_ACP_REGISTRY_PROBE_TIMEOUT_MS` |
 
 ## Next steps
 
-- [User guide index](./README.md): overview of how T3 Code works.
+- [User guide index](./README.md): overview of how Papilot works.
 - [Working with threads](./thread-sidebar.md): start tasks and organize parallel work.
 - [Permission modes](./permission-modes.md): control when agents ask before acting.
 - [Remote access](./remote-access.md): connect from another device.
-- [Updating T3 Code](./updating.md): keep apps, servers, and providers up to date.
+- [Updating Papilot](./updating.md): keep apps, servers, and providers up to date.

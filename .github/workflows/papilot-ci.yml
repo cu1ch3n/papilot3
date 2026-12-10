@@ -85,6 +85,15 @@ jobs:
       - name: Setup Vite+ and dependencies
         uses: ./.github/actions/setup-ci-deps
 
+      - name: Check env-prefix rebrand
+        run: node papilot/scripts/rebrand.ts --check
+
+      - name: Check brand table covers shipped upstream source
+        run: node papilot/branding/rewrite/generate-table.ts --check
+
+      - name: Check generated install scripts
+        run: node papilot/scripts/generate-install-scripts.ts --check
+
       - name: Check upstream diff ledger
         run: node papilot/scripts/check-upstream-diff.ts
 
@@ -112,9 +121,17 @@ jobs:
         if: needs.changes.outputs.typecheck != 'false'
         run: vp run typecheck
 
-      - name: Build web client
-        if: needs.changes.outputs.build != 'false'
-        run: vp run --filter @t3tools/web build
+      - name: Build branded web client, server, and desktop bundles
+        env:
+          PAPILOT_BRAND: "1"
+        run: vp run --filter @t3tools/desktop build:bundle
+
+      - name: Check upstream identity leaks (source, generated artifacts & branded build outputs)
+        run: >-
+          node papilot/scripts/check-identity.ts --verify-generated
+          --release web=apps/web/dist
+          --release server=apps/server/dist
+          --release desktop=apps/desktop/dist-electron
 
       - name: Save Vite+ task cache
         if: github.event_name == 'push'

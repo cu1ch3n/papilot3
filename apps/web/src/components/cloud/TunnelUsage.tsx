@@ -1,4 +1,5 @@
 import { T3CHAT_PLAN_TUNNEL_LIMITS } from "@t3tools/contracts/relay";
+import { getAppBranding } from "@t3tools/shared/branding";
 import { TriangleAlertIcon } from "lucide-react";
 import { msg, T, useGT } from "gt-react";
 import type { ReactNode } from "react";
@@ -13,7 +14,9 @@ import { Skeleton } from "../ui/skeleton";
 // Above this, one slot per tunnel is too thin to read, so the bar fills instead.
 const MAX_SEGMENTS = 10;
 
-export const T3CHAT_SUBSCRIPTION_URL = "https://t3.chat/settings/subscription";
+export function getSubscriptionUrl(): string | null {
+  return getAppBranding().urls.subscriptionUrl;
+}
 
 /** Components pass `useMessages()` so the copy follows a language switch. */
 export function tunnelUpgradeCopy(
@@ -109,15 +112,17 @@ export function TunnelLimitAlert({
   readonly onManageTunnels: (() => void) | null;
 }) {
   const gt = useGT();
+  const subscriptionUrl = getSubscriptionUrl();
+  const effectiveUpgrade = subscriptionUrl ? upgrade : null;
   const action =
-    upgrade === "link" && onLinkT3Chat ? (
+    effectiveUpgrade === "link" && onLinkT3Chat ? (
       <Button size="sm" onClick={onLinkT3Chat}>
         <T>Link T3 Chat</T>
       </Button>
-    ) : upgrade === "pro" || upgrade === "premier" ? (
+    ) : (effectiveUpgrade === "pro" || effectiveUpgrade === "premier") && subscriptionUrl ? (
       <Button
         size="sm"
-        render={<a href={T3CHAT_SUBSCRIPTION_URL} target="_blank" rel="noopener noreferrer" />}
+        render={<a href={subscriptionUrl} target="_blank" rel="noopener noreferrer" />}
       >
         <T>Upgrade on T3 Chat</T>
       </Button>
@@ -133,9 +138,9 @@ export function TunnelLimitAlert({
         <T>You&apos;re out of tunnels (they cost us money).</T>
       </AlertTitle>
       <AlertDescription>
-        {upgrade === "link"
+        {effectiveUpgrade === "link"
           ? gt`Switch to Tailscale or get more tunnels by linking your T3 Chat sub (sorry!)`
-          : upgrade
+          : effectiveUpgrade
             ? gt`Switch to Tailscale or get more tunnels by upgrading your T3 Chat sub (sorry!)`
             : gt`Switch to Tailscale or deregister an environment you no longer use (sorry!)`}
       </AlertDescription>

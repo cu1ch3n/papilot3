@@ -28,6 +28,9 @@ smallest change. Seams stay generic, and Papilot logic lives under `papilot/`.
   `papilot/web/src/i18n/translations/`.
 - **Ledger:** add, update or drop rows in `papilot/UPSTREAM_PATCHES.md` so they match what the
   merge left behind.
+- **Codemod-only files** in the areas not yet branded at build time (mobile, Nitro, relay and
+  marketing): take upstream's side, then run `pnpm rebrand`. Everywhere else upstream bytes stay
+  as they are, and Papilot builds brand them through `papilot/branding/rewrite/table.json`.
 - **Lockfile:** if `pnpm install --frozen-lockfile` fails after the merge, run `pnpm install` once
   and commit the lockfile with the merge.
 
@@ -35,6 +38,9 @@ Verify, push the branch, and merge it to `main` once `Papilot CI` is green:
 
 ```sh
 node papilot/scripts/check-upstream-diff.ts
+pnpm rebrand --check
+node papilot/branding/rewrite/generate-table.ts --check
+node papilot/scripts/check-identity.ts --verify-generated
 pnpm i18n:check && pnpm --filter @papilot/web run i18n:check
 pnpm check:changed
 ```

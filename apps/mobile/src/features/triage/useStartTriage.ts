@@ -1,4 +1,5 @@
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
+import { formatCliInvocation } from "@t3tools/shared/branding";
 import { pipe } from "effect/Function";
 import {
   isAtomCommandInterrupted,
@@ -21,7 +22,7 @@ import {
 import { useSelectWorkspaceDetail } from "../layout/workspace/useSelectWorkspaceDetail";
 import { usePrepareTriage } from "./usePrepareTriage";
 
-const CLI_COMMAND = "npx t3 triage";
+const getCliCommand = () => formatCliInvocation("triage", { preferNpx: true });
 
 /**
  * In-app `t3 triage`, as on web: the server writes the session files and
@@ -34,21 +35,23 @@ export function useStartTriage() {
   const prepare = usePrepareTriage();
   const openScratch = useAtomCommand(projectEnvironment.openScratch, { reportFailure: false });
 
-  const fail = (message: string) =>
-    Dialog.alert(
+  const fail = (message: string) => {
+    const cliCommand = getCliCommand();
+    return Dialog.alert(
       gt`Could not start triage`,
-      gt`${{ message }} Run ${{ command: CLI_COMMAND }} in a terminal on that machine instead.`,
+      gt`${{ message }} Run ${{ command: cliCommand }} in a terminal on that machine instead.`,
       [
         {
           text: gt`Copy command`,
           onPress: () =>
-            void Clipboard.setStringAsync(CLI_COMMAND).catch(() =>
-              Dialog.alert(gt`Could not copy`, gt`Type ${{ command: CLI_COMMAND }} instead.`),
+            void Clipboard.setStringAsync(cliCommand).catch(() =>
+              Dialog.alert(gt`Could not copy`, gt`Type ${{ command: cliCommand }} instead.`),
             ),
         },
         { text: gt`OK`, style: "cancel" },
       ],
     );
+  };
   const errorMessage = (error: unknown, fallback: string) =>
     error instanceof Error ? (errorDisplayMessage(error, m) ?? error.message) : fallback;
 

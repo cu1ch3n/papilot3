@@ -188,8 +188,12 @@ export const layer = Api.make(
         (value) => Redacted.value(value).trim().length > 0,
       ),
     );
-    const t3ChatBaseUrl = yield* Config.String("T3CHAT_URL").pipe(
-      Config.withDefault("https://t3.chat"),
+    // No default origin: account linking stays off until a Papilot plan service is configured.
+    const t3ChatBaseUrl = Option.getOrUndefined(
+      Option.filter(
+        yield* Config.option(Config.String("T3CHAT_URL")),
+        (value) => value.trim().length > 0,
+      ),
     );
 
     const cloudMintPrivateKey = yield* cloudMintKeyPair.privateKey;
@@ -303,7 +307,7 @@ export const layer = Api.make(
           : { managedEndpointCleanupConcurrency }),
         legacyManagedEndpointCleanupMode,
         ...(legacyTunnelGraceMinutes === undefined ? {} : { legacyTunnelGraceMinutes }),
-        ...(t3ChatLinkSecret
+        ...(t3ChatLinkSecret && t3ChatBaseUrl
           ? { t3Chat: { baseUrl: t3ChatBaseUrl, linkSecret: t3ChatLinkSecret } }
           : {}),
       });
@@ -696,7 +700,7 @@ export const layer = Api.make(
           Layer.unwrap(
             Effect.map(RelayObservability, (observability) =>
               Axiom.Telemetry({
-                serviceName: "t3code-relay",
+                serviceName: "papilot-relay",
                 token: observability.workerIngestToken,
                 traces: observability.traces,
               }),

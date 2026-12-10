@@ -1,4 +1,5 @@
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
+import { getAppBranding } from "@t3tools/shared/branding";
 import {
   ANOTHER_ADDRESS,
   type LinkableMachine,
@@ -607,7 +608,7 @@ function MachineRow(props: {
     : machine.connected
       ? undefined
       : machine.connectOnly
-        ? "T3 Connect"
+        ? getAppBranding().connectName
         : m(msg("Not connected"));
   return (
     <ChoiceRow

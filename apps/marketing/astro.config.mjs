@@ -1,5 +1,6 @@
 import { defineConfig } from "astro/config";
 
+import { papilotBrandVite } from "@papilot/branding/build";
 import { LOCALES } from "./src/i18n/locales.ts";
 
 // Astro loads env with an empty prefix, and under `vp run` Vite+'s loadEnv then reports every
@@ -9,7 +10,7 @@ import { LOCALES } from "./src/i18n/locales.ts";
 delete process.env.VP_RUN_NODE_CLIENT_PATH;
 
 export default defineConfig({
-  site: "https://t3.codes",
+  site: "https://papilot.ai",
   // Vercel 308s `/path/` to `/path` (see vercel.ts), so every internal link and canonical uses one form.
   trailingSlash: "never",
   // English stays unprefixed at `/`; see src/i18n/locales.ts for each locale's URL segment.
@@ -23,4 +24,5 @@ export default defineConfig({
   server: {
     port: Number(process.env.PORT ?? 4173),
   },
+  vite: { plugins: papilotBrandVite() },
 });

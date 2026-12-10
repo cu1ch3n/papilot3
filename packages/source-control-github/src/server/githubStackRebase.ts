@@ -4,6 +4,7 @@ import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as Base64 from "effect/encoding/Base64";
 
+import { getAppBranding } from "@t3tools/shared/branding";
 import * as GitHubAppAccess from "./GitHubAppAccess.ts";
 import * as SourceControlHost from "@t3tools/source-control-core/server/SourceControlHost";
 
@@ -29,6 +30,20 @@ export class GitHubStackRebaseGitError extends Schema.TaggedError<GitHubStackReb
   override get message(): string {
     return `Stack rebase stopped at PR #${this.number} while ${this.step}. ${this.completed} layers were rebased.`;
   }
+}
+
+export function stackRebaseCommitterEnv(branding = getAppBranding()): {
+  readonly GIT_CONFIG_KEY_1: "user.name";
+  readonly GIT_CONFIG_VALUE_1: string;
+  readonly GIT_CONFIG_KEY_2: "user.email";
+  readonly GIT_CONFIG_VALUE_2: string;
+} {
+  return {
+    GIT_CONFIG_KEY_1: "user.name",
+    GIT_CONFIG_VALUE_1: branding.baseName,
+    GIT_CONFIG_KEY_2: "user.email",
+    GIT_CONFIG_VALUE_2: branding.urls.noreplyEmail,
+  };
 }
 
 function remoteUrl(host: string, repository: string): string {
@@ -70,10 +85,7 @@ export const cascadeRebaseStack = Effect.fn("cascadeRebaseStack")(function* (inp
     GIT_CONFIG_COUNT: "3",
     GIT_CONFIG_KEY_0: `http.${remote}.extraheader`,
     GIT_CONFIG_VALUE_0: authorization,
-    GIT_CONFIG_KEY_1: "user.name",
-    GIT_CONFIG_VALUE_1: "T3 Code",
-    GIT_CONFIG_KEY_2: "user.email",
-    GIT_CONFIG_VALUE_2: "noreply@t3.codes",
+    ...stackRebaseCommitterEnv(),
   };
   const git = (args: ReadonlyArray<string>, allowNonZeroExit = false) =>
     process.run({

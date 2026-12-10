@@ -8,6 +8,14 @@
       "types": "./src/index.ts",
       "default": "./src/index.ts"
     },
+    "./branding": {
+      "types": "./src/branding.ts",
+      "default": "./src/branding.ts"
+    },
+    "./brand-build": {
+      "types": "./src/brandBuild.ts",
+      "default": "./src/brandBuild.ts"
+    },
     "./workers": {
       "types": "./src/workers.ts",
       "default": "./src/workers.ts"

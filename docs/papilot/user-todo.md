@@ -26,6 +26,57 @@ Tasks only the maintainer can do. Agents append to this list; the integrator kee
 - [ ] Windows code signing certificate (reuse the old Papilot one if it exists).
 - [ ] Add the signing and store secrets to the repository's GitHub Actions secrets when CI is ready.
 
+## Rebrand release dependencies (see `docs/papilot/rebrand-design.md` §5 step 9)
+
+Each item below needs an account, a signing identity or a hosted file, so code cannot create it.
+A release surface that depends on one waits for it: the feature is kept, not dropped. Each item names
+its identity value (design §1.2). The value stays `null` until the item exists, and the release
+workflow refuses to ship a surface whose value is `null`. The Apple, Google, Expo and Windows
+accounts above are prerequisites and are not repeated here.
+
+- [ ] Hosted app origin `app.papilot.ai` (`hosts.app`). Thread links and the HTTPS app
+      associations use it.
+- [ ] `https://app.papilot.ai/.well-known/apple-app-site-association`, listing `TEAMID.bundleId`
+      for each Expo variant and the Nitro app. Needs the Apple Team ID (`mobile.appleTeamId`).
+- [ ] `https://app.papilot.ai/.well-known/assetlinks.json`, listing the SHA-256 fingerprint of
+      each Android signing certificate, Nitro included (`mobile.androidCertSha256`,
+      `nitro.androidCertSha256`).
+- [ ] App Store Connect app record. Its ID replaces upstream's `ascAppId` in
+      `apps/mobile/eas.json` (`mobile.ascAppId`).
+- [ ] Once the EAS project above exists: its owner, project ID and update URL
+      `https://u.expo.dev/<projectId>` (`mobile.{expoOwner,easProjectId,updatesUrl}`). OTA updates
+      stay off until then.
+- [ ] Clerk production instance for release builds, with redirect URLs and allowed origins for
+      `https://app.papilot.ai` and every mobile scheme.
+- [ ] **Account linking ("more tunnels").** A Papilot plan service that implements the link
+      contract the relay calls (the link page and the link/unlink API), its base URL and shared
+      link secret on the relay, and the plan names, tunnel caps and subscription URL users see
+      (`plans.*`). Until it exists, the relay reports linking as unavailable.
+- [ ] Replacements for T3-hosted services, or a decision to turn each one off in Papilot builds:
+  - product analytics ingest host and key (`analytics.*`);
+  - a mirror of the upstream audio runtime release assets, pinned by sha256 (local speech);
+  - the CLI and desktop release repository and update feed;
+  - the nightly hosted app origin (`hosts.nightlyApp`);
+  - the mobile traces (OTLP) endpoint.
+- [ ] Legal pages on `papilot.ai` (privacy policy, terms, security policy), with the legal entity
+      name and postal address (`legal.*`). Upstream's legal text cannot become Papilot's by string
+      replacement.
+- [ ] Brand images served from `papilot.ai`, for example the icon in the account-deletion email
+      (`urls.emailIcon`).
+- [ ] Mailboxes `security@papilot.ai` and `privacy@papilot.ai`, monitored. Do not write their
+      forwarding destination anywhere in the repository.
+- [ ] GitHub private vulnerability reporting enabled on `cu1ch3n/papilot3`. Its advisory URL is the
+      second security contact, after `security@papilot.ai`.
+- [ ] Store listings for the App Store and Google Play: Papilot name, description, screenshots and
+      the privacy policy URL.
+- [ ] Nitro app (`apps/mobile-nitro` ships, decision 14): app IDs for the app and its extensions,
+      the `group.ai.papilot.mobile.nitro` app group, an App Store Connect record (`nitro.ascAppId`)
+      and a Play Console record with its signing fingerprint (`nitro.*`).
+- [ ] Push for every mobile app: an APNs key, and a Firebase project with the `google-services`
+      files for each Android package. The relay's APNs and FCM queues send with them.
+
+The npm package name (Product decisions below) also gates the CLI launcher.
+
 ## Self-hosted relay (see `docs/papilot/relay.md`)
 
 - [x] Identity provider: Clerk (decided 2026-12-08).
@@ -128,7 +179,7 @@ Decided by the maintainer:
 | 11  | Old data                                                                        | One-click, non-destructive importer; old task chats become archived threads                                                    |
 | 12  | VS Code extension                                                               | Port onto the new server after web, desktop and mobile reach parity                                                            |
 | 13  | Website, docs hub and `/demo` playground                                        | Keep them in the old repo until cutover, then move under `papilot/site`                                                        |
-| 14  | `apps/mobile-nitro`                                                             | Leave untouched; ship `apps/mobile` only                                                                                       |
+| 14  | `apps/mobile-nitro`                                                             | **Decided 2026-12-09 (rebrand review):** brand and ship it alongside `apps/mobile`; its store items are release gates above    |
 | 15  | Mobile v1 surfaces                                                              | Manuscript PDF with annotations, task review accept/reject/comment, AI review, library and citations, Overleaf status          |
 | 16  | Distribution channels and updater                                               | Take over Homebrew, Scoop, WinGet, APT, AUR, Nix and npm; use T3's Electron updater instead of Papilot's tarball layer updater |
 
@@ -137,3 +188,4 @@ Decided by the maintainer:
 - [ ] Cutover plan for existing Papilot users: data migration from the old data directory, and
       moving the desktop update channel (app ID `ai.papilot.desktop`) to the new app.
 - [ ] Provide a vector (SVG) Papilot logo if the branding agent cannot find one.
+- [ ] Decide the future npm package name for `papilot3` (the unscoped `papilot` name on npm belongs to Papilot 0.15; until decided and published, `urls.npmPackageName` stays `null` and CLI/triage messages print the installed `papilot` command rather than `npx`).

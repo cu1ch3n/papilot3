@@ -1,4 +1,5 @@
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { applyBrandProductNames } from "@t3tools/shared/branding";
 import * as Config from "effect/Config";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Console from "effect/Console";
@@ -125,10 +126,14 @@ export const planRoutes = (
 const needsRestart = (before: Routes, after: Routes) =>
   after.lan !== before.lan || (after.connect && !before.connect);
 
-const CHOICES = {
-  connect: { title: "T3 Connect", description: "Creates a tunnel to control your PC." },
-  lan: { title: "Local network", description: "LAN and tailnet. Pairing code required." },
-} satisfies Record<Route, { readonly title: string; readonly description: string }>;
+const getChoices = () =>
+  ({
+    connect: {
+      title: applyBrandProductNames("T3 Connect"),
+      description: "Creates a tunnel to control your PC.",
+    },
+    lan: { title: "Local network", description: "LAN and tailnet. Pairing code required." },
+  }) satisfies Record<Route, { readonly title: string; readonly description: string }>;
 
 /** The commands hints name, run with the caller's --base-dir and launcher. */
 const resolveHints = Effect.fn("cli.up.resolve_hints")(function* (baseDir: Option.Option<string>) {
@@ -152,11 +157,13 @@ const formatSetup = (setup: Setup, hints: Hints) => {
   const { service } = setup;
   // This home's access settings reach no service, so only the service is shown.
   if (service.otherBaseDir !== undefined) {
-    return [
-      `  ${"Service".padEnd(15)}installed for another T3 home · ${service.otherBaseDir}`,
-      "",
-      `Pass \`${BootService.formatBootServiceBaseDirOption(service.otherBaseDir)}\` to manage it.`,
-    ].join("\n");
+    return applyBrandProductNames(
+      [
+        `  ${"Service".padEnd(15)}installed for another T3 home · ${service.otherBaseDir}`,
+        "",
+        `Pass \`${BootService.formatBootServiceBaseDirOption(service.otherBaseDir)}\` to manage it.`,
+      ].join("\n"),
+    );
   }
   const rows: ReadonlyArray<readonly [string, string]> = [
     [
@@ -164,16 +171,18 @@ const formatSetup = (setup: Setup, hints: Hints) => {
       !service.supported
         ? "unavailable"
         : service.installed
-          ? `installed · t3@${service.installedVersion ?? packageJson.version}`
+          ? applyBrandProductNames(
+              `installed · t3@${service.installedVersion ?? packageJson.version}`,
+            )
           : "not installed",
     ],
     ...(setup.connect === null
       ? []
       : [
           [
-            "T3 Connect",
+            applyBrandProductNames("T3 Connect"),
             setup.connect
-              ? "on · your T3 account"
+              ? applyBrandProductNames("on · your T3 account")
               : setup.connectRevoked
                 ? `off · link revoked. Run \`${hints.connect}\`.`
                 : "off",
@@ -205,19 +214,21 @@ const formatSetup = (setup: Setup, hints: Hints) => {
 };
 
 const formatNextSteps = (routes: Routes, serviceInstalled: boolean, hints: Hints) =>
-  [
-    ...(routes.connect
-      ? ["On your other device, sign in to T3 Connect with the same account."]
-      : []),
-    ...(routes.lan ? [`Run \`${hints.pair}\`. Use the code on your other device.`] : []),
-    ...(routes.connect || routes.lan
-      ? []
-      : [
-          serviceInstalled
-            ? "Remote access is off. T3 Code still runs here in the background."
-            : `Remote access is off. Run \`${hints.run}\` to use T3 Code here.`,
-        ]),
-  ].join("\n");
+  applyBrandProductNames(
+    [
+      ...(routes.connect
+        ? ["On your other device, sign in to T3 Connect with the same account."]
+        : []),
+      ...(routes.lan ? [`Run \`${hints.pair}\`. Use the code on your other device.`] : []),
+      ...(routes.connect || routes.lan
+        ? []
+        : [
+            serviceInstalled
+              ? "Remote access is off. T3 Code still runs here in the background."
+              : `Remote access is off. Run \`${hints.run}\` to use T3 Code here.`,
+          ]),
+    ].join("\n"),
+  );
 
 const interactiveTerminal = () => Boolean(process.stdin.isTTY && process.stdout.isTTY);
 
@@ -246,7 +257,7 @@ const setUp = Effect.fn("cli.up")(function* (flags: {
   if (before.connect === null && Option.getOrElse(flags.connect, () => false)) {
     return yield* new CliError.UserError({
       cause: "connect",
-      userMessage: "T3 Connect is unavailable in this build.",
+      userMessage: applyBrandProductNames("T3 Connect is unavailable in this build."),
     });
   }
 
@@ -262,6 +273,7 @@ const setUp = Effect.fn("cli.up")(function* (flags: {
   if (plan.ask.length > 0 && interactive) {
     if (before.service.installed)
       yield* Console.log(`Current setup\n${formatSetup(before, hints)}\n`);
+    const choices = getChoices();
     const picked = yield* Prompt.run(
       Prompt.MultiSelect({
         message: "Allow connections through:",
@@ -269,7 +281,7 @@ const setUp = Effect.fn("cli.up")(function* (flags: {
         selectNone: "Clear all",
         inverseSelection: "Invert selection",
         choices: plan.ask.map((route) => ({
-          ...CHOICES[route],
+          ...choices[route],
           value: route,
           selected: plan.routes[route],
         })),
@@ -280,9 +292,11 @@ const setUp = Effect.fn("cli.up")(function* (flags: {
   } else if (plan.ask.length > 0 && !flags.yes && !before.service.installed) {
     return yield* new CliError.UserError({
       cause: "routes",
-      userMessage: `No terminal. Choose access with ${
-        before.connect === null ? "--lan" : "--connect or --lan"
-      }, or use --yes for the default. See \`t3 up --help\`.`,
+      userMessage: applyBrandProductNames(
+        `No terminal. Choose access with ${
+          before.connect === null ? "--lan" : "--connect or --lan"
+        }, or use --yes for the default. See \`t3 up --help\`.`,
+      ),
     });
   }
   if (routes.connect && !current.connect) yield* requireConnectAllowed;
@@ -319,7 +333,7 @@ const setUp = Effect.fn("cli.up")(function* (flags: {
     const confirmed = yield* Prompt.run(
       Prompt.Confirm({
         message: update
-          ? "Update and restart T3 Code? Running agent turns will stop."
+          ? applyBrandProductNames("Update and restart T3 Code? Running agent turns will stop.")
           : "Apply changes and restart? Running agent turns will stop.",
         initial: true,
       }),
@@ -334,7 +348,9 @@ const setUp = Effect.fn("cli.up")(function* (flags: {
     });
     if (linked === null) return;
     yield* Console.log(
-      `✓ Signed in to T3 Connect${linked.identity ? ` as ${linked.identity}` : ""}`,
+      applyBrandProductNames(
+        `✓ Signed in to T3 Connect${linked.identity ? ` as ${linked.identity}` : ""}`,
+      ),
     );
   }
   // A running server unlinks live; when that fails, only a restart stops its tunnel.
@@ -391,10 +407,14 @@ const setUp = Effect.fn("cli.up")(function* (flags: {
     yield* printServeCommand("Background service unavailable.");
   } else {
     if (newer) {
-      yield* Console.log(`Keeping installed service version t3@${installedVersion}.`);
+      yield* Console.log(
+        applyBrandProductNames(`Keeping installed service version t3@${installedVersion}.`),
+      );
     }
     if (update && !interactive) {
-      yield* Console.log("Updating T3 Code. Running agent turns will stop.");
+      yield* Console.log(
+        applyBrandProductNames("Updating T3 Code. Running agent turns will stop."),
+      );
     }
     const result = newer
       ? ({ changed: false } as const)
@@ -422,17 +442,20 @@ const setUp = Effect.fn("cli.up")(function* (flags: {
         !interactive ||
         (yield* Prompt.run(
           Prompt.Confirm({
-            message:
+            message: applyBrandProductNames(
               "The running service still has T3 Connect on. Restart it? Running agent turns will stop.",
+            ),
             initial: true,
           }),
         ).pipe(Effect.catchTags({ QuitError: () => Effect.succeed(false) })));
       if (!confirmed) {
         const { command } = yield* resolveHostCliCommand("service restart", baseDirArgs);
-        yield* Console.log(`Run \`${command}\` to turn T3 Connect off.`);
+        yield* Console.log(applyBrandProductNames(`Run \`${command}\` to turn T3 Connect off.`));
       } else {
         if (!interactive && !stopped) {
-          yield* Console.log("Restarting T3 Code. Running agent turns will stop.");
+          yield* Console.log(
+            applyBrandProductNames("Restarting T3 Code. Running agent turns will stop."),
+          );
         }
         const outcome = yield* service.restart.pipe(Effect.tapError(() => rollBack));
         if (outcome === "queued") {
@@ -440,7 +463,9 @@ const setUp = Effect.fn("cli.up")(function* (flags: {
         }
         if (outcome === "skipped") {
           yield* Console.log(
-            "The installed service was not restarted. Run `t3 service status` to see why.",
+            applyBrandProductNames(
+              "The installed service was not restarted. Run `t3 service status` to see why.",
+            ),
           );
         }
         started = outcome === "restarted";

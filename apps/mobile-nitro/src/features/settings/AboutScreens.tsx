@@ -1,6 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import type { EnvironmentId } from "@t3tools/contracts";
+import { getAppBranding } from "@t3tools/shared/branding";
 import { formatBytes } from "@t3tools/shared/formatBytes";
 import { msg } from "gt-i18n";
 import { useEffect, useState } from "react";
@@ -45,10 +46,10 @@ export function AboutScreen() {
         footer={
           isAndroid
             ? m(
-                msg`${{ product: "T3 Code" }} for Android, built on NitroUI. It shares ${{ package: "@t3tools/client-runtime" }} with the other clients.`,
+                msg`${{ product: "Papilot" }} for Android, built on NitroUI. It shares ${{ package: "@t3tools/client-runtime" }} with the other clients.`,
               )
             : m(
-                msg`${{ product: "T3 Code" }} for iOS, built on NitroUI. It shares ${{ package: "@t3tools/client-runtime" }} with the other clients.`,
+                msg`${{ product: "Papilot" }} for iOS, built on NitroUI. It shares ${{ package: "@t3tools/client-runtime" }} with the other clients.`,
               )
         }
       >
@@ -104,7 +105,7 @@ export function AboutScreen() {
               detail={
                 presentation.serverConfig === null
                   ? m(msg("Not connected"))
-                  : `T3 Code ${presentation.serverConfig.environment.serverVersion}`
+                  : `${getAppBranding().baseName} ${presentation.serverConfig.environment.serverVersion}`
               }
             />
           ))}
@@ -177,7 +178,7 @@ export function ClientStorageScreen() {
               ),
             )
           : m(
-              msg`This device caches each environment's thread list, opened threads and server config under ${{ path: "Library/Caches/t3code" }} so threads paint before they load. Clearing it keeps your environments, sign-ins and settings; the cache refills as you use the app. iOS may also clear it when storage runs low.`,
+              msg`This device caches each environment's thread list, opened threads and server config under ${{ path: "Library/Caches/papilot" }} so threads paint before they load. Clearing it keeps your environments, sign-ins and settings; the cache refills as you use the app. iOS may also clear it when storage runs low.`,
             )}
       </Note>
       <GroupedSection title={m(msg("Cached environments"))}>
@@ -352,21 +353,27 @@ export function LicenseDetailScreen() {
   );
 }
 
-const LEGAL_URL = "https://t3.codes/legal";
-
-// apps/mobile's legal-document-url allow list: the legal index and the pages it links to.
-const LEGAL_DOCUMENT_URLS = [
-  LEGAL_URL,
-  "https://t3.codes/privacy-policy",
-  "https://t3.codes/terms-of-service",
-  "https://t3.codes/security-policy",
-];
+function resolveLegalUrls(): {
+  readonly legalUrl: string;
+  readonly allowedUrls: ReadonlyArray<string>;
+} {
+  const urls = getAppBranding().urls;
+  const legalUrl = urls.legal ?? urls.repository;
+  const allowedUrls = [
+    legalUrl,
+    urls.privacyPolicy,
+    urls.termsOfService,
+    urls.securityPolicy,
+    urls.securityReportUrl,
+  ].filter((value): value is string => typeof value === "string" && value.length > 0);
+  return { legalUrl, allowedUrls };
+}
 
 function isLegalDocumentUrl(value: string): boolean {
   if (!URL.canParse(value)) return false;
   const url = new URL(value);
   const identity = `${url.origin}${url.pathname.replace(/\/+$/, "") || "/"}`;
-  return LEGAL_DOCUMENT_URLS.includes(identity);
+  return resolveLegalUrls().allowedUrls.includes(identity);
 }
 
 /**
@@ -377,10 +384,11 @@ export function LegalScreen() {
   const theme = useTheme();
   const m = useMessages();
   const isAndroid = Platform.OS === "android";
+  const { legalUrl, allowedUrls } = resolveLegalUrls();
   const [reloadKey, setReloadKey] = useState(0);
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [currentUrl, setCurrentUrl] = useState(LEGAL_URL);
+  const [currentUrl, setCurrentUrl] = useState(legalUrl);
   return (
     <View layout={{ flex: 1 }} style={{ background: theme.screen }}>
       <NavigationBar
@@ -393,14 +401,14 @@ export function LegalScreen() {
               systemImage: isAndroid ? "globe" : "safari",
             },
           ],
-          onSelect: () => openUrl(isLegalDocumentUrl(currentUrl) ? currentUrl : LEGAL_URL),
+          onSelect: () => openUrl(isLegalDocumentUrl(currentUrl) ? currentUrl : legalUrl),
         }}
       />
       {error === null ? (
         <WebView
           key={reloadKey}
-          source={{ url: LEGAL_URL }}
-          allowedURLs={LEGAL_DOCUMENT_URLS}
+          source={{ url: legalUrl }}
+          allowedURLs={[...allowedUrls]}
           opensLinksExternally
           javaScriptEnabled={false}
           ephemeral
@@ -450,7 +458,7 @@ export function LegalScreen() {
             <Button
               label={m(msg("Open in Browser"))}
               tone="text"
-              onPress={() => openUrl(LEGAL_URL)}
+              onPress={() => openUrl(legalUrl)}
             />
           </View>
         </View>
@@ -625,7 +633,9 @@ export function DiagnosticsScreen() {
           onPress={() => {
             setSharingCrash(true);
             const bytes = new TextEncoder().encode(crashReportText());
-            void shareFile(bytes, "t3code-crash-report.txt").finally(() => setSharingCrash(false));
+            void shareFile(bytes, `${getAppBranding().cliCommand}-crash-report.txt`).finally(() =>
+              setSharingCrash(false),
+            );
           }}
         />
         {records.length > 0 ? (

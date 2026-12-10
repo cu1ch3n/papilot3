@@ -82,6 +82,9 @@ describe("DesktopEnvironment", () => {
       const { getDesktopScheme } = yield* Effect.promise(
         () => import("../electron/ElectronProtocol.ts"),
       );
+      const { getCliShimMarker, launcherPath, renderCliShim } = yield* Effect.promise(
+        () => import("./DesktopCliShim.ts"),
+      );
       const unregister = registerPapilotBranding();
       try {
         const production = yield* makeEnvironment();
@@ -97,6 +100,28 @@ describe("DesktopEnvironment", () => {
         assert.equal(production.baseDir, "/Users/alice/.papilot3");
         assert.equal(production.stateDir, "/Users/alice/.papilot3/userdata");
         assert.equal(getDesktopScheme(false), "papilot");
+        assert.equal(launcherPath(production), "/Users/alice/.papilot3/bin/papilot");
+        const windowsProduction = yield* makeEnvironment({ platform: "win32" });
+        assert.equal(launcherPath(windowsProduction), "/Users/alice/.papilot3/bin/papilot.cmd");
+        assert.equal(
+          getCliShimMarker(),
+          "Written by Papilot: runs the desktop app's bundled papilot CLI.",
+        );
+        const shim = renderCliShim({
+          target: {
+            kind: "direct",
+            executable: "/Applications/Papilot.app/Contents/MacOS/Papilot",
+            entry:
+              "/Applications/Papilot.app/Contents/Resources/server.asar/apps/server/dist/bin.mjs",
+          },
+          shimPath: "/Users/alice/.papilot3/bin/papilot",
+          t3Home: "/Users/alice/.papilot3",
+        });
+        assert.isTrue(
+          shim.includes("Written by Papilot: runs the desktop app's bundled papilot CLI."),
+        );
+        assert.isTrue(shim.includes("Papilot has moved or been removed."));
+        assert.isFalse(shim.includes("T3 Code"));
 
         assert.equal(development.appUserModelId, "ai.papilot.desktop.dev");
         assert.equal(development.linuxDesktopEntryName, "ai.papilot.desktop.Development.desktop");

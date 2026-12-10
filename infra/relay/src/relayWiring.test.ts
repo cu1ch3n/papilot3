@@ -981,7 +981,7 @@ describe("observability.ts, monitoring.ts, mobileTelemetry/monitoring.ts, and cl
         const target = p.join(dir, "client.env");
         const configured = Effect.provide(
           ConfigProvider.layer(
-            ConfigProvider.fromUnknown({ T3CODE_RELAY_CLIENT_CONFIG_ENV: target }),
+            ConfigProvider.fromUnknown({ PAPILOT_RELAY_CLIENT_CONFIG_ENV: target }),
           ),
         );
 
@@ -1001,13 +1001,13 @@ describe("observability.ts, monitoring.ts, mobileTelemetry/monitoring.ts, and cl
         yield* fs.writeFileString(
           target,
           [
-            "T3CODE_RELAY_URL=https://relay-staging.papilot.ai",
-            "T3CODE_MOBILE_OTLP_TRACES_URL=",
-            "T3CODE_MOBILE_OTLP_TRACES_DATASET=",
-            "T3CODE_MOBILE_OTLP_TRACES_TOKEN=",
-            "T3CODE_RELAY_CLIENT_OTLP_TRACES_URL=",
-            "T3CODE_RELAY_CLIENT_OTLP_TRACES_DATASET=",
-            "T3CODE_RELAY_CLIENT_OTLP_TRACES_TOKEN=",
+            "PAPILOT_RELAY_URL=https://relay-staging.papilot.ai",
+            "PAPILOT_MOBILE_OTLP_TRACES_URL=",
+            "PAPILOT_MOBILE_OTLP_TRACES_DATASET=",
+            "PAPILOT_MOBILE_OTLP_TRACES_TOKEN=",
+            "PAPILOT_RELAY_CLIENT_OTLP_TRACES_URL=",
+            "PAPILOT_RELAY_CLIENT_OTLP_TRACES_DATASET=",
+            "PAPILOT_RELAY_CLIENT_OTLP_TRACES_TOKEN=",
             "",
           ].join("\n"),
         );
@@ -1023,24 +1023,24 @@ describe("observability.ts, monitoring.ts, mobileTelemetry/monitoring.ts, and cl
           .pipe(configured);
 
         const content = yield* fs.readFileString(target);
-        expect(content).toContain("T3CODE_RELAY_URL=https://relay-staging.papilot.ai\n");
+        expect(content).toContain("PAPILOT_RELAY_URL=https://relay-staging.papilot.ai\n");
         expect(content).toContain(
-          `T3CODE_MOBILE_OTLP_TRACES_URL=${DIRECT_TRACING_DISABLED_SENTINEL}\n`,
+          `PAPILOT_MOBILE_OTLP_TRACES_URL=${DIRECT_TRACING_DISABLED_SENTINEL}\n`,
         );
         expect(content).toContain(
-          `T3CODE_MOBILE_OTLP_TRACES_DATASET=${DIRECT_TRACING_DISABLED_SENTINEL}\n`,
+          `PAPILOT_MOBILE_OTLP_TRACES_DATASET=${DIRECT_TRACING_DISABLED_SENTINEL}\n`,
         );
         expect(content).toContain(
-          `T3CODE_MOBILE_OTLP_TRACES_TOKEN=${DIRECT_TRACING_DISABLED_SENTINEL}\n`,
+          `PAPILOT_MOBILE_OTLP_TRACES_TOKEN=${DIRECT_TRACING_DISABLED_SENTINEL}\n`,
         );
         expect(content).toContain(
-          `T3CODE_RELAY_CLIENT_OTLP_TRACES_URL=${DIRECT_TRACING_DISABLED_SENTINEL}\n`,
+          `PAPILOT_RELAY_CLIENT_OTLP_TRACES_URL=${DIRECT_TRACING_DISABLED_SENTINEL}\n`,
         );
         expect(content).toContain(
-          `T3CODE_RELAY_CLIENT_OTLP_TRACES_DATASET=${DIRECT_TRACING_DISABLED_SENTINEL}\n`,
+          `PAPILOT_RELAY_CLIENT_OTLP_TRACES_DATASET=${DIRECT_TRACING_DISABLED_SENTINEL}\n`,
         );
         expect(content).toContain(
-          `T3CODE_RELAY_CLIENT_OTLP_TRACES_TOKEN=${DIRECT_TRACING_DISABLED_SENTINEL}\n`,
+          `PAPILOT_RELAY_CLIENT_OTLP_TRACES_TOKEN=${DIRECT_TRACING_DISABLED_SENTINEL}\n`,
         );
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );

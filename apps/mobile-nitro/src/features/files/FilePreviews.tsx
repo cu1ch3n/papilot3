@@ -1,4 +1,5 @@
 import type { AssetResource, EnvironmentId } from "@t3tools/contracts";
+import { getAppBranding } from "@t3tools/shared/branding";
 import { imageMimeType } from "@t3tools/shared/image";
 import { videoMimeType } from "@t3tools/shared/video";
 import { msg } from "gt-i18n";
@@ -157,7 +158,8 @@ export async function saveMediaUrlToLibrary(
   const mimeType = inferMediaMimeType(media.name, url, media.mimeType);
   const libraryKind = mimeType ? mediaLibraryKind(mimeType) : null;
   if (libraryKind === null || mimeType === null) return false;
-  const folder = libraryKind === "video" ? "Movies/T3 Code" : "Pictures/T3 Code";
+  const appName = getAppBranding().baseName;
+  const folder = libraryKind === "video" ? `Movies/${appName}` : `Pictures/${appName}`;
   const toastMessage = Platform.OS === "android" ? resolve(msg`Saved to ${{ folder }}`) : "";
   try {
     await saveToMediaLibrary(

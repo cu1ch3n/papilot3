@@ -1,7 +1,9 @@
 import type { WorkflowRunsSnapshot } from "@t3tools/contracts";
+import { PAPILOT_BRANDING } from "@papilot/branding";
+import { registerAppBranding } from "@t3tools/shared/branding";
 import { describe, expect, it } from "vite-plus/test";
 
-import { workflowInboxNext, workflowInboxRows } from "./workflowInbox.logic";
+import { getWorkflowsGuideUrl, workflowInboxNext, workflowInboxRows } from "./workflowInbox.logic";
 
 const run = (runId: string, title: string, url: string) => ({
   runId,
@@ -79,5 +81,16 @@ describe("workflow inbox queue", () => {
     // The last row resolved: the nearest open one before it.
     expect(workflowInboxNext(rows, c, (key) => key === a)).toBe(a);
     expect(workflowInboxNext(rows, c, () => false)).toBeNull();
+  });
+
+  it("derives the workflows guide URL from active branding repository", () => {
+    const unregister = registerAppBranding(PAPILOT_BRANDING);
+    try {
+      expect(getWorkflowsGuideUrl()).toBe(
+        "https://github.com/cu1ch3n/papilot3/blob/main/docs/user/workflows.md",
+      );
+    } finally {
+      unregister();
+    }
   });
 });

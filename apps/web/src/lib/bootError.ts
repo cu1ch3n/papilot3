@@ -1,5 +1,6 @@
 import type { DesktopBridge, DesktopUpdateState } from "@t3tools/contracts";
 
+const DEFAULT_CLI_COMMAND = "t3";
 const FALLBACK_TRIAGE_COMMAND = "npx t3 triage";
 // The boot script runs before the app bundle, so it reads branding stamped onto <html> at build
 // time instead of importing the branding registry.
@@ -28,16 +29,19 @@ function launcherCommand(launcherPath: string) {
 
 /** Desktop can run its bundled launcher without Node; everything else falls back to npx. */
 export async function resolveTriageCommand(bridge: DesktopBridge | undefined) {
+  const { cliCommand, triageCommand } = readBootBranding();
   try {
     const state = await bridge?.cliCommand.getState();
     // Windows reports onPath from its PATH entry alone; only an existing launcher proves it runs.
     if (state?.launcherPath) {
-      return state.onPath ? "t3 triage" : `${launcherCommand(state.launcherPath)} triage`;
+      return state.onPath
+        ? `${cliCommand} triage`
+        : `${launcherCommand(state.launcherPath)} triage`;
     }
   } catch (error) {
     console.warn("Could not read the desktop CLI state.", error);
   }
-  return FALLBACK_TRIAGE_COMMAND;
+  return triageCommand;
 }
 
 /** The update button only appears when the desktop updater has a newer build to offer. */
@@ -261,16 +265,18 @@ function mountUpdateButton(
 }
 
 function readBootBranding() {
-  const data = document.documentElement.dataset;
+  const data = typeof document !== "undefined" ? document.documentElement.dataset : undefined;
   return {
-    appName: data.appName || DEFAULT_APP_NAME,
-    downloadUrl: data.appDownloadUrl || DEFAULT_DOWNLOAD_URL,
-    issueUrl: data.appIssueUrl || DEFAULT_ISSUE_URL,
+    appName: data?.appName || DEFAULT_APP_NAME,
+    downloadUrl: data?.appDownloadUrl || DEFAULT_DOWNLOAD_URL,
+    issueUrl: data?.appIssueUrl || DEFAULT_ISSUE_URL,
+    cliCommand: data?.appCliCommand || DEFAULT_CLI_COMMAND,
+    triageCommand: data?.appTriageCommand || FALLBACK_TRIAGE_COMMAND,
   };
 }
 
 export function showBootError(error: unknown) {
-  const { appName, downloadUrl, issueUrl } = readBootBranding();
+  const { appName, downloadUrl, issueUrl, triageCommand } = readBootBranding();
   console.error(`${appName} failed to start.`, error);
   const bootShell = document.getElementById("boot-shell");
   if (!bootShell) return;
@@ -309,7 +315,7 @@ export function showBootError(error: unknown) {
   const updateNote = element("p", { id: "boot-error-update-note", hidden: true });
   if (bridge) mountUpdateButton(bridge, update, updateNote, announce);
 
-  const command = element("code", { textContent: FALLBACK_TRIAGE_COMMAND });
+  const command = element("code", { textContent: triageCommand });
   const copyCommand = element("button", {
     className: "boot-error-icon",
     type: "button",

@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+// Registered before brand-assets.ts loads, which picks the web icon set at import time.
+import "@papilot/server/branding";
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Effect from "effect/Effect";

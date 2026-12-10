@@ -1,6 +1,6 @@
 # `@papilot/server`
 
-Papilot's server extension for T3 Code: isolated `papilot.sqlite` persistence, the `latexmk` compile pipeline (see [Compiling manuscripts](../../docs/papilot/compile-cache-design.md)), SyncTeX and reading anchor services, PDF annotations, and authenticated artifact HTTP routes.
+Papilot's server extension: isolated `papilot.sqlite` persistence, the `latexmk` compile pipeline (see [Compiling manuscripts](../../docs/papilot/compile-cache-design.md)), SyncTeX and reading anchor services, PDF annotations, and authenticated artifact HTTP routes.
 
 ## Trust Model: Project `latexmkrc` and TeX Compilation
 

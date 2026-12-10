@@ -15,7 +15,15 @@ import {
   type DirectoryRecord,
 } from "@electron/asar";
 
-import { getAppBranding, isCustomBrandingRegistered } from "@t3tools/shared/branding";
+import {
+  getAppBranding,
+  isCustomBrandingRegistered,
+  renderGnomeCaptureFeedback,
+  renderGnomeCaptureService,
+  renderGnomeExtensionMetadata,
+  resourceMonitorExecutableName as resolveBrandedResourceMonitorExecutableName,
+} from "@t3tools/shared/branding";
+import { brandDesktopStageResources, brandInstalledStage } from "@papilot/branding/build/stage";
 import { fromYaml } from "@t3tools/shared/schemaYaml";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { clerkFrontendApiHostnameFromPublishableKey } from "@t3tools/shared/relayAuth";
@@ -45,6 +53,8 @@ import { loadRepoEnv } from "./lib/public-config.ts";
 import { selectDesktopRuntimeExternalDependencies } from "./lib/desktop-external-packages.ts";
 import { resolveCatalogDependencies } from "./lib/resolve-catalog.ts";
 import { resolveTaggedSourceVersion } from "./lib/tagged-source-version.ts";
+
+export { renderGnomeExtensionMetadata };
 
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -155,7 +165,15 @@ export function resolveResourceMonitorRustTargets(
 }
 
 export function resourceMonitorExecutableName(platform: typeof BuildPlatform.Type): string {
-  return platform === "win" ? "t3-resource-monitor.exe" : "t3-resource-monitor";
+  return resolveBrandedResourceMonitorExecutableName(platform);
+}
+
+const CARGO_RESOURCE_MONITOR_CRATE_NAME = "t3-resource-monitor";
+
+function cargoResourceMonitorExecutableName(platform: typeof BuildPlatform.Type): string {
+  return platform === "win"
+    ? `${CARGO_RESOURCE_MONITOR_CRATE_NAME}.exe`
+    : CARGO_RESOURCE_MONITOR_CRATE_NAME;
 }
 
 const PLATFORM_CONFIG: Record<typeof BuildPlatform.Type, PlatformConfig> = {
@@ -982,6 +1000,10 @@ interface StagePackageJson {
   };
 }
 
+export function windowsSidecarPackageName(): string {
+  return `${getAppBranding().serviceName}-server`;
+}
+
 // Stages carry no lockfile by design, so a frozen-lockfile setting from CI or the
 // environment must not reach their install.
 export const STAGE_INSTALL_ARGS = ["install", "--prod", "--no-frozen-lockfile"] as const;
@@ -1123,12 +1145,16 @@ export const LINUX_CAPTURE_EXTRA_RESOURCES = [
 export const LINUX_BROWSER_SECRET_EXTRA_RESOURCES = [
   { from: "apps/desktop/prod-resources/browser-secret", to: "browser-secret" },
 ] as const;
-export const LINUX_REQUIRED_RESOURCE_EXECUTABLES = [
-  `resource-monitor/${resourceMonitorExecutableName("linux")}`,
-  "kde-capture/t3-kde-snap-shot",
-  "hyprland-capture/t3-hyprland-snap-shot",
-  "browser-secret/t3-browser-secret",
-] as const;
+export function linuxRequiredResourceExecutables(): readonly string[] {
+  return [
+    `resource-monitor/${resourceMonitorExecutableName("linux")}`,
+    "kde-capture/t3-kde-snap-shot",
+    "hyprland-capture/t3-hyprland-snap-shot",
+    "browser-secret/t3-browser-secret",
+  ];
+}
+
+export const LINUX_REQUIRED_RESOURCE_EXECUTABLES = linuxRequiredResourceExecutables();
 export const MAC_APPLE_SPEECH_EXTRA_RESOURCES = [
   { from: "apps/desktop/prod-resources/apple-speech", to: "apple-speech" },
 ] as const;
@@ -1173,7 +1199,7 @@ export class InvalidAppleTeamIdError extends Schema.TaggedError<InvalidAppleTeam
   },
 ) {
   override get message(): string {
-    return `T3CODE_APPLE_TEAM_ID '${this.teamId}' must be a 10-character Apple Developer Team ID.`;
+    return `PAPILOT_APPLE_TEAM_ID '${this.teamId}' must be a 10-character Apple Developer Team ID.`;
   }
 }
 
@@ -1182,7 +1208,7 @@ export class MissingMacPasskeyProvisioningProfileError extends Schema.TaggedErro
   {},
 ) {
   override get message(): string {
-    return "T3CODE_MACOS_PROVISIONING_PROFILE must point to an Associated Domains provisioning profile.";
+    return "PAPILOT_MACOS_PROVISIONING_PROFILE must point to an Associated Domains provisioning profile.";
   }
 }
 
@@ -1191,7 +1217,7 @@ export class MissingMacPasskeyDomainConfigurationError extends Schema.TaggedErro
   {},
 ) {
   override get message(): string {
-    return "T3CODE_CLERK_PUBLISHABLE_KEY or T3CODE_CLERK_PASSKEY_RP_DOMAINS is required for signed macOS passkey builds.";
+    return "PAPILOT_CLERK_PUBLISHABLE_KEY or PAPILOT_CLERK_PASSKEY_RP_DOMAINS is required for signed macOS passkey builds.";
   }
 }
 
@@ -1202,7 +1228,7 @@ export class InvalidMacPasskeyPublishableKeyError extends Schema.TaggedError<Inv
   },
 ) {
   override get message(): string {
-    return "T3CODE_CLERK_PUBLISHABLE_KEY is invalid.";
+    return "PAPILOT_CLERK_PUBLISHABLE_KEY is invalid.";
   }
 }
 
@@ -1270,22 +1296,22 @@ function normalizePasskeyRpDomain(value: string): string {
 export function resolveMacPasskeySigningConfiguration(
   env: Readonly<Record<string, string | undefined>>,
 ): MacPasskeySigningConfiguration {
-  const teamId = env.T3CODE_APPLE_TEAM_ID?.trim().toUpperCase() ?? "";
+  const teamId = env.PAPILOT_APPLE_TEAM_ID?.trim().toUpperCase() ?? "";
   if (!APPLE_TEAM_ID_PATTERN.test(teamId)) {
     throw new InvalidAppleTeamIdError({ teamId });
   }
 
-  const provisioningProfilePath = env.T3CODE_MACOS_PROVISIONING_PROFILE?.trim() ?? "";
+  const provisioningProfilePath = env.PAPILOT_MACOS_PROVISIONING_PROFILE?.trim() ?? "";
   if (provisioningProfilePath.length === 0) {
     throw new MissingMacPasskeyProvisioningProfileError();
   }
 
-  const configuredRpDomains = env.T3CODE_CLERK_PASSKEY_RP_DOMAINS?.trim();
+  const configuredRpDomains = env.PAPILOT_CLERK_PASSKEY_RP_DOMAINS?.trim();
   let rpDomains: readonly string[];
   if (configuredRpDomains) {
     rpDomains = configuredRpDomains.split(",").map(normalizePasskeyRpDomain);
   } else {
-    const publishableKey = env.T3CODE_CLERK_PUBLISHABLE_KEY?.trim();
+    const publishableKey = env.PAPILOT_CLERK_PUBLISHABLE_KEY?.trim();
     if (!publishableKey) {
       throw new MissingMacPasskeyDomainConfigurationError();
     }
@@ -2373,6 +2399,31 @@ export const stageLinuxCaptureHelper = Effect.fn("stageLinuxCaptureHelper")(func
   }
 });
 
+export const stageGnomeExtension = Effect.fn("stageGnomeExtension")(function* (input: {
+  readonly repoRoot: string;
+  readonly extensionDir: string;
+}) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  yield* fs.makeDirectory(input.extensionDir, { recursive: true });
+  for (const file of gnomeCaptureBundle.files) {
+    const sourcePath = path.join(input.repoRoot, "apps/desktop/gnome-extension", file);
+    const targetPath = path.join(input.extensionDir, file);
+    if (file === "metadata.json") {
+      const rawMetadata = yield* fs.readFileString(sourcePath);
+      yield* fs.writeFileString(targetPath, renderGnomeExtensionMetadata(rawMetadata));
+    } else if (file === "captureService.js") {
+      const rawService = yield* fs.readFileString(sourcePath);
+      yield* fs.writeFileString(targetPath, renderGnomeCaptureService(rawService));
+    } else if (file === "captureFeedback.js") {
+      const rawFeedback = yield* fs.readFileString(sourcePath);
+      yield* fs.writeFileString(targetPath, renderGnomeCaptureFeedback(rawFeedback));
+    } else {
+      yield* fs.copyFile(sourcePath, targetPath);
+    }
+  }
+});
+
 export const stageResourceMonitor = Effect.fn("stageResourceMonitor")(function* (input: {
   readonly repoRoot: string;
   readonly stageResourcesDir: string;
@@ -2413,13 +2464,18 @@ export const stageResourceMonitor = Effect.fn("stageResourceMonitor")(function* 
       );
     }
 
-    const binaryPath = path.join(
+    const targetReleaseDir = path.join(
       input.repoRoot,
       "native/resource-monitor/target",
       rustTarget,
       "release",
-      executableName,
     );
+    const brandedCargoPath = path.join(targetReleaseDir, executableName);
+    const defaultCargoPath = path.join(
+      targetReleaseDir,
+      cargoResourceMonitorExecutableName(input.platform),
+    );
+    const binaryPath = (yield* fs.exists(brandedCargoPath)) ? brandedCargoPath : defaultCargoPath;
     if (!(yield* fs.exists(binaryPath))) {
       return yield* new ResourceMonitorBuildOutputMissingError({
         binaryPath,
@@ -3147,7 +3203,7 @@ export const stageWslRuntimeArchive = Effect.fn("stageWslRuntimeArchive")(functi
 
 // Match cliArchiveStem without its circular import. WSL uses the Windows host's architecture.
 export const wslRuntimeArchiveStem = (version: string, arch: typeof BuildArch.Type): string =>
-  `t3-${version}-linux-${arch}`;
+  `${getAppBranding().cliCommand}-${version}-linux-${arch}`;
 
 export const parseWslRuntimeArchiveMembers = (listing: string): ReadonlyArray<string> =>
   listing
@@ -3232,7 +3288,7 @@ export const stageWindowsServerSidecar = Effect.fn("stageWindowsServerSidecar")(
     sidecarDependencies,
   );
   const sidecarPackageJson = {
-    name: "t3code-server",
+    name: windowsSidecarPackageName(),
     version: input.appVersion,
     private: true,
     packageManager: rootPackageJson.packageManager,
@@ -3272,6 +3328,7 @@ export const stageWindowsServerSidecar = Effect.fn("stageWindowsServerSidecar")(
     }),
     { label: "vp install --prod (server sidecar)", verbose: input.verbose },
   );
+  brandInstalledStage(serverStageDir, sidecarPatchedDependencies);
 
   yield* Effect.log("[desktop-artifact] Packing server.asar...");
   yield* fs.makeDirectory(path.dirname(input.asarPath), { recursive: true });
@@ -3522,16 +3579,13 @@ export const validateWindowsPackagedPayload = Effect.fn(
     });
   }
 
-  const resourceMonitorPath = path.join(
-    resourcesDir,
-    "resource-monitor",
-    resourceMonitorExecutableName("win"),
-  );
+  const winResourceMonitorName = resourceMonitorExecutableName("win");
+  const resourceMonitorPath = path.join(resourcesDir, "resource-monitor", winResourceMonitorName);
   if (!(yield* isFile(resourceMonitorPath))) {
     return yield* new WindowsPackagedPayloadValidationError({
       reason: "resource-monitor-missing",
       packagedAppDir,
-      missingFiles: ["resource-monitor/t3-resource-monitor.exe"],
+      missingFiles: [`resource-monitor/${winResourceMonitorName}`],
     });
   }
 
@@ -3608,7 +3662,11 @@ export const validateWindowsPackagedPayload = Effect.fn(
         ),
       );
     }
-    const requiredMembers = [`${stem}/t3`, `${stem}/client`, `${stem}/node_modules`];
+    const requiredMembers = [
+      `${stem}/${getAppBranding().cliCommand}`,
+      `${stem}/client`,
+      `${stem}/node_modules`,
+    ];
     const missingMembers = requiredMembers.filter((member) => !members.includes(member));
     const ptyCandidates = [
       `${stem}/node_modules/node-pty/build/Release/pty.node`,
@@ -3809,7 +3867,7 @@ export const validateLinuxPackagedPayload = Effect.fn(
     for (const unpackedFile of unpackedFiles) {
       yield* checkFile(`app.asar.unpacked/${unpackedFile}`, false);
     }
-    for (const helper of LINUX_REQUIRED_RESOURCE_EXECUTABLES) {
+    for (const helper of linuxRequiredResourceExecutables()) {
       yield* checkFile(helper, true);
     }
     if (missingFiles.length > 0 || wrongArchitectureFiles.length > 0) {
@@ -3912,7 +3970,7 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
   const commitHash = yield* resolveGitCommitHash(repoRoot);
   const mkdir = options.keepStage ? fs.makeTempDirectory : fs.makeTempDirectoryScoped;
   const stageRoot = yield* mkdir({
-    prefix: `t3code-desktop-${options.platform}-stage-`,
+    prefix: `${getAppBranding().desktop.executableName}-desktop-${options.platform}-stage-`,
   });
 
   const stageAppDir = path.join(stageRoot, "app");
@@ -4011,15 +4069,10 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
   yield* Effect.log("[desktop-artifact] Staging release app...");
   yield* fs.copy(distDirs.desktopDist, path.join(stageAppDir, "apps/desktop/dist-electron"));
   yield* fs.copy(distDirs.desktopResources, stageResourcesDir);
+  brandDesktopStageResources(stageResourcesDir);
   if (options.platform === "linux") {
     const extensionDir = path.join(stageAppDir, "apps/desktop/gnome-extension");
-    yield* fs.makeDirectory(extensionDir, { recursive: true });
-    for (const file of gnomeCaptureBundle.files) {
-      yield* fs.copyFile(
-        path.join(repoRoot, "apps/desktop/gnome-extension", file),
-        path.join(extensionDir, file),
-      );
-    }
+    yield* stageGnomeExtension({ repoRoot, extensionDir });
   }
   if (options.platform === "mac" && options.target === "dmg") {
     yield* stageDesktopDmgBackground(
@@ -4200,6 +4253,7 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
     }),
     { label: "vp install --prod", verbose: options.verbose },
   );
+  brandInstalledStage(stageAppDir, stagePatchedDependencies);
   yield* stageClerkPasskeyNativeBinaries(stageAppDir, options.platform, options.arch);
   yield* stageKeyringNativeBinaries(stageAppDir, options.platform, options.arch);
 

@@ -1,3 +1,4 @@
+import { applyBrandProductNames, getAppBranding } from "@t3tools/shared/branding";
 import { serializeComposerFileLink } from "@t3tools/shared/composerTrigger";
 
 /** Keep TRIAGE_PLAYBOOK byte-identical to .github/triage/PLAYBOOK.md after unescaping backticks and backslashes. */
@@ -173,7 +174,7 @@ export type TriageEntry =
 
 /** Windows .cmd shims cannot carry a multiline playbook in argv; point to the file instead. */
 export const buildTriageLaunchPrompt = (promptFilePath: string) =>
-  `Read the file "${promptFilePath}" and follow its instructions exactly: it is your T3 Code triage playbook, and it starts with asking the user what went wrong.`;
+  `Read the file "${promptFilePath}" and follow its instructions exactly: it is your ${getAppBranding().baseName} triage playbook, and it starts with asking the user what went wrong.`;
 
 /**
  * The composer text an in-app session opens with. The file link renders as a
@@ -183,25 +184,73 @@ export const buildTriageLaunchPrompt = (promptFilePath: string) =>
 export const buildTriageAppPrompt = (promptFilePath: string) =>
   `Read ${serializeComposerFileLink(promptFilePath)} and follow it. `;
 
+/** TRIAGE_PLAYBOOK under the registered branding; Papilot's is .github/triage/PLAYBOOK.md. */
+export const buildTriagePlaybook = () => {
+  const branding = getAppBranding();
+  const repoUrl = branding.urls.repository;
+  const repoSlug =
+    branding.urls.desktopReleaseRepository ||
+    repoUrl.replace(/^https?:\/\/github\.com\//, "").replace(/\/$/, "");
+  const hostedWebsiteCopy = branding.urls.hostedAppHost
+    ? `the website (${branding.urls.hostedAppHost})`
+    : "a local or hosted web app";
+  // Upstream literals: a Papilot build brands them here and in the playbook alike.
+  let playbook =
+    repoUrl === "https://github.com/pingdotgg/t3code"
+      ? TRIAGE_PLAYBOOK
+      : TRIAGE_PLAYBOOK.replaceAll("https://github.com/pingdotgg/t3code", repoUrl)
+          .replaceAll(
+            "https://raw.githubusercontent.com/pingdotgg/t3code/",
+            `https://raw.githubusercontent.com/${repoSlug}/`,
+          )
+          .replaceAll("pingdotgg/t3code", repoSlug);
+  if (branding.urls.hostedAppHost !== "app.t3.codes") {
+    playbook = playbook
+      .replaceAll("the website (app.t3.codes)", hostedWebsiteCopy)
+      .replaceAll("app.t3.codes", branding.urls.hostedAppHost || branding.urls.website);
+  }
+  if (branding.urls.npmPackageName === null) {
+    playbook = playbook
+      .replaceAll("`npx t3 serve`", `\`${branding.cliCommand} serve\``)
+      .replaceAll(
+        "`npx t3 triage` runs whatever `t3` npm resolves",
+        `\`${branding.cliCommand} triage\` runs whichever CLI is on \`PATH\``,
+      )
+      .replaceAll("`npx t3 triage`", `\`${branding.cliCommand} triage\``);
+  } else if (branding.urls.npmPackageName !== "t3") {
+    playbook = playbook
+      .replaceAll("`npx t3 serve`", `\`npx ${branding.urls.npmPackageName} serve\``)
+      .replaceAll("`npx t3 triage`", `\`npx ${branding.urls.npmPackageName} triage\``);
+  }
+  return applyBrandProductNames(playbook, branding);
+};
+
 export const buildTriageSeedPrompt = (input: {
   readonly contextFilePath: string;
   readonly entry: TriageEntry;
-}) => `A T3 Code user is having a problem with their install and started this \
-session ${input.entry.kind === "cli" ? "with `t3 triage`" : "from the T3 Code app"}.
+}) => {
+  const branding = getAppBranding();
+  const brand = (text: string) => applyBrandProductNames(text, branding);
+  const intro = brand(
+    `A T3 Code user is having a problem with their install and started this \
+session ${input.entry.kind === "cli" ? "with `t3 triage`" : "from the T3 Code app"}.`,
+  );
+  const instructions =
+    input.entry.kind === "cli"
+      ? "Follow the playbook below, starting by asking the user what went wrong."
+      : "Follow the playbook below. The message that sent you here may already describe what went wrong; if it does not, start by asking.";
+  return `${intro}
 
 Machine facts (versions, OS, paths, server liveness) are in the triage context file:
 
     ${input.contextFilePath}
 
-${
-  input.entry.kind === "cli"
-    ? "Follow the playbook below, starting by asking the user what went wrong."
-    : "Follow the playbook below. The message that sent you here may already describe what went wrong; if it does not, start by asking."
-}
+${instructions}
 
 ---
 
-${TRIAGE_PLAYBOOK}`;
+${buildTriagePlaybook()}`;
+};
 
 /** A clone the server made before the session started, or why it could not. */
 export type TriageSourceClone =
@@ -295,17 +344,23 @@ them do it. The database is in use by that server: read it, never lock it.
 `;
 
 export const buildTriageContext = (input: TriageContextInput) => {
+  const branding = getAppBranding();
+  const brand = (text: string) => applyBrandProductNames(text, branding);
   const entry = entryLines(input.entry);
-  return `# T3 Code triage context
+  const entryBefore =
+    input.entry.kind === "cli"
+      ? `- Triage CLI version: ${input.entry.cliVersion} (${brand("the `t3` that ran this command; the bug may have happened on another build")})`
+      : entry.before;
+  return `${brand("# T3 Code triage context")}
 
-Generated by ${entry.generatedBy} at ${input.generatedAt}.
+Generated by ${brand(entry.generatedBy)} at ${input.generatedAt}.
 
-${entry.before}
+${entryBefore}
 - OS: ${input.os}
 - Node: ${input.nodeVersion}
 ${entry.after === undefined ? "" : `${entry.after}\n`}- Server process: ${input.server}
-- Repo: https://github.com/pingdotgg/t3code
-${input.entry.kind === "app" ? IN_APP_SECTION : ""}${input.sourceClone === undefined ? "" : sourceSection(input.sourceClone)}
+- Repo: ${branding.urls.repository}
+${input.entry.kind === "app" ? brand(IN_APP_SECTION) : ""}${input.sourceClone === undefined ? "" : sourceSection(input.sourceClone)}
 ## Paths
 
 - State dir: ${input.paths.stateDir}
@@ -314,7 +369,7 @@ ${input.entry.kind === "app" ? IN_APP_SECTION : ""}${input.sourceClone === undef
 - Logs dir: ${input.paths.logsDir}
 - Service log (systemd/launchd service installs only): ${input.paths.serviceLogPath}
 - Desktop backend logs (glob; one file per backend plus rotated copies; written only when a backend crashes or fails to start): ${input.paths.desktopBackendLogGlob}
-- T3 Connect tunnel log (ndjson; what the server logged about its cloudflared connector, with rotated copies \`.1\` and \`.2\`): ${input.paths.relayClientLogPath}
+- ${brand("T3 Connect")} tunnel log (ndjson; what the server logged about its cloudflared connector, with rotated copies \`.1\` and \`.2\`): ${input.paths.relayClientLogPath}
 - Server trace (ndjson): ${input.paths.serverTracePath}
 - Provider event log: ${input.paths.providerEventLogPath}
 - Terminal logs: ${input.paths.terminalLogsDir}

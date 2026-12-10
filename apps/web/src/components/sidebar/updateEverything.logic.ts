@@ -9,6 +9,7 @@ import {
   type ServerConfig,
   type ServerSelfUpdateCapability,
 } from "@t3tools/contracts";
+import { formatCliInvocation } from "@t3tools/shared/branding";
 import { cliReleaseChannelOf, desktopUpdateChannelOf } from "@t3tools/shared/cliRelease";
 import { compareSemverVersions } from "@t3tools/shared/semver";
 import { msg, plural, part } from "gt-react";
@@ -400,7 +401,11 @@ export function collectChannelSwitchTargets(
     ) {
       skip(
         resolve(
-          msg`run \`${{ command: `t3 update --channel ${release.channel === "nightly" ? "nightly" : "stable"} --allow-downgrade` }}\` there`,
+          msg`run \`${{
+            command: formatCliInvocation(
+              `update --channel ${release.channel === "nightly" ? "nightly" : "stable"} --allow-downgrade`,
+            ),
+          }}\` there`,
         ),
       );
       continue;

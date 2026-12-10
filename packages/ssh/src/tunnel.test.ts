@@ -10,6 +10,12 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NetService from "@t3tools/shared/Net";
+import {
+  DEFAULT_APP_BRANDING,
+  registerAppBranding,
+  resetAppBrandingForTests,
+} from "@t3tools/shared/branding";
+import { afterEach } from "vite-plus/test";
 import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -1512,4 +1518,83 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("remote stop sc
       assert.isFalse(yield* fs.exists(`${stateDir}/pid`), "the stopped server is still on record");
     }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );
+});
+
+describe("branded SSH remote runner and launch scripts", () => {
+  afterEach(() => {
+    resetAppBrandingForTests();
+  });
+
+  it("uses branded cliCommand, home dir, archive name, and ignores an upstream t3 binary on PATH", () => {
+    registerAppBranding({
+      ...DEFAULT_APP_BRANDING,
+      baseName: "Papilot",
+      cliCommand: "papilot",
+      envPrefix: "PAPILOT_",
+      serviceName: "papilot",
+      defaultHomeDirName: ".papilot3",
+      urls: {
+        ...DEFAULT_APP_BRANDING.urls,
+        website: "https://github.com/cu1ch3n/papilot3",
+        desktopReleaseRepository: "cu1ch3n/papilot3",
+        installShUrl: "https://raw.githubusercontent.com/cu1ch3n/papilot3/main/scripts/install.sh",
+      },
+    });
+
+    const runner = SshTunnel.buildRemoteT3RunnerScript({ archiveVersion: "1.2.3" });
+    assert.include(runner, "command -v papilot");
+    assert.include(runner, '"papilot v$T3_ARCHIVE_VERSION"');
+    assert.include(runner, "$HOME/.papilot3/runtime/versions/$T3_ARCHIVE_VERSION");
+    assert.include(runner, '[ -x "$T3_RUNTIME_DIR/papilot" ]');
+    assert.include(runner, 'T3_ARCHIVE="papilot-$T3_ARCHIVE_VERSION-$T3_PLATFORM_KEY.tar.gz"');
+    assert.include(runner, 'exec "$T3_RUNTIME_DIR/papilot" "$@"');
+    assert.include(
+      runner,
+      "https://raw.githubusercontent.com/cu1ch3n/papilot3/main/scripts/install.sh",
+    );
+    assert.notInclude(runner, "command -v t3");
+    assert.notInclude(runner, "$HOME/.t3");
+    assert.notInclude(runner, "papilot.ai");
+
+    const launch = SshTunnel.buildRemoteLaunchScript({ archiveVersion: "1.2.3" });
+    assert.include(launch, 'STATE_DIR="$HOME/.papilot3/ssh-launch/$STATE_KEY"');
+    assert.include(launch, 'DEFAULT_SERVER_HOME="$HOME/.papilot3"');
+    assert.include(launch, 'RUNNER_FILE="$STATE_DIR/run-papilot.sh"');
+    assert.include(launch, 'cmp -s "$RUNNER_FILE" "$SIBLING_DIR/run-papilot.sh"');
+    assert.notInclude(launch, "run-t3.sh");
+    assert.notInclude(launch, "$HOME/.t3");
+    assert.notInclude(launch, "Remote T3 server");
+
+    // Execute the generated runner with an upstream `t3` AND a branded `papilot` on PATH.
+    const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "papilot-ssh-runner-"));
+    try {
+      const binDir = NodePath.join(tmpDir, "bin");
+      const homeDir = NodePath.join(tmpDir, "home");
+      NodeFS.mkdirSync(binDir, { recursive: true });
+      NodeFS.mkdirSync(homeDir, { recursive: true });
+      NodeFS.writeFileSync(
+        NodePath.join(binDir, "t3"),
+        '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "t3 v1.2.3"; exit 0; fi\necho "WRONG_T3"\n',
+        { mode: 0o755 },
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(binDir, "papilot"),
+        '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "papilot v1.2.3"; exit 0; fi\necho "BRANDED_PAPILOT:$*"\n',
+        { mode: 0o755 },
+      );
+      const runnerPath = NodePath.join(tmpDir, "run-papilot.sh");
+      NodeFS.writeFileSync(runnerPath, `${runner}\n`, { mode: 0o755 });
+      const result = NodeChildProcess.spawnSync(runnerPath, ["status"], {
+        encoding: "utf8",
+        env: {
+          HOME: homeDir,
+          PATH: `${binDir}:/usr/bin:/bin`,
+        },
+      });
+      assert.strictEqual(result.status, 0, result.stderr);
+      assert.strictEqual(result.stdout.trim(), "BRANDED_PAPILOT:status");
+    } finally {
+      NodeFS.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

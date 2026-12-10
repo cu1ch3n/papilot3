@@ -47,7 +47,7 @@ export function cliArchiveTarCommand(
 }
 
 export function cliArchiveFileName(version: string, platformKey: CliArchivePlatformKey): string {
-  return `t3-${version}-${platformKey}.${platformKey.startsWith("win32") ? "zip" : "tar.gz"}`;
+  return `${getAppBranding().cliCommand}-${version}-${platformKey}.${platformKey.startsWith("win32") ? "zip" : "tar.gz"}`;
 }
 
 function defaultCliReleaseDownloadBaseUrl(): string {
@@ -168,13 +168,22 @@ export function newestCliReleaseVersion(
   return undefined;
 }
 
-const NpmReleaseMigrationManifest = Schema.Struct({
-  t3code: Schema.Struct({ databaseMigration: Schema.Int }),
-});
-const decodeNpmReleaseMigrationManifest = Schema.decodeUnknownOption(NpmReleaseMigrationManifest);
+/** The npm manifest field that carries release metadata; the launcher writes it, the server reads it. */
+export function npmReleaseMetadataKey(): string {
+  return getAppBranding().serviceName;
+}
 
-/** Highest database migration a release's server knows, from its npm `t3` manifest. */
+const decodeNpmReleaseManifest = Schema.decodeUnknownOption(
+  Schema.Record(Schema.String, Schema.Unknown),
+);
+const decodeNpmReleaseMetadata = Schema.decodeUnknownOption(
+  Schema.Struct({ databaseMigration: Schema.Int }),
+);
+
+/** Highest database migration a release's server knows, from its npm manifest. */
 export function npmReleaseDatabaseMigration(manifest: unknown): number | undefined {
-  return Option.getOrUndefined(decodeNpmReleaseMigrationManifest(manifest))?.t3code
-    .databaseMigration;
+  const metadata = Option.getOrUndefined(decodeNpmReleaseManifest(manifest))?.[
+    npmReleaseMetadataKey()
+  ];
+  return Option.getOrUndefined(decodeNpmReleaseMetadata(metadata))?.databaseMigration;
 }

@@ -1,0 +1,610 @@
+{
+  "entries": [
+    {
+      "path": ".github/actions/setup-ci-deps/action.yml",
+      "token": "pingdotgg",
+      "reason": "Upstream-sync tooling: rebrand, diff-guard, or identity-scanner infrastructure",
+      "maxMatches": 1
+    },
+    {
+      "path": ".github/actions/setup-ci-deps/action.yml",
+      "token": "t3code",
+      "reason": "Upstream-sync tooling: rebrand, diff-guard, or identity-scanner infrastructure",
+      "maxMatches": 1
+    },
+    {
+      "path": ".github/workflows/papilot-ci.yml",
+      "token": "pingdotgg",
+      "reason": "Upstream-sync tooling: rebrand, diff-guard, or identity-scanner infrastructure",
+      "maxMatches": 1
+    },
+    {
+      "path": ".github/workflows/papilot-ci.yml",
+      "token": "t3code",
+      "reason": "Upstream-sync tooling: rebrand, diff-guard, or identity-scanner infrastructure",
+      "maxMatches": 2
+    },
+    {
+      "path": ".github/workflows/papilot-relay-deploy.yml",
+      "token": "t3code",
+      "reason": "Upstream-sync tooling: rebrand, diff-guard, or identity-scanner infrastructure",
+      "maxMatches": 1
+    },
+    {
+      "path": ".github/workflows/papilot-upstream-sync-check.yml",
+      "token": "pingdotgg",
+      "reason": "Upstream-sync tooling: rebrand, diff-guard, or identity-scanner infrastructure",
+      "maxMatches": 2
+    },
+    {
+      "path": ".github/workflows/papilot-upstream-sync-check.yml",
+      "token": "t3code",
+      "reason": "Upstream-sync tooling: rebrand, diff-guard, or identity-scanner infrastructure",
+      "maxMatches": 2
+    },
+    {
+      "path": "apps/mobile-nitro/src/cloud/config.test.ts",
+      "token": "t3.codes",
+      "reason": "Pinned test fixture: explicitly asserts default-brand, legacy-service, or anti-leak behavior",
+      "maxMatches": 1
+    },
+    {
+      "path": "apps/mobile-nitro/src/navigation/appLinks.test.ts",
+      "token": "t3-scheme",
+      "reason": "Pinned test fixture: explicitly asserts default-brand, legacy-service, or anti-leak behavior",
+      "maxMatches": 2
+    },
+    {
+      "path": "apps/mobile-nitro/src/navigation/appLinks.test.ts",
+      "token": "t3.codes",
+      "reason": "Pinned test fixture: explicitly asserts default-brand, legacy-service, or anti-leak behavior",
+      "maxMatches": 1
+    },
+    {
+      "path": "apps/mobile-nitro/src/navigation/appLinks.test.ts",
+      "token": "t3code",
+      "reason": "Pinned test fixture: explicitly asserts default-brand, legacy-service, or anti-leak behavior",
+      "maxMatches": 1
+    },
+    {
+      "path": "apps/mobile/app.config.test.ts",
+      "token": "pingdotgg",
+      "reason": "Pinned test fixture: explicitly asserts default-brand, legacy-service, or anti-leak behavior",
+      "maxMatches": 1
+    },
+    {
+      "path": "apps/mobile/app.config.test.ts",
+      "token": "T3 Code",
+      "reason": "Pinned test fixture: explicitly asserts default-brand, legacy-service, or anti-leak behavior",
+      "maxMatches": 2
+    },
+    {
+      "path": "apps/mobile/app.config.test.ts",
+      "token": "t3.codes",
+      "reason": "Pinned test fixture: explicitly asserts default-brand, legacy-service, or anti-leak behavior",
+      "maxMatches": 1
+    },
+    {
+      "path": "docs/papilot/architecture.md",
+      "token": "T3 Code",
+      "reason": "Fork documentation: internal Papilot fork architecture and upstream-sync notes",
+      "maxMatches": 13
+    },
+    {
+      "path": "docs/papilot/architecture.md",
+      "token": "t3code",
+      "reason": "Fork documentation: internal Papilot fork architecture and upstream-sync notes",
+      "maxMatches": 1
+    },
+    {
+      "path": "docs/papilot/development.md",
+      "token": ".t3-home",
+      "reason": "Fork documentation: internal Papilot fork architecture and upstream-sync notes",
+      "maxMatches": 3
+    },
+    {
+      "path": "docs/papilot/development.md",
+      "token": "pingdotgg",
+      "reason": "Fork documentation: internal Papilot fork architecture and upstream-sync notes",
+      "maxMatches": 1
+    },
+    {
+      "path": "docs/papilot/development.md",
+      "token": "T3 Code",
+      "reason": "Fork documentation: internal Papilot fork architecture and upstream-sync notes",
+      "maxMatches": 2
+    },
+    {
+      "path": "docs/papilot/development.md",
+      "token": "t3code",
+      "reason": "Fork documentation: internal Papilot fork architecture and upstream-sync notes",
+      "maxMatches": 3
+    },
+    {
+      "path": "docs/papilot/parity.md",
+      "token": "T3 Code",
+      "reason": "Fork documentation: internal Papilot fork architecture and upstream-sync notes",
+      "maxMatches": 6
+    },
+    {
+      "path": "docs/papilot/privacy-notes.md",
+      "token": "pingdotgg",
+      "reason": "Fork documentation: internal Papilot fork architecture and upstream-sync notes",
+      "maxMatches": 1
+    },
+    {
+      "path": "docs/papilot/privacy-notes.md",
+      "token": "t3.codes",
+      "reason": "Fork documentation: internal Papilot fork architecture and upstream-sync notes",
+      "maxMatches": 4
+    },
+    {
+      "path": "docs/papilot/README.md",
+      "token": "pingdotgg",
+      "reason": "Fork documentation: internal Papilot fork architecture and upstream-sync notes",
+      "maxMatches": 1
+    },
+    {
+      "path": "docs/papilot/README.md",
+      "token": "T3 Code",
+      "reason": "Fork documentation: internal Papilot fork architecture and upstream-sync notes",
+      "maxMatches": 7
+    },
+    {
+      "path": "docs/papilot/README.md",
+      "token": "t3code",
+      "reason": "Fork documentation: internal Papilot fork architecture and upstream-sync notes",
+      "maxMatches": 2
+    },
+    {
+      "path": "docs/papilot/rebrand-design.md",
+      "token": ".t3-home",
+      "reason": "Upstream-sync tooling: rebrand design record quoting the upstream identifiers it inventories",
+      "maxMatches": 14
+    },
+    {
+      "path": "docs/papilot/rebrand-design.md",
+      "token": "pingdotgg",
+      "reason": "Upstream-sync tooling: rebrand design record quoting the upstream identifiers it inventories",
+      "maxMatches": 7
+    },
+    {
+      "path": "docs/papilot/rebrand-design.md",
+      "token": "run-t3",
+      "reason": "Upstream-sync tooling: rebrand design record quoting the upstream identifiers it inventories",
+      "maxMatches": 2
+    },
+    {
+      "path": "docs/papilot/rebrand-design.md",
+      "token": "T3 Code",
+      "reason": "Upstream-sync tooling: rebrand design record quoting the upstream identifiers it inventories",
+      "maxMatches": 10
+    },
+    {
+      "path": "docs/papilot/rebrand-design.md",
+      "token": "t3-scheme",
+      "reason": "Upstream-sync tooling: rebrand design record quoting the upstream identifiers it inventories",
+      "maxMatches": 2
+    },
+    {
+      "path": "docs/papilot/rebrand-design.md",
+      "token": "t3.codes",
+      "reason": "Upstream-sync tooling: rebrand design record quoting the upstream identifiers it inventories",
+      "maxMatches": 10
+    },
+    {
+      "path": "docs/papilot/rebrand-design.md",
+      "token": "T3Code",
+      "reason": "Upstream-sync tooling: rebrand design record quoting the upstream identifiers it inventories",
+      "maxMatches": 1
+    },
+    {
+      "path": "docs/papilot/rebrand-design.md",
+      "token": "t3code",
+      "reason": "Upstream-sync tooling: rebrand design record quoting the upstream identifiers it inventories",
+      "maxMatches": 11
+    },
+    {
+      "path": "docs/papilot/rebrand-design.md",
+      "token": "T3Tools",
+      "reason": "Upstream-sync tooling: rebrand design record quoting the upstream identifiers it inventories",
+      "maxMatches": 1
+    },
+    {
+      "path": "docs/papilot/rebrand-inventory.md",
+      "token": ".t3-home",
+      "reason": "Upstream-sync tooling: generated identity inventory quoting upstream identifiers",
+      "maxMatches": 11
+    },
+    {
+      "path": "docs/papilot/rebrand-inventory.md",
+      "token": "pingdotgg",
+      "reason": "Upstream-sync tooling: generated identity inventory quoting upstream identifiers",
+      "maxMatches": 35
+    },
+    {
+      "path": "docs/papilot/rebrand-inventory.md",
+      "token": "run-t3",
+      "reason": "Upstream-sync tooling: generated identity inventory quoting upstream identifiers",
+      "maxMatches": 6
+    },
+    {
+      "path": "docs/papilot/rebrand-inventory.md",
+      "token": "T3 Code",
+      "reason": "Upstream-sync tooling: generated identity inventory quoting upstream identifiers",
+      "maxMatches": 42
+    },
+    {
+      "path": "docs/papilot/rebrand-inventory.md",
+      "token": "t3.codes",
+      "reason": "Upstream-sync tooling: generated identity inventory quoting upstream identifiers",
+      "maxMatches": 32
+    },
+    {
+      "path": "docs/papilot/rebrand-inventory.md",
+      "token": "T3Code",
+      "reason": "Upstream-sync tooling: generated identity inventory quoting upstream identifiers",
+      "maxMatches": 16
+    },
+    {
+      "path": "docs/papilot/rebrand-inventory.md",
+      "token": "t3code",
+      "reason": "Upstream-sync tooling: generated identity inventory quoting upstream identifiers",
+      "maxMatches": 57
+    },
+    {
+      "path": "docs/papilot/rebrand-inventory.md",
+      "token": "T3Tools",
+      "reason": "Upstream-sync tooling: generated identity inventory quoting upstream identifiers",
+      "maxMatches": 9
+    },
+    {
+      "path": "docs/papilot/relay.md",
+      "token": "t3-scheme",
+      "reason": "Fork documentation: internal Papilot fork architecture and upstream-sync notes",
+      "maxMatches": 1
+    },
+    {
+      "path": "docs/papilot/relay.md",
+      "token": "t3code",
+      "reason": "Fork documentation: internal Papilot fork architecture and upstream-sync notes",
+      "maxMatches": 3
+    },
+    {
+      "path": "docs/papilot/upstream-sync.md",
+      "token": "pingdotgg",
+      "reason": "Fork documentation: internal Papilot fork architecture and upstream-sync notes",
+      "maxMatches": 1
+    },
+    {
+      "path": "docs/papilot/upstream-sync.md",
+      "token": "t3code",
+      "reason": "Fork documentation: internal Papilot fork architecture and upstream-sync notes",
+      "maxMatches": 1
+    },
+    {
+      "path": "docs/papilot/user-todo.md",
+      "token": ".t3-home",
+      "reason": "Fork documentation: internal Papilot fork architecture and upstream-sync notes",
+      "maxMatches": 1
+    },
+    {
+      "path": "packaging/aur/scripts/release.sh",
+      "token": "t3code",
+      "reason": "Tracked upstream AUR template directory names; the published package names are Papilot's",
+      "maxMatches": 2
+    },
+    {
+      "path": "infra/relay/package.json",
+      "token": "t3code",
+      "reason": "Relay-staging boundary: file owned by parallel papilot/relay-staging branch",
+      "maxMatches": 1
+    },
+    {
+      "path": "infra/relay/src/db.ts",
+      "token": "t3-relay-db",
+      "reason": "Live PlanetScale database name: renaming it would replace the production database",
+      "maxMatches": 1
+    },
+    {
+      "path": "infra/relay/src/observability.ts",
+      "token": "T3 Code",
+      "reason": "Relay-staging boundary: file owned by parallel papilot/relay-staging branch",
+      "maxMatches": 4
+    },
+    {
+      "path": "papilot/scripts/check-identity.test.ts",
+      "token": ".t3-home",
+      "reason": "Upstream-sync tooling: rebrand, diff-guard, or identity-scanner infrastructure",
+      "maxMatches": 2
+    },
+    {
+      "path": "papilot/scripts/check-identity.test.ts",
+      "token": "pingdotgg",
+      "reason": "Upstream-sync tooling: rebrand, diff-guard, or identity-scanner infrastructure",
+      "maxMatches": 2
+    },
+    {
+      "path": "papilot/scripts/check-identity.test.ts",
+      "token": "run-t3",
+      "reason": "Upstream-sync tooling: rebrand, diff-guard, or identity-scanner infrastructure",
+      "maxMatches": 2
+    },
+    {
+      "path": "papilot/scripts/check-identity.test.ts",
+      "token": "T3 Code",
+      "reason": "Upstream-sync tooling: rebrand, diff-guard, or identity-scanner infrastructure",
+      "maxMatches": 15
+    },
+    {
+      "path": "papilot/scripts/check-identity.test.ts",
+      "token": "t3-scheme",
+      "reason": "Upstream-sync tooling: rebrand, diff-guard, or identity-scanner infrastructure",
+      "maxMatches": 3
+    },
+    {
+      "path": "papilot/scripts/check-identity.test.ts",
+      "token": "t3.codes",
+      "reason": "Upstream-sync tooling: rebrand, diff-guard, or identity-scanner infrastructure",
+      "maxMatches": 2
+    },
+    {
+      "path": "papilot/scripts/check-identity.test.ts",
+      "token": "t3code",
+      "reason": "Upstream-sync tooling: rebrand, diff-guard, or identity-scanner infrastructure",
+      "maxMatches": 21
+    },
+    {
+      "path": "papilot/scripts/check-identity.test.ts",
+      "token": "T3Code",
+      "reason": "Upstream-sync tooling: rebrand, diff-guard, or identity-scanner infrastructure",
+      "maxMatches": 2
+    },
+    {
+      "path": "papilot/scripts/check-identity.test.ts",
+      "token": "T3Tools",
+      "reason": "Upstream-sync tooling: rebrand, diff-guard, or identity-scanner infrastructure",
+      "maxMatches": 2
+    },
+    {
+      "path": "papilot/scripts/check-identity.ts",
+      "token": ".t3-home",
+      "reason": "Upstream-sync tooling: rebrand, diff-guard, or identity-scanner infrastructure",
+      "maxMatches": 2
+    },
+    {
+      "path": "papilot/scripts/check-identity.ts",
+      "token": "pingdotgg",
+      "reason": "Upstream-sync tooling: rebrand, diff-guard, or identity-scanner infrastructure",
+      "maxMatches": 2
+    },
+    {
+      "path": "papilot/scripts/check-identity.ts",
+      "token": "run-t3",
+      "reason": "Upstream-sync tooling: rebrand, diff-guard, or identity-scanner infrastructure",
+      "maxMatches": 2
+    },
+    {
+      "path": "papilot/scripts/check-identity.ts",
+      "token": "T3 Code",
+      "reason": "Upstream-sync tooling: rebrand, diff-guard, or identity-scanner infrastructure",
+      "maxMatches": 2
+    },
+    {
+      "path": "papilot/scripts/check-identity.ts",
+      "token": "t3-scheme",
+      "reason": "Upstream-sync tooling: rebrand, diff-guard, or identity-scanner infrastructure",
+      "maxMatches": 3
+    },
+    {
+      "path": "papilot/scripts/check-identity.ts",
+      "token": "t3.codes",
+      "reason": "Upstream-sync tooling: rebrand, diff-guard, or identity-scanner infrastructure",
+      "maxMatches": 2
+    },
+    {
+      "path": "papilot/scripts/check-identity.ts",
+      "token": "t3code",
+      "reason": "Upstream-sync tooling: rebrand, diff-guard, or identity-scanner infrastructure",
+      "maxMatches": 6
+    },
+    {
+      "path": "papilot/scripts/check-identity.ts",
+      "token": "T3Code",
+      "reason": "Upstream-sync tooling: rebrand, diff-guard, or identity-scanner infrastructure",
+      "maxMatches": 2
+    },
+    {
+      "path": "papilot/scripts/check-identity.ts",
+      "token": "T3Tools",
+      "reason": "Upstream-sync tooling: rebrand, diff-guard, or identity-scanner infrastructure",
+      "maxMatches": 2
+    },
+    {
+      "path": "papilot/scripts/check-upstream-diff.ts",
+      "token": "pingdotgg",
+      "reason": "Upstream-sync tooling: rebrand, diff-guard, or identity-scanner infrastructure",
+      "maxMatches": 1
+    },
+    {
+      "path": "papilot/scripts/check-upstream-diff.ts",
+      "token": "t3code",
+      "reason": "Upstream-sync tooling: rebrand, diff-guard, or identity-scanner infrastructure",
+      "maxMatches": 1
+    },
+    {
+      "path": "papilot/scripts/generate-install-scripts.test.ts",
+      "token": "pingdotgg",
+      "reason": "Pinned test fixture: explicitly asserts default-brand, legacy-service, or anti-leak behavior",
+      "maxMatches": 4
+    },
+    {
+      "path": "papilot/scripts/generate-install-scripts.test.ts",
+      "token": "T3 Code",
+      "reason": "Pinned test fixture: explicitly asserts default-brand, legacy-service, or anti-leak behavior",
+      "maxMatches": 2
+    },
+    {
+      "path": "papilot/scripts/generate-install-scripts.test.ts",
+      "token": "t3.codes",
+      "reason": "Pinned test fixture: explicitly asserts default-brand, legacy-service, or anti-leak behavior",
+      "maxMatches": 2
+    },
+    {
+      "path": "papilot/scripts/generate-install-scripts.test.ts",
+      "token": "t3code",
+      "reason": "Pinned test fixture: explicitly asserts default-brand, legacy-service, or anti-leak behavior",
+      "maxMatches": 4
+    },
+    {
+      "path": "papilot/scripts/identity-inventory.ts",
+      "token": ".t3-home",
+      "reason": "Upstream-sync tooling: identity inventory that spells the upstream vocabulary it measures",
+      "maxMatches": 3
+    },
+    {
+      "path": "papilot/scripts/identity-inventory.ts",
+      "token": "pingdotgg",
+      "reason": "Upstream-sync tooling: identity inventory that spells the upstream vocabulary it measures",
+      "maxMatches": 4
+    },
+    {
+      "path": "papilot/scripts/identity-inventory.ts",
+      "token": "T3 Code",
+      "reason": "Upstream-sync tooling: identity inventory that spells the upstream vocabulary it measures",
+      "maxMatches": 2
+    },
+    {
+      "path": "papilot/scripts/identity-inventory.ts",
+      "token": "t3.codes",
+      "reason": "Upstream-sync tooling: identity inventory that spells the upstream vocabulary it measures",
+      "maxMatches": 1
+    },
+    {
+      "path": "papilot/scripts/identity-inventory.ts",
+      "token": "t3code",
+      "reason": "Upstream-sync tooling: identity inventory that spells the upstream vocabulary it measures",
+      "maxMatches": 2
+    },
+    {
+      "path": "papilot/scripts/rebrand.ts",
+      "token": "t3code",
+      "reason": "Upstream-sync tooling: rebrand, diff-guard, or identity-scanner infrastructure",
+      "maxMatches": 1
+    },
+    {
+      "path": "papilot/UPSTREAM_PATCHES.md",
+      "token": ".t3-home",
+      "reason": "Patch ledger: documents upstream files and branding seams",
+      "maxMatches": 6
+    },
+    {
+      "path": "papilot/UPSTREAM_PATCHES.md",
+      "token": "pingdotgg",
+      "reason": "Patch ledger: documents upstream files and branding seams",
+      "maxMatches": 1
+    },
+    {
+      "path": "papilot/UPSTREAM_PATCHES.md",
+      "token": "T3 Code",
+      "reason": "Patch ledger: documents upstream files and branding seams",
+      "maxMatches": 3
+    },
+    {
+      "path": "papilot/UPSTREAM_PATCHES.md",
+      "token": "t3-scheme",
+      "reason": "Patch ledger: documents upstream files and branding seams",
+      "maxMatches": 3
+    },
+    {
+      "path": "papilot/UPSTREAM_PATCHES.md",
+      "token": "t3.codes",
+      "reason": "Patch ledger: documents upstream files and branding seams",
+      "maxMatches": 2
+    },
+    {
+      "path": "papilot/UPSTREAM_PATCHES.md",
+      "token": "t3code",
+      "reason": "Patch ledger: documents upstream files and branding seams",
+      "maxMatches": 10
+    },
+    {
+      "path": "papilot/UPSTREAM_PATCHES.md",
+      "token": "T3Code",
+      "reason": "Patch ledger: documents upstream files and branding seams",
+      "maxMatches": 1
+    },
+    {
+      "path": "papilot/UPSTREAM_PATCHES.md",
+      "token": "T3Tools",
+      "reason": "Patch ledger: documents upstream files and branding seams",
+      "maxMatches": 1
+    },
+    {
+      "path": "README.md",
+      "token": "pingdotgg",
+      "reason": "License/attribution: explicit fork attribution or upstream trademark notice",
+      "maxMatches": 1
+    },
+    {
+      "path": "README.md",
+      "token": "T3 Code",
+      "reason": "License/attribution: explicit fork attribution or upstream trademark notice",
+      "maxMatches": 3
+    },
+    {
+      "path": "README.md",
+      "token": "t3code",
+      "reason": "License/attribution: explicit fork attribution or upstream trademark notice",
+      "maxMatches": 1
+    },
+    {
+      "path": "TRADEMARK.md",
+      "token": "pingdotgg",
+      "reason": "License/attribution: explicit fork attribution or upstream trademark notice",
+      "maxMatches": 2
+    },
+    {
+      "path": "TRADEMARK.md",
+      "token": "T3 Code",
+      "reason": "License/attribution: explicit fork attribution or upstream trademark notice",
+      "maxMatches": 8
+    },
+    {
+      "path": "TRADEMARK.md",
+      "token": "t3.codes",
+      "reason": "License/attribution: explicit fork attribution or upstream trademark notice",
+      "maxMatches": 6
+    },
+    {
+      "path": "TRADEMARK.md",
+      "token": "t3code",
+      "reason": "License/attribution: explicit fork attribution or upstream trademark notice",
+      "maxMatches": 3
+    },
+    {
+      "path": "apps/mobile/src/widgets/agentActivityWidgetTimeline.test.ts",
+      "token": "t3-scheme",
+      "reason": "Pinned test fixture: explicitly asserts default-brand, legacy-service, or anti-leak behavior",
+      "maxMatches": 3
+    },
+    {
+      "path": "apps/mobile/src/widgets/agentActivityWidgetTimeline.test.ts",
+      "token": "t3code",
+      "reason": "Pinned test fixture: explicitly asserts default-brand, legacy-service, or anti-leak behavior",
+      "maxMatches": 3
+    },
+    {
+      "path": "infra/relay/src/accounts/AccountEmails.test.ts",
+      "token": "T3 Code",
+      "reason": "Pinned test fixture: explicitly asserts default-brand, legacy-service, or anti-leak behavior",
+      "maxMatches": 2
+    },
+    {
+      "path": "infra/relay/src/accounts/AccountEmails.test.ts",
+      "token": "t3.codes",
+      "reason": "Pinned test fixture: explicitly asserts default-brand, legacy-service, or anti-leak behavior",
+      "maxMatches": 1
+    }
+  ]
+}

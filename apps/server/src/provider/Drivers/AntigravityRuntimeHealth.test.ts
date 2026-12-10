@@ -91,11 +91,16 @@ const makeHarness = Effect.fn("AntigravityRuntimeHealthTest.makeHarness")(functi
   yield* fs.writeFileString(versionFile, "1.5.12");
   if (symlink) yield* fs.symlink(initialTarget, executable);
 
+  const isolatedPath = `${root}:${path.dirname(node)}:/usr/bin:/bin`;
+  const isolatedEnvironment = { ...environment, HOME: root, PATH: isolatedPath };
   const installation = yield* AntigravityInstallation.makeAntigravityInstallation({
     baseDir: root,
     releaseAsset: null,
     updateChecksEnabled: Effect.succeed(false),
-  });
+  }).pipe(
+    Effect.provideService(HostProcess.Environment, isolatedEnvironment),
+    Effect.provideService(HostProcess.HomeDirectory, root),
+  );
   const instance = yield* AntigravityDriver.create({
     instanceId: ProviderInstanceId.make(path.basename(root)),
     displayName: "Antigravity",
@@ -105,10 +110,15 @@ const makeHarness = Effect.fn("AntigravityRuntimeHealthTest.makeHarness")(functi
       ...(source === "override" ? { binaryPath: executable } : {}),
     },
     environment: [
-      { name: "PATH", value: `${root}:${environment.PATH ?? ""}`, sensitive: false },
-      { name: "T3_ACP_ANTIGRAVITY", value: "1", sensitive: false },
+      { name: "HOME", value: root, sensitive: false },
+      { name: "PATH", value: isolatedPath, sensitive: false },
+      { name: "PAPILOT_ACP_ANTIGRAVITY", value: "1", sensitive: false },
     ],
-  }).pipe(Effect.provideService(AntigravityInstallation.AntigravityInstallation, installation));
+  }).pipe(
+    Effect.provideService(HostProcess.Environment, isolatedEnvironment),
+    Effect.provideService(HostProcess.HomeDirectory, root),
+    Effect.provideService(AntigravityInstallation.AntigravityInstallation, installation),
+  );
   if (!instance.refreshModels) return yield* Effect.die("Antigravity model refresh is missing");
   return {
     fs,

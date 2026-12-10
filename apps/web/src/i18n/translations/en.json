@@ -11515,13 +11515,21 @@
     " with Premier."
   ],
   "b585750ca136f35d": "Not linked",
-  "9a17753b519411c1": "You confirm the link on t3.chat.",
+  "008bf662f51a4093": "You confirm the link in your browser.",
   "1cfb37b6d2f91c9e": "Unlinking…",
   "924e0352121dc0b3": "Unlink",
   "e544353b2d8a5979": "Opening…",
   "7a4db055ee56bc24": "Link T3 Chat",
   "047c980f665d118c": [
     "Premier · up to ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " tunnels"
+  ],
+  "5aa06d263412a584": [
+    "Pro · up to ",
     {
       "i": 1,
       "v": "v"
@@ -11560,13 +11568,16 @@
   ],
   "c62b030942233a2e": "Could not load T3 Chat link",
   "2b1386a3500f4e07": "This T3 Connect server does not support T3 Chat linking.",
-  "ac298836b1483a1a": [
+  "d38f3f9ff65d8774": [
     "Confirm on",
     " ",
     {
       "t": "a",
       "i": 1,
-      "c": "t3.chat"
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
     },
     ", then select Refresh."
   ],

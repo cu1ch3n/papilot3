@@ -127,6 +127,12 @@
               "packages/provider-testing/**/*"
             ],
             "options": { "diagnosticSeverity": { "effectFnOpportunity": "off" } }
+          },
+          {
+            // infra/relay keeps its upstream workspace package name for workflow/lockfile
+            // compatibility while its shipped runtime Effect service keys use "papilot-relay/".
+            "include": ["**/infra/relay/**/*"],
+            "options": { "diagnosticSeverity": { "deterministicKeys": "off" } }
           }
         ]
       }
