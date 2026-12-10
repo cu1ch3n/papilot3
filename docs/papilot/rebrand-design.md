@@ -21,9 +21,9 @@ Branch `papilot/rebrand-v2`, based on `84e5240c28` (the previous head of `papilo
 
 **Implementation status (2026-12-10).** Revision 3 is implemented on this branch up to the release-output scan. Main `a2fc1fe89d` (the paper annotation loop) is merged in. The scan passes on the staged web client, the server, the desktop bundle and the macOS arm64 CLI archive. A packaged desktop bundle pairs with the live `dev:web` frontend. Mobile, Nitro and relay outputs were not built or scanned. Against main, `vp run check:changed` passes. The numbers below are measured from the real diff.
 
-- **Footprint.** Against upstream `db982ed7f4`, the upstream-diff guard counts 784 files outside Papilot-owned paths: 545 are in the ledger and 239 are codemod-only. Nitro and marketing files are now recorded one by one instead of by directory glob, so files whose diff is codemod output moved out of the ledger count.
-  - The build-branded areas (web, server, desktop, packages and scripts) account for 285 changed paths. Most of them are seams that still read `packages/shared/src/branding.ts`.
-  - The codemod areas that steps 6–8 have not reached account for mobile 152, Nitro 106, relay 76, marketing 40 and the docs site 5.
+- **Footprint.** Against upstream `db982ed7f4`, the upstream-diff guard counts 816 files outside Papilot-owned paths: 541 are in the ledger and 275 are codemod-only. Nitro, marketing and user-guide files are recorded one by one instead of by directory glob, so files whose diff is codemod output moved out of the ledger count. The marketing count includes the removed upstream endorsements and their avatars.
+  - The build-branded areas (web, server, desktop, packages and scripts) account for 296 changed paths. Most of them are seams that still read `packages/shared/src/branding.ts`.
+  - The codemod areas that steps 6–8 have not reached account for mobile 152, Nitro 106, relay 76, marketing 61 and the docs site 5.
   - The §1.5 estimate of 16 files is not reached yet. It assumes step 4 deletes `branding.ts` and its consumers.
 - **Allowlist: 106 entries,** down from the 164 counted in §4.1. Counts are now exact: the check fails when an entry pins more hits than the scan finds, so the 69 entries for paths the scan never reads were dropped. By category:
   - Papilot tooling: 38;

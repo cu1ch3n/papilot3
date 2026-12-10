@@ -538,7 +538,7 @@
       "path": "papilot/UPSTREAM_PATCHES.md",
       "token": "T3 Code",
       "reason": "Patch ledger: documents upstream files and branding seams",
-      "maxMatches": 4
+      "maxMatches": 3
     },
     {
       "path": "papilot/UPSTREAM_PATCHES.md",

@@ -586,7 +586,7 @@ export function formatCliInvocation(
 const NPX_T3_PATTERN = /\bnpx\s+t3(@[A-Za-z0-9._-]+)?\b/g;
 const STANDALONE_T3_UPPER_PATTERN = /(?<![A-Za-z0-9_./\\-])T3\b(?![ -](?:Chat|Tools)\b)/g;
 const STANDALONE_T3_LOWER_PATTERN =
-  /(?<![A-Za-z0-9_./\\-])t3(?![A-Za-z0-9_-]|\.(?:json|chat|codes)\b| chat\b)/g;
+  /(?<![A-Za-z0-9_./\\-])t3(?![A-Za-z0-9_-]|\.(?:chat|codes)\b| chat\b)/g;
 
 /**
  * Rewrites upstream product names (`T3 Connect`, `T3 Account`, `T3 Code`, `T3 home`, standalone

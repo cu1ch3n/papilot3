@@ -29,6 +29,12 @@ export const config: VercelConfig = {
     },
   ],
   redirects: [
+    // The previous Papilot site published its privacy notice at /privacy/.
+    {
+      source: "/privacy",
+      destination: "/privacy-policy",
+      permanent: true,
+    },
     {
       source: "/app",
       destination: "https://app.papilot.ai",
