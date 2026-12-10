@@ -107,9 +107,18 @@ export const buildNpmLauncher = Effect.fn("buildNpmLauncher")(function* (input: 
   );
   const binName = `${branding.cliCommand}.mjs`;
   const packageName = branding.urls.npmPackageName;
-  yield* fs.copyFile(path.join(sourceDir, "t3.mjs"), path.join(stageDir, "bin", binName));
+  // The sources carry upstream names; the staged copies use the brand's command and env prefix.
+  const launcher = yield* fs.readFileString(path.join(sourceDir, "t3.mjs"));
+  yield* fs.writeFileString(
+    path.join(stageDir, "bin", binName),
+    launcher.replaceAll("T3CODE_", branding.envPrefix),
+  );
   yield* fs.chmod(path.join(stageDir, "bin", binName), 0o755);
-  yield* fs.copyFile(path.join(sourceDir, "bin.mjs"), path.join(stageDir, "dist/bin.mjs"));
+  const legacyEntry = yield* fs.readFileString(path.join(sourceDir, "bin.mjs"));
+  yield* fs.writeFileString(
+    path.join(stageDir, "dist/bin.mjs"),
+    legacyEntry.replace('"../bin/t3.mjs"', `"../bin/${binName}"`),
+  );
   const readme = yield* path.fromFileUrl(new URL("../apps/server/README.md", import.meta.url));
   if (yield* fs.exists(readme)) {
     yield* fs.copyFile(readme, path.join(stageDir, "README.md"));

@@ -5,7 +5,7 @@ import iconStable from "../../assets/icon.webp";
 import iconNightly from "../../assets/icon-nightly.webp";
 import Layout from "../../layouts/Layout.astro";
 import { RELEASES_URL } from "../../lib/releases";
-import { ANDROID_PLAY_STORE_URL, IOS_APP_STORE_URL } from "../../lib/site";
+import { ANDROID_PLAY_STORE_URL, IOS_APP_STORE_URL, npxCommand } from "../../lib/site";
 import { breadcrumbJsonLd, softwareJsonLd } from "../../lib/seo";
 import { messagesFor } from "../../i18n";
 import { localeStaticPaths, localizedHref, templateParts } from "../../i18n/locales";
@@ -14,6 +14,8 @@ export const getStaticPaths = localeStaticPaths;
 
 const { locale } = Astro.props;
 const t = messagesFor(locale).download;
+const tryLatest = npxCommand("latest");
+const tryNightly = npxCommand("nightly");
 
 const imageProps = {
   alt: "",
@@ -176,9 +178,13 @@ const imageProps = {
         <code class="cli-line cli-line--stable">irm https://papilot.ai/install.ps1 | iex</code>
         <code class="cli-line cli-line--nightly">curl -fsSL https://papilot.ai/install.sh | PAPILOT_CHANNEL=nightly sh</code>
         <code class="cli-line cli-line--nightly">$env:PAPILOT_CHANNEL="nightly"; irm https://papilot.ai/install.ps1 | iex</code>
-        <p class="cli-note">{t.tryOnce}</p>
-        <code class="cli-line cli-line--stable">papilot</code>
-        <code class="cli-line cli-line--nightly">npx t3@nightly</code>
+        {tryLatest !== null && tryNightly !== null && (
+          <>
+            <p class="cli-note">{t.tryOnce}</p>
+            <code class="cli-line cli-line--stable">{tryLatest}</code>
+            <code class="cli-line cli-line--nightly">{tryNightly}</code>
+          </>
+        )}
       </section>
     </div>
 

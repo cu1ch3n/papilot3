@@ -19,36 +19,36 @@ describe("loadRepoEnv", () => {
     const repoRoot = makeTemporaryDirectory();
     NodeFS.writeFileSync(
       NodePath.join(repoRoot, ".env"),
-      "T3CODE_CLERK_PUBLISHABLE_KEY=pk_root\nT3CODE_CLERK_JWT_TEMPLATE=template_root\nT3CODE_CLERK_CLI_OAUTH_CLIENT_ID=oauth_root\nT3CODE_RELAY_URL=https://root.example.test\n",
+      "PAPILOT_CLERK_PUBLISHABLE_KEY=pk_root\nPAPILOT_CLERK_JWT_TEMPLATE=template_root\nPAPILOT_CLERK_CLI_OAUTH_CLIENT_ID=oauth_root\nPAPILOT_RELAY_URL=https://root.example.test\n",
     );
     NodeFS.writeFileSync(
       NodePath.join(repoRoot, ".env.local"),
-      "T3CODE_CLERK_PUBLISHABLE_KEY=pk_local\nT3CODE_CLERK_JWT_TEMPLATE=template_local\nT3CODE_CLERK_CLI_OAUTH_CLIENT_ID=oauth_local\nT3CODE_RELAY_URL=https://local.example.test\n",
+      "PAPILOT_CLERK_PUBLISHABLE_KEY=pk_local\nPAPILOT_CLERK_JWT_TEMPLATE=template_local\nPAPILOT_CLERK_CLI_OAUTH_CLIENT_ID=oauth_local\nPAPILOT_RELAY_URL=https://local.example.test\n",
     );
 
-    expect(loadRepoEnv({ baseEnv: {}, repoRoot }).T3CODE_RELAY_URL).toBe(
+    expect(loadRepoEnv({ baseEnv: {}, repoRoot }).PAPILOT_RELAY_URL).toBe(
       "https://local.example.test",
     );
     expect(
       loadRepoEnv({
         baseEnv: {
-          T3CODE_CLERK_PUBLISHABLE_KEY: "pk_ci",
-          T3CODE_CLERK_JWT_TEMPLATE: "template_ci",
-          T3CODE_CLERK_CLI_OAUTH_CLIENT_ID: "oauth_ci",
-          T3CODE_RELAY_URL: "https://ci.example.test",
+          PAPILOT_CLERK_PUBLISHABLE_KEY: "pk_ci",
+          PAPILOT_CLERK_JWT_TEMPLATE: "template_ci",
+          PAPILOT_CLERK_CLI_OAUTH_CLIENT_ID: "oauth_ci",
+          PAPILOT_RELAY_URL: "https://ci.example.test",
         },
         repoRoot,
       }),
     ).toMatchObject({
-      T3CODE_CLERK_PUBLISHABLE_KEY: "pk_ci",
-      T3CODE_CLERK_CLI_OAUTH_CLIENT_ID: "oauth_ci",
+      PAPILOT_CLERK_PUBLISHABLE_KEY: "pk_ci",
+      PAPILOT_CLERK_CLI_OAUTH_CLIENT_ID: "oauth_ci",
       VITE_CLERK_PUBLISHABLE_KEY: "pk_ci",
       EXPO_PUBLIC_CLERK_PUBLISHABLE_KEY: "pk_ci",
-      T3CODE_CLERK_JWT_TEMPLATE: "template_ci",
+      PAPILOT_CLERK_JWT_TEMPLATE: "template_ci",
       VITE_CLERK_JWT_TEMPLATE: "template_ci",
       EXPO_PUBLIC_CLERK_JWT_TEMPLATE: "template_ci",
-      T3CODE_RELAY_URL: "https://ci.example.test",
-      VITE_T3CODE_RELAY_URL: "https://ci.example.test",
+      PAPILOT_RELAY_URL: "https://ci.example.test",
+      VITE_PAPILOT_RELAY_URL: "https://ci.example.test",
     });
   });
 
@@ -63,26 +63,26 @@ describe("loadRepoEnv", () => {
         "VITE_RELAY_OTLP_TRACES_URL=https://prod-axiom.example.test/v1/traces",
         "VITE_RELAY_OTLP_TRACES_DATASET=t3-code-relay-traces-prod",
         "VITE_RELAY_OTLP_TRACES_TOKEN=prod-client-token",
-        "T3CODE_MOBILE_OTLP_TRACES_URL=disabled",
-        "T3CODE_MOBILE_OTLP_TRACES_DATASET=disabled",
-        "T3CODE_MOBILE_OTLP_TRACES_TOKEN=disabled",
-        "T3CODE_RELAY_CLIENT_OTLP_TRACES_URL=disabled",
-        "T3CODE_RELAY_CLIENT_OTLP_TRACES_DATASET=disabled",
-        "T3CODE_RELAY_CLIENT_OTLP_TRACES_TOKEN=disabled",
+        "PAPILOT_MOBILE_OTLP_TRACES_URL=disabled",
+        "PAPILOT_MOBILE_OTLP_TRACES_DATASET=disabled",
+        "PAPILOT_MOBILE_OTLP_TRACES_TOKEN=disabled",
+        "PAPILOT_RELAY_CLIENT_OTLP_TRACES_URL=disabled",
+        "PAPILOT_RELAY_CLIENT_OTLP_TRACES_DATASET=disabled",
+        "PAPILOT_RELAY_CLIENT_OTLP_TRACES_TOKEN=disabled",
         "",
       ].join("\n"),
     );
 
     const resolved = loadRepoEnv({ baseEnv: {}, repoRoot });
-    expect(resolved.T3CODE_MOBILE_OTLP_TRACES_URL).toBe("disabled");
-    expect(resolved.T3CODE_MOBILE_OTLP_TRACES_DATASET).toBe("disabled");
-    expect(resolved.T3CODE_MOBILE_OTLP_TRACES_TOKEN).toBe("disabled");
+    expect(resolved.PAPILOT_MOBILE_OTLP_TRACES_URL).toBe("disabled");
+    expect(resolved.PAPILOT_MOBILE_OTLP_TRACES_DATASET).toBe("disabled");
+    expect(resolved.PAPILOT_MOBILE_OTLP_TRACES_TOKEN).toBe("disabled");
     expect(resolved.EXPO_PUBLIC_OTLP_TRACES_URL).toBe("");
     expect(resolved.EXPO_PUBLIC_OTLP_TRACES_DATASET).toBe("");
     expect(resolved.EXPO_PUBLIC_OTLP_TRACES_TOKEN).toBe("");
-    expect(resolved.T3CODE_RELAY_CLIENT_OTLP_TRACES_URL).toBe("disabled");
-    expect(resolved.T3CODE_RELAY_CLIENT_OTLP_TRACES_DATASET).toBe("disabled");
-    expect(resolved.T3CODE_RELAY_CLIENT_OTLP_TRACES_TOKEN).toBe("disabled");
+    expect(resolved.PAPILOT_RELAY_CLIENT_OTLP_TRACES_URL).toBe("disabled");
+    expect(resolved.PAPILOT_RELAY_CLIENT_OTLP_TRACES_DATASET).toBe("disabled");
+    expect(resolved.PAPILOT_RELAY_CLIENT_OTLP_TRACES_TOKEN).toBe("disabled");
     expect(resolved.VITE_RELAY_OTLP_TRACES_URL).toBe("");
     expect(resolved.VITE_RELAY_OTLP_TRACES_DATASET).toBe("");
     expect(resolved.VITE_RELAY_OTLP_TRACES_TOKEN).toBe("");

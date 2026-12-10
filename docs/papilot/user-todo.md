@@ -54,7 +54,6 @@ accounts above are prerequisites and are not repeated here.
       (`plans.*`). Until it exists, the relay reports linking as unavailable.
 - [ ] Replacements for T3-hosted services, or a decision to turn each one off in Papilot builds:
   - product analytics ingest host and key (`analytics.*`);
-  - the model manifest URL (`urls.modelManifest`);
   - a mirror of the upstream audio runtime release assets, pinned by sha256 (local speech);
   - the CLI and desktop release repository and update feed;
   - the nightly hosted app origin (`hosts.nightlyApp`);

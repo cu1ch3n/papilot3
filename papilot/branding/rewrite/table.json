@@ -102,7 +102,7 @@
     "https://t3.codes/legal": "https://papilot.ai/legal",
     "https://t3.codes/mobile": "https://papilot.ai/mobile",
     "https://t3.codes/privacy-policy": "https://papilot.ai/privacy-policy",
-    "https://t3.codes/schema/t3.json": "https://papilot.ai/schema/t3.json",
+    "https://t3.codes/schema/t3.json": "https://papilot.ai/schema/papilot.json",
     "https://t3.codes/security-policy": "https://papilot.ai/security-policy",
     "https://t3.codes/terms-of-service": "https://papilot.ai/terms-of-service",
     "noreply@t3.codes": "noreply@papilot.ai",
@@ -183,6 +183,7 @@
     "T3-Code": "Papilot",
     "t3-thread": "papilot-thread",
     "t3.codes/docs": "papilot.ai/docs",
+    "t3.json": "papilot.json",
     "t3code": "papilot",
     "T3Code": "Papilot",
     "T3CODE_AUTO_BOOTSTRAP_PROJECT_FROM_CWD": "PAPILOT_AUTO_BOOTSTRAP_PROJECT_FROM_CWD",
@@ -482,7 +483,6 @@
   },
   "keep": [
     ".t3",
-    "/__t3code/channel",
     "/com/t3tools/SnapShot",
     "/work/.t3",
     "36mt3code",
@@ -602,7 +602,6 @@
     "t3code_desktop/0.120.0",
     "t3code_desktop/0.124.0-alpha.3",
     "t3code_desktop/0.156.1",
-    "t3code_no_provider",
-    "t3code_web_channel"
+    "t3code_no_provider"
   ]
 }

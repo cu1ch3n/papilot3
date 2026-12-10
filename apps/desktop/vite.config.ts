@@ -24,9 +24,9 @@ const devElectronCommand =
   NodeOS.platform() === "win32"
     ? "node scripts/dev-electron.mjs"
     : "exec node scripts/dev-electron.mjs";
-const clerkPublishableKey = repoEnv.T3CODE_CLERK_PUBLISHABLE_KEY?.trim();
-const clerkJwtTemplate = repoEnv.T3CODE_CLERK_JWT_TEMPLATE?.trim();
-const relayUrl = repoEnv.T3CODE_RELAY_URL?.trim();
+const clerkPublishableKey = repoEnv.PAPILOT_CLERK_PUBLISHABLE_KEY?.trim();
+const clerkJwtTemplate = repoEnv.PAPILOT_CLERK_JWT_TEMPLATE?.trim();
+const relayUrl = repoEnv.PAPILOT_RELAY_URL?.trim();
 const connectConfig: DesktopBridge["connectConfig"] =
   clerkPublishableKey && clerkJwtTemplate && relayUrl
     ? { clerkPublishableKey, clerkJwtTemplate, relayUrl }

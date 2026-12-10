@@ -26,7 +26,6 @@ The only official websites are https://papilot.ai and the web app at https://app
 
 - [Security policy](${absoluteUrl("/security-policy")})
 - [Privacy policy](${absoluteUrl("/privacy-policy")})
-- [Terms of service](${absoluteUrl("/terms-of-service")})
 `;
   return new Response(body, { headers: { "Content-Type": "text/plain; charset=utf-8" } });
 };

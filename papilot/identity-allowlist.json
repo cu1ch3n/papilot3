@@ -130,19 +130,13 @@
       "path": "docs/papilot/privacy-notes.md",
       "token": "pingdotgg",
       "reason": "Fork documentation: internal Papilot fork architecture and upstream-sync notes",
-      "maxMatches": 2
+      "maxMatches": 1
     },
     {
       "path": "docs/papilot/privacy-notes.md",
       "token": "t3.codes",
       "reason": "Fork documentation: internal Papilot fork architecture and upstream-sync notes",
       "maxMatches": 4
-    },
-    {
-      "path": "docs/papilot/privacy-notes.md",
-      "token": "t3code",
-      "reason": "Fork documentation: internal Papilot fork architecture and upstream-sync notes",
-      "maxMatches": 1
     },
     {
       "path": "docs/papilot/README.md",

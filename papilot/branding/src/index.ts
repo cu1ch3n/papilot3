@@ -95,7 +95,8 @@ export const PAPILOT_BRANDING = {
     issueTracker: PAPILOT_ISSUE_URL,
     repository: PAPILOT_REPOSITORY_URL,
     desktopReleaseRepository: "cu1ch3n/papilot3",
-    modelManifest: null,
+    modelManifest:
+      "https://raw.githubusercontent.com/cu1ch3n/papilot3/main/apps/server/src/provider/model-manifest.json",
     npmPackageName: null,
     analyticsIngest: "",
     defaultHostedAppUrl: "",

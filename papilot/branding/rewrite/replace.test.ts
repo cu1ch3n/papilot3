@@ -1,3 +1,4 @@
+import * as DevProxy from "@t3tools/shared/devProxy";
 import { describe, expect, it } from "vite-plus/test";
 
 import { brandCatalog, runtimeMessageKey } from "./catalog.ts";
@@ -68,5 +69,30 @@ describe("brandCatalog", () => {
     );
     expect(added).toBe(0);
     expect(catalog).toEqual({ compiled: "Environnement Papilot" });
+  });
+});
+
+describe("desktop live-edit handshake", () => {
+  // A packaged desktop reads these from its branded bundle; `vp run dev:web` reads them from source.
+  it("uses Papilot names that a brand build leaves unchanged", () => {
+    const proof = new TextDecoder().decode(DevProxy.frontendProof("challenge", "instance"));
+    const handshake = [
+      DevProxy.DESKTOP_FRONTEND_HEADER,
+      DevProxy.DESKTOP_FRONTEND_KEY,
+      DevProxy.DESKTOP_FRONTEND_PROOF,
+      DevProxy.DESKTOP_FRONTEND_WATCH_PATH,
+      proof,
+    ];
+    expect(handshake).toEqual([
+      "x-papilot-desktop-frontend",
+      "x-papilot-frontend-key",
+      "x-papilot-frontend-proof",
+      "/@papilot/desktop-frontend",
+      '["papilot-frontend-v1","challenge","instance",null,null,null,null]',
+    ]);
+    for (const value of handshake) {
+      const literal = JSON.stringify(value);
+      expect(replacer.replace(literal, "packages/shared/src/devProxy.ts")).toBe(literal);
+    }
   });
 });

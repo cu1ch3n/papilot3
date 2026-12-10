@@ -361,6 +361,33 @@ fs.readFileSync = (file, ...rest) => {
       }),
   );
 
+  it.effect("stages the launcher under the brand's command and env prefix", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const outputDir = yield* fs.makeTempDirectoryScoped({ prefix: "papilot-npm-launcher-" });
+      const unregister = registerAppBranding({
+        ...DEFAULT_APP_BRANDING,
+        baseName: "Papilot",
+        cliCommand: "papilot",
+        envPrefix: "PAPILOT_",
+        urls: { ...DEFAULT_APP_BRANDING.urls, npmPackageName: "papilot" },
+      });
+      try {
+        const { packageDir } = yield* buildNpmLauncher({ version: VERSION, outputDir });
+        const entry = yield* fs.readFileString(path.join(packageDir, "dist/bin.mjs"));
+        const launcher = yield* fs.readFileString(path.join(packageDir, "bin/papilot.mjs"));
+        assert.include(entry, 'import "../bin/papilot.mjs";');
+        assert.include(launcher, "process.env.PAPILOT_HOME");
+        assert.include(launcher, "PAPILOT_NPM_LAUNCHER_PATH: import.meta.filename");
+        assert.notInclude(launcher, "T3CODE_");
+      } finally {
+        unregister();
+        resetAppBrandingForTests();
+      }
+    }),
+  );
+
   it.effect("refuses to build an npm launcher when urls.npmPackageName is null (Papilot)", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

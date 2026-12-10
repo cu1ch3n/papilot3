@@ -47,7 +47,9 @@ describe("@papilot/branding", () => {
     expect(branding.urls.legal).toBeNull();
     expect(branding.urls.termsOfService).toBeNull();
     expect(branding.urls.securityPolicy).toBeNull();
-    expect(branding.urls.modelManifest).toBeNull();
+    expect(branding.urls.modelManifest).toBe(
+      "https://raw.githubusercontent.com/cu1ch3n/papilot3/main/apps/server/src/provider/model-manifest.json",
+    );
     expect(branding.urls.npmPackageName).toBeNull();
     expect(branding.urls.analyticsIngest).toBe("");
     expect(branding.urls.defaultHostedAppUrl).toBe("");

@@ -30,8 +30,6 @@
         <category android:name="android.intent.category.BROWSABLE" />
         <data android:scheme="papilot-nitro" />
         <data android:scheme="papilot-nitro-dev" />
-        <data android:scheme="papilot" />
-        <data android:scheme="papilot-dev" />
       </intent-filter>
       <intent-filter android:autoVerify="true">
         <action android:name="android.intent.action.VIEW" />

@@ -72,5 +72,4 @@ export const STATIC_PAGES = [
   { path: "/legal", priority: "0.3" },
   { path: "/privacy-policy", priority: "0.3" },
   { path: "/security-policy", priority: "0.3" },
-  { path: "/terms-of-service", priority: "0.3" },
 ] as const;
