@@ -1565,12 +1565,25 @@ export const layerTokenApi = HttpApiBuilder.group(
           return yield* new HttpApiError.Unauthorized({});
         }
 
-        const verified = yield* verifyClerkBearerToken(config, args.payload.subject_token).pipe(
+        const verified = yield* verifyRelayClientBearerToken(
+          config,
+          args.payload.subject_token,
+        ).pipe(
+          Effect.tapError((error) =>
+            Effect.annotateCurrentSpan(
+              "relay.auth.clerk_verification_failure",
+              clerkVerificationFailureReason(error.cause),
+            ),
+          ),
           Effect.catch(() => relayAuthInvalidError("invalid_bearer")),
         );
-        if (!verified.sub || !hasExpectedClerkAudience(verified.aud, config.clerkJwtAudience)) {
+        if (!verified.sub) {
           return yield* relayAuthInvalidError("invalid_bearer");
         }
+        yield* Effect.annotateCurrentSpan({
+          "relay.auth.mode": verified.mode,
+          "relay.auth.subject": verified.sub,
+        });
         const proofKeyThumbprint = yield* requireDpopProof().pipe(
           Effect.provideService(DpopProofs.DpopProofReplay, dpopProofs),
         );
