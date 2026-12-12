@@ -11,7 +11,10 @@ import * as Record from "effect/Record";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as Tracer from "effect/Tracer";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as Headers from "effect/http/Headers";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpEffect from "effect/http/HttpEffect";
 import * as HttpMiddleware from "effect/http/HttpMiddleware";
 import * as HttpRouter from "effect/http/HttpRouter";
@@ -58,6 +61,7 @@ import {
   RelayHostRequestNotFoundError,
   RelayHostRequestRateLimitedError,
   RelayMobileDeviceNotRegisteredError,
+  RelayAccountActionError,
   type RelayAccountProfile,
   type RelayAccountProfileUpdateRequest,
   RelaySettingsSyncConflictError,
@@ -177,6 +181,53 @@ export const layerDocsRedirectRoute = HttpRouter.add(
   "GET",
   "/",
   HttpServerResponse.redirect("/docs"),
+);
+
+const ACCOUNT_OAUTH_COMPLETE_HTML = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Papilot Account</title>
+  <style>
+    :root { color-scheme: light dark; }
+    body {
+      margin: 0; min-height: 100dvh; display: grid; place-items: center;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: Canvas; color: CanvasText;
+    }
+    .card {
+      max-width: 360px; padding: 24px 28px; border-radius: 12px;
+      border: 1px solid color-mix(in srgb, CanvasText 14%, transparent);
+      text-align: center;
+    }
+    h1 { margin: 0 0 8px; font-size: 16px; font-weight: 600; }
+    p { margin: 0; font-size: 13px; opacity: 0.72; line-height: 1.5; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Account connected</h1>
+    <p>You can close this window and return to Papilot.</p>
+  </div>
+  <script>
+    try {
+      if (window.opener) {
+        window.opener.postMessage({ type: "papilot-account-oauth-complete" }, "*");
+      }
+      setTimeout(function () { window.close(); }, 350);
+    } catch (_) {}
+  </script>
+</body>
+</html>`;
+
+export const layerAccountOAuthCompleteRoute = HttpRouter.add(
+  "GET",
+  "/v1/client/account/oauth-complete",
+  HttpServerResponse.text(ACCOUNT_OAUTH_COMPLETE_HTML, {
+    contentType: "text/html; charset=utf-8",
+    headers: { "cache-control": "no-store" },
+  }),
 );
 
 // Finish before the mobile client's 10 s timeout so request cancellation cannot discard unexported spans.
@@ -1340,8 +1391,81 @@ export const layerClientApi = HttpApiBuilder.group(
           yield* appendRelayCredentialResponseHeaders;
           const { userId } = yield* RelayClientPrincipal;
           return yield* updateClerkAccountProfile(config, userId, payload).pipe(
-            Effect.catch(() => relayInternalErrorResponse("upstream_unavailable")),
+            Effect.catch(mapClerkAccountActionError),
           );
+        }, mapRelayCommonApiErrors("not_authorized")),
+      )
+      .handle(
+        "addAccountEmail",
+        Effect.fn("relay.api.client.addAccountEmail")(function* ({ payload }) {
+          yield* appendRelayCredentialResponseHeaders;
+          const { userId } = yield* RelayClientPrincipal;
+          return yield* addClerkAccountEmail(config, userId, payload.email).pipe(
+            Effect.catch(mapClerkAccountActionError),
+          );
+        }, mapRelayCommonApiErrors("not_authorized")),
+      )
+      .handle(
+        "verifyAccountEmail",
+        Effect.fn("relay.api.client.verifyAccountEmail")(function* ({ payload }) {
+          yield* appendRelayCredentialResponseHeaders;
+          const { userId } = yield* RelayClientPrincipal;
+          return yield* verifyClerkAccountEmail(config, userId, payload.emailId, payload.code).pipe(
+            Effect.catch(mapClerkAccountActionError),
+          );
+        }, mapRelayCommonApiErrors("not_authorized")),
+      )
+      .handle(
+        "resendAccountEmailCode",
+        Effect.fn("relay.api.client.resendAccountEmailCode")(function* ({ payload }) {
+          yield* appendRelayCredentialResponseHeaders;
+          const { userId } = yield* RelayClientPrincipal;
+          yield* resendClerkAccountEmailCode(config, userId, payload.emailId).pipe(
+            Effect.catch(mapClerkAccountActionError),
+          );
+          return { ok: true };
+        }, mapRelayCommonApiErrors("not_authorized")),
+      )
+      .handle(
+        "setPrimaryAccountEmail",
+        Effect.fn("relay.api.client.setPrimaryAccountEmail")(function* ({ payload }) {
+          yield* appendRelayCredentialResponseHeaders;
+          const { userId } = yield* RelayClientPrincipal;
+          return yield* setPrimaryClerkAccountEmail(config, userId, payload.emailId).pipe(
+            Effect.catch(mapClerkAccountActionError),
+          );
+        }, mapRelayCommonApiErrors("not_authorized")),
+      )
+      .handle(
+        "deleteAccountEmail",
+        Effect.fn("relay.api.client.deleteAccountEmail")(function* ({ payload }) {
+          yield* appendRelayCredentialResponseHeaders;
+          const { userId } = yield* RelayClientPrincipal;
+          return yield* deleteClerkAccountEmail(config, userId, payload.emailId).pipe(
+            Effect.catch(mapClerkAccountActionError),
+          );
+        }, mapRelayCommonApiErrors("not_authorized")),
+      )
+      .handle(
+        "startExternalAccountConnect",
+        Effect.fn("relay.api.client.startExternalAccountConnect")(function* ({ payload }) {
+          yield* appendRelayCredentialResponseHeaders;
+          const { userId } = yield* RelayClientPrincipal;
+          return yield* startClerkExternalAccountConnect(config, userId, payload.provider).pipe(
+            Effect.catch(mapClerkAccountActionError),
+          );
+        }, mapRelayCommonApiErrors("not_authorized")),
+      )
+      .handle(
+        "disconnectExternalAccount",
+        Effect.fn("relay.api.client.disconnectExternalAccount")(function* ({ payload }) {
+          yield* appendRelayCredentialResponseHeaders;
+          const { userId } = yield* RelayClientPrincipal;
+          return yield* disconnectClerkExternalAccount(
+            config,
+            userId,
+            payload.externalAccountId,
+          ).pipe(Effect.catch(mapClerkAccountActionError));
         }, mapRelayCommonApiErrors("not_authorized")),
       )
       .handle(
@@ -2169,6 +2293,147 @@ class ClerkAccountOperationFailed extends Schema.TaggedError<ClerkAccountOperati
   },
 ) {}
 
+class ClerkAccountActionRejected extends Schema.TaggedError<ClerkAccountActionRejected>()(
+  "ClerkAccountActionRejected",
+  {
+    detail: Schema.String,
+  },
+) {}
+
+const isClerkAccountActionRejected = Schema.is(ClerkAccountActionRejected);
+
+const mapClerkAccountActionError = Effect.fnUntraced(function* (
+  error: ClerkAccountOperationFailed | ClerkAccountActionRejected,
+): Effect.fn.Return<never, RelayAccountActionError | RelayInternalError> {
+  if (isClerkAccountActionRejected(error)) {
+    const traceId = yield* currentTraceId;
+    return yield* new RelayAccountActionError({
+      code: "account_action_failed",
+      detail: error.detail || "Account update failed.",
+      traceId,
+    });
+  }
+  const detail = extractClerkErrorDetail(error.cause);
+  if (detail) {
+    const traceId = yield* currentTraceId;
+    return yield* new RelayAccountActionError({
+      code: "account_action_failed",
+      detail,
+      traceId,
+    });
+  }
+  return yield* relayInternalErrorResponse("upstream_unavailable");
+});
+
+function extractClerkErrorDetail(cause: unknown): string | null {
+  if (!cause || typeof cause !== "object") return null;
+  const record = cause as {
+    readonly errors?: ReadonlyArray<{
+      readonly longMessage?: string;
+      readonly long_message?: string;
+      readonly message?: string;
+    }>;
+    readonly status?: number;
+  };
+  if (Array.isArray(record.errors) && record.errors.length > 0) {
+    const first = record.errors[0];
+    const text = first?.longMessage || first?.long_message || first?.message;
+    if (typeof text === "string" && text.trim()) return text.trim();
+  }
+  return null;
+}
+
+function decodeClerkFrontendApiOrigin(publishableKey: string): string {
+  const parts = publishableKey.trim().split("_");
+  const encoded = parts.slice(2).join("_");
+  if (!encoded) throw new Error("Invalid Clerk publishable key.");
+  const decoded = atob(encoded).replace(/\$+$/, "").trim();
+  if (!decoded) throw new Error("Invalid Clerk publishable key host.");
+  return decoded.startsWith("http://") || decoded.startsWith("https://")
+    ? decoded.replace(/\/+$/, "")
+    : `https://${decoded}`;
+}
+
+async function clerkFapiPost(
+  fapiOrigin: string,
+  path: string,
+  params: Record<string, string>,
+  authHeader?: string,
+): Promise<{ status: number; authHeader: string | null; body: Record<string, unknown> }> {
+  let req = HttpClientRequest.post(`${fapiOrigin}${path}?_is_native=true`).pipe(
+    HttpClientRequest.setHeader("content-type", "application/x-www-form-urlencoded"),
+    HttpClientRequest.bodyText(
+      new URLSearchParams(params).toString(),
+      "application/x-www-form-urlencoded",
+    ),
+  );
+  if (authHeader) {
+    req = HttpClientRequest.setHeader(req, "authorization", authHeader);
+  }
+  return await Effect.runPromise(
+    HttpClient.HttpClient.pipe(
+      Effect.flatMap((http) => http.execute(req)),
+      Effect.flatMap((response) =>
+        response.json.pipe(
+          Effect.orElseSucceed(() => ({})),
+          Effect.map((parsed) => ({
+            status: response.status,
+            authHeader: Headers.get(response.headers, "authorization").pipe(Option.getOrNull),
+            body: parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : {},
+          })),
+        ),
+      ),
+      Effect.provide(FetchHttpClient.layer),
+    ),
+  );
+}
+
+function fapiErrorMessage(body: Record<string, unknown>, fallback: string): string {
+  const errors = body.errors;
+  if (Array.isArray(errors) && errors.length > 0) {
+    const first = errors[0] as { long_message?: string; message?: string } | undefined;
+    const text = first?.long_message || first?.message;
+    if (typeof text === "string" && text.trim()) return text.trim();
+  }
+  return fallback;
+}
+
+async function withClerkNativeFapiSession<T>(
+  config: RelayConfiguration.RelayConfiguration["Service"],
+  userId: string,
+  options: { readonly revokeAfter: boolean },
+  fn: (ctx: { readonly fapiOrigin: string; readonly authHeader: string }) => Promise<T>,
+): Promise<T> {
+  const client = createClerkClient({
+    secretKey: Redacted.value(config.clerkSecretKey),
+    publishableKey: config.clerkPublishableKey,
+  });
+  const fapiOrigin = decodeClerkFrontendApiOrigin(config.clerkPublishableKey);
+  const signInToken = await client.signInTokens.createSignInToken({
+    userId,
+    expiresInSeconds: 120,
+  });
+
+  const signInRes = await clerkFapiPost(fapiOrigin, "/v1/client/sign_ins", {
+    strategy: "ticket",
+    ticket: signInToken.token,
+  });
+  const responseObj = signInRes.body.response as Record<string, unknown> | undefined;
+  const sessionId =
+    typeof responseObj?.created_session_id === "string" ? responseObj.created_session_id : null;
+  if (signInRes.status < 200 || signInRes.status >= 300 || !signInRes.authHeader) {
+    throw new Error(fapiErrorMessage(signInRes.body, "Could not verify account session."));
+  }
+
+  try {
+    return await fn({ fapiOrigin, authHeader: signInRes.authHeader });
+  } finally {
+    if (options.revokeAfter && sessionId) {
+      await client.sessions.revokeSession(sessionId).catch(() => undefined);
+    }
+  }
+}
+
 function formatClerkAccountProfile(
   user: {
     readonly id: string;
@@ -2190,6 +2455,7 @@ function formatClerkAccountProfile(
       readonly username?: string | null;
       readonly firstName?: string | null;
       readonly lastName?: string | null;
+      readonly verification?: { readonly status: string } | null;
     }>;
     readonly passwordEnabled: boolean;
     readonly createdAt: number;
@@ -2209,16 +2475,18 @@ function formatClerkAccountProfile(
     user.username?.trim() ||
     primaryEmail ||
     "";
-  const connectedAccounts = user.externalAccounts.map((ext) => ({
-    id: ext.id,
-    provider: ext.provider.replace(/^oauth_/, ""),
-    email: ext.emailAddress?.trim() || null,
-    label:
-      ext.username?.trim() ||
-      [ext.firstName, ext.lastName].filter(Boolean).join(" ").trim() ||
-      ext.emailAddress?.trim() ||
-      null,
-  }));
+  const connectedAccounts = user.externalAccounts
+    .filter((ext) => !ext.verification || ext.verification.status === "verified")
+    .map((ext) => ({
+      id: ext.id,
+      provider: ext.provider.replace(/^oauth_/, ""),
+      email: ext.emailAddress?.trim() || null,
+      label:
+        ext.username?.trim() ||
+        [ext.firstName, ext.lastName].filter(Boolean).join(" ").trim() ||
+        ext.emailAddress?.trim() ||
+        null,
+    }));
   return {
     id: user.id,
     firstName: user.firstName ?? null,
@@ -2240,6 +2508,20 @@ function normalizeOptionalName(value: string | null | undefined): string | undef
   return value.trim().slice(0, 64);
 }
 
+async function loadFormattedClerkAccountProfile(
+  client: ReturnType<typeof createClerkClient>,
+  userId: string,
+): Promise<RelayAccountProfile> {
+  const [user, sessions] = await Promise.all([
+    client.users.getUser(userId),
+    client.sessions
+      .getSessionList({ userId, status: "active", limit: 20 })
+      .then((res) => res.totalCount ?? res.data.length)
+      .catch(() => 1),
+  ]);
+  return formatClerkAccountProfile(user, sessions);
+}
+
 function fetchClerkAccountProfile(
   config: RelayConfiguration.RelayConfiguration["Service"],
   userId: string,
@@ -2250,14 +2532,7 @@ function fetchClerkAccountProfile(
         secretKey: Redacted.value(config.clerkSecretKey),
         publishableKey: config.clerkPublishableKey,
       });
-      const [user, sessions] = await Promise.all([
-        client.users.getUser(userId),
-        client.sessions
-          .getSessionList({ userId, status: "active", limit: 20 })
-          .then((res) => res.totalCount ?? res.data.length)
-          .catch(() => 1),
-      ]);
-      return formatClerkAccountProfile(user, sessions);
+      return await loadFormattedClerkAccountProfile(client, userId);
     },
     catch: (cause) => new ClerkAccountOperationFailed({ cause }),
   });
@@ -2276,17 +2551,267 @@ function updateClerkAccountProfile(
       });
       const firstName = normalizeOptionalName(input.firstName);
       const lastName = normalizeOptionalName(input.lastName);
-      const user = await client.users.updateUser(userId, {
+      await client.users.updateUser(userId, {
         ...(firstName !== undefined ? { firstName } : {}),
         ...(lastName !== undefined ? { lastName } : {}),
       });
-      const sessions = await client.sessions
-        .getSessionList({ userId, status: "active", limit: 20 })
-        .then((res) => res.totalCount ?? res.data.length)
-        .catch(() => 1);
-      return formatClerkAccountProfile(user, sessions);
+      return await loadFormattedClerkAccountProfile(client, userId);
     },
     catch: (cause) => new ClerkAccountOperationFailed({ cause }),
+  });
+}
+
+function addClerkAccountEmail(
+  config: RelayConfiguration.RelayConfiguration["Service"],
+  userId: string,
+  email: string,
+) {
+  return Effect.tryPromise({
+    try: async () => {
+      const emailId = await withClerkNativeFapiSession(
+        config,
+        userId,
+        { revokeAfter: true },
+        async ({ fapiOrigin, authHeader }) => {
+          const created = await clerkFapiPost(
+            fapiOrigin,
+            "/v1/me/email_addresses",
+            { email_address: email.trim() },
+            authHeader,
+          );
+          const createdObj = created.body.response as Record<string, unknown> | undefined;
+          const id = typeof createdObj?.id === "string" ? createdObj.id : "";
+          if (created.status < 200 || created.status >= 300 || !id) {
+            throw new ClerkAccountActionRejected({
+              detail: fapiErrorMessage(created.body, "Could not add email address."),
+            });
+          }
+          const prep = await clerkFapiPost(
+            fapiOrigin,
+            `/v1/me/email_addresses/${encodeURIComponent(id)}/prepare_verification`,
+            { strategy: "email_code" },
+            authHeader,
+          );
+          if (prep.status < 200 || prep.status >= 300) {
+            throw new ClerkAccountActionRejected({
+              detail: fapiErrorMessage(prep.body, "Could not send verification code."),
+            });
+          }
+          return id;
+        },
+      );
+      const client = createClerkClient({
+        secretKey: Redacted.value(config.clerkSecretKey),
+        publishableKey: config.clerkPublishableKey,
+      });
+      const profile = await loadFormattedClerkAccountProfile(client, userId);
+      return { emailId, profile };
+    },
+    catch: (cause) =>
+      isClerkAccountActionRejected(cause) ? cause : new ClerkAccountOperationFailed({ cause }),
+  });
+}
+
+function verifyClerkAccountEmail(
+  config: RelayConfiguration.RelayConfiguration["Service"],
+  userId: string,
+  emailId: string,
+  code: string,
+) {
+  return Effect.tryPromise({
+    try: async () => {
+      const client = createClerkClient({
+        secretKey: Redacted.value(config.clerkSecretKey),
+        publishableKey: config.clerkPublishableKey,
+      });
+      const user = await client.users.getUser(userId);
+      if (!user.emailAddresses.some((entry) => entry.id === emailId)) {
+        throw new ClerkAccountActionRejected({ detail: "Email address not found." });
+      }
+      await withClerkNativeFapiSession(
+        config,
+        userId,
+        { revokeAfter: true },
+        async ({ fapiOrigin, authHeader }) => {
+          const res = await clerkFapiPost(
+            fapiOrigin,
+            `/v1/me/email_addresses/${encodeURIComponent(emailId)}/attempt_verification`,
+            { code: code.trim() },
+            authHeader,
+          );
+          if (res.status < 200 || res.status >= 300) {
+            throw new ClerkAccountActionRejected({
+              detail: fapiErrorMessage(res.body, "Verification code is invalid or expired."),
+            });
+          }
+        },
+      );
+      return await loadFormattedClerkAccountProfile(client, userId);
+    },
+    catch: (cause) =>
+      isClerkAccountActionRejected(cause) ? cause : new ClerkAccountOperationFailed({ cause }),
+  });
+}
+
+function resendClerkAccountEmailCode(
+  config: RelayConfiguration.RelayConfiguration["Service"],
+  userId: string,
+  emailId: string,
+) {
+  return Effect.tryPromise({
+    try: async () => {
+      const client = createClerkClient({
+        secretKey: Redacted.value(config.clerkSecretKey),
+        publishableKey: config.clerkPublishableKey,
+      });
+      const user = await client.users.getUser(userId);
+      if (!user.emailAddresses.some((entry) => entry.id === emailId)) {
+        throw new ClerkAccountActionRejected({ detail: "Email address not found." });
+      }
+      await withClerkNativeFapiSession(
+        config,
+        userId,
+        { revokeAfter: true },
+        async ({ fapiOrigin, authHeader }) => {
+          const prep = await clerkFapiPost(
+            fapiOrigin,
+            `/v1/me/email_addresses/${encodeURIComponent(emailId)}/prepare_verification`,
+            { strategy: "email_code" },
+            authHeader,
+          );
+          if (prep.status < 200 || prep.status >= 300) {
+            throw new ClerkAccountActionRejected({
+              detail: fapiErrorMessage(prep.body, "Could not resend verification code."),
+            });
+          }
+        },
+      );
+    },
+    catch: (cause) =>
+      isClerkAccountActionRejected(cause) ? cause : new ClerkAccountOperationFailed({ cause }),
+  });
+}
+
+function setPrimaryClerkAccountEmail(
+  config: RelayConfiguration.RelayConfiguration["Service"],
+  userId: string,
+  emailId: string,
+) {
+  return Effect.tryPromise({
+    try: async () => {
+      const client = createClerkClient({
+        secretKey: Redacted.value(config.clerkSecretKey),
+        publishableKey: config.clerkPublishableKey,
+      });
+      const user = await client.users.getUser(userId);
+      const target = user.emailAddresses.find((entry) => entry.id === emailId);
+      if (!target) {
+        throw new ClerkAccountActionRejected({ detail: "Email address not found." });
+      }
+      if (target.verification?.status !== "verified") {
+        throw new ClerkAccountActionRejected({
+          detail: "Verify this email address before making it primary.",
+        });
+      }
+      await client.users.updateUser(userId, { primaryEmailAddressID: emailId });
+      return await loadFormattedClerkAccountProfile(client, userId);
+    },
+    catch: (cause) =>
+      isClerkAccountActionRejected(cause) ? cause : new ClerkAccountOperationFailed({ cause }),
+  });
+}
+
+function deleteClerkAccountEmail(
+  config: RelayConfiguration.RelayConfiguration["Service"],
+  userId: string,
+  emailId: string,
+) {
+  return Effect.tryPromise({
+    try: async () => {
+      const client = createClerkClient({
+        secretKey: Redacted.value(config.clerkSecretKey),
+        publishableKey: config.clerkPublishableKey,
+      });
+      const user = await client.users.getUser(userId);
+      const target = user.emailAddresses.find((entry) => entry.id === emailId);
+      if (!target) {
+        throw new ClerkAccountActionRejected({ detail: "Email address not found." });
+      }
+      if (user.primaryEmailAddressId === emailId) {
+        throw new ClerkAccountActionRejected({
+          detail: "Set another email as primary before removing this one.",
+        });
+      }
+      await client.emailAddresses.deleteEmailAddress(emailId);
+      return await loadFormattedClerkAccountProfile(client, userId);
+    },
+    catch: (cause) =>
+      isClerkAccountActionRejected(cause) ? cause : new ClerkAccountOperationFailed({ cause }),
+  });
+}
+
+function startClerkExternalAccountConnect(
+  config: RelayConfiguration.RelayConfiguration["Service"],
+  userId: string,
+  provider: "google" | "github",
+) {
+  return Effect.tryPromise({
+    try: async () => {
+      const strategy = provider === "google" ? "oauth_google" : "oauth_github";
+      const redirectUrl = `${normalizeRelayIssuer(config.relayIssuer)}/v1/client/account/oauth-complete`;
+      const url = await withClerkNativeFapiSession(
+        config,
+        userId,
+        { revokeAfter: false },
+        async ({ fapiOrigin, authHeader }) => {
+          const res = await clerkFapiPost(
+            fapiOrigin,
+            "/v1/me/external_accounts",
+            { strategy, redirect_url: redirectUrl },
+            authHeader,
+          );
+          const responseObj = res.body.response as
+            | { readonly verification?: { readonly external_verification_redirect_url?: string } }
+            | undefined;
+          const externalUrl = responseObj?.verification?.external_verification_redirect_url;
+          if (res.status < 200 || res.status >= 300 || !externalUrl) {
+            throw new ClerkAccountActionRejected({
+              detail: fapiErrorMessage(res.body, `Could not start ${provider} connection.`),
+            });
+          }
+          return externalUrl;
+        },
+      );
+      return { url };
+    },
+    catch: (cause) =>
+      isClerkAccountActionRejected(cause) ? cause : new ClerkAccountOperationFailed({ cause }),
+  });
+}
+
+function disconnectClerkExternalAccount(
+  config: RelayConfiguration.RelayConfiguration["Service"],
+  userId: string,
+  externalAccountId: string,
+) {
+  return Effect.tryPromise({
+    try: async () => {
+      const client = createClerkClient({
+        secretKey: Redacted.value(config.clerkSecretKey),
+        publishableKey: config.clerkPublishableKey,
+      });
+      const user = await client.users.getUser(userId);
+      if (!user.externalAccounts.some((ext) => ext.id === externalAccountId)) {
+        throw new ClerkAccountActionRejected({ detail: "Connected account not found." });
+      }
+      await client.users.deleteUserExternalAccount({
+        userId,
+        externalAccountId,
+      });
+      return await loadFormattedClerkAccountProfile(client, userId);
+    },
+    catch: (cause) =>
+      isClerkAccountActionRejected(cause) ? cause : new ClerkAccountOperationFailed({ cause }),
   });
 }
 

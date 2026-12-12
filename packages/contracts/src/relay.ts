@@ -1149,6 +1149,66 @@ export const RelayAccountProfileUpdateRequest = Schema.Struct({
 });
 export type RelayAccountProfileUpdateRequest = typeof RelayAccountProfileUpdateRequest.Type;
 
+export const RelayAccountEmailAddRequest = Schema.Struct({
+  email: TrimmedNonEmptyString,
+});
+export type RelayAccountEmailAddRequest = typeof RelayAccountEmailAddRequest.Type;
+
+export const RelayAccountEmailAddResponse = Schema.Struct({
+  emailId: TrimmedNonEmptyString,
+  profile: RelayAccountProfile,
+});
+export type RelayAccountEmailAddResponse = typeof RelayAccountEmailAddResponse.Type;
+
+export const RelayAccountEmailVerifyRequest = Schema.Struct({
+  emailId: TrimmedNonEmptyString,
+  code: TrimmedNonEmptyString,
+});
+export type RelayAccountEmailVerifyRequest = typeof RelayAccountEmailVerifyRequest.Type;
+
+export const RelayAccountEmailIdRequest = Schema.Struct({
+  emailId: TrimmedNonEmptyString,
+});
+export type RelayAccountEmailIdRequest = typeof RelayAccountEmailIdRequest.Type;
+
+export const RelayAccountExternalConnectStartRequest = Schema.Struct({
+  provider: Schema.Literals(["google", "github"]),
+});
+export type RelayAccountExternalConnectStartRequest =
+  typeof RelayAccountExternalConnectStartRequest.Type;
+
+export const RelayAccountExternalConnectStartResponse = Schema.Struct({
+  url: TrimmedNonEmptyString,
+});
+export type RelayAccountExternalConnectStartResponse =
+  typeof RelayAccountExternalConnectStartResponse.Type;
+
+export const RelayAccountExternalDisconnectRequest = Schema.Struct({
+  externalAccountId: TrimmedNonEmptyString,
+});
+export type RelayAccountExternalDisconnectRequest =
+  typeof RelayAccountExternalDisconnectRequest.Type;
+
+export class RelayAccountActionError extends Schema.TaggedError<RelayAccountActionError>()(
+  "RelayAccountActionError",
+  {
+    code: Schema.Literal("account_action_failed"),
+    detail: TrimmedNonEmptyString,
+    traceId: TrimmedNonEmptyString,
+  },
+  { httpApiStatus: 400 },
+) {
+  override get message(): string {
+    return this.detail;
+  }
+}
+
+const RelayAccountActionErrors = [
+  RelayAuthInvalidError,
+  RelayAccountActionError,
+  RelayInternalError,
+] as const;
+
 export const RelayPublishResponse = Schema.Struct({
   ok: Schema.Boolean,
   deliveries: Schema.Array(RelayDeliveryResult),
@@ -1354,8 +1414,58 @@ const RelayClientGroup = HttpApiGroup.make("client")
       headers: RelayBearerRequestHeaders,
       payload: RelayAccountProfileUpdateRequest,
       success: RelayAccountProfile,
-      error: RelayAuthAndInternalErrors,
+      error: RelayAccountActionErrors,
     }).annotate(OpenApi.Summary, "Update signed-in account display name"),
+    HttpApiEndpoint.post("addAccountEmail", "/v1/client/account/emails", {
+      headers: RelayBearerRequestHeaders,
+      payload: RelayAccountEmailAddRequest,
+      success: RelayAccountEmailAddResponse,
+      error: RelayAccountActionErrors,
+    }).annotate(OpenApi.Summary, "Add an email address and send verification code"),
+    HttpApiEndpoint.post("verifyAccountEmail", "/v1/client/account/emails/verify", {
+      headers: RelayBearerRequestHeaders,
+      payload: RelayAccountEmailVerifyRequest,
+      success: RelayAccountProfile,
+      error: RelayAccountActionErrors,
+    }).annotate(OpenApi.Summary, "Verify an added email address with a code"),
+    HttpApiEndpoint.post("resendAccountEmailCode", "/v1/client/account/emails/resend", {
+      headers: RelayBearerRequestHeaders,
+      payload: RelayAccountEmailIdRequest,
+      success: RelayOkResponse,
+      error: RelayAccountActionErrors,
+    }).annotate(OpenApi.Summary, "Resend verification code for an unverified email"),
+    HttpApiEndpoint.post("setPrimaryAccountEmail", "/v1/client/account/emails/primary", {
+      headers: RelayBearerRequestHeaders,
+      payload: RelayAccountEmailIdRequest,
+      success: RelayAccountProfile,
+      error: RelayAccountActionErrors,
+    }).annotate(OpenApi.Summary, "Set a verified email address as primary"),
+    HttpApiEndpoint.post("deleteAccountEmail", "/v1/client/account/emails/delete", {
+      headers: RelayBearerRequestHeaders,
+      payload: RelayAccountEmailIdRequest,
+      success: RelayAccountProfile,
+      error: RelayAccountActionErrors,
+    }).annotate(OpenApi.Summary, "Remove a secondary email address"),
+    HttpApiEndpoint.post(
+      "startExternalAccountConnect",
+      "/v1/client/account/external-accounts/start",
+      {
+        headers: RelayBearerRequestHeaders,
+        payload: RelayAccountExternalConnectStartRequest,
+        success: RelayAccountExternalConnectStartResponse,
+        error: RelayAccountActionErrors,
+      },
+    ).annotate(OpenApi.Summary, "Start OAuth flow to connect Google or GitHub"),
+    HttpApiEndpoint.post(
+      "disconnectExternalAccount",
+      "/v1/client/account/external-accounts/disconnect",
+      {
+        headers: RelayBearerRequestHeaders,
+        payload: RelayAccountExternalDisconnectRequest,
+        success: RelayAccountProfile,
+        error: RelayAccountActionErrors,
+      },
+    ).annotate(OpenApi.Summary, "Disconnect a linked external OAuth account"),
     HttpApiEndpoint.delete("deleteAccount", "/v1/client/account", {
       headers: RelayBearerRequestHeaders,
       success: RelayOkResponse,
