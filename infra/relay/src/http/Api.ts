@@ -1310,6 +1310,17 @@ export const layerClientApi = HttpApiBuilder.group(
           }),
           mapRelayCommonApiErrors("not_authorized"),
         ),
+      )
+      .handle(
+        "clearSettingsSync",
+        Effect.fn("relay.api.client.clearSettingsSync")(function* () {
+          yield* appendRelayCredentialResponseHeaders;
+          const { userId } = yield* RelayClientPrincipal;
+          yield* settingsSync
+            .clear({ userId })
+            .pipe(Effect.catch(() => relayInternalErrorResponse("persistence_failed")));
+          return { ok: true };
+        }, mapRelayCommonApiErrors("not_authorized")),
       );
   }),
 );

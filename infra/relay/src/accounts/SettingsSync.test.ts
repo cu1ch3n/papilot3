@@ -95,6 +95,15 @@ describe("SettingsSync", () => {
         }),
       );
       expect(oversized._tag).toBe("SettingsSyncTooLarge");
+
+      // Clear deletes cloud snapshot and resets version to 0
+      yield* sync.clear({ userId: "user-1" });
+      expect(yield* sync.get({ userId: "user-1" })).toEqual({
+        version: 0,
+        payload: null,
+        updatedAt: null,
+        updatedByDevice: null,
+      });
     }),
   );
 });

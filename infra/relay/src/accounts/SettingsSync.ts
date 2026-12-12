@@ -37,7 +37,7 @@ export class SettingsSyncTooLarge extends Schema.TaggedError<SettingsSyncTooLarg
 export class SettingsSyncPersistenceError extends Schema.TaggedError<SettingsSyncPersistenceError>()(
   "SettingsSyncPersistenceError",
   {
-    operation: Schema.Literals(["get", "put"]),
+    operation: Schema.Literals(["get", "put", "clear"]),
     cause: Schema.Defect(),
   },
 ) {}
@@ -61,6 +61,9 @@ export class SettingsSync extends Context.Service<
       },
       SettingsSyncConflict | SettingsSyncTooLarge | SettingsSyncPersistenceError
     >;
+    readonly clear: (input: {
+      readonly userId: string;
+    }) => Effect.Effect<void, SettingsSyncPersistenceError>;
   }
 >()("papilot-relay/accounts/SettingsSync") {}
 
@@ -192,7 +195,14 @@ const make = Effect.gen(function* () {
       );
   });
 
-  return SettingsSync.of({ get, put });
+  const clear: SettingsSync["Service"]["clear"] = Effect.fn("relay.settings_sync.clear")(
+    function* ({ userId }) {
+      yield* db.delete(relayUserSettingsSync).where(eq(relayUserSettingsSync.userId, userId));
+    },
+    Effect.mapError((cause) => new SettingsSyncPersistenceError({ operation: "clear", cause })),
+  );
+
+  return SettingsSync.of({ get, put, clear });
 });
 
 export const layer = Layer.effect(SettingsSync, make);

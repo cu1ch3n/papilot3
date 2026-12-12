@@ -1303,6 +1303,11 @@ const RelayClientGroup = HttpApiGroup.make("client")
       success: RelaySettingsSyncPutResponse,
       error: RelaySettingsSyncErrors,
     }).annotate(OpenApi.Summary, "Save synced user settings snapshot"),
+    HttpApiEndpoint.delete("clearSettingsSync", "/v1/client/settings-sync", {
+      headers: RelayBearerRequestHeaders,
+      success: RelayOkResponse,
+      error: RelayAuthAndInternalErrors,
+    }).annotate(OpenApi.Summary, "Delete synced user settings snapshot"),
   )
   .annotate(OpenApi.Description, "Cloud-user environment links and registered devices.")
   .middleware(RelayClientAuth);
