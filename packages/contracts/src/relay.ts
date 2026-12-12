@@ -1049,6 +1049,69 @@ export const RelayT3ChatLinkRequestResponse = Schema.Struct({
 });
 export type RelayT3ChatLinkRequestResponse = typeof RelayT3ChatLinkRequestResponse.Type;
 
+export const RelaySettingsSyncPayload = Schema.Record(Schema.String, Schema.Unknown);
+export type RelaySettingsSyncPayload = typeof RelaySettingsSyncPayload.Type;
+
+export const RelaySettingsSyncSnapshot = Schema.Struct({
+  version: Schema.Int,
+  payload: Schema.NullOr(RelaySettingsSyncPayload),
+  updatedAt: Schema.NullOr(TrimmedNonEmptyString),
+  updatedByDevice: Schema.NullOr(Schema.String),
+});
+export type RelaySettingsSyncSnapshot = typeof RelaySettingsSyncSnapshot.Type;
+
+export const RelaySettingsSyncPutRequest = Schema.Struct({
+  expectedVersion: Schema.optional(Schema.NullOr(Schema.Int)),
+  updatedByDevice: Schema.optional(Schema.String),
+  payload: RelaySettingsSyncPayload,
+});
+export type RelaySettingsSyncPutRequest = typeof RelaySettingsSyncPutRequest.Type;
+
+export const RelaySettingsSyncPutResponse = Schema.Struct({
+  version: Schema.Int,
+  updatedAt: TrimmedNonEmptyString,
+  updatedByDevice: Schema.NullOr(Schema.String),
+});
+export type RelaySettingsSyncPutResponse = typeof RelaySettingsSyncPutResponse.Type;
+
+export class RelaySettingsSyncConflictError extends Schema.TaggedError<RelaySettingsSyncConflictError>()(
+  "RelaySettingsSyncConflictError",
+  {
+    code: Schema.Literal("settings_sync_conflict"),
+    version: Schema.Int,
+    payload: Schema.NullOr(RelaySettingsSyncPayload),
+    updatedAt: Schema.NullOr(TrimmedNonEmptyString),
+    updatedByDevice: Schema.NullOr(Schema.String),
+    traceId: TrimmedNonEmptyString,
+  },
+  { httpApiStatus: 409 },
+) {
+  override get message(): string {
+    return "Settings sync version conflict.";
+  }
+}
+
+export class RelaySettingsSyncTooLargeError extends Schema.TaggedError<RelaySettingsSyncTooLargeError>()(
+  "RelaySettingsSyncTooLargeError",
+  {
+    code: Schema.Literal("settings_sync_too_large"),
+    maxBytes: Schema.Int,
+    traceId: TrimmedNonEmptyString,
+  },
+  { httpApiStatus: 413 },
+) {
+  override get message(): string {
+    return `Settings sync payload exceeds the ${this.maxBytes} byte limit.`;
+  }
+}
+
+const RelaySettingsSyncErrors = [
+  RelayAuthInvalidError,
+  RelaySettingsSyncConflictError,
+  RelaySettingsSyncTooLargeError,
+  RelayInternalError,
+] as const;
+
 export const RelayPublishResponse = Schema.Struct({
   ok: Schema.Boolean,
   deliveries: Schema.Array(RelayDeliveryResult),
@@ -1229,6 +1292,17 @@ const RelayClientGroup = HttpApiGroup.make("client")
       success: RelayOkResponse,
       error: RelayAuthAndInternalErrors,
     }).annotate(OpenApi.Summary, "Unlink the T3 Chat account"),
+    HttpApiEndpoint.get("getSettingsSync", "/v1/client/settings-sync", {
+      headers: RelayBearerRequestHeaders,
+      success: RelaySettingsSyncSnapshot,
+      error: RelayAuthAndInternalErrors,
+    }).annotate(OpenApi.Summary, "Read synced user settings snapshot"),
+    HttpApiEndpoint.post("putSettingsSync", "/v1/client/settings-sync", {
+      headers: RelayBearerRequestHeaders,
+      payload: RelaySettingsSyncPutRequest,
+      success: RelaySettingsSyncPutResponse,
+      error: RelaySettingsSyncErrors,
+    }).annotate(OpenApi.Summary, "Save synced user settings snapshot"),
   )
   .annotate(OpenApi.Description, "Cloud-user environment links and registered devices.")
   .middleware(RelayClientAuth);

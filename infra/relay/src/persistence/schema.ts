@@ -256,3 +256,13 @@ export const relayHostRequests = pgTable(
     index("idx_relay_host_requests_expires").on(table.expiresAt),
   ],
 );
+
+// Opt-in portable user settings sync (preferences, shortcuts, quick notes, personal memory, custom skills).
+// Never stores secrets, cookies, local paths, or paper content; deleted automatically on account deletion.
+export const relayUserSettingsSync = pgTable("relay_user_settings_sync", {
+  userId: varchar("user_id", { length: 191 }).primaryKey(),
+  version: integer("version").notNull().default(1),
+  payloadJson: jsonb("payload_json").notNull().$type<Record<string, unknown>>(),
+  updatedByDevice: varchar("updated_by_device", { length: 128 }),
+  updatedAt: varchar("updated_at", { length: 64 }).notNull(),
+});

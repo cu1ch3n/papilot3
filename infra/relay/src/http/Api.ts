@@ -58,6 +58,8 @@ import {
   RelayHostRequestNotFoundError,
   RelayHostRequestRateLimitedError,
   RelayMobileDeviceNotRegisteredError,
+  RelaySettingsSyncConflictError,
+  RelaySettingsSyncTooLargeError,
 } from "@t3tools/contracts/relay";
 import {
   normalizeRelayIssuer,
@@ -85,6 +87,7 @@ import * as ManagedTunnelLimits from "../environments/ManagedTunnelLimits.ts";
 import * as ManagedEndpointAllocations from "../environments/ManagedEndpointAllocations.ts";
 import * as EnvironmentPublishSignatures from "../environments/EnvironmentPublishSignatures.ts";
 import * as MobileRegistrations from "../agentActivity/MobileRegistrations.ts";
+import * as SettingsSync from "../accounts/SettingsSync.ts";
 import * as T3ChatAccounts from "../t3chat/T3ChatAccounts.ts";
 import { withSpanAttributes } from "../observability.ts";
 import { isRelayHookPath, redactRelayHookUrl } from "../hooks/HookForwarder.ts";
@@ -1065,6 +1068,7 @@ export const layerClientApi = HttpApiBuilder.group(
     const t3Chat = yield* T3ChatAccounts.T3ChatAccounts;
     const tunnelLimits = yield* ManagedTunnelLimits.ManagedTunnelLimits;
     const hostRequests = yield* HostRequests.HostRequests;
+    const settingsSync = yield* SettingsSync.SettingsSync;
     return handlers
       .handle(
         "listHostRequests",
@@ -1254,6 +1258,58 @@ export const layerClientApi = HttpApiBuilder.group(
             .pipe(Effect.catch(() => relayInternalErrorResponse("upstream_unavailable")));
           return { ok: true };
         }, mapRelayCommonApiErrors("not_authorized")),
+      )
+      .handle(
+        "getSettingsSync",
+        Effect.fn("relay.api.client.getSettingsSync")(function* () {
+          yield* appendRelayCredentialResponseHeaders;
+          const { userId } = yield* RelayClientPrincipal;
+          return yield* settingsSync
+            .get({ userId })
+            .pipe(Effect.catch(() => relayInternalErrorResponse("persistence_failed")));
+        }, mapRelayCommonApiErrors("not_authorized")),
+      )
+      .handle(
+        "putSettingsSync",
+        Effect.fn("relay.api.client.putSettingsSync")(
+          function* ({ payload }) {
+            yield* appendRelayCredentialResponseHeaders;
+            const { userId } = yield* RelayClientPrincipal;
+            return yield* settingsSync.put({
+              userId,
+              expectedVersion: payload.expectedVersion,
+              updatedByDevice: payload.updatedByDevice,
+              payload: payload.payload,
+            });
+          },
+          mapErrorTags({
+            SettingsSyncConflict: (error: SettingsSync.SettingsSyncConflict, traceId: string) =>
+              new RelaySettingsSyncConflictError({
+                code: "settings_sync_conflict",
+                version: error.version,
+                payload: error.payload,
+                updatedAt: error.updatedAt,
+                updatedByDevice: error.updatedByDevice,
+                traceId,
+              }),
+            SettingsSyncTooLarge: (error: SettingsSync.SettingsSyncTooLarge, traceId: string) =>
+              new RelaySettingsSyncTooLargeError({
+                code: "settings_sync_too_large",
+                maxBytes: error.maxBytes,
+                traceId,
+              }),
+            SettingsSyncPersistenceError: (
+              _error: SettingsSync.SettingsSyncPersistenceError,
+              traceId: string,
+            ) =>
+              new RelayInternalError({
+                code: "internal_error",
+                reason: "persistence_failed",
+                traceId,
+              }),
+          }),
+          mapRelayCommonApiErrors("not_authorized"),
+        ),
       );
   }),
 );
