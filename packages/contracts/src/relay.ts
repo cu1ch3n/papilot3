@@ -1112,6 +1112,83 @@ const RelaySettingsSyncErrors = [
   RelayInternalError,
 ] as const;
 
+export const RelayActivitySyncEventInput = Schema.Struct({
+  key: TrimmedNonEmptyString,
+  at: Schema.Number,
+  kind: TrimmedNonEmptyString,
+  projectId: Schema.optional(Schema.NullOr(Schema.String)),
+  projectName: Schema.optional(Schema.NullOr(Schema.String)),
+  taskId: Schema.optional(Schema.NullOr(Schema.String)),
+  agent: Schema.optional(Schema.NullOr(Schema.String)),
+  model: Schema.optional(Schema.NullOr(Schema.String)),
+  undoneAt: Schema.optional(Schema.NullOr(Schema.Number)),
+  data: Schema.Record(Schema.String, Schema.Unknown),
+});
+export type RelayActivitySyncEventInput = typeof RelayActivitySyncEventInput.Type;
+
+export const RelayActivitySyncEvent = Schema.Struct({
+  seq: Schema.Int,
+  key: TrimmedNonEmptyString,
+  at: Schema.Number,
+  kind: TrimmedNonEmptyString,
+  projectId: Schema.NullOr(Schema.String),
+  projectName: Schema.NullOr(Schema.String),
+  taskId: Schema.NullOr(Schema.String),
+  agent: Schema.NullOr(Schema.String),
+  model: Schema.NullOr(Schema.String),
+  undoneAt: Schema.NullOr(Schema.Number),
+  data: Schema.Record(Schema.String, Schema.Unknown),
+  sourceDevice: Schema.NullOr(Schema.String),
+  updatedAt: TrimmedNonEmptyString,
+});
+export type RelayActivitySyncEvent = typeof RelayActivitySyncEvent.Type;
+
+export const RelayActivitySyncPullQuery = Schema.Struct({
+  afterSeq: Schema.optional(Schema.String),
+  limit: Schema.optional(Schema.String),
+});
+export type RelayActivitySyncPullQuery = typeof RelayActivitySyncPullQuery.Type;
+
+export const RelayActivitySyncPullResponse = Schema.Struct({
+  events: Schema.Array(RelayActivitySyncEvent),
+  nextSeq: Schema.Int,
+  hasMore: Schema.Boolean,
+  totalCount: Schema.Int,
+});
+export type RelayActivitySyncPullResponse = typeof RelayActivitySyncPullResponse.Type;
+
+export const RelayActivitySyncPushRequest = Schema.Struct({
+  deviceLabel: Schema.optional(Schema.String),
+  events: Schema.Array(RelayActivitySyncEventInput),
+});
+export type RelayActivitySyncPushRequest = typeof RelayActivitySyncPushRequest.Type;
+
+export const RelayActivitySyncPushResponse = Schema.Struct({
+  accepted: Schema.Int,
+  latestSeq: Schema.Int,
+});
+export type RelayActivitySyncPushResponse = typeof RelayActivitySyncPushResponse.Type;
+
+export class RelayActivitySyncBatchTooLargeError extends Schema.TaggedError<RelayActivitySyncBatchTooLargeError>()(
+  "RelayActivitySyncBatchTooLargeError",
+  {
+    code: Schema.Literal("activity_sync_batch_too_large"),
+    maxEvents: Schema.Int,
+    traceId: TrimmedNonEmptyString,
+  },
+  { httpApiStatus: 413 },
+) {
+  override get message(): string {
+    return `Activity sync batch exceeds the ${this.maxEvents} event per-request limit; split into smaller batches.`;
+  }
+}
+
+const RelayActivitySyncErrors = [
+  RelayAuthInvalidError,
+  RelayActivitySyncBatchTooLargeError,
+  RelayInternalError,
+] as const;
+
 export const RelayAccountEmail = Schema.Struct({
   id: TrimmedNonEmptyString,
   email: TrimmedNonEmptyString,
@@ -1405,6 +1482,23 @@ const RelayClientGroup = HttpApiGroup.make("client")
       success: RelayOkResponse,
       error: RelayAuthAndInternalErrors,
     }).annotate(OpenApi.Summary, "Delete synced user settings snapshot"),
+    HttpApiEndpoint.get("pullActivitySync", "/v1/client/activity-sync", {
+      headers: RelayBearerRequestHeaders,
+      query: RelayActivitySyncPullQuery,
+      success: RelayActivitySyncPullResponse,
+      error: RelayAuthAndInternalErrors,
+    }).annotate(OpenApi.Summary, "Pull incremental synced usage statistics events"),
+    HttpApiEndpoint.post("pushActivitySync", "/v1/client/activity-sync", {
+      headers: RelayBearerRequestHeaders,
+      payload: RelayActivitySyncPushRequest,
+      success: RelayActivitySyncPushResponse,
+      error: RelayActivitySyncErrors,
+    }).annotate(OpenApi.Summary, "Push a batch of usage statistics events"),
+    HttpApiEndpoint.delete("clearActivitySync", "/v1/client/activity-sync", {
+      headers: RelayBearerRequestHeaders,
+      success: RelayOkResponse,
+      error: RelayAuthAndInternalErrors,
+    }).annotate(OpenApi.Summary, "Delete all synced usage statistics events"),
     HttpApiEndpoint.get("getAccountProfile", "/v1/client/account", {
       headers: RelayBearerRequestHeaders,
       success: RelayAccountProfile,

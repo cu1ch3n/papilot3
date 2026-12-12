@@ -66,6 +66,7 @@ import {
   type RelayAccountProfileUpdateRequest,
   RelaySettingsSyncConflictError,
   RelaySettingsSyncTooLargeError,
+  RelayActivitySyncBatchTooLargeError,
 } from "@t3tools/contracts/relay";
 import {
   normalizeRelayIssuer,
@@ -93,6 +94,7 @@ import * as ManagedTunnelLimits from "../environments/ManagedTunnelLimits.ts";
 import * as ManagedEndpointAllocations from "../environments/ManagedEndpointAllocations.ts";
 import * as EnvironmentPublishSignatures from "../environments/EnvironmentPublishSignatures.ts";
 import * as MobileRegistrations from "../agentActivity/MobileRegistrations.ts";
+import * as ActivitySync from "../accounts/ActivitySync.ts";
 import * as SettingsSync from "../accounts/SettingsSync.ts";
 import * as T3ChatAccounts from "../t3chat/T3ChatAccounts.ts";
 import { withSpanAttributes } from "../observability.ts";
@@ -1122,6 +1124,7 @@ export const layerClientApi = HttpApiBuilder.group(
     const tunnelLimits = yield* ManagedTunnelLimits.ManagedTunnelLimits;
     const hostRequests = yield* HostRequests.HostRequests;
     const settingsSync = yield* SettingsSync.SettingsSync;
+    const activitySync = yield* ActivitySync.ActivitySync;
     return handlers
       .handle(
         "listHostRequests",
@@ -1370,6 +1373,60 @@ export const layerClientApi = HttpApiBuilder.group(
           yield* appendRelayCredentialResponseHeaders;
           const { userId } = yield* RelayClientPrincipal;
           yield* settingsSync
+            .clear({ userId })
+            .pipe(Effect.catch(() => relayInternalErrorResponse("persistence_failed")));
+          return { ok: true };
+        }, mapRelayCommonApiErrors("not_authorized")),
+      )
+      .handle(
+        "pullActivitySync",
+        Effect.fn("relay.api.client.pullActivitySync")(function* ({ query }) {
+          yield* appendRelayCredentialResponseHeaders;
+          const { userId } = yield* RelayClientPrincipal;
+          const afterSeq = query.afterSeq ? Number.parseInt(query.afterSeq, 10) : 0;
+          const limit = query.limit
+            ? Number.parseInt(query.limit, 10)
+            : ActivitySync.DEFAULT_ACTIVITY_SYNC_LIMIT;
+          return yield* activitySync
+            .pull({ userId, afterSeq, limit })
+            .pipe(Effect.catch(() => relayInternalErrorResponse("persistence_failed")));
+        }, mapRelayCommonApiErrors("not_authorized")),
+      )
+      .handle(
+        "pushActivitySync",
+        Effect.fn("relay.api.client.pushActivitySync")(function* ({ payload }) {
+          yield* appendRelayCredentialResponseHeaders;
+          const { userId } = yield* RelayClientPrincipal;
+          const traceId = yield* currentTraceId;
+          return yield* activitySync
+            .push({
+              userId,
+              deviceLabel: payload.deviceLabel,
+              events: payload.events,
+            })
+            .pipe(
+              Effect.mapError((error) =>
+                error._tag === "ActivitySyncBatchTooLarge"
+                  ? new RelayActivitySyncBatchTooLargeError({
+                      code: "activity_sync_batch_too_large",
+                      maxEvents: error.maxEvents,
+                      traceId,
+                    })
+                  : new RelayInternalError({
+                      code: "internal_error",
+                      reason: "persistence_failed",
+                      traceId,
+                    }),
+              ),
+            );
+        }, mapRelayCommonApiErrors("not_authorized")),
+      )
+      .handle(
+        "clearActivitySync",
+        Effect.fn("relay.api.client.clearActivitySync")(function* () {
+          yield* appendRelayCredentialResponseHeaders;
+          const { userId } = yield* RelayClientPrincipal;
+          yield* activitySync
             .clear({ userId })
             .pipe(Effect.catch(() => relayInternalErrorResponse("persistence_failed")));
           return { ok: true };

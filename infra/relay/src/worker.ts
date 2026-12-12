@@ -80,6 +80,7 @@ import * as HookForwarder from "./hooks/HookForwarder.ts";
 import * as ManagedTunnelBinding from "./environments/ManagedTunnelBinding.ts";
 import * as AccountDeletion from "./accounts/AccountDeletion.ts";
 import * as AccountEmails from "./accounts/AccountEmails.ts";
+import * as ActivitySync from "./accounts/ActivitySync.ts";
 import * as SettingsSync from "./accounts/SettingsSync.ts";
 import * as HeldHooks from "./hooks/HeldHooks.ts";
 import * as HookInbox from "./hooks/HookInbox.ts";
@@ -421,6 +422,7 @@ export const layer = Api.make(
           ManagedEndpointAllocations.layer,
           ManagedTunnelLimits.layer,
           SettingsSync.layer,
+          ActivitySync.layer,
         ),
       ),
       Layer.provideMerge(Layer.mergeAll(LiveActivities.layer, T3ChatAccounts.layer)),

@@ -44,6 +44,7 @@ import * as ManagedEndpointAllocations from "../environments/ManagedEndpointAllo
 import * as ManagedEndpointProvider from "../environments/ManagedEndpointProvider.ts";
 import * as HostRequests from "../environments/HostRequests.ts";
 import * as ManagedTunnelLimits from "../environments/ManagedTunnelLimits.ts";
+import * as ActivitySync from "../accounts/ActivitySync.ts";
 import * as SettingsSync from "../accounts/SettingsSync.ts";
 import * as T3ChatAccounts from "../t3chat/T3ChatAccounts.ts";
 
@@ -125,6 +126,7 @@ describe("device listing compatibility", () => {
           Layer.mock(ManagedTunnelLimits.ManagedTunnelLimits, {}),
           Layer.mock(HostRequests.HostRequests, {}),
           Layer.mock(SettingsSync.SettingsSync, {}),
+          Layer.mock(ActivitySync.ActivitySync, {}),
         ),
       ),
       Layer.provideMerge(
@@ -209,6 +211,7 @@ describe("Cloudflare rate-limit retry hint", () => {
           Layer.mock(ManagedTunnelLimits.ManagedTunnelLimits, {}),
           Layer.mock(HostRequests.HostRequests, {}),
           Layer.mock(SettingsSync.SettingsSync, {}),
+          Layer.mock(ActivitySync.ActivitySync, {}),
         ),
       ),
       Layer.provideMerge(

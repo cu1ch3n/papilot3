@@ -33,6 +33,7 @@ import {
   relayManagedEndpointAllocations,
   relayManagedTunnelLimits,
   relayMobileDevices,
+  relayUserActivityEvents,
   relayUserSettingsSync,
 } from "../persistence/schema.ts";
 import * as T3ChatAccounts from "../t3chat/T3ChatAccounts.ts";
@@ -245,6 +246,9 @@ const make = Effect.gen(function* () {
             .delete(relayManagedTunnelLimits)
             .where(eq(relayManagedTunnelLimits.userId, userId));
           yield* db.delete(relayUserSettingsSync).where(eq(relayUserSettingsSync.userId, userId));
+          yield* db
+            .delete(relayUserActivityEvents)
+            .where(eq(relayUserActivityEvents.userId, userId));
         }),
       )
       .pipe(

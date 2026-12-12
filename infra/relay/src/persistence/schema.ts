@@ -10,6 +10,7 @@ import type {
 } from "@t3tools/contracts/relay";
 import {
   bigint,
+  bigserial,
   boolean,
   index,
   integer,
@@ -266,3 +267,29 @@ export const relayUserSettingsSync = pgTable("relay_user_settings_sync", {
   updatedByDevice: varchar("updated_by_device", { length: 128 }),
   updatedAt: varchar("updated_at", { length: 64 }).notNull(),
 });
+
+// Opt-in incremental usage statistics sync (activity events deduplicated by (user_id, event_key) with monotonic seq cursor).
+// Never stores secrets, file paths, or paper content; deleted automatically on account deletion or clear.
+export const relayUserActivityEvents = pgTable(
+  "relay_user_activity_events",
+  {
+    userId: varchar("user_id", { length: 191 }).notNull(),
+    eventKey: varchar("event_key", { length: 255 }).notNull(),
+    seq: bigserial("seq", { mode: "number" }).notNull(),
+    at: bigint("at", { mode: "number" }).notNull(),
+    kind: varchar("kind", { length: 64 }).notNull(),
+    projectId: varchar("project_id", { length: 191 }),
+    projectName: varchar("project_name", { length: 255 }),
+    taskId: varchar("task_id", { length: 191 }),
+    agent: varchar("agent", { length: 64 }),
+    model: varchar("model", { length: 191 }),
+    undoneAt: bigint("undone_at", { mode: "number" }),
+    dataJson: jsonb("data_json").notNull().$type<Record<string, unknown>>(),
+    sourceDevice: varchar("source_device", { length: 128 }),
+    updatedAt: varchar("updated_at", { length: 64 }).notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.userId, table.eventKey] }),
+    index("idx_relay_user_activity_events_seq").on(table.userId, table.seq),
+  ],
+);
