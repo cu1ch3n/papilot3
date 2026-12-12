@@ -58,6 +58,8 @@ import {
   RelayHostRequestNotFoundError,
   RelayHostRequestRateLimitedError,
   RelayMobileDeviceNotRegisteredError,
+  type RelayAccountProfile,
+  type RelayAccountProfileUpdateRequest,
   RelaySettingsSyncConflictError,
   RelaySettingsSyncTooLargeError,
 } from "@t3tools/contracts/relay";
@@ -1321,6 +1323,37 @@ export const layerClientApi = HttpApiBuilder.group(
             .pipe(Effect.catch(() => relayInternalErrorResponse("persistence_failed")));
           return { ok: true };
         }, mapRelayCommonApiErrors("not_authorized")),
+      )
+      .handle(
+        "getAccountProfile",
+        Effect.fn("relay.api.client.getAccountProfile")(function* () {
+          yield* appendRelayCredentialResponseHeaders;
+          const { userId } = yield* RelayClientPrincipal;
+          return yield* fetchClerkAccountProfile(config, userId).pipe(
+            Effect.catch(() => relayInternalErrorResponse("upstream_unavailable")),
+          );
+        }, mapRelayCommonApiErrors("not_authorized")),
+      )
+      .handle(
+        "updateAccountProfile",
+        Effect.fn("relay.api.client.updateAccountProfile")(function* ({ payload }) {
+          yield* appendRelayCredentialResponseHeaders;
+          const { userId } = yield* RelayClientPrincipal;
+          return yield* updateClerkAccountProfile(config, userId, payload).pipe(
+            Effect.catch(() => relayInternalErrorResponse("upstream_unavailable")),
+          );
+        }, mapRelayCommonApiErrors("not_authorized")),
+      )
+      .handle(
+        "deleteAccount",
+        Effect.fn("relay.api.client.deleteAccount")(function* () {
+          yield* appendRelayCredentialResponseHeaders;
+          const { userId } = yield* RelayClientPrincipal;
+          yield* deleteClerkAccount(config, userId).pipe(
+            Effect.catch(() => relayInternalErrorResponse("upstream_unavailable")),
+          );
+          return { ok: true };
+        }, mapRelayCommonApiErrors("not_authorized")),
       );
   }),
 );
@@ -2128,3 +2161,147 @@ const relayAuthInvalidError = Effect.fnUntraced(function* (reason: RelayAuthInva
   });
   return yield* new RelayAuthInvalidError({ code: "auth_invalid", reason, traceId });
 });
+
+class ClerkAccountOperationFailed extends Schema.TaggedError<ClerkAccountOperationFailed>()(
+  "ClerkAccountOperationFailed",
+  {
+    cause: Schema.Defect(),
+  },
+) {}
+
+function formatClerkAccountProfile(
+  user: {
+    readonly id: string;
+    readonly firstName: string | null;
+    readonly lastName: string | null;
+    readonly fullName: string | null;
+    readonly username: string | null;
+    readonly imageUrl: string;
+    readonly primaryEmailAddressId: string | null;
+    readonly emailAddresses: ReadonlyArray<{
+      readonly id: string;
+      readonly emailAddress: string;
+      readonly verification: { readonly status: string } | null;
+    }>;
+    readonly externalAccounts: ReadonlyArray<{
+      readonly id: string;
+      readonly provider: string;
+      readonly emailAddress?: string | null;
+      readonly username?: string | null;
+      readonly firstName?: string | null;
+      readonly lastName?: string | null;
+    }>;
+    readonly passwordEnabled: boolean;
+    readonly createdAt: number;
+  },
+  activeSessionCount: number,
+): RelayAccountProfile {
+  const emails = user.emailAddresses.map((entry) => ({
+    id: entry.id,
+    email: entry.emailAddress,
+    primary: entry.id === user.primaryEmailAddressId,
+    verified: entry.verification?.status === "verified",
+  }));
+  const primaryEmail = emails.find((e) => e.primary)?.email ?? emails[0]?.email ?? null;
+  const fullName =
+    user.fullName?.trim() ||
+    [user.firstName, user.lastName].filter(Boolean).join(" ").trim() ||
+    user.username?.trim() ||
+    primaryEmail ||
+    "";
+  const connectedAccounts = user.externalAccounts.map((ext) => ({
+    id: ext.id,
+    provider: ext.provider.replace(/^oauth_/, ""),
+    email: ext.emailAddress?.trim() || null,
+    label:
+      ext.username?.trim() ||
+      [ext.firstName, ext.lastName].filter(Boolean).join(" ").trim() ||
+      ext.emailAddress?.trim() ||
+      null,
+  }));
+  return {
+    id: user.id,
+    firstName: user.firstName ?? null,
+    lastName: user.lastName ?? null,
+    name: fullName,
+    email: primaryEmail,
+    imageUrl: user.imageUrl || "",
+    emails,
+    connectedAccounts,
+    hasPassword: Boolean(user.passwordEnabled),
+    activeSessionCount,
+    createdAt: DateTime.formatIso(DateTime.makeUnsafe(user.createdAt)),
+  };
+}
+
+function normalizeOptionalName(value: string | null | undefined): string | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return "";
+  return value.trim().slice(0, 64);
+}
+
+function fetchClerkAccountProfile(
+  config: RelayConfiguration.RelayConfiguration["Service"],
+  userId: string,
+) {
+  return Effect.tryPromise({
+    try: async () => {
+      const client = createClerkClient({
+        secretKey: Redacted.value(config.clerkSecretKey),
+        publishableKey: config.clerkPublishableKey,
+      });
+      const [user, sessions] = await Promise.all([
+        client.users.getUser(userId),
+        client.sessions
+          .getSessionList({ userId, status: "active", limit: 20 })
+          .then((res) => res.totalCount ?? res.data.length)
+          .catch(() => 1),
+      ]);
+      return formatClerkAccountProfile(user, sessions);
+    },
+    catch: (cause) => new ClerkAccountOperationFailed({ cause }),
+  });
+}
+
+function updateClerkAccountProfile(
+  config: RelayConfiguration.RelayConfiguration["Service"],
+  userId: string,
+  input: RelayAccountProfileUpdateRequest,
+) {
+  return Effect.tryPromise({
+    try: async () => {
+      const client = createClerkClient({
+        secretKey: Redacted.value(config.clerkSecretKey),
+        publishableKey: config.clerkPublishableKey,
+      });
+      const firstName = normalizeOptionalName(input.firstName);
+      const lastName = normalizeOptionalName(input.lastName);
+      const user = await client.users.updateUser(userId, {
+        ...(firstName !== undefined ? { firstName } : {}),
+        ...(lastName !== undefined ? { lastName } : {}),
+      });
+      const sessions = await client.sessions
+        .getSessionList({ userId, status: "active", limit: 20 })
+        .then((res) => res.totalCount ?? res.data.length)
+        .catch(() => 1);
+      return formatClerkAccountProfile(user, sessions);
+    },
+    catch: (cause) => new ClerkAccountOperationFailed({ cause }),
+  });
+}
+
+function deleteClerkAccount(
+  config: RelayConfiguration.RelayConfiguration["Service"],
+  userId: string,
+) {
+  return Effect.tryPromise({
+    try: async () => {
+      const client = createClerkClient({
+        secretKey: Redacted.value(config.clerkSecretKey),
+        publishableKey: config.clerkPublishableKey,
+      });
+      await client.users.deleteUser(userId);
+    },
+    catch: (cause) => new ClerkAccountOperationFailed({ cause }),
+  });
+}

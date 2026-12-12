@@ -1112,6 +1112,43 @@ const RelaySettingsSyncErrors = [
   RelayInternalError,
 ] as const;
 
+export const RelayAccountEmail = Schema.Struct({
+  id: TrimmedNonEmptyString,
+  email: TrimmedNonEmptyString,
+  primary: Schema.Boolean,
+  verified: Schema.Boolean,
+});
+export type RelayAccountEmail = typeof RelayAccountEmail.Type;
+
+export const RelayAccountConnectedProvider = Schema.Struct({
+  id: TrimmedNonEmptyString,
+  provider: TrimmedNonEmptyString,
+  email: Schema.NullOr(Schema.String),
+  label: Schema.NullOr(Schema.String),
+});
+export type RelayAccountConnectedProvider = typeof RelayAccountConnectedProvider.Type;
+
+export const RelayAccountProfile = Schema.Struct({
+  id: TrimmedNonEmptyString,
+  firstName: Schema.NullOr(Schema.String),
+  lastName: Schema.NullOr(Schema.String),
+  name: Schema.String,
+  email: Schema.NullOr(Schema.String),
+  imageUrl: Schema.String,
+  emails: Schema.Array(RelayAccountEmail),
+  connectedAccounts: Schema.Array(RelayAccountConnectedProvider),
+  hasPassword: Schema.Boolean,
+  activeSessionCount: Schema.Int,
+  createdAt: TrimmedNonEmptyString,
+});
+export type RelayAccountProfile = typeof RelayAccountProfile.Type;
+
+export const RelayAccountProfileUpdateRequest = Schema.Struct({
+  firstName: Schema.optional(Schema.NullOr(Schema.String)),
+  lastName: Schema.optional(Schema.NullOr(Schema.String)),
+});
+export type RelayAccountProfileUpdateRequest = typeof RelayAccountProfileUpdateRequest.Type;
+
 export const RelayPublishResponse = Schema.Struct({
   ok: Schema.Boolean,
   deliveries: Schema.Array(RelayDeliveryResult),
@@ -1308,6 +1345,22 @@ const RelayClientGroup = HttpApiGroup.make("client")
       success: RelayOkResponse,
       error: RelayAuthAndInternalErrors,
     }).annotate(OpenApi.Summary, "Delete synced user settings snapshot"),
+    HttpApiEndpoint.get("getAccountProfile", "/v1/client/account", {
+      headers: RelayBearerRequestHeaders,
+      success: RelayAccountProfile,
+      error: RelayAuthAndInternalErrors,
+    }).annotate(OpenApi.Summary, "Read signed-in account profile"),
+    HttpApiEndpoint.post("updateAccountProfile", "/v1/client/account", {
+      headers: RelayBearerRequestHeaders,
+      payload: RelayAccountProfileUpdateRequest,
+      success: RelayAccountProfile,
+      error: RelayAuthAndInternalErrors,
+    }).annotate(OpenApi.Summary, "Update signed-in account display name"),
+    HttpApiEndpoint.delete("deleteAccount", "/v1/client/account", {
+      headers: RelayBearerRequestHeaders,
+      success: RelayOkResponse,
+      error: RelayAuthAndInternalErrors,
+    }).annotate(OpenApi.Summary, "Permanently delete the signed-in account"),
   )
   .annotate(OpenApi.Description, "Cloud-user environment links and registered devices.")
   .middleware(RelayClientAuth);
