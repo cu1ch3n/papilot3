@@ -111,7 +111,7 @@ DNS-safe sanitization as Alchemy physical resource names, so `prod` uses
 `relay.<RELAY_API_ZONE_NAME>` and `dev_julius` uses
 `relay-dev-julius.<RELAY_API_ZONE_NAME>`. Managed environment endpoints are provisioned below
 `RELAY_TUNNEL_ZONE_NAME`, which may be a different Cloudflare zone. Production tunnel hostnames use
-`prod-<digest>.<RELAY_TUNNEL_ZONE_NAME>`; personal stages use
+`relay-<12-char digest>.<RELAY_TUNNEL_ZONE_NAME>`; personal and preview stages use
 `<stage>-<digest>.<RELAY_TUNNEL_ZONE_NAME>`. `RELAY_DOMAIN` remains available as an explicit API
 domain override.
 

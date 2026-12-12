@@ -3,6 +3,8 @@ import * as Schema from "effect/Schema";
 
 const DNS_LABEL_MAX_LENGTH = 63;
 const MANAGED_ENDPOINT_HASH_LENGTH = 16;
+const PROD_MANAGED_ENDPOINT_HOSTNAME_HASH_LENGTH = 12;
+const PROD_MANAGED_ENDPOINT_HOSTNAME_PREFIX = "relay";
 const MANAGED_ENDPOINT_TUNNEL_PREFIX = "t3coderelay-managedendpoint";
 export const MANAGED_ENDPOINT_ZONE_OWNER_STAGE = "prod";
 
@@ -100,7 +102,13 @@ export function managedEndpointDigestInput(
 }
 
 export function managedEndpointHostname(stage: string, baseDomain: string, hash: string): string {
-  const label = appendDnsSafeSuffix(relayStageSlug(stage), stableSuffix(hash));
+  const stageSlug = relayStageSlug(stage);
+  const isProd = stageSlug === MANAGED_ENDPOINT_ZONE_OWNER_STAGE;
+  const prefix = isProd ? PROD_MANAGED_ENDPOINT_HOSTNAME_PREFIX : stageSlug;
+  const suffix = isProd
+    ? hash.toLowerCase().slice(0, PROD_MANAGED_ENDPOINT_HOSTNAME_HASH_LENGTH)
+    : stableSuffix(hash);
+  const label = appendDnsSafeSuffix(prefix, suffix);
   return `${label}.${normalizeZoneName(baseDomain)}`;
 }
 
